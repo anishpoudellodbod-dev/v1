@@ -270,7 +270,8 @@ pub async fn get_vehicle_history_by_identifier(
     }
 
     let raw_identifier = path.into_inner();
-    let trimmed = raw_identifier.trim();
+    let normalized_identifier = narayani_core::normalize_ascii_digits(raw_identifier.trim());
+    let trimmed = normalized_identifier.as_str();
     if trimmed.is_empty() {
         return HttpResponse::BadRequest().json(json!({
             "success": false,

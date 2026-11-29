@@ -197,15 +197,22 @@ impl Cache {
             return Box::new(items);
         }
 
-        let query_lower = search_query.to_lowercase();
+        let is_vehicle_number_search = *resource_name == ResourceName::VehicleResource
+            && narayani_vehicle_history::is_vehicle_number_search_field(field_name);
+        let effective_query: std::borrow::Cow<'_, str> =
+            if is_vehicle_number_search && !search_query.is_ascii() {
+                std::borrow::Cow::Owned(narayani_core::normalize_ascii_digits(search_query))
+            } else {
+                std::borrow::Cow::Borrowed(search_query)
+            };
+
+        let query_lower = effective_query.to_lowercase();
         let path: Vec<&'b str> = field_name.split('.').collect();
-        let vehicle_expansion = if *resource_name == ResourceName::VehicleResource
-            && narayani_vehicle_history::is_vehicle_number_search_field(field_name)
-        {
+        let vehicle_expansion = if is_vehicle_number_search {
             let histories = self.cache.get(&ResourceName::VehicleHistoryResource);
             Some(narayani_vehicle_history::VehicleSearchExpansion::from_histories(
                 histories.into_iter().flat_map(|m| m.values()),
-                search_query,
+                effective_query.as_ref(),
             ))
         } else {
             None
@@ -1108,5 +1115,105 @@ mod tests {
                 "Province-3-01-23-KHA-5555"
             );
         }
+    }
+
+    #[test]
+    fn test_vehicle_number_search_normalizes_nepali_digits_in_request_only() {
+        let mut cache = Cache::new();
+        cache.write(
+            ResourceName::VehicleResource,
+            10,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleNumber": "LU-548-GA-6236",
+                    "NormalizedVehicleNumber": "LU548GA6236",
+                    "VehicleId": 36048,
+                    "Owners": [{ "Name": "Ascii Owner 777" }]
+                })),
+                external_content: None,
+            },
+        );
+        cache.write(
+            ResourceName::VehicleResource,
+            11,
+            make_sample_vehicle(11, "Province-4-15-23-KHA-5555", "Gandaki Owner", 41523),
+        );
+        // Stored with Nepali digits — must NOT match ASCII request digits
+        cache.write(
+            ResourceName::VehicleResource,
+            12,
+            make_sample_vehicle(12, "BA-०१-PA-९९९९", "Nepali Stored Plate", 9999),
+        );
+        // Non-VehicleResource entry to verify field normalization stays scoped to VehicleResource
+        cache.write(
+            ResourceName::BillResource,
+            50,
+            DatabaseResource {
+                id: Some(50),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleNumber": "LU-548-GA-6236",
+                    "Amount": 500
+                })),
+                external_content: None,
+            },
+        );
+
+        for field in ["VehicleNumber", "NormalizedVehicleNumber"] {
+            for query in ["LU-५४८-GA-६२३६", "६२३६"] {
+                let (matches, count) =
+                    cache.search_innercontent(ResourceName::VehicleResource, field, query, 10);
+                assert_eq!(count, 1, "expected 1 hit for {field} query {query}");
+                assert_eq!(matches[0].id, Some(10));
+
+                let batch = cache.search_innercontent_batch(
+                    ResourceName::VehicleResource,
+                    field,
+                    query,
+                    10,
+                    0,
+                );
+                assert_eq!(batch.len(), 1);
+                assert_eq!(batch[0].id, Some(10));
+            }
+        }
+
+        let (alias_matches, alias_count) = cache.search_innercontent(
+            ResourceName::VehicleResource,
+            "VehicleNumber",
+            "Ga Pra १५-२३-KHA-५५५५",
+            10,
+        );
+        assert_eq!(alias_count, 1);
+        assert_eq!(alias_matches[0].id, Some(11));
+
+        // Stored Nepali digits must NOT be normalized/supported when searching with ASCII digits
+        let (nepali_stored_hits, nepali_stored_count) = cache.search_innercontent(
+            ResourceName::VehicleResource,
+            "VehicleNumber",
+            "BA-01-PA-9999",
+            10,
+        );
+        assert_eq!(nepali_stored_count, 0);
+        assert!(nepali_stored_hits.is_empty());
+
+        // Non-vehicle-number field and non-VehicleResource remain untouched
+        let (_, owner_count) = cache.search_innercontent(
+            ResourceName::VehicleResource,
+            "Owners.Name",
+            "७७७",
+            10,
+        );
+        assert_eq!(owner_count, 0);
+
+        let (_, bill_count) = cache.search_innercontent(
+            ResourceName::BillResource,
+            "VehicleNumber",
+            "६२३६",
+            10,
+        );
+        assert_eq!(bill_count, 0);
     }
 }

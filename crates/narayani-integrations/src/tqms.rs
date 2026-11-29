@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use narayani_core::normalize_ascii_digits;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -192,17 +193,20 @@ impl TQMSClient {
     }
 
     pub async fn get_vehicle_details(&self, vehicle_number: &str) -> Result<Value> {
-        let path = format!("api/v1/cts/vehicle/{vehicle_number}");
+        let normalized = normalize_ascii_digits(vehicle_number);
+        let path = format!("api/v1/cts/vehicle/{normalized}");
         self.get_json(&path, None).await
     }
 
     pub async fn get_vehicle_documents(&self, vehicle_number: &str) -> Result<Value> {
-        let path = format!("api/v1/cts/vehicle/{vehicle_number}/documents");
+        let normalized = normalize_ascii_digits(vehicle_number);
+        let path = format!("api/v1/cts/vehicle/{normalized}/documents");
         self.get_json(&path, None).await
     }
 
     pub async fn validate_vehicles(&self, vehicle_number: &str) -> Result<Value> {
-        let path = format!("api/v1/cts/vehicle/{vehicle_number}/validate");
+        let normalized = normalize_ascii_digits(vehicle_number);
+        let path = format!("api/v1/cts/vehicle/{normalized}/validate");
         self.get_json(&path, None).await
     }
 
@@ -210,11 +214,16 @@ impl TQMSClient {
         &self,
         params: VehicleSearchParameters,
     ) -> Result<Value> {
+        let normalized_vehicle_number = params
+            .vehicle_number
+            .as_deref()
+            .map(normalize_ascii_digits)
+            .unwrap_or_default();
         // Properly URL-encodes parameters (spaces, Nepali script, symbols, etc.)
         let query = [
             ("page", params.page.unwrap_or(1).to_string()),
             ("pageSize", params.page_size.unwrap_or(20).to_string()),
-            ("vehicleNumber", params.vehicle_number.unwrap_or_default()),
+            ("vehicleNumber", normalized_vehicle_number),
             ("ownerName", params.owner_name.unwrap_or_default()),
             ("sanghBranch", params.sangh_branch.unwrap_or_default()),
             (

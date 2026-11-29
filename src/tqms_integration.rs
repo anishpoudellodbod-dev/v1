@@ -204,6 +204,21 @@ fn search_cache_vehicles_with_id_lookup(
         return Vec::new();
     };
 
+    let normalized_params: std::borrow::Cow<'_, VehicleSearchParameters> = if params
+        .vehicle_number
+        .as_deref()
+        .is_some_and(|s| !s.is_ascii())
+    {
+        let mut cloned = params.clone();
+        if let Some(ref mut vn) = cloned.vehicle_number {
+            *vn = narayani_core::normalize_ascii_digits(vn);
+        }
+        std::borrow::Cow::Owned(cloned)
+    } else {
+        std::borrow::Cow::Borrowed(params)
+    };
+    let params = normalized_params.as_ref();
+
     let query_norm_num = params
         .vehicle_number
         .as_deref()
@@ -692,7 +707,10 @@ pub async fn search_vehicles(
     vehicle_search_parameters: web::Json<VehicleSearchParameters>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let params = vehicle_search_parameters.into_inner();
+    let mut params = vehicle_search_parameters.into_inner();
+    if let Some(ref mut vn) = params.vehicle_number {
+        *vn = narayani_core::normalize_ascii_digits(vn);
+    }
     if params.is_empty() {
         return HttpResponse::BadRequest().body("At least one search parameter must be provided");
     }
@@ -1247,7 +1265,8 @@ pub async fn validate_vehicle(
     vehicle_number: web::Path<String>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    match s_data.tqms_client.validate_vehicles(&vehicle_number).await {
+    let normalized = narayani_core::normalize_ascii_digits(&vehicle_number);
+    match s_data.tqms_client.validate_vehicles(&normalized).await {
         Ok(res) => HttpResponse::Ok().json(res),
         Err(e) => HttpResponse::InternalServerError()
             .body(format!("Failed to validate vehicle: {e:?}")),
@@ -1258,7 +1277,8 @@ pub async fn get_vehicle_details(
     vehicle_number: web::Path<String>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    match s_data.tqms_client.get_vehicle_details(&vehicle_number).await {
+    let normalized = narayani_core::normalize_ascii_digits(&vehicle_number);
+    match s_data.tqms_client.get_vehicle_details(&normalized).await {
         Ok(res) => {
             let tqms_items = extract_tqms_vehicle_items(&res);
             ensure_tqms_vehicles_in_cache_and_db(&s_data, &tqms_items).await;
@@ -1273,7 +1293,8 @@ pub async fn get_vehicle_documents(
     vehicle_number: web::Path<String>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    match s_data.tqms_client.get_vehicle_documents(&vehicle_number).await {
+    let normalized = narayani_core::normalize_ascii_digits(&vehicle_number);
+    match s_data.tqms_client.get_vehicle_documents(&normalized).await {
         Ok(res) => HttpResponse::Ok().json(res),
         Err(e) => HttpResponse::InternalServerError()
             .body(format!("Failed to get vehicle documents: {e:?}")),
@@ -3556,5 +3577,217 @@ mod tests {
         assert_eq!(body, expected_body);
 
         server_task.await.expect("mock TQMS server finished");
+    }
+
+    #[actix_web::test]
+    async fn test_merge_and_annotate_normalizes_nepali_digits_in_request_only() {
+        let mut cache = Cache::new();
+        cache.write(
+            VehicleResource,
+            101,
+            make_cached_vehicle(101, 36048, "LU-548-GA-6236", "Ram Prasad"),
+        );
+        cache.write(
+            VehicleResource,
+            102,
+            make_cached_vehicle(102, 41523, "Province-4-15-23-KHA-5555", "Gandaki Owner"),
+        );
+        cache.write(
+            VehicleResource,
+            103,
+            make_cached_vehicle(103, 30123, "Province-3-01-23-KHA-5555", "Bagmati Owner"),
+        );
+        // Stored with Nepali digits — must NOT match ASCII request digits
+        cache.write(
+            VehicleResource,
+            104,
+            make_cached_vehicle(104, 99991, "BA-०१-PA-९९९९", "Stored Nepali"),
+        );
+
+        let before = json!({ "VehicleId": "30123", "VehicleNumber": "BA-23-KHA-5555" });
+        let after = json!({ "VehicleId": "30123", "VehicleNumber": "Province-3-01-23-KHA-5555" });
+        let mut chain = crate::vehicle_history::VehicleHistoryChain::new("VHIST-NP-1".to_string());
+        chain.prepend_node(
+            crate::vehicle_history::VehicleChangeType::Create,
+            Some(103),
+            None,
+            Some(&before),
+            None,
+            None,
+        );
+        chain.prepend_node(
+            crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+            Some(103),
+            Some(&before),
+            Some(&after),
+            None,
+            None,
+        );
+        cache.write(
+            crate::resource::ResourceName::VehicleHistoryResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(crate::resource::ResourceName::VehicleHistoryResource),
+                inner_content: Some(chain.to_json_value()),
+                external_content: None,
+            },
+        );
+
+        for (query, expected_cache_id) in [
+            ("LU-५४८-GA-६२३६", 101),
+            ("६२३६", 101),
+            ("३६०४८", 101),
+            ("Ga Pra १५-२३-KHA-५५५५", 102),
+            ("BA-२३-KHA-५५५५", 103),
+        ] {
+            let params = VehicleSearchParameters {
+                page: Some(1),
+                page_size: Some(20),
+                vehicle_number: Some(query.to_string()),
+                owner_name: None,
+                sangh_branch: None,
+                status: None,
+            };
+            let merged = merge_and_annotate_vehicle_results(
+                &cache,
+                &params,
+                Err(anyhow::anyhow!("TQMS offline")),
+            )
+            .unwrap_or_else(|e| panic!("expected hit for query {query}: {e:?}"));
+            let hits = merged
+                .pointer("/Data/cache_results")
+                .and_then(Value::as_array)
+                .unwrap();
+            assert_eq!(hits.len(), 1, "expected 1 hit for {query}");
+            assert_eq!(hits[0]["cache_id"], expected_cache_id);
+        }
+
+        let ascii_for_nepali_stored = VehicleSearchParameters {
+            page: Some(1),
+            page_size: Some(20),
+            vehicle_number: Some("BA-01-PA-9999".to_string()),
+            owner_name: None,
+            sangh_branch: None,
+            status: None,
+        };
+        assert!(merge_and_annotate_vehicle_results(
+            &cache,
+            &ascii_for_nepali_stored,
+            Err(anyhow::anyhow!("TQMS offline")),
+        )
+        .is_err());
+    }
+
+    #[actix_web::test]
+    async fn test_tqms_routes_normalize_nepali_digits_in_request_only() {
+        use crate::access::test_helpers::{create_mock_server_data_with_state, MockDbState};
+        use actix_web::{http::StatusCode, test, App};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock TQMS listener");
+        let addr = listener.local_addr().unwrap();
+
+        let search_body = json!({ "Code": 200, "Message": "Success", "Data": { "Data": [] } }).to_string();
+        let ok_body = json!({ "Code": 200, "Message": "Success", "Data": {} }).to_string();
+
+        let server_task = tokio::spawn(async move {
+            let mut recorded_lines = Vec::new();
+            for idx in 0..4 {
+                let (mut socket, _) = listener.accept().await.expect("accept request");
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.expect("read request");
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req_text.lines().next().unwrap_or("").to_string();
+                recorded_lines.push(first_line);
+
+                let body = if idx == 0 { &search_body } else { &ok_body };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+            }
+            recorded_lines
+        });
+
+        let (base_data, _db_state) = create_mock_server_data_with_state(MockDbState::default()).await;
+        let custom_state = web::Data::new(Arc::new(ServerData {
+            db: base_data.db.clone(),
+            tqms_client: Arc::new(TQMSClient::with_base_url_and_token(
+                format!("http://{addr}"),
+                "test-tqms-token".to_string(),
+            )),
+            cache: base_data.cache.clone(),
+        }));
+
+        let app = test::init_service(
+            App::new()
+                .app_data(custom_state)
+                .service(
+                    web::scope("/api/v1/tqms")
+                        .route("/search", web::post().to(search_vehicles))
+                        .route("/validate/{vehicle_number}", web::get().to(validate_vehicle))
+                        .route("/vehicle_details/{vehicle_number}", web::get().to(get_vehicle_details))
+                        .route("/vehicle_documents/{vehicle_number}", web::get().to(get_vehicle_documents)),
+                ),
+        )
+        .await;
+
+        let encoded = "NA-%E0%A5%AB-KHA-%E0%A5%A7%E0%A5%A8%E0%A5%A9%E0%A5%AA";
+
+        let search_req = test::TestRequest::post()
+            .uri("/api/v1/tqms/search")
+            .set_json(json!({ "vehicle_number": "NA-५-KHA-१२३४" }))
+            .to_request();
+        let search_resp = test::call_service(&app, search_req).await;
+        assert_eq!(search_resp.status(), StatusCode::OK);
+
+        let validate_req = test::TestRequest::get()
+            .uri(&format!("/api/v1/tqms/validate/{encoded}"))
+            .to_request();
+        let validate_resp = test::call_service(&app, validate_req).await;
+        assert_eq!(validate_resp.status(), StatusCode::OK);
+
+        let details_req = test::TestRequest::get()
+            .uri(&format!("/api/v1/tqms/vehicle_details/{encoded}"))
+            .to_request();
+        let details_resp = test::call_service(&app, details_req).await;
+        assert_eq!(details_resp.status(), StatusCode::OK);
+
+        let docs_req = test::TestRequest::get()
+            .uri(&format!("/api/v1/tqms/vehicle_documents/{encoded}"))
+            .to_request();
+        let docs_resp = test::call_service(&app, docs_req).await;
+        assert_eq!(docs_resp.status(), StatusCode::OK);
+
+        let lines = server_task.await.expect("mock TQMS server finished");
+        assert!(
+            lines[0].contains("vehicleNumber=NA-5-KHA-1234"),
+            "unexpected search request line: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("GET /api/v1/cts/vehicle/NA-5-KHA-1234/validate "),
+            "unexpected validate request line: {}",
+            lines[1]
+        );
+        assert!(
+            lines[2].starts_with("GET /api/v1/cts/vehicle/NA-5-KHA-1234 "),
+            "unexpected details request line: {}",
+            lines[2]
+        );
+        assert!(
+            lines[3].starts_with("GET /api/v1/cts/vehicle/NA-5-KHA-1234/documents "),
+            "unexpected documents request line: {}",
+            lines[3]
+        );
     }
 }

@@ -822,6 +822,24 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         serde_json::json!({}),
         serde_json::json!({ "totalEntries": 0, "sampleEntries": sample_audit }),
     );
+    push_route(
+        &mut routes,
+        "POST",
+        "/api/v1/migrations/run",
+        "Bearer JWT (Admin)",
+        serde_json::json!({}),
+        serde_json::json!({
+            "success": true,
+            "migrations": {
+                "sthaniyaBranch": { "resource": "BillingRuleResource", "updated": 0, "skipped": 0, "failed": 0 },
+                "fiscalYearIdToFiscalYear": {
+                    "billingRules": { "updated": 0, "skipped": 0, "failed": 0 },
+                    "bills": { "updated": 0, "skipped": 0, "failed": 0 }
+                }
+            },
+            "cacheRefreshed": false
+        }),
+    );
 
     // Settings
     push_route(
@@ -1190,7 +1208,23 @@ pub async fn create_admin_user_if_not_exists(db: &Database) {
     }
 }
 
-pub async fn add_sthaniya_branch_to_billing_rule_resources(db: &Database) {
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceMigrationStats {
+    pub updated: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FiscalYearMigrationStats {
+    pub billing_rules: ResourceMigrationStats,
+    pub bills: ResourceMigrationStats,
+}
+
+pub async fn run_sthaniya_branch_migration(db: &Database) -> ResourceMigrationStats {
+    let mut stats = ResourceMigrationStats::default();
     let items = match db
         .read_all_resource(resource::ResourceName::BillingRuleResource)
         .await
@@ -1201,12 +1235,9 @@ pub async fn add_sthaniya_branch_to_billing_rule_resources(db: &Database) {
                 "Failed to read BillingRuleResource for sthaniyaBranch migration: {:?}",
                 err
             );
-            return;
+            return stats;
         }
     };
-
-    let mut updated = 0usize;
-    let mut skipped = 0usize;
 
     for mut item in items {
         let Some(id) = item.id else {
@@ -1218,7 +1249,7 @@ pub async fn add_sthaniya_branch_to_billing_rule_resources(db: &Database) {
         };
 
         if map.get("sthaniyaBranch").and_then(|v| v.as_str()) == Some("Loadboard sthaniya") {
-            skipped += 1;
+            stats.skipped += 1;
             continue;
         }
 
@@ -1228,11 +1259,12 @@ pub async fn add_sthaniya_branch_to_billing_rule_resources(db: &Database) {
         );
 
         match db
-            .update_resource(resource::ResourceName::BillingRuleResource, id, item)
+            .update_resource(resource::ResourceName::BillingRuleResource, id, &item)
             .await
         {
-            Ok(()) => updated += 1,
+            Ok(()) => stats.updated += 1,
             Err(err) => {
+                stats.failed += 1;
                 eprintln!(
                     "Failed to update BillingRuleResource {} with sthaniyaBranch: {:?}",
                     id, err
@@ -1243,15 +1275,27 @@ pub async fn add_sthaniya_branch_to_billing_rule_resources(db: &Database) {
 
     println!(
         "BillingRuleResource sthaniyaBranch migration complete: {} updated, {} already up-to-date",
-        updated, skipped
+        stats.updated, stats.skipped
     );
+    stats
 }
 
-pub async fn migrate_fiscal_year_id_to_fiscal_year(db: &Database) {
+pub async fn add_sthaniya_branch_to_billing_rule_resources(db: &Database) {
+    let _ = run_sthaniya_branch_migration(db).await;
+}
+
+pub async fn run_fiscal_year_migration(db: &Database) -> FiscalYearMigrationStats {
+    let mut all_stats = FiscalYearMigrationStats::default();
+
     for resource_name in [
         resource::ResourceName::BillingRuleResource,
         resource::ResourceName::BillResource,
     ] {
+        let stats = match resource_name {
+            resource::ResourceName::BillingRuleResource => &mut all_stats.billing_rules,
+            _ => &mut all_stats.bills,
+        };
+
         let items = match db.read_all_resource(resource_name).await {
             Ok(items) => items,
             Err(err) => {
@@ -1262,9 +1306,6 @@ pub async fn migrate_fiscal_year_id_to_fiscal_year(db: &Database) {
                 continue;
             }
         };
-
-        let mut updated = 0usize;
-        let mut skipped = 0usize;
 
         for mut item in items {
             let Some(id) = item.id else {
@@ -1277,9 +1318,14 @@ pub async fn migrate_fiscal_year_id_to_fiscal_year(db: &Database) {
 
             let has_fiscal_year_id = map.keys().any(|k| k.eq_ignore_ascii_case("fiscalyearid"));
             if !has_fiscal_year_id {
-                skipped += 1;
+                stats.skipped += 1;
                 continue;
             }
+
+            let existing_non_null_fy = map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("fiscalyear"))
+                .and_then(|(_, v)| (!v.is_null()).then_some(v));
 
             let mut new_map = serde_json::Map::with_capacity(map.len());
             let mut inserted_fiscal_year = false;
@@ -1289,7 +1335,7 @@ pub async fn migrate_fiscal_year_id_to_fiscal_year(db: &Database) {
                     if !inserted_fiscal_year {
                         new_map.insert(
                             "fiscalYear".to_string(),
-                            serde_json::Value::String("2082/2083".to_string()),
+                            existing_non_null_fy.unwrap_or(v).clone(),
                         );
                         inserted_fiscal_year = true;
                     }
@@ -1303,9 +1349,10 @@ pub async fn migrate_fiscal_year_id_to_fiscal_year(db: &Database) {
 
             item.inner_content = Some(serde_json::Value::Object(new_map));
 
-            match db.update_resource(resource_name, id, item).await {
-                Ok(()) => updated += 1,
+            match db.update_resource(resource_name, id, &item).await {
+                Ok(()) => stats.updated += 1,
                 Err(err) => {
+                    stats.failed += 1;
                     eprintln!(
                         "Failed to migrate fiscalYearId on {:?} {}: {:?}",
                         resource_name, id, err
@@ -1316,9 +1363,77 @@ pub async fn migrate_fiscal_year_id_to_fiscal_year(db: &Database) {
 
         println!(
             "{:?} fiscalYearId -> fiscalYear migration complete: {} updated, {} skipped",
-            resource_name, updated, skipped
+            resource_name, stats.updated, stats.skipped
         );
     }
+
+    all_stats
+}
+
+pub async fn migrate_fiscal_year_id_to_fiscal_year(db: &Database) {
+    let _ = run_fiscal_year_migration(db).await;
+}
+
+pub async fn run_migrations_handler(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
+    let sthaniya_stats = run_sthaniya_branch_migration(&s_data.db).await;
+    let fy_stats = run_fiscal_year_migration(&s_data.db).await;
+
+    let rules_changed = sthaniya_stats.updated > 0 || fy_stats.billing_rules.updated > 0;
+    let bills_changed = fy_stats.bills.updated > 0;
+    let mut cache_refreshed = false;
+
+    if rules_changed || bills_changed {
+        let reloaded_rules = if rules_changed {
+            s_data
+                .db
+                .read_all_resource(resource::ResourceName::BillingRuleResource)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let reloaded_bills = if bills_changed {
+            s_data
+                .db
+                .read_all_resource(resource::ResourceName::BillResource)
+                .await
+                .ok()
+        } else {
+            None
+        };
+
+        let mut cache = s_data.cache.write().await;
+        if let Some(rules) = reloaded_rules {
+            for r in rules {
+                if let Some(id) = r.id {
+                    cache.write(resource::ResourceName::BillingRuleResource, id, r);
+                }
+            }
+        }
+        if let Some(bills) = reloaded_bills {
+            for b in bills {
+                if let Some(id) = b.id {
+                    cache.write(resource::ResourceName::BillResource, id, b);
+                }
+            }
+        }
+        cache.rebuild_derived_indexes();
+        cache_refreshed = true;
+    }
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "migrations": {
+            "sthaniyaBranch": {
+                "resource": "BillingRuleResource",
+                "updated": sthaniya_stats.updated,
+                "skipped": sthaniya_stats.skipped,
+                "failed": sthaniya_stats.failed,
+            },
+            "fiscalYearIdToFiscalYear": fy_stats,
+        },
+        "cacheRefreshed": cache_refreshed,
+    }))
 }
 
 fn load_tls_config() -> io::Result<ServerConfig> {
@@ -1388,8 +1503,6 @@ async fn main() -> std::io::Result<()> {
         eprintln!("Error creating report projection tables: {}", e);
     }
     create_admin_user_if_not_exists(&db).await;
-    add_sthaniya_branch_to_billing_rule_resources(&db).await;
-    migrate_fiscal_year_id_to_fiscal_year(&db).await;
 
     let mut cache = cache::Cache::new();
     println!("Loading cache from database...");
@@ -1625,6 +1738,11 @@ async fn main() -> std::io::Result<()> {
                 web::scope("/api/v1/audit")
                     .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin))
                     .configure(audit::configure_routes),
+            )
+            .service(
+                web::scope("/api/v1/migrations")
+                    .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin))
+                    .route("/run", web::post().to(run_migrations_handler)),
             )
             .route("/files/{filename}", web::get().to(file_upload::serve_public_file))
             .route("/uploads/{filename}", web::get().to(file_upload::serve_public_file))
@@ -1872,7 +1990,10 @@ mod tests {
             let b149 = bill_rows.iter().find(|r| r.id == Some(149)).unwrap();
             let b149_inner = b149.inner_content.as_ref().unwrap().as_object().unwrap();
             assert!(!b149_inner.keys().any(|k| k.eq_ignore_ascii_case("fiscalyearid")));
-            assert_eq!(b149_inner.get("fiscalYear").and_then(|v| v.as_str()), Some("2082/2083"));
+            assert_eq!(
+                b149_inner.get("fiscalYear").and_then(|v| v.as_str()),
+                Some("15f21721-50e8-41af-9596-9d8cdb8d6a16")
+            );
             assert_eq!(b149_inner.get("total").and_then(|v| v.as_i64()), Some(565));
             assert_eq!(
                 b149.external_content,
@@ -1882,7 +2003,10 @@ mod tests {
             let b150 = bill_rows.iter().find(|r| r.id == Some(150)).unwrap();
             let b150_inner = b150.inner_content.as_ref().unwrap().as_object().unwrap();
             assert!(!b150_inner.keys().any(|k| k.eq_ignore_ascii_case("fiscalyearid")));
-            assert_eq!(b150_inner.get("fiscalYear").and_then(|v| v.as_str()), Some("2082/2083"));
+            assert_eq!(
+                b150_inner.get("fiscalYear").and_then(|v| v.as_str()),
+                Some("any-value")
+            );
             assert_eq!(b150_inner.get("total").and_then(|v| v.as_i64()), Some(100));
 
             let b151 = bill_rows.iter().find(|r| r.id == Some(151)).unwrap();
@@ -1898,12 +2022,18 @@ mod tests {
             let rule_rows = guard.tables.get("billingruleresource").unwrap();
             assert_eq!(rule_rows.len(), 3);
 
-            for rule_id in [24, 25] {
-                let row = rule_rows.iter().find(|r| r.id == Some(rule_id)).unwrap();
-                let obj = row.inner_content.as_ref().unwrap().as_object().unwrap();
-                assert!(!obj.keys().any(|k| k.eq_ignore_ascii_case("fiscalyearid")));
-                assert_eq!(obj.get("fiscalYear").and_then(|v| v.as_str()), Some("2082/2083"));
-            }
+            let r24 = rule_rows.iter().find(|r| r.id == Some(24)).unwrap();
+            let r24_obj = r24.inner_content.as_ref().unwrap().as_object().unwrap();
+            assert!(!r24_obj.keys().any(|k| k.eq_ignore_ascii_case("fiscalyearid")));
+            assert_eq!(
+                r24_obj.get("fiscalYear").and_then(|v| v.as_str()),
+                Some("15f21721-50e8-41af-9596-9d8cdb8d6a16")
+            );
+
+            let r25 = rule_rows.iter().find(|r| r.id == Some(25)).unwrap();
+            let r25_obj = r25.inner_content.as_ref().unwrap().as_object().unwrap();
+            assert!(!r25_obj.keys().any(|k| k.eq_ignore_ascii_case("fiscalyearid")));
+            assert_eq!(r25_obj.get("fiscalYear"), Some(&serde_json::Value::Null));
 
             let r29 = rule_rows.iter().find(|r| r.id == Some(29)).unwrap();
             assert_eq!(
@@ -2059,6 +2189,186 @@ mod tests {
         assert_eq!(
             bill_read_route["response"][0]["inner_content"]["receiptNumber"],
             "RCP-2082-001"
+        );
+
+        let migrations_route = routes
+            .iter()
+            .find(|r| r["path"] == "/api/v1/migrations/run")
+            .expect("migrations/run route documented");
+        assert_eq!(migrations_route["method"], "POST");
+        assert_eq!(migrations_route["auth"], "Bearer JWT (Admin)");
+    }
+
+    #[actix_web::test]
+    async fn test_run_migrations_route_requires_admin_and_migrates_db_and_cache() {
+        use actix_web::{http::header::AUTHORIZATION, http::StatusCode, test, App};
+
+        let mut state = MockDbState::default();
+        let rule_before = DatabaseResource {
+            id: Some(501),
+            resource_name: Some(ResourceName::BillingRuleResource),
+            inner_content: Some(serde_json::json!({
+                "name": "Annual Fee",
+                "fiscalYearId": "legacy-fy-uuid-1"
+            })),
+            external_content: None,
+        };
+        let bill_before = DatabaseResource {
+            id: Some(601),
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: Some(serde_json::json!({
+                "receiptNumber": "RCP-MIG-01",
+                "fiscalYearId": "legacy-fy-uuid-1",
+                "totalAmount": 500
+            })),
+            external_content: None,
+        };
+        state.seed(ResourceName::BillingRuleResource, rule_before.clone());
+        state.seed(ResourceName::BillResource, bill_before.clone());
+
+        let (s_data, db_state) = create_mock_server_data_with_state(state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(ResourceName::BillingRuleResource, 501, rule_before);
+            cache.write(ResourceName::BillResource, 601, bill_before);
+        }
+
+        let app = test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/migrations")
+                        .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin))
+                        .route("/run", web::post().to(run_migrations_handler)),
+                ),
+        )
+        .await;
+
+        // 1. Unauthenticated -> 401
+        let req_unauth = test::TestRequest::post()
+            .uri("/api/v1/migrations/run")
+            .to_request();
+        let err_unauth = test::try_call_service(&app, req_unauth)
+            .await
+            .err()
+            .expect("expected unauthorized");
+        assert_eq!(
+            err_unauth.as_response_error().status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Non-admin User -> 403
+        let user_token = auth::create_jwt_with_role("user@test.com", &roles::Roles::User)
+            .expect("user jwt");
+        let req_user = test::TestRequest::post()
+            .uri("/api/v1/migrations/run")
+            .insert_header((AUTHORIZATION, format!("Bearer {user_token}")))
+            .to_request();
+        let err_user = test::try_call_service(&app, req_user)
+            .await
+            .err()
+            .expect("expected forbidden");
+        assert_eq!(
+            err_user.as_response_error().status_code(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Admin -> 200 and migrates both DB and cache
+        let admin_token = auth::create_jwt_with_role("admin@test.com", &roles::Roles::Admin)
+            .expect("admin jwt");
+        let req_admin = test::TestRequest::post()
+            .uri("/api/v1/migrations/run")
+            .insert_header((AUTHORIZATION, format!("Bearer {admin_token}")))
+            .to_request();
+        let resp = test::call_service(&app, req_admin).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["success"], true);
+        assert_eq!(body["cacheRefreshed"], true);
+        assert_eq!(body["migrations"]["sthaniyaBranch"]["updated"], 1);
+        assert_eq!(
+            body["migrations"]["fiscalYearIdToFiscalYear"]["billingRules"]["updated"],
+            1
+        );
+        assert_eq!(
+            body["migrations"]["fiscalYearIdToFiscalYear"]["bills"]["updated"],
+            1
+        );
+
+        // Check DB state updated
+        {
+            let guard = db_state.lock().await;
+            let db_rule = guard
+                .tables
+                .get("billingruleresource")
+                .and_then(|rows| rows.iter().find(|r| r.id == Some(501)))
+                .unwrap();
+            let rule_inner = db_rule.inner_content.as_ref().unwrap();
+            assert_eq!(rule_inner["sthaniyaBranch"], "Loadboard sthaniya");
+            assert_eq!(rule_inner["fiscalYear"], "legacy-fy-uuid-1");
+            assert!(rule_inner.get("fiscalYearId").is_none());
+
+            let db_bill = guard
+                .tables
+                .get("billresource")
+                .and_then(|rows| rows.iter().find(|r| r.id == Some(601)))
+                .unwrap();
+            let bill_inner = db_bill.inner_content.as_ref().unwrap();
+            assert_eq!(bill_inner["fiscalYear"], "legacy-fy-uuid-1");
+            assert!(bill_inner.get("fiscalYearId").is_none());
+        }
+
+        // Check Cache refreshed
+        {
+            let cache = s_data.cache.read().await;
+            let cached_rule = cache
+                .read_ref(ResourceName::BillingRuleResource, 501)
+                .unwrap();
+            assert_eq!(
+                cached_rule.inner_content.as_ref().unwrap()["sthaniyaBranch"],
+                "Loadboard sthaniya"
+            );
+            assert_eq!(
+                cached_rule.inner_content.as_ref().unwrap()["fiscalYear"],
+                "legacy-fy-uuid-1"
+            );
+            assert!(cached_rule
+                .inner_content
+                .as_ref()
+                .unwrap()
+                .get("fiscalYearId")
+                .is_none());
+            let cached_bill = cache.read_ref(ResourceName::BillResource, 601).unwrap();
+            assert_eq!(
+                cached_bill.inner_content.as_ref().unwrap()["fiscalYear"],
+                "legacy-fy-uuid-1"
+            );
+            assert!(cached_bill
+                .inner_content
+                .as_ref()
+                .unwrap()
+                .get("fiscalYearId")
+                .is_none());
+        }
+
+        // 4. Second run is idempotent with cacheRefreshed == false
+        let req_second = test::TestRequest::post()
+            .uri("/api/v1/migrations/run")
+            .insert_header((AUTHORIZATION, format!("Bearer {admin_token}")))
+            .to_request();
+        let resp_second = test::call_service(&app, req_second).await;
+        assert_eq!(resp_second.status(), StatusCode::OK);
+        let body_second: serde_json::Value = test::read_body_json(resp_second).await;
+        assert_eq!(body_second["cacheRefreshed"], false);
+        assert_eq!(body_second["migrations"]["sthaniyaBranch"]["updated"], 0);
+        assert_eq!(
+            body_second["migrations"]["fiscalYearIdToFiscalYear"]["billingRules"]["updated"],
+            0
+        );
+        assert_eq!(
+            body_second["migrations"]["fiscalYearIdToFiscalYear"]["bills"]["updated"],
+            0
         );
     }
 }
