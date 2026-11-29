@@ -126,7 +126,6 @@ pub fn generate_templates_from_cache(cache: &Cache) -> Vec<GeneratedSmsTemplate>
     generate_templates_from_settings(settings)
 }
 
-
 /// Finds the matching SMS template inside a collection of `ResourceName::SettingResource` records
 /// (`inner_content.notifications.sms.templates`, falling back to `inner_content.smsSettings.templates`).
 /// Prefers active templates and newer resource IDs while falling back to inactive matches if no active template matches.
@@ -160,7 +159,12 @@ where
             if tpl.content.trim().is_empty() {
                 continue;
             }
-            if let Some(ch) = tpl.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ch) = tpl
+                .channel
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if !ch.eq_ignore_ascii_case("SMS") {
                     continue;
                 }
@@ -198,7 +202,6 @@ pub fn find_sms_template_in_cache(
     find_sms_template_in_settings(settings, sms_type, template_id_override)
 }
 
-
 /// Extracts `SmsNotificationSettings` from `SettingResource` items (preferring `notifications.sms`,
 /// falling back to legacy `smsSettings`).
 pub fn extract_sms_notification_settings<'a, I>(
@@ -228,7 +231,6 @@ where
     best.map(|(_, s)| s)
 }
 
-
 /// Allows `receiver` in JSON to be supplied either as a string (`"9841XXXXXX"` or
 /// `"9841XXXXXX,9801XXXXXX"`) or as a JSON integer (`9841123456`).
 pub fn deserialize_receiver<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
@@ -250,7 +252,11 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmsTemplate {
-    #[serde(deserialize_with = "deserialize_receiver")]
+    #[serde(
+        deserialize_with = "deserialize_receiver",
+        alias = "to",
+        alias = "sendTo"
+    )]
     pub receiver: String,
     #[serde(default, alias = "smsType")]
     pub sms_type: SmsType,
@@ -265,7 +271,12 @@ pub struct SmsTemplate {
         alias = "organization_name"
     )]
     pub sangh_branch: String,
-    #[serde(default, alias = "expiryDate", alias = "expiryBs", alias = "expiry_date")]
+    #[serde(
+        default,
+        alias = "expiryDate",
+        alias = "expiryBs",
+        alias = "expiry_date"
+    )]
     pub expiry_bs: Option<String>,
     #[serde(
         default,
@@ -462,17 +473,14 @@ impl SmsTemplate {
     where
         I: IntoIterator<Item = &'a DatabaseResource>,
     {
-        let setting_tpl = find_sms_template_in_settings(
-            settings,
-            &self.sms_type,
-            self.template_id.as_deref(),
-        )
-        .ok_or_else(|| {
-            anyhow!(
-                "SMS template for {:?} not found in SettingResource",
-                self.sms_type
-            )
-        })?;
+        let setting_tpl =
+            find_sms_template_in_settings(settings, &self.sms_type, self.template_id.as_deref())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "SMS template for {:?} not found in SettingResource",
+                        self.sms_type
+                    )
+                })?;
         self.render_with_template(&setting_tpl.content)
     }
 
@@ -500,7 +508,11 @@ fn format_variable_value(val: &Value) -> Option<String> {
                 Some(trimmed.to_string())
             }
         }
-        Value::Number(n) => Some(n.as_f64().map(format_amount).unwrap_or_else(|| n.to_string())),
+        Value::Number(n) => Some(
+            n.as_f64()
+                .map(format_amount)
+                .unwrap_or_else(|| n.to_string()),
+        ),
         Value::Bool(b) => Some(b.to_string()),
         Value::Null | Value::Array(_) | Value::Object(_) => None,
     }
@@ -702,10 +714,8 @@ pub fn resolve_route_and_campaign(
             .filter(|s| !s.is_empty())
             .map(String::from)
     };
-    let clean_owned = |opt: Option<String>| {
-        opt.map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
+    let clean_owned =
+        |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let use_default_account_ids = effective_api_key.trim() == DEFAULT_SMS_API_KEY;
 
     let route_id = clean_ref(setting_route_id)
@@ -733,8 +743,8 @@ impl SmsConfig {
     fn from_env_and_setting(
         setting_sms: Option<&narayani_settings::SmsNotificationSettings>,
     ) -> Self {
-        let mut base_url =
-            read_env_non_empty("SMS_API_BASE_URL").unwrap_or_else(|| DEFAULT_SMS_BASE_URL.to_string());
+        let mut base_url = read_env_non_empty("SMS_API_BASE_URL")
+            .unwrap_or_else(|| DEFAULT_SMS_BASE_URL.to_string());
         let mut api_key =
             read_env_non_empty("SMS_API_KEY").unwrap_or_else(|| DEFAULT_SMS_API_KEY.to_string());
         let mut sender_id = read_env_non_empty("SMS_SENDER_ID").unwrap_or_default();
@@ -851,17 +861,13 @@ impl SmsClient {
         message: &str,
         scheduled_time: Option<&str>,
     ) -> Vec<(&'static str, String)> {
-        let sms_type = self
-            .config
-            .sms_api_type
-            .clone()
-            .unwrap_or_else(|| {
-                if message.is_ascii() {
-                    "text".to_string()
-                } else {
-                    "unicode".to_string()
-                }
-            });
+        let sms_type = self.config.sms_api_type.clone().unwrap_or_else(|| {
+            if message.is_ascii() {
+                "text".to_string()
+            } else {
+                "unicode".to_string()
+            }
+        });
 
         let mut params: Vec<(&'static str, String)> = Vec::with_capacity(10);
         params.push(("key", self.config.api_key.clone()));
@@ -960,13 +966,11 @@ impl SmsClient {
                 .map(|s| s.default_country_code.as_str())
                 .filter(|s| !s.trim().is_empty())
         });
-        let contacts =
-            normalize_contacts_with_country_code(&template.receiver, effective_cc)?;
+        let contacts = normalize_contacts_with_country_code(&template.receiver, effective_cc)?;
         let message = template.render_with_template(&setting_tpl.content)?;
         self.send_raw_with_contacts(&contacts, &message, template.scheduled_time.as_deref())
             .await
     }
-
 
     /// Sends a raw SMS message to one or more comma-separated mobile numbers.
     pub async fn send_raw(
@@ -992,7 +996,12 @@ impl SmsClient {
         if !self.config.enabled {
             bail!("SMS notifications are disabled in SettingResource");
         }
-        if !self.config.provider.trim().eq_ignore_ascii_case("samayasms") {
+        if !self
+            .config
+            .provider
+            .trim()
+            .eq_ignore_ascii_case("samayasms")
+        {
             bail!(
                 "Unsupported SMS provider '{}' configured in SettingResource",
                 self.config.provider
@@ -1104,4 +1113,3 @@ pub fn parse_samaya_sms_response(body: &str) -> Result<String> {
 
     bail!("Unexpected SamayaSMS API response: {trimmed}");
 }
-
