@@ -144,7 +144,7 @@ pub async fn record_vehicle_change(
             .update_resource(
                 ResourceName::VehicleHistoryResource,
                 hist_id,
-                updated_res.clone(),
+                &updated_res,
             )
             .await
             .map_err(|e| format!("Failed to update VehicleHistoryResource {}: {:?}", hist_id, e))?;
@@ -201,7 +201,7 @@ pub async fn record_vehicle_change(
 
     let created_id = s_data
         .db
-        .create_resource(ResourceName::VehicleHistoryResource, new_res.clone())
+        .create_resource(ResourceName::VehicleHistoryResource, &new_res)
         .await
         .map_err(|e| format!("Failed to create VehicleHistoryResource: {:?}", e))?;
 

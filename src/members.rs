@@ -5,13 +5,13 @@ use actix_web::{web, HttpResponse};
 pub use narayani_analytics::members::*;
 use std::sync::Arc;
 
-async fn load_members_for_fy(
-    requested_fy: Option<&str>,
+async fn load_members_for_query(
+    query: &DashboardQuery,
     s_data: &Arc<ServerData>,
 ) -> DashboardMembers {
     let db_vehicles = get_cached_db_vehicles(s_data).await;
     let cache = s_data.cache.read().await;
-    compute_members(requested_fy, &cache, &db_vehicles, current_date())
+    compute_members_with_query(query, &cache, &db_vehicles, current_date())
 }
 
 fn normalize_path_fy(path: web::Path<String>) -> Option<String> {
@@ -25,11 +25,11 @@ fn normalize_path_fy(path: web::Path<String>) -> Option<String> {
 }
 
 async fn respond_member_list(
-    requested_fy: Option<&str>,
+    query: &DashboardQuery,
     s_data: &Arc<ServerData>,
     select: fn(&DashboardMembers) -> &[DatabaseResource],
 ) -> HttpResponse {
-    let members = load_members_for_fy(requested_fy, s_data).await;
+    let members = load_members_for_query(query, s_data).await;
     HttpResponse::Ok().json(select(&members))
 }
 
@@ -37,16 +37,17 @@ pub async fn get_members(
     query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let members = load_members_for_fy(query.requested_fiscal_year(), &s_data).await;
+    let members = load_members_for_query(&query.into_inner(), &s_data).await;
     HttpResponse::Ok().json(members)
 }
 
 pub async fn get_members_by_fy(
     path: web::Path<String>,
+    query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let fy = normalize_path_fy(path);
-    let members = load_members_for_fy(fy.as_deref(), &s_data).await;
+    let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
+    let members = load_members_for_query(&effective, &s_data).await;
     HttpResponse::Ok().json(members)
 }
 
@@ -54,75 +55,80 @@ pub async fn get_total_users(
     query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(query.requested_fiscal_year(), &s_data, |m| &m.total_users).await
+    respond_member_list(&query.into_inner(), &s_data, |m| &m.total_users).await
 }
 
 pub async fn get_total_users_by_fy(
     path: web::Path<String>,
+    query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let fy = normalize_path_fy(path);
-    respond_member_list(fy.as_deref(), &s_data, |m| &m.total_users).await
+    let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
+    respond_member_list(&effective, &s_data, |m| &m.total_users).await
 }
 
 pub async fn get_total_active_users(
     query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(query.requested_fiscal_year(), &s_data, |m| &m.total_active_users).await
+    respond_member_list(&query.into_inner(), &s_data, |m| &m.total_active_users).await
 }
 
 pub async fn get_total_active_users_by_fy(
     path: web::Path<String>,
+    query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let fy = normalize_path_fy(path);
-    respond_member_list(fy.as_deref(), &s_data, |m| &m.total_active_users).await
+    let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
+    respond_member_list(&effective, &s_data, |m| &m.total_active_users).await
 }
 
 pub async fn get_new_users(
     query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(query.requested_fiscal_year(), &s_data, |m| &m.new_users).await
+    respond_member_list(&query.into_inner(), &s_data, |m| &m.new_users).await
 }
 
 pub async fn get_new_users_by_fy(
     path: web::Path<String>,
+    query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let fy = normalize_path_fy(path);
-    respond_member_list(fy.as_deref(), &s_data, |m| &m.new_users).await
+    let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
+    respond_member_list(&effective, &s_data, |m| &m.new_users).await
 }
 
 pub async fn get_displaced_users(
     query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(query.requested_fiscal_year(), &s_data, |m| &m.displaced_users).await
+    respond_member_list(&query.into_inner(), &s_data, |m| &m.displaced_users).await
 }
 
 pub async fn get_displaced_users_by_fy(
     path: web::Path<String>,
+    query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let fy = normalize_path_fy(path);
-    respond_member_list(fy.as_deref(), &s_data, |m| &m.displaced_users).await
+    let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
+    respond_member_list(&effective, &s_data, |m| &m.displaced_users).await
 }
 
 pub async fn get_inactive_year(
     query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(query.requested_fiscal_year(), &s_data, |m| &m.inactive_year).await
+    respond_member_list(&query.into_inner(), &s_data, |m| &m.inactive_year).await
 }
 
 pub async fn get_inactive_year_by_fy(
     path: web::Path<String>,
+    query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let fy = normalize_path_fy(path);
-    respond_member_list(fy.as_deref(), &s_data, |m| &m.inactive_year).await
+    let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
+    respond_member_list(&effective, &s_data, |m| &m.inactive_year).await
 }
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
@@ -746,8 +752,8 @@ mod tests {
         .await;
 
         for (uri, expected_total, expected_active, expected_inactive) in [
-            ("/api/v1/dashboard/members/2081/2082", 1usize, 1usize, 0usize),
-            ("/api/v1/dashboard/members/2082/2083", 2, 1, 1),
+            ("/api/v1/dashboard/members/2081/2082", 3usize, 1usize, 2usize),
+            ("/api/v1/dashboard/members/2082/2083", 3, 1, 2),
             ("/api/v1/dashboard/members/2083/2084", 3, 1, 2),
         ] {
             let resp = actix_test::call_service(
@@ -769,5 +775,284 @@ mod tests {
                 "inactive mismatch for {uri}"
             );
         }
+    }
+
+    #[actix_web::test]
+    async fn test_db_modeled_history_dedup_many_bills_to_one_vehicle_and_dynamic_bs_fy_range()
+    {
+        use crate::dashboard_statistics::{
+            get_dashboard_statistics, get_dashboard_statistics_by_fy, DashBoardStatistics,
+        };
+        use crate::vehicle_history::{VehicleChangeType, VehicleHistoryChain};
+
+        let mut cache = Cache::new();
+
+        // Real SettingResource #1 shape from live PostgreSQL
+        cache.write(
+            ResourceName::SettingResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "schemaVersion": 1,
+                    "billing": {
+                        "arrears": {
+                            "monthlyPaid": { "enabled": true, "fiscalYear": "2083/84", "billingRuleId": "45" }
+                        }
+                    },
+                    "fiscalYear": {
+                        "selector": { "yearsBack": 4, "yearsForward": 1, "archivedYears": [] },
+                        "billingAccess": {
+                            "previousYear": { "status": "CLOSED", "fiscalYear": "2082/83" },
+                            "nextYear": { "status": "CLOSED", "fiscalYear": "2084/85" }
+                        }
+                    },
+                    "vehicleManagement": { "displacedTagging": { "enabled": true } }
+                })),
+                external_content: None,
+            },
+        );
+
+        // Live PostgreSQL duplicate VehicleResource rows across ID & plate changes:
+        // Vehicle group A: 35968 / 36116 (Province-2-03-001-KA-3773 <-> Province-2-03-001-KA-3772)
+        cache.write(
+            ResourceName::VehicleResource,
+            3330,
+            make_vehicle(3330, 35968, "Province-2-03-001-KA-3773", None),
+        );
+        cache.write(
+            ResourceName::VehicleResource,
+            6604,
+            make_vehicle(6604, 36116, "Province-2-03-001-KA-3772", Some("2026-11-29T04:46:59Z")),
+        );
+        cache.write(
+            ResourceName::VehicleResource,
+            6614,
+            make_vehicle(6614, 35968, "Province-2-03-001-KA-3773", Some("2026-11-29T04:49:42Z")),
+        );
+
+        // Vehicle group B: 36112 (BHE-2-JHA-0200 <-> DH-02-JHA-0200)
+        cache.write(
+            ResourceName::VehicleResource,
+            6602,
+            make_vehicle(6602, 36112, "BHE-2-JHA-0200", None),
+        );
+        cache.write(
+            ResourceName::VehicleResource,
+            6607,
+            make_vehicle(6607, 36112, "DH-02-JHA-0200", Some("2026-11-29T04:49:42Z")),
+        );
+
+        // Vehicle group C: 526 (ME-50-KA-1100 <-> 1101 <-> 1102)
+        cache.write(
+            ResourceName::VehicleResource,
+            1113,
+            make_vehicle(1113, 526, "ME-50-KA-1100", None),
+        );
+        cache.write(
+            ResourceName::VehicleResource,
+            6396,
+            make_vehicle(6396, 526, "ME-50-KA-1101", Some("2026-11-06T12:09:32Z")),
+        );
+        cache.write(
+            ResourceName::VehicleResource,
+            6429,
+            make_vehicle(6429, 526, "ME-50-KA-1102", None),
+        );
+        cache.write(
+            ResourceName::VehicleResource,
+            6610,
+            make_vehicle(6610, 526, "ME-50-KA-1102", Some("2026-11-29T04:49:42Z")),
+        );
+
+        // Unbilled vehicle (must NEVER be counted in total_users / member lists)
+        cache.write(
+            ResourceName::VehicleResource,
+            9999,
+            make_vehicle(9999, 99999, "NA-99-KHA-9999", Some("2026-11-29T05:00:00Z")),
+        );
+
+        // Live-modeled VehicleHistoryResource chains (#3, #6, #7)
+        let mut chain_3 = VehicleHistoryChain::new("VHIST-1795775285824762".to_string());
+        let c3_old = json!({ "VehicleId": 36112, "VehicleNumber": "DH-02-JHA-0200" });
+        let c3_new = json!({ "VehicleId": 36112, "VehicleNumber": "BHE-2-JHA-0200" });
+        chain_3.prepend_node(VehicleChangeType::Create, Some(6602), None, Some(&c3_old), None, None);
+        chain_3.prepend_node(VehicleChangeType::Update, Some(6602), Some(&c3_old), Some(&c3_new), None, None);
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            3,
+            DatabaseResource {
+                id: Some(3),
+                resource_name: Some(ResourceName::VehicleHistoryResource),
+                inner_content: Some(chain_3.to_json_value()),
+                external_content: None,
+            },
+        );
+
+        let mut chain_6 = VehicleHistoryChain::new("VHIST-1795876801203982".to_string());
+        let c6_old = json!({ "VehicleId": 526, "VehicleNumber": "ME-50-KA-1101" });
+        let c6_new = json!({ "VehicleId": 526, "VehicleNumber": "ME-50-KA-1102" });
+        chain_6.prepend_node(VehicleChangeType::Create, Some(6429), None, Some(&c6_old), None, None);
+        chain_6.prepend_node(VehicleChangeType::Update, Some(6429), Some(&c6_old), Some(&c6_new), None, None);
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            6,
+            DatabaseResource {
+                id: Some(6),
+                resource_name: Some(ResourceName::VehicleHistoryResource),
+                inner_content: Some(chain_6.to_json_value()),
+                external_content: None,
+            },
+        );
+
+        let mut chain_7 = VehicleHistoryChain::new("VHIST-1795876801203983".to_string());
+        let c7_old = json!({ "VehicleId": 35968, "VehicleNumber": "Province-2-03-001-KA-3773" });
+        let c7_new = json!({ "VehicleId": 36116, "VehicleNumber": "Province-2-03-001-KA-3772" });
+        chain_7.prepend_node(VehicleChangeType::Create, Some(3330), None, Some(&c7_old), None, None);
+        chain_7.prepend_node(VehicleChangeType::Sync, Some(6604), Some(&c7_old), Some(&c7_new), None, None);
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            7,
+            DatabaseResource {
+                id: Some(7),
+                resource_name: Some(ResourceName::VehicleHistoryResource),
+                inner_content: Some(chain_7.to_json_value()),
+                external_content: None,
+            },
+        );
+
+        // Live PostgreSQL BillResource rows (10 valid bills -> 3 physical vehicles + 1 cancelled bill)
+        let bills = [
+            (223, "526", "ME-50-KA-1101", Some("2082/2083"), None, "2026-11-26", None),
+            (271, "526", "ME-50-KA-1101", Some("2082/2083"), None, "2026-11-29", None),
+            (266, "36112", "DH-02-JHA-0200", Some("2082/2083"), None, "2026-11-27", None),
+            (268, "36112", "DH-02-JHA-0200", Some("2082/2083"), None, "2026-11-27", None),
+            (278, "36112", "DH-02-JHA-0200", None, Some("2083/84"), "2026-11-29", None),
+            (273, "35968", "Province-2-03-001-KA-3772", Some("2082/2083"), None, "2026-11-29", None),
+            (274, "35968", "Province-2-03-001-KA-3773", Some("2082/2083"), None, "2026-11-29", None),
+            (275, "35968", "Province-2-03-001-KA-3773", None, Some("2083/84"), "2026-11-29", None),
+            (276, "36116", "Province-2-03-001-KA-3772", Some("2082/2083"), None, "2026-11-29", None),
+            (277, "36116", "Province-2-03-001-KA-3772", None, Some("2083/84"), "2026-11-29", None),
+            (267, "33053", "KO PRA-11-11-YA-11", Some("2082/2083"), None, "2026-11-27", Some("CANCELLED")),
+        ];
+        for (bill_id, vid, vnum, fy, fy_id, bdate, status) in bills {
+            let mut inner = json!({
+                "total": 1000,
+                "vehicle": { "id": vid, "vehicleNumber": vnum },
+                "billingDate": bdate,
+                "periodStart": bdate,
+                "billingType": "MEMBERSHIP"
+            });
+            if let Some(f) = fy {
+                inner["fiscalYear"] = json!(f);
+            }
+            if let Some(fi) = fy_id {
+                inner["fiscalYearId"] = json!(fi);
+            }
+            if let Some(st) = status {
+                inner["status"] = json!(st);
+            }
+            cache.write(
+                ResourceName::BillResource,
+                bill_id,
+                DatabaseResource {
+                    id: Some(bill_id),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(inner),
+                    external_content: None,
+                },
+            );
+        }
+
+        let s_data = create_mock_server_data(cache).await;
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data)
+                .service(
+                    web::scope("/api/v1/dashboard")
+                        .route("/statistics", web::get().to(get_dashboard_statistics))
+                        .route("/statistics/{fiscal_year:.*}", web::get().to(get_dashboard_statistics_by_fy))
+                        .service(web::scope("/members").configure(configure_routes)),
+                )
+                .service(web::scope("/api/v1/members").configure(configure_routes)),
+        )
+        .await;
+
+        // 1. Default FY (2083/84): total_users includes ALL 3 unique billed vehicles (including next/prior FYs),
+        // while active has 2 (group A 35968/36116 + group B 36112) and inactive has 1 (526).
+        for (fy_path, exp_total, exp_active, exp_new, exp_inactive, exp_start_bs) in [
+            ("2081/2082", 3usize, 0usize, 0usize, 3usize, "2081-04-01"),
+            ("2082/2083", 3, 3, 3, 0, "2082-04-01"),
+            ("2083/84", 3, 2, 0, 1, "2083-04-01"),
+            ("2084/85", 3, 0, 0, 3, "2084-04-01"),
+        ] {
+            let m_resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri(&format!("/api/v1/members/{fy_path}"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(m_resp.status(), StatusCode::OK);
+            let members: DashboardMembers = actix_test::read_body_json(m_resp).await;
+
+            let s_resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri(&format!("/api/v1/dashboard/statistics/{fy_path}"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(s_resp.status(), StatusCode::OK);
+            let stats: DashBoardStatistics = actix_test::read_body_json(s_resp).await;
+
+            assert_eq!(members.total_users.len(), exp_total, "members total for {fy_path}");
+            assert_eq!(members.total_active_users.len(), exp_active, "members active for {fy_path}");
+            assert_eq!(members.new_users.len(), exp_new, "members new for {fy_path}");
+            assert_eq!(members.inactive_year.len(), exp_inactive, "members inactive for {fy_path}");
+            assert_eq!(members.total_users.len(), stats.total_users_year);
+            assert_eq!(members.total_active_users.len(), stats.total_active_users_year);
+            assert_eq!(members.new_users.len(), stats.new_users_year);
+            assert_eq!(members.inactive_year.len(), stats.total_inactive_users_year);
+
+            let range = members
+                .fiscal_year_range
+                .expect("expected dynamic BS fiscal_year_range");
+            assert_eq!(range.start_bs, exp_start_bs);
+            assert!(range.start_ad.is_some() && range.end_ad.is_some());
+            assert_eq!(stats.fiscal_year_range, Some(range));
+        }
+
+        // 2. Dynamic Nepali BS date-range filter (2026-11-29 = 2083-08-13 BS; 2026-11-26 = 2083-08-10 BS)
+        let custom_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members?start_date=2083-08-13&end_date=2083-08-15")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(custom_resp.status(), StatusCode::OK);
+        let custom_members: DashboardMembers = actix_test::read_body_json(custom_resp).await;
+        assert_eq!(custom_members.total_users.len(), 3);
+        assert_eq!(custom_members.total_active_users.len(), 3);
+        assert_eq!(custom_members.new_users.len(), 1); // 526 was billed earlier on 2026-11-26 (2083-08-10 BS)
+        let cr = custom_members.fiscal_year_range.unwrap();
+        assert_eq!(cr.start_bs, "2083-08-13");
+        assert_eq!(cr.end_bs, "2083-08-15");
+
+        // 3. Dynamic custom FY start month/day (e.g., Baisakh 1: start_month=1&start_day=1)
+        let baisakh_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/dashboard/statistics/2083/84?start_month=1&start_day=1")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(baisakh_resp.status(), StatusCode::OK);
+        let baisakh_stats: DashBoardStatistics = actix_test::read_body_json(baisakh_resp).await;
+        let br = baisakh_stats.fiscal_year_range.unwrap();
+        assert_eq!(br.start_bs, "2083-01-01");
+        assert!(br.end_bs.starts_with("2083-12-"));
     }
 }

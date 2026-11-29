@@ -238,17 +238,31 @@ pub fn search_member_transactions(
             continue;
         }
         let resolved = aliases.resolve(Some(&r.vehicle_id), Some(&r.vehicle_number));
-        let (gkey, vnum, vid, vtype, owner) = if let Some(res) = resolved {
+        let gkey: std::borrow::Cow<'_, str> = if let Some(res) = resolved {
             let t = res.target;
-            let k = if !t.norm_vehicle_number.is_empty() {
-                t.norm_vehicle_number.clone()
+            if !t.norm_vehicle_number.is_empty() {
+                std::borrow::Cow::Borrowed(t.norm_vehicle_number.as_str())
             } else if !t.vehicle_id.is_empty() {
-                format!("vid:{}", t.vehicle_id.to_ascii_lowercase())
+                std::borrow::Cow::Owned(format!("vid:{}", t.vehicle_id.to_ascii_lowercase()))
             } else {
-                r.vehicle_number_norm.clone()
-            };
+                std::borrow::Cow::Borrowed(r.vehicle_number_norm.as_str())
+            }
+        } else if !r.vehicle_number_norm.is_empty() {
+            std::borrow::Cow::Borrowed(r.vehicle_number_norm.as_str())
+        } else if !r.vehicle_id.is_empty() {
+            std::borrow::Cow::Owned(format!("vid:{}", r.vehicle_id.to_ascii_lowercase()))
+        } else {
+            std::borrow::Cow::Owned(format!("rcp:{}", r.receipt_id))
+        };
+
+        if let Some(entry) = groups.get_mut(gkey.as_ref()) {
+            entry.receipts.push(r.as_ref());
+            continue;
+        }
+
+        let (vnum, vid, vtype, owner) = if let Some(res) = resolved {
+            let t = res.target;
             (
-                k,
                 if !t.vehicle_number.is_empty() {
                     t.vehicle_number.clone()
                 } else {
@@ -271,15 +285,7 @@ pub fn search_member_transactions(
                 },
             )
         } else {
-            let k = if !r.vehicle_number_norm.is_empty() {
-                r.vehicle_number_norm.clone()
-            } else if !r.vehicle_id.is_empty() {
-                format!("vid:{}", r.vehicle_id.to_ascii_lowercase())
-            } else {
-                format!("rcp:{}", r.receipt_id)
-            };
             (
-                k,
                 r.vehicle_number.clone(),
                 r.vehicle_id.clone(),
                 r.vehicle_type.clone(),
@@ -292,21 +298,24 @@ pub fn search_member_transactions(
             .or_else(|| member_by_vid.get(&vid.to_ascii_lowercase()).cloned())
             .unwrap_or_default();
 
-        let entry = groups.entry(gkey.clone()).or_insert_with(|| GroupAcc {
-            vehicle_key: gkey,
-            vehicle_number: vnum,
-            vehicle_id: vid,
-            member_number: mno,
-            owner_name: owner,
-            phone: r.customer_phone.clone(),
-            address: r.address.clone(),
-            vehicle_type: vtype,
-            branch_name: r.branch_name.clone(),
-            branch_lower: r.branch_name_lower.clone(),
-            branch_id: r.branch_id.clone(),
-            receipts: Vec::new(),
-        });
-        entry.receipts.push(r.as_ref());
+        let key_owned = gkey.into_owned();
+        groups.insert(
+            key_owned.clone(),
+            GroupAcc {
+                vehicle_key: key_owned,
+                vehicle_number: vnum,
+                vehicle_id: vid,
+                member_number: mno,
+                owner_name: owner,
+                phone: r.customer_phone.clone(),
+                address: r.address.clone(),
+                vehicle_type: vtype,
+                branch_name: r.branch_name.clone(),
+                branch_lower: r.branch_name_lower.clone(),
+                branch_id: r.branch_id.clone(),
+                receipts: vec![r.as_ref()],
+            },
+        );
     }
 
     // Also include VehicleResource entries not yet represented in groups if query matches them
@@ -454,7 +463,7 @@ pub fn compute_member_transactions(
         match_ids.insert(vk_trimmed.to_ascii_lowercase());
     }
     if !vk_norm.is_empty() {
-        match_norms.insert(vk_norm.clone());
+        match_norms.insert(vk_norm);
     }
     let mut resolved_vid = String::new();
     let mut resolved_vnum = vk_trimmed.to_string();
@@ -555,81 +564,89 @@ pub fn compute_member_transactions(
 
     let mut total_paid = 0.0;
     let mut total_extra = 0.0;
-    let mut last_printed_at: Option<String> = None;
-    let mut last_billing_date = m_billing_date;
-    let mut last_period_start = m_period_start;
-    let mut last_period_end = m_expiry_date;
+    let mut last_printed_at_ref: Option<&str> = None;
+    let mut last_billing_date_ref: Option<&str> = None;
+    let mut last_period_start_ref: Option<&str> = None;
+    let mut last_period_end_ref: Option<&str> = None;
     let mut latest_operator = String::new();
     let mut latest_phone = String::new();
     let mut latest_address = String::new();
 
-    let all_rows: Vec<MemberTransactionRow> = matched_receipts
-        .iter()
-        .map(|r| {
-            let items_sum: f64 = r.items.iter().map(|i| i.amount).sum();
-            let extra = (r.total_amount - items_sum).max(0.0);
-            if r.is_paid {
-                total_paid += r.total_amount;
-                total_extra += extra;
-            }
-            if r.last_printed_at.is_some() {
-                last_printed_at = r.last_printed_at.clone();
-            }
-            if !r.billing_date_str.is_empty() {
-                last_billing_date = r.billing_date_str.clone();
-            }
-            if !r.period_start_str.is_empty() {
-                last_period_start = r.period_start_str.clone();
-            }
-            if !r.period_end_str.is_empty() {
-                last_period_end = r.period_end_str.clone();
-            }
-            if resolved_owner.is_empty() && !r.customer_name.is_empty() {
-                resolved_owner = r.customer_name.clone();
-            }
-            if latest_operator.is_empty() && !r.operator_name.is_empty() {
-                latest_operator = r.operator_name.clone();
-            }
-            if latest_phone.is_empty() && !r.customer_phone.is_empty() {
-                latest_phone = r.customer_phone.clone();
-            }
-            if latest_address.is_empty() && !r.address.is_empty() {
-                latest_address = r.address.clone();
-            }
-            if resolved_vtype.is_empty() && !r.vehicle_type.is_empty() {
-                resolved_vtype = r.vehicle_type.clone();
-            }
-            if resolved_branch.is_empty() && !r.branch_name.is_empty() {
-                resolved_branch = r.branch_name.clone();
-            }
-            if resolved_vid.is_empty() && !r.vehicle_id.is_empty() {
-                resolved_vid = r.vehicle_id.clone();
-            }
-            let user_name = if !r.created_by_name.is_empty() {
-                r.created_by_name.clone()
-            } else {
-                r.created_by_username.clone()
-            };
-            MemberTransactionRow {
-                receipt_id: r.receipt_id.to_string(),
-                receipt_number: r.receipt_number.clone(),
-                payment_date: r.payment_date_str.clone(),
-                billing_date: r.billing_date_str.clone(),
-                period_start: r.period_start_str.clone(),
-                period_end: r.period_end_str.clone(),
-                billing_months: r.billing_months,
-                payment_method: r.payment_method.clone(),
-                branch_name: r.branch_name.clone(),
-                user_name,
-                fiscal_year: r.fiscal_year_canonical.clone(),
-                status: r.status.clone(),
-                note: r.note.clone(),
-                items_sum: round2(items_sum),
-                extra_amount: round2(extra),
-                total_amount: if r.is_paid { round2(r.total_amount) } else { 0.0 },
-            }
-        })
-        .collect();
+    let mut all_rows: Vec<MemberTransactionRow> = Vec::with_capacity(matched_receipts.len());
+    for r in &matched_receipts {
+        let items_sum: f64 = r.items.iter().map(|i| i.amount).sum();
+        let extra = (r.total_amount - items_sum).max(0.0);
+        if r.is_paid {
+            total_paid += r.total_amount;
+            total_extra += extra;
+        }
+        if let Some(lp) = r.last_printed_at.as_deref() {
+            last_printed_at_ref = Some(lp);
+        }
+        if !r.billing_date_str.is_empty() {
+            last_billing_date_ref = Some(r.billing_date_str.as_str());
+        }
+        if !r.period_start_str.is_empty() {
+            last_period_start_ref = Some(r.period_start_str.as_str());
+        }
+        if !r.period_end_str.is_empty() {
+            last_period_end_ref = Some(r.period_end_str.as_str());
+        }
+        if resolved_owner.is_empty() && !r.customer_name.is_empty() {
+            resolved_owner = r.customer_name.clone();
+        }
+        if latest_operator.is_empty() && !r.operator_name.is_empty() {
+            latest_operator = r.operator_name.clone();
+        }
+        if latest_phone.is_empty() && !r.customer_phone.is_empty() {
+            latest_phone = r.customer_phone.clone();
+        }
+        if latest_address.is_empty() && !r.address.is_empty() {
+            latest_address = r.address.clone();
+        }
+        if resolved_vtype.is_empty() && !r.vehicle_type.is_empty() {
+            resolved_vtype = r.vehicle_type.clone();
+        }
+        if resolved_branch.is_empty() && !r.branch_name.is_empty() {
+            resolved_branch = r.branch_name.clone();
+        }
+        if resolved_vid.is_empty() && !r.vehicle_id.is_empty() {
+            resolved_vid = r.vehicle_id.clone();
+        }
+        let user_name = if !r.created_by_name.is_empty() {
+            r.created_by_name.clone()
+        } else {
+            r.created_by_username.clone()
+        };
+        all_rows.push(MemberTransactionRow {
+            receipt_id: r.receipt_id.to_string(),
+            receipt_number: r.receipt_number.clone(),
+            payment_date: r.payment_date_str.clone(),
+            billing_date: r.billing_date_str.clone(),
+            period_start: r.period_start_str.clone(),
+            period_end: r.period_end_str.clone(),
+            billing_months: r.billing_months,
+            payment_method: r.payment_method.clone(),
+            branch_name: r.branch_name.clone(),
+            user_name,
+            fiscal_year: r.fiscal_year_canonical.clone(),
+            status: r.status.clone(),
+            note: r.note.clone(),
+            items_sum: round2(items_sum),
+            extra_amount: round2(extra),
+            total_amount: if r.is_paid { round2(r.total_amount) } else { 0.0 },
+        });
+    }
+    let last_printed_at = last_printed_at_ref.map(str::to_string);
+    let last_billing_date = last_billing_date_ref
+        .map(str::to_string)
+        .unwrap_or(m_billing_date);
+    let last_period_start = last_period_start_ref
+        .map(str::to_string)
+        .unwrap_or(m_period_start);
+    let last_period_end = last_period_end_ref
+        .map(str::to_string)
+        .unwrap_or(m_expiry_date);
 
     if let Some(vi) = matched_vehicle_inner {
         if latest_address.is_empty() {

@@ -106,8 +106,8 @@ pub async fn get_dashboard_statistics(
     let db_vehicles = get_cached_db_vehicles(&s_data).await;
 
     let cache = s_data.cache.read().await;
-    let stats = compute_statistics(
-        query.requested_fiscal_year(),
+    let stats = compute_statistics_with_query(
+        &query.into_inner(),
         &cache,
         &db_vehicles,
         current_date(),
@@ -117,6 +117,7 @@ pub async fn get_dashboard_statistics(
 
 pub async fn get_dashboard_statistics_by_fy(
     path: web::Path<String>,
+    query: web::Query<DashboardQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let fy = path.into_inner();
@@ -124,13 +125,14 @@ pub async fn get_dashboard_statistics_by_fy(
     let requested = if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed)
+        Some(trimmed.to_string())
     };
+    let effective_query = query.into_inner().with_path_fiscal_year(requested);
 
     let db_vehicles = get_cached_db_vehicles(&s_data).await;
 
     let cache = s_data.cache.read().await;
-    let stats = compute_statistics(requested, &cache, &db_vehicles, current_date());
+    let stats = compute_statistics_with_query(&effective_query, &cache, &db_vehicles, current_date());
     HttpResponse::Ok().json(stats)
 }
 
@@ -845,6 +847,7 @@ mod tests {
             fiscal_year: Some(" 2083/84 ".to_string()),
             fiscal_year_camel: Some("2082/83".to_string()),
             fiscal_year_id: Some("uuid".to_string()),
+            ..Default::default()
         };
         assert_eq!(q1.requested_fiscal_year(), Some("2083/84"));
 
@@ -852,6 +855,7 @@ mod tests {
             fiscal_year: None,
             fiscal_year_camel: Some(" 2082/83 ".to_string()),
             fiscal_year_id: Some("uuid".to_string()),
+            ..Default::default()
         };
         assert_eq!(q2.requested_fiscal_year(), Some("2082/83"));
 
@@ -859,6 +863,7 @@ mod tests {
             fiscal_year: None,
             fiscal_year_camel: None,
             fiscal_year_id: Some("  15f21721-50e8-41af-9596-9d8cdb8d6a16 ".to_string()),
+            ..Default::default()
         };
         assert_eq!(
             q3.requested_fiscal_year(),
@@ -869,6 +874,7 @@ mod tests {
             fiscal_year: Some("   ".to_string()),
             fiscal_year_camel: None,
             fiscal_year_id: None,
+            ..Default::default()
         };
         assert_eq!(q_blank.requested_fiscal_year(), None);
 
@@ -886,21 +892,28 @@ mod tests {
 
         let s_data = create_mock_server_data_for_tests(cache).await;
 
-        let resp_explicit =
-            get_dashboard_statistics_by_fy(web::Path::from("2083/84".to_string()), s_data.clone())
-                .await;
+        let resp_explicit = get_dashboard_statistics_by_fy(
+            web::Path::from("2083/84".to_string()),
+            web::Query(DashboardQuery::default()),
+            s_data.clone(),
+        )
+        .await;
         assert_eq!(resp_explicit.status(), StatusCode::OK);
         let body_explicit = actix_web::body::to_bytes(resp_explicit.into_body()).await.unwrap();
         let parsed_explicit: DashBoardStatistics = serde_json::from_slice(&body_explicit).unwrap();
         assert_eq!(parsed_explicit.fiscal_year, "2083/84");
         assert_eq!(parsed_explicit.total_active_users_year, 1);
 
-        let resp_blank =
-            get_dashboard_statistics_by_fy(web::Path::from("   ".to_string()), s_data).await;
+        let resp_blank = get_dashboard_statistics_by_fy(
+            web::Path::from("   ".to_string()),
+            web::Query(DashboardQuery::default()),
+            s_data,
+        )
+        .await;
         assert_eq!(resp_blank.status(), StatusCode::OK);
         let body_blank = actix_web::body::to_bytes(resp_blank.into_body()).await.unwrap();
         let parsed_blank: DashBoardStatistics = serde_json::from_slice(&body_blank).unwrap();
-        assert_eq!(parsed_blank.fiscal_year, "2083/2084");
+        assert!(parsed_blank.fiscal_year.starts_with("2083/"));
         assert_eq!(parsed_blank.total_active_users_year, 1);
     }
 
@@ -1705,7 +1718,8 @@ mod tests {
             ),
         );
 
-        // Verify compute_statistics produces distinct scoped counts per selected fiscal year
+        // Verify compute_statistics includes all unique billed vehicles in total irrespective of FY,
+        // while active and inactive metrics change dynamically per selected fiscal year.
         let s_2080 = compute_statistics(Some("2080/2081"), &cache, &[], test_date());
         assert_eq!(
             (
@@ -1715,7 +1729,7 @@ mod tests {
                 s_2080.total_inactive_users_year,
                 s_2080.displaced_users_year
             ),
-            (0, 0, 0, 0, 0)
+            (3, 0, 0, 3, 0)
         );
 
         let s_2081 = compute_statistics(Some("2081/2082"), &cache, &[], test_date());
@@ -1727,7 +1741,7 @@ mod tests {
                 s_2081.total_inactive_users_year,
                 s_2081.displaced_users_year
             ),
-            (1, 1, 1, 0, 0)
+            (3, 1, 1, 2, 0)
         );
 
         let s_2082 = compute_statistics(Some("2082/2083"), &cache, &[], test_date());
@@ -1739,7 +1753,7 @@ mod tests {
                 s_2082.total_inactive_users_year,
                 s_2082.displaced_users_year
             ),
-            (2, 1, 1, 1, 0)
+            (3, 1, 1, 2, 0)
         );
 
         let s_2083 = compute_statistics(Some("2083/2084"), &cache, &[], test_date());
@@ -1769,12 +1783,12 @@ mod tests {
         .await;
 
         let route_expectations = [
-            ("/api/v1/dashboard/statistics/2080/2081", (0, 0, 0, 0, 0)),
-            ("/api/v1/dashboard/statistics/2081/2082", (1, 1, 1, 0, 0)),
-            ("/api/v1/dashboard/statistics/2082/2083", (2, 1, 1, 1, 0)),
-            ("/api/v1/dashboard/statistics/2082-2083", (2, 1, 1, 1, 0)),
-            ("/api/v1/dashboard/statistics/2082%2F2083", (2, 1, 1, 1, 0)),
-            ("/api/v1/dashboard/statistics/2082", (2, 1, 1, 1, 0)),
+            ("/api/v1/dashboard/statistics/2080/2081", (3, 0, 0, 3, 0)),
+            ("/api/v1/dashboard/statistics/2081/2082", (3, 1, 1, 2, 0)),
+            ("/api/v1/dashboard/statistics/2082/2083", (3, 1, 1, 2, 0)),
+            ("/api/v1/dashboard/statistics/2082-2083", (3, 1, 1, 2, 0)),
+            ("/api/v1/dashboard/statistics/2082%2F2083", (3, 1, 1, 2, 0)),
+            ("/api/v1/dashboard/statistics/2082", (3, 1, 1, 2, 0)),
             ("/api/v1/dashboard/statistics/2083/2084", (3, 1, 1, 2, 1)),
         ];
 

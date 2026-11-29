@@ -106,6 +106,11 @@ impl Cache {
         self.cache.get(&resource_name)?.get(&id).cloned()
     }
 
+    #[inline]
+    pub fn read_ref(&self, resource_name: ResourceName, id: i32) -> Option<&DatabaseResource> {
+        self.cache.get(&resource_name)?.get(&id)
+    }
+
     pub fn read_all(&self, resource_name: ResourceName) -> Result<Vec<&DatabaseResource>, ()> {
         self.cache
             .get(&resource_name)
@@ -519,17 +524,15 @@ impl Cache {
         let resource_names: Vec<_> = db
             .resource_name
             .iter()
-            .filter(|&&ref r| {
-                *r != ResourceName::UserResource && *r != ResourceName::PermissionResource
-            })
-            .cloned()
+            .copied()
+            .filter(|r| *r != ResourceName::UserResource && *r != ResourceName::PermissionResource)
             .collect();
 
         let total = resource_names.len();
         println!("Loading cache {total}...");
 
         for (i, resource_name) in resource_names.into_iter().enumerate() {
-            match db.read_all_resource(resource_name.clone()).await {
+            match db.read_all_resource(resource_name).await {
                 Ok(resources) => {
                     let resources = if resource_name == ResourceName::VehicleResource {
                         Self::deduplicate_vehicle_resources(resources)
@@ -540,7 +543,7 @@ impl Cache {
                     // Single outer HashMap lookup and pre-allocation per resource type
                     let entry = self
                         .cache
-                        .entry(resource_name.clone())
+                        .entry(resource_name)
                         .or_insert_with(|| HashMap::with_capacity(resources.len()));
 
                     for resource in resources {
@@ -548,7 +551,7 @@ impl Cache {
                             entry.insert(id, resource);
                         }
                     }
-                    self.mark_fully_loaded(resource_name.clone());
+                    self.mark_fully_loaded(resource_name);
                 }
                 Err(e) => {
                     eprintln!("Error loading cache for resource {:?}: {e}", resource_name);

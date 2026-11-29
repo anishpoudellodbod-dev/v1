@@ -51,7 +51,7 @@ impl Database {
         for resource in &self.resource_name {
             let query = format!(
                 "CREATE TABLE IF NOT EXISTS {} (id SERIAL PRIMARY KEY, inner_content JSONB, external_content JSONB);",
-                resource.to_string().to_lowercase()
+                resource.table_name()
             );
             self.client.execute(&query[..], &[]).await?;
         }
@@ -66,13 +66,13 @@ impl Database {
     ) -> Result<DatabaseResource, tokio_postgres::Error> {
         let query = format!(
             "SELECT * FROM {} WHERE id = $1;",
-            resource_name.to_string().to_lowercase()
+            resource_name.table_name()
         );
         let rows = self.client.query(&query[..], &[&id]).await?;
         if rows.is_empty() {
             return Ok(DatabaseResource {
                 id: None,
-                resource_name: resource_name.into(),
+                resource_name: Some(resource_name),
                 inner_content: None,
                 external_content: None,
             });
@@ -83,7 +83,7 @@ impl Database {
             let external_content: Option<serde_json::Value> = row.get(2);
             let resource = DatabaseResource {
                 id: Some(id),
-                resource_name: resource_name.into(),
+                resource_name: Some(resource_name),
                 inner_content,
                 external_content,
             };
@@ -97,17 +97,17 @@ impl Database {
     ) -> Result<Vec<DatabaseResource>, tokio_postgres::Error> {
         let query = format!(
             "SELECT id, inner_content, external_content FROM {};",
-            resource_name.clone().to_string().to_lowercase()
+            resource_name.table_name()
         );
         let rows = self.client.query(&query[..], &[]).await?;
-        let mut resources = Vec::new();
+        let mut resources = Vec::with_capacity(rows.len());
         for row in rows {
             let id: i32 = row.get(0);
             let inner_content: Option<serde_json::Value> = row.get(1);
             let external_content: Option<serde_json::Value> = row.get(2);
             let resource = DatabaseResource {
                 id: Some(id),
-                resource_name: Some(resource_name.into()),
+                resource_name: Some(resource_name),
                 inner_content,
                 external_content,
             };
@@ -119,16 +119,15 @@ impl Database {
     pub async fn create_resource(
         &self,
         resource_name: ResourceName,
-        resource: DatabaseResource,
+        resource: impl std::borrow::Borrow<DatabaseResource>,
     ) -> Result<i32, tokio_postgres::Error> {
+        let resource = resource.borrow();
         let query = format!(
             "INSERT INTO {} (inner_content, external_content) VALUES ($1, $2) RETURNING id;",
-            resource_name.to_string().to_lowercase()
+            resource_name.table_name()
         );
-        //Add time of creation to the external content of the resource
-        
         // Stamp creation time (second precision) into external_content as `createdTime`
-        let mut external_content = resource.external_content;
+        let mut external_content = resource.external_content.clone();
         let created_time = serde_json::Value::String(
             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         );
@@ -160,7 +159,7 @@ impl Database {
     ) -> Result<Vec<i32>, tokio_postgres::Error> {
         let futures = resources
             .into_iter()
-            .map(|resource| self.create_resource(resource_name.clone(), resource));
+            .map(|resource| self.create_resource(resource_name, resource));
 
         let ids = try_join_all(futures).await?;
 
@@ -171,11 +170,12 @@ impl Database {
         &self,
         resource_name: ResourceName,
         id: i32,
-        resource: DatabaseResource,
+        resource: impl std::borrow::Borrow<DatabaseResource>,
     ) -> Result<(), tokio_postgres::Error> {
+        let resource = resource.borrow();
         let query = format!(
             "UPDATE {} SET inner_content = $1, external_content = $2 WHERE id = $3;",
-            resource_name.to_string().to_lowercase()
+            resource_name.table_name()
         );
         self.client
             .execute(
@@ -193,7 +193,7 @@ impl Database {
     ) -> Result<(), tokio_postgres::Error> {
         let query = format!(
             "DELETE FROM {} WHERE id = $1;",
-            resource_name.to_string().to_lowercase()
+            resource_name.table_name()
         );
         self.client.execute(&query[..], &[&id]).await?;
         Ok(())
@@ -202,16 +202,13 @@ impl Database {
         &self,
         resource_name: ResourceName,
     ) -> Result<(), tokio_postgres::Error> {
-        let query = format!("DELETE FROM {};", resource_name.to_string().to_lowercase());
+        let query = format!("DELETE FROM {};", resource_name.table_name());
         self.client.execute(&query[..], &[]).await?;
         Ok(())
     }
     pub async fn delete_tables(&self) -> Result<(), tokio_postgres::Error> {
         for resource in &self.resource_name {
-            let query = format!(
-                "DROP TABLE IF EXISTS {}",
-                resource.to_string().to_lowercase()
-            );
+            let query = format!("DROP TABLE IF EXISTS {}", resource.table_name());
             self.client.execute(&query[..], &[]).await?;
         }
         Ok(())

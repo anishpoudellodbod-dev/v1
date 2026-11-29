@@ -735,7 +735,7 @@ impl ReportIndex {
                     .or_else(|| inner.get("sortOrder")),
             );
             let display_order = if display_order == 0 {
-                fh_id.parse::<i32>().unwrap_or(rule.id.unwrap_or(9999))
+                fh_id.parse::<i32>().unwrap_or_else(|_| rule.id.unwrap_or(9999))
             } else {
                 display_order
             };

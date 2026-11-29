@@ -94,7 +94,7 @@ pub async fn upload_file(
     let mut resource = metadata.to_file_resource();
     let created_id = match s_data
         .db
-        .create_resource(ResourceName::FileResource, resource.clone())
+        .create_resource(ResourceName::FileResource, &resource)
         .await
     {
         Ok(id) => id,

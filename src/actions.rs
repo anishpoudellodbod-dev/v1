@@ -112,7 +112,7 @@ pub async fn search(
 ) -> HttpResponse {
     let started_at = std::time::Instant::now();
     let (resource_name, search_item, search_query, limit) = path.into_inner();
-    let is_admin_caller = is_admin(req.clone());
+    let is_admin_caller = is_admin(&req);
     let (response, resource_label, details, metadata, policy_denied) = search_inner(
         resource_name,
         search_item,
@@ -315,20 +315,10 @@ async fn search_inner(
     }
 }
 
-pub fn is_admin(req: actix_web::HttpRequest) -> bool {
-    let claims = req.extensions();
-    let claims = claims.get::<crate::auth::Claims>();
-
-    match claims {
-        Some(claims) => {
-            if claims.role == crate::roles::Roles::Admin {
-                true
-            } else {
-                false
-            }
-        }
-        None => false,
-    }
+pub fn is_admin(req: &actix_web::HttpRequest) -> bool {
+    req.extensions()
+        .get::<crate::auth::Claims>()
+        .is_some_and(|claims| claims.role == crate::roles::Roles::Admin)
 }
 
 pub async fn update(
@@ -342,7 +332,7 @@ pub async fn update(
     let resource_label = resource_name.to_string();
     let resource_id = Some(id.to_string());
     let (response, details, before_state, after_state, policy_denied, audit_required) =
-        update_inner(resource_name, id, db_resource.into_inner(), req.clone(), s_data).await;
+        update_inner(resource_name, id, db_resource.into_inner(), &req, s_data).await;
 
     let status_code = response.status().as_u16();
     crate::log::record_http_action_async(
@@ -391,7 +381,7 @@ async fn update_inner(
     resource_name: ResourceName,
     id: i32,
     db_resource: DatabaseResource,
-    req: actix_web::HttpRequest,
+    req: &actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> (
     HttpResponse,
@@ -402,7 +392,7 @@ async fn update_inner(
     bool,
 ) {
     if resource_name == ResourceName::AuditTrailResource {
-        let msg = if is_admin(req.clone()) {
+        let msg = if is_admin(req) {
             "AuditTrailResource is immutable and cannot be modified"
         } else {
             "Access to AuditTrailResource is forbidden"
@@ -426,10 +416,10 @@ async fn update_inner(
         .inner_content
         .as_ref()
         .and_then(crate::permissions::extract_branch_id_from_value)
-        .or_else(|| crate::permissions::extract_branch_id_from_req(&req));
+        .or_else(|| crate::permissions::extract_branch_id_from_req(req));
 
     let policy_outcome = crate::permissions::enforce_request_permission(
-        &req,
+        req,
         &s_data,
         crate::permissions::canonical_resource_name(resource_name),
         crate::permissions::action::UPDATE,
@@ -459,7 +449,7 @@ async fn update_inner(
     );
 
     if resource_name == ResourceName::PermissionResource {
-        if is_legacy && !is_admin(req.clone()) {
+        if is_legacy && !is_admin(req) {
             return (
                 HttpResponse::Forbidden().body("Access to PermissionResource is forbidden"),
                 Some("Non-admin update PermissionResource rejected".to_string()),
@@ -621,7 +611,7 @@ async fn update_inner(
 
         if let Err(err) = s_data
             .db
-            .update_resource(resource_name, id, stored_res.clone())
+            .update_resource(resource_name, id, &stored_res)
             .await
         {
             let msg = format!("Failed to update resource: {:?}", err);
@@ -655,7 +645,7 @@ async fn update_inner(
         );
     }
 
-    if is_legacy && resource_name == ResourceName::BillingRuleResource && !is_admin(req.clone()) {
+    if is_legacy && resource_name == ResourceName::BillingRuleResource && !is_admin(req) {
         return (
             HttpResponse::Forbidden().body("Only Admin can modify BillingRuleResource"),
             Some("Non-admin update BillingRuleResource rejected".to_string()),
@@ -666,7 +656,7 @@ async fn update_inner(
         );
     }
 
-    if is_legacy && resource_name == ResourceName::ActionLogsResource && !is_admin(req.clone()) {
+    if is_legacy && resource_name == ResourceName::ActionLogsResource && !is_admin(req) {
         return (
             HttpResponse::Forbidden().body("Access to ActionLogsResource is forbidden"),
             Some("Non-admin update ActionLogsResource rejected".to_string()),
@@ -704,14 +694,14 @@ async fn update_inner(
             .cache
             .read()
             .await
-            .read(resource_name, id)
-            .and_then(|r| r.inner_content)
+            .read_ref(resource_name, id)
+            .and_then(|r| r.inner_content.clone())
     } else {
         None
     };
 
     if resource_name == ResourceName::UserResource {
-        if is_legacy && !is_admin(req.clone()) {
+        if is_legacy && !is_admin(req) {
             return (
                 HttpResponse::Forbidden().body("Access to UserResource is forbidden"),
                 Some("Non-admin update UserResource rejected".to_string()),
@@ -752,7 +742,7 @@ async fn update_inner(
 
     if let Err(err) = s_data
         .db
-        .update_resource(resource_name.clone(), id, db_resource.clone())
+        .update_resource(resource_name, id, &db_resource)
         .await
     {
         let msg = format!("Failed to update resource: {:?}", err);
@@ -773,13 +763,6 @@ async fn update_inner(
     };
     let after_state = updated_resource.inner_content.clone();
 
-    if !is_uncached_resource(resource_name) {
-        let mut cache = s_data.cache.write().await;
-
-        cache.write(resource_name, id, updated_resource.clone());
-    }
-    crate::reports::sync_report_projection(&s_data, resource_name, id, false).await;
-
     if resource_name == ResourceName::UserResource {
         if let Some(ref inner_content) = updated_resource.inner_content {
             if let Err(err) =
@@ -792,6 +775,12 @@ async fn update_inner(
             }
         }
     }
+
+    if !is_uncached_resource(resource_name) {
+        let mut cache = s_data.cache.write().await;
+        cache.write(resource_name, id, updated_resource);
+    }
+    crate::reports::sync_report_projection(&s_data, resource_name, id, false).await;
 
     if resource_name == ResourceName::VehicleResource {
         if let Err(err) = crate::vehicle_history::record_vehicle_change(
@@ -833,7 +822,7 @@ pub async fn write(
     let resource_name = path.into_inner();
     let resource_label = resource_name.to_string();
     let (response, created_id, details, after_state, policy_denied, audit_required) =
-        write_inner(resource_name, db_resource.into_inner(), req.clone(), s_data).await;
+        write_inner(resource_name, db_resource.into_inner(), &req, s_data).await;
 
     let status_code = response.status().as_u16();
     crate::log::record_http_action_async(
@@ -883,7 +872,7 @@ pub async fn write(
 async fn write_inner(
     resource_name: ResourceName,
     mut db_resource: DatabaseResource,
-    req: actix_web::HttpRequest,
+    req: &actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> (
     HttpResponse,
@@ -902,10 +891,10 @@ async fn write_inner(
         .inner_content
         .as_ref()
         .and_then(crate::permissions::extract_branch_id_from_value)
-        .or_else(|| crate::permissions::extract_branch_id_from_req(&req));
+        .or_else(|| crate::permissions::extract_branch_id_from_req(req));
 
     let policy_outcome = crate::permissions::enforce_request_permission(
-        &req,
+        req,
         &s_data,
         crate::permissions::canonical_resource_name(resource_name),
         crate::permissions::action::CREATE,
@@ -935,7 +924,7 @@ async fn write_inner(
     );
 
     if resource_name == ResourceName::PermissionResource {
-        if is_legacy && !is_admin(req.clone()) {
+        if is_legacy && !is_admin(req) {
             return (
                 HttpResponse::Forbidden().body("Access to PermissionResource is forbidden"),
                 None,
@@ -1081,7 +1070,7 @@ async fn write_inner(
         };
     }
 
-    if is_legacy && resource_name == ResourceName::BillingRuleResource && !is_admin(req.clone()) {
+    if is_legacy && resource_name == ResourceName::BillingRuleResource && !is_admin(req) {
         return (
             HttpResponse::Forbidden().body("Only Admin can modify BillingRuleResource"),
             None,
@@ -1095,7 +1084,7 @@ async fn write_inner(
     if is_legacy
         && (resource_name == ResourceName::ActionLogsResource
             || resource_name == ResourceName::AuditTrailResource)
-        && !is_admin(req.clone())
+        && !is_admin(req)
     {
         let label = resource_name.to_string();
         return (
@@ -1133,7 +1122,7 @@ async fn write_inner(
     let mut effective_user_branch: Option<String> = None;
 
     if resource_name == ResourceName::UserResource {
-        if is_legacy && !is_admin(req.clone()) {
+        if is_legacy && !is_admin(req) {
             return (
                 HttpResponse::Forbidden().body("Access to UserResource is forbidden"),
                 None,
@@ -1148,7 +1137,7 @@ async fn write_inner(
             .as_ref()
             .and_then(crate::access::extract_sangh_branch);
         effective_user_branch =
-            crate::access::resolve_branch_for_new_creation(&req, &s_data, payload_branch).await;
+            crate::access::resolve_branch_for_new_creation(req, &s_data, payload_branch).await;
 
         if let Some(ref branch) = effective_user_branch {
             if let Some(serde_json::Value::Object(ref mut map)) = db_resource.inner_content {
@@ -1162,7 +1151,7 @@ async fn write_inner(
 
     let id = match s_data
         .db
-        .create_resource(resource_name.clone(), db_resource.clone())
+        .create_resource(resource_name, &db_resource)
         .await
     {
         Ok(id) => id,
@@ -1197,20 +1186,14 @@ async fn write_inner(
         }
     }
 
-    if !is_uncached_resource(resource_name) {
-        let mut cache = s_data.cache.write().await;
+    let created_res = DatabaseResource {
+        id: Some(id),
+        resource_name: Some(resource_name),
+        ..db_resource
+    };
 
-        cache.write(
-            resource_name,
-            id,
-            DatabaseResource {
-                id: Some(id),
-                resource_name: Some(resource_name.into()),
-                ..db_resource.clone()
-            },
-        );
-    }
-    crate::reports::sync_report_projection(&s_data, resource_name, id, false).await;
+    let response = HttpResponse::Ok().json(&created_res);
+    let after_state = created_res.inner_content.clone();
 
     if resource_name == ResourceName::VehicleResource {
         if let Err(err) = crate::vehicle_history::record_vehicle_change(
@@ -1218,7 +1201,7 @@ async fn write_inner(
             crate::vehicle_history::VehicleChangeType::Create,
             Some(id),
             None,
-            db_resource.inner_content.as_ref(),
+            after_state.as_ref(),
             actor_email,
             None,
             None,
@@ -1232,13 +1215,14 @@ async fn write_inner(
         }
     }
 
-    let after_state = db_resource.inner_content.clone();
+    if !is_uncached_resource(resource_name) {
+        let mut cache = s_data.cache.write().await;
+        cache.write(resource_name, id, created_res);
+    }
+    crate::reports::sync_report_projection(&s_data, resource_name, id, false).await;
+
     (
-        HttpResponse::Ok().json(DatabaseResource {
-            id: Some(id),
-            resource_name: Some(resource_name.into()),
-            ..db_resource
-        }),
+        response,
         Some(id.to_string()),
         Some(format!("Created {} with id {}", resource_name.to_string(), id)),
         after_state,
@@ -1255,7 +1239,7 @@ pub async fn read(
     let started_at = std::time::Instant::now();
     let (resource_name_raw, id_raw) = path.into_inner();
     let (response, resource_label, resource_id, details, policy_denied) =
-        read_inner(resource_name_raw, id_raw, s_data, req.clone()).await;
+        read_inner(resource_name_raw, id_raw, s_data, &req).await;
 
     crate::log::record_http_action_async(
         Some(&req),
@@ -1289,7 +1273,7 @@ async fn read_inner(
     resource_name_raw: String,
     id: Option<String>,
     s_data: web::Data<Arc<ServerData>>,
-    req: actix_web::HttpRequest,
+    req: &actix_web::HttpRequest,
 ) -> (HttpResponse, String, Option<String>, Option<String>, bool) {
     let resource_id_log = id.clone();
 
@@ -1308,11 +1292,11 @@ async fn read_inner(
     let resource_label = resource_name.to_string();
 
     let policy_outcome = crate::permissions::enforce_request_permission(
-        &req,
+        req,
         &s_data,
         crate::permissions::canonical_resource_name(resource_name),
         crate::permissions::action::READ,
-        crate::permissions::extract_branch_id_from_req(&req),
+        crate::permissions::extract_branch_id_from_req(req),
     )
     .await;
 
@@ -1331,7 +1315,7 @@ async fn read_inner(
     };
 
     if resource_name == ResourceName::UserResource {
-        if is_legacy && !is_admin(req.clone()) {
+        if is_legacy && !is_admin(req) {
             return (
                 HttpResponse::Forbidden().body("Access to UserResource is forbidden"),
                 resource_label,
@@ -1354,7 +1338,7 @@ async fn read_inner(
     if is_legacy
         && (resource_name == ResourceName::ActionLogsResource
             || resource_name == ResourceName::AuditTrailResource)
-        && !is_admin(req.clone())
+        && !is_admin(req)
     {
         let label = resource_name.to_string();
         return (
@@ -1433,9 +1417,11 @@ async fn read_inner(
             );
         }
 
+        let response = HttpResponse::Ok().json(&db_resources);
+        let count = db_resources.len();
         {
             let mut cache = s_data.cache.write().await;
-            for resource in db_resources.clone() {
+            for resource in db_resources {
                 if let Some(rid) = resource.id {
                     cache.write(resource_name, rid, resource);
                 }
@@ -1443,9 +1429,8 @@ async fn read_inner(
             cache.mark_fully_loaded(resource_name);
         }
 
-        let count = db_resources.len();
         return (
-            HttpResponse::Ok().json(db_resources),
+            response,
             resource_label,
             resource_id_log,
             Some(format!("Read {} row(s) (cache populated)", count)),
@@ -1477,14 +1462,17 @@ async fn read_inner(
         }
     };
 
-    if let Some(resource) = s_data.cache.read().await.read(resource_name, parsed_id) {
-        return (
-            HttpResponse::Ok().json(resource),
-            resource_label,
-            resource_id_log,
-            Some(format!("Cache hit for id {}", parsed_id)),
-            false,
-        );
+    {
+        let cache = s_data.cache.read().await;
+        if let Some(resource) = cache.read_ref(resource_name, parsed_id) {
+            return (
+                HttpResponse::Ok().json(resource),
+                resource_label,
+                resource_id_log,
+                Some(format!("Cache hit for id {}", parsed_id)),
+                false,
+            );
+        }
     }
 
     let db_resource = match s_data.db.read_resource(resource_name, parsed_id).await {
@@ -1511,13 +1499,14 @@ async fn read_inner(
         );
     }
 
+    let response = HttpResponse::Ok().json(&db_resource);
     {
         let mut cache = s_data.cache.write().await;
-        cache.write(resource_name, parsed_id, db_resource.clone());
+        cache.write(resource_name, parsed_id, db_resource);
     }
 
     (
-        HttpResponse::Ok().json(db_resource),
+        response,
         resource_label,
         resource_id_log,
         Some(format!("Read id {} from database", parsed_id)),
@@ -1535,7 +1524,7 @@ pub async fn delete(
     let resource_label = resource_name.to_string();
     let resource_id = Some(id.to_string());
     let (response, details, before_state, policy_denied, audit_required) =
-        delete_inner(resource_name, id, s_data, req.clone()).await;
+        delete_inner(resource_name, id, s_data, &req).await;
 
     let status_code = response.status().as_u16();
     crate::log::record_http_action_async(
@@ -1581,7 +1570,7 @@ async fn delete_inner(
     resource_name: ResourceName,
     id: i32,
     s_data: web::Data<Arc<ServerData>>,
-    req: actix_web::HttpRequest,
+    req: &actix_web::HttpRequest,
 ) -> (
     HttpResponse,
     Option<String>,
@@ -1605,8 +1594,8 @@ async fn delete_inner(
             .cache
             .read()
             .await
-            .read(resource_name, id)
-            .and_then(|r| r.inner_content)
+            .read_ref(resource_name, id)
+            .and_then(|r| r.inner_content.clone())
     } else {
         None
     };
@@ -1616,14 +1605,14 @@ async fn delete_inner(
         .get::<crate::auth::Claims>()
         .map(|c| c.sub.clone());
 
-    let branch_id = crate::permissions::extract_branch_id_from_req(&req).or_else(|| {
+    let branch_id = crate::permissions::extract_branch_id_from_req(req).or_else(|| {
         cached_before
             .as_ref()
             .and_then(crate::permissions::extract_branch_id_from_value)
     });
 
     let policy_outcome = crate::permissions::enforce_request_permission(
-        &req,
+        req,
         &s_data,
         crate::permissions::canonical_resource_name(resource_name),
         crate::permissions::action::DELETE,
@@ -1669,7 +1658,7 @@ async fn delete_inner(
             .and_then(|r| r.inner_content)
     };
 
-    if let Err(err) = s_data.db.delete_resource(resource_name.clone(), id).await {
+    if let Err(err) = s_data.db.delete_resource(resource_name, id).await {
         let msg = format!("Failed to delete resource: {:?}", err);
         return (
             HttpResponse::InternalServerError().body(msg.clone()),
@@ -1747,7 +1736,7 @@ mod tests {
             tenant_id: None,
         });
 
-        assert!(is_admin(req));
+        assert!(is_admin(&req));
     }
 
     #[actix_web::test]
@@ -1764,7 +1753,7 @@ mod tests {
             tenant_id: None,
         });
 
-        assert!(!is_admin(req));
+        assert!(!is_admin(&req));
     }
 
     #[actix_web::test]
@@ -1781,13 +1770,13 @@ mod tests {
             tenant_id: None,
         });
 
-        assert!(!is_admin(req));
+        assert!(!is_admin(&req));
     }
 
     #[actix_web::test]
     async fn test_is_admin_false_when_no_claims() {
         let req = actix_web::test::TestRequest::default().to_http_request();
-        assert!(!is_admin(req));
+        assert!(!is_admin(&req));
     }
 
     async fn create_mock_server_data_for_update() -> web::Data<Arc<ServerData>> {

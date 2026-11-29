@@ -1,5 +1,6 @@
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use narayani_core::{extract_string_or_int, normalize_ascii_digits};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -174,8 +175,6 @@ pub fn ad_date_str_to_bs_ymd(raw: &str) -> Option<(i32, u32, u32)> {
 
 /// Parses an ISO/AD date string or BS date string (`year >= 2050`) into a Gregorian `NaiveDate`.
 pub fn parse_naive_date_converting_bs_to_ad(raw: &str) -> Option<NaiveDate> {
-    use chrono::Datelike;
-
     let d = parse_ad_naive_date(raw)?;
     if d.year() >= 2050 {
         if let Some((ay, am, ad)) =
@@ -197,10 +196,145 @@ pub fn bs_ymd_to_ad_date_str(year: i32, month: u32, day: u32) -> Option<String> 
         .map(|(ay, am, ad)| format!("{:04}-{:02}-{:02}", ay, am, ad))
 }
 
-pub fn infer_bs_fiscal_year_from_date_str(raw: &str) -> Option<String> {
-    let (bs_year, bs_month, _bs_day) = ad_date_str_to_bs_ymd(raw)?;
-    let bs_start = if bs_month >= 4 { bs_year } else { bs_year - 1 };
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiscalYearDateRange {
+    pub fiscal_year: String,
+    pub start_bs: String,
+    pub end_bs: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ad: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ad: Option<String>,
+}
+
+fn bs_ymd_to_naive_date_fallback(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
+    for candidate_day in (1..=day.min(32)).rev() {
+        if let Some((ay, am, ad)) =
+            CompactDateTable::shared().lookup_bs_to_ad(year, month, candidate_day)
+        {
+            if let Some(d) = NaiveDate::from_ymd_opt(ay, am, ad) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+/// Computes the exact Nepali BS (and mapped AD) date range for a BS fiscal year
+/// starting at `(start_year, start_month, start_day)` (standard Nepali FY = Shrawan 1 = `(4, 1)`).
+pub fn compute_bs_fiscal_year_range(
+    start_year: i32,
+    start_month: u32,
+    start_day: u32,
+    display: Option<&str>,
+) -> FiscalYearDateRange {
+    let sm = start_month.clamp(1, 12);
+    let sd = start_day.clamp(1, 32);
+    let label = display
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("{start_year}/{:02}", (start_year + 1) % 100));
+
+    let start_bs = format!("{:04}-{:02}-{:02}", start_year, sm, sd);
+    let start_ad_date = bs_ymd_to_naive_date_fallback(start_year, sm, sd);
+    let end_ad_date = bs_ymd_to_naive_date_fallback(start_year + 1, sm, sd)
+        .and_then(|next_start| next_start.pred_opt());
+
+    let end_bs = end_ad_date
+        .and_then(|d| {
+            CompactDateTable::shared()
+                .lookup_ad_to_bs(d.year(), d.month(), d.day())
+                .map(|(by, bm, bd)| format!("{:04}-{:02}-{:02}", by, bm, bd))
+        })
+        .unwrap_or_else(|| {
+            if sm == 1 && sd == 1 {
+                format!("{:04}-12-30", start_year)
+            } else {
+                let end_month = if sm == 1 { 12 } else { sm - 1 };
+                let end_year = if sm == 1 { start_year } else { start_year + 1 };
+                format!("{:04}-{:02}-30", end_year, end_month)
+            }
+        });
+
+    FiscalYearDateRange {
+        fiscal_year: label,
+        start_bs,
+        end_bs,
+        start_ad: start_ad_date.map(|d| d.format("%Y-%m-%d").to_string()),
+        end_ad: end_ad_date.map(|d| d.format("%Y-%m-%d").to_string()),
+    }
+}
+
+fn normalize_bs_and_ad_date(raw: &str) -> Option<(String, Option<NaiveDate>)> {
+    let (by, bm, bd) = ad_date_str_to_bs_ymd(raw)?;
+    let bs_str = format!("{:04}-{:02}-{:02}", by, bm, bd);
+    let ad_date = parse_naive_date_converting_bs_to_ad(raw)
+        .or_else(|| bs_ymd_to_naive_date_fallback(by, bm, bd));
+    Some((bs_str, ad_date))
+}
+
+/// Parses a dynamic custom date range from BS (`YYYY-MM-DD`, year >= 2051) or AD (`YYYY-MM-DD`) bounds.
+pub fn parse_custom_date_range(
+    start_raw: Option<&str>,
+    end_raw: Option<&str>,
+) -> Option<FiscalYearDateRange> {
+    let s_norm = start_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(normalize_bs_and_ad_date);
+    let e_norm = end_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(normalize_bs_and_ad_date);
+
+    let (mut start, mut end) = match (s_norm, e_norm) {
+        (Some(s), Some(e)) => (s, e),
+        (Some(s), None) => (s.clone(), s),
+        (None, Some(e)) => (e.clone(), e),
+        (None, None) => return None,
+    };
+
+    if end.0 < start.0 {
+        std::mem::swap(&mut start, &mut end);
+    }
+
+    Some(FiscalYearDateRange {
+        fiscal_year: format!("{}..{}", start.0, end.0),
+        start_bs: start.0,
+        end_bs: end.0,
+        start_ad: start.1.map(|d| d.format("%Y-%m-%d").to_string()),
+        end_ad: end.1.map(|d| d.format("%Y-%m-%d").to_string()),
+    })
+}
+
+pub fn infer_bs_fiscal_year_with_start(
+    raw: &str,
+    start_month: u32,
+    start_day: u32,
+) -> Option<String> {
+    let (bs_year, bs_month, bs_day) = ad_date_str_to_bs_ymd(raw)?;
+    let sm = start_month.clamp(1, 12);
+    let sd = start_day.clamp(1, 32);
+    let bs_start = if (bs_month, bs_day) >= (sm, sd) {
+        bs_year
+    } else {
+        bs_year - 1
+    };
     Some(format!("{bs_start}/{:02}", (bs_start + 1) % 100))
+}
+
+pub fn infer_bs_fiscal_year_from_date(
+    date: crate::Date,
+    start_month: u32,
+    start_day: u32,
+) -> Option<String> {
+    let raw = format!("{:04}-{:02}-{:02}", date.date.year, date.date.month, date.date.day);
+    infer_bs_fiscal_year_with_start(&raw, start_month, start_day)
+}
+
+pub fn infer_bs_fiscal_year_from_date_str(raw: &str) -> Option<String> {
+    infer_bs_fiscal_year_with_start(raw, 4, 1)
 }
 
 fn parse_fiscal_year_start_ascii(raw: &str) -> Option<i32> {
@@ -302,31 +436,45 @@ pub fn extract_bill_inferred_fiscal_year(inner: &Value) -> Option<String> {
         })
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FiscalYearConfig {
     default_fiscal_year: Option<String>,
     fallback_fiscal_year: Option<String>,
     billing_rule_fiscal_year: Option<String>,
+    /// Start month in Nepali BS calendar (default `4` = Shrawan).
+    pub start_month: u32,
+    /// Start day in Nepali BS calendar (default `1`).
+    pub start_day: u32,
     /// Maps any normalized fiscal year token (UUID, short label, full label) to a canonical group id.
     alias_to_group: HashMap<String, usize>,
     /// Maps a canonical group id to its display string and optional chronological order rank.
     group_display: Vec<String>,
     group_rank: Vec<Option<i64>>,
+    group_ranges: Vec<Option<FiscalYearDateRange>>,
     /// Maps explicit BS start years from SettingResource to their explicit SettingResource id.
     pub setting_year_to_id: HashMap<i32, String>,
 }
 
-impl FiscalYearConfig {
-    pub fn from_settings(settings: &[&narayani_core::DatabaseResource]) -> Self {
-        let mut config = Self {
+impl Default for FiscalYearConfig {
+    fn default() -> Self {
+        Self {
             default_fiscal_year: None,
             fallback_fiscal_year: None,
             billing_rule_fiscal_year: None,
+            start_month: 4,
+            start_day: 1,
             alias_to_group: HashMap::new(),
             group_display: Vec::new(),
             group_rank: Vec::new(),
+            group_ranges: Vec::new(),
             setting_year_to_id: HashMap::new(),
-        };
+        }
+    }
+}
+
+impl FiscalYearConfig {
+    pub fn from_settings(settings: &[&narayani_core::DatabaseResource]) -> Self {
+        let mut config = Self::default();
 
         for setting in settings {
             if let Some(inner) = &setting.inner_content {
@@ -335,6 +483,24 @@ impl FiscalYearConfig {
         }
 
         config
+    }
+
+    pub fn with_start_month_day(
+        mut self,
+        start_month: Option<u32>,
+        start_day: Option<u32>,
+    ) -> Self {
+        if let Some(m) = start_month {
+            if (1..=12).contains(&m) {
+                self.start_month = m;
+            }
+        }
+        if let Some(d) = start_day {
+            if (1..=32).contains(&d) {
+                self.start_day = d;
+            }
+        }
+        self
     }
 
     pub fn apply_billing_rules(&mut self, billing_rules: &[&narayani_core::DatabaseResource]) {
@@ -354,7 +520,7 @@ impl FiscalYearConfig {
                 continue;
             };
             if let Some(start_year) = parse_fiscal_year_start(&fy_raw) {
-                self.register_group(&fy_raw, &[fy_raw.clone()]);
+                self.register_group(&fy_raw, &[fy_raw.as_str()]);
                 let should_update = match &best {
                     None => true,
                     Some((best_year, _)) => start_year > *best_year,
@@ -495,6 +661,26 @@ impl FiscalYearConfig {
                 }
 
                 if let Some(fy_obj) = map.get("fiscalYear").and_then(Value::as_object) {
+                    if let Some(m) = fy_obj
+                        .get("startMonth")
+                        .or_else(|| fy_obj.get("start_month"))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|m| u32::try_from(m).ok())
+                    {
+                        if (1..=12).contains(&m) {
+                            self.start_month = m;
+                        }
+                    }
+                    if let Some(d) = fy_obj
+                        .get("startDay")
+                        .or_else(|| fy_obj.get("start_day"))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|d| u32::try_from(d).ok())
+                    {
+                        if (1..=32).contains(&d) {
+                            self.start_day = d;
+                        }
+                    }
                     if let Some(active_fys) =
                         fy_obj.get("activeFiscalYears").and_then(Value::as_array)
                     {
@@ -502,7 +688,7 @@ impl FiscalYearConfig {
                             if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
                             {
                                 if parse_fiscal_year_start(s).is_some() {
-                                    self.register_group(s, &[s.to_string()]);
+                                    self.register_group(s, &[s]);
                                     if self.default_fiscal_year.is_none() {
                                         self.default_fiscal_year = Some(s.to_string());
                                     }
@@ -586,15 +772,14 @@ impl FiscalYearConfig {
                         self.setting_year_to_id.entry(y).or_insert_with(|| id.clone());
                     }
 
-                    let mut tokens = Vec::new();
+                    let mut tokens: Vec<&str> = Vec::with_capacity(2);
                     if let Some(ref id) = id_str {
-                        tokens.push(id.clone());
+                        tokens.push(id.as_str());
                     }
                     if let Some(ref label) = label_str {
-                        tokens.push(label.clone());
+                        tokens.push(label.as_str());
                     }
-                    let display = label_str.clone().or(id_str.clone());
-                    if let Some(display_val) = display {
+                    if let Some(display_val) = label_str.as_deref().or(id_str.as_deref()) {
                         let is_current = map
                             .get("isCurrent")
                             .or_else(|| map.get("isActive"))
@@ -606,10 +791,28 @@ impl FiscalYearConfig {
                                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("ACTIVE"));
 
                         if is_current && self.default_fiscal_year.is_none() {
-                            self.default_fiscal_year = Some(display_val.clone());
+                            self.default_fiscal_year = Some(display_val.to_string());
                         }
 
-                        self.register_group(&display_val, &tokens);
+                        let gid = self.register_group(display_val, &tokens);
+                        let start_raw = map
+                            .get("startDate")
+                            .or_else(|| map.get("start_date"))
+                            .or_else(|| map.get("from"))
+                            .and_then(Value::as_str);
+                        let end_raw = map
+                            .get("endDate")
+                            .or_else(|| map.get("end_date"))
+                            .or_else(|| map.get("to"))
+                            .and_then(Value::as_str);
+                        if start_raw.is_some() || end_raw.is_some() {
+                            if let Some(mut range) = parse_custom_date_range(start_raw, end_raw) {
+                                range.fiscal_year = display_val.to_string();
+                                if let Some(slot) = self.group_ranges.get_mut(gid) {
+                                    *slot = Some(range);
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -649,10 +852,10 @@ impl FiscalYearConfig {
         }
     }
 
-    pub fn register_group(&mut self, display: &str, tokens: &[String]) {
+    pub fn register_group(&mut self, display: &str, tokens: &[impl AsRef<str>]) -> usize {
         let mut all_aliases = Vec::new();
         for token in tokens {
-            all_aliases.extend(expand_fiscal_year_aliases(token));
+            all_aliases.extend(expand_fiscal_year_aliases(token.as_ref()));
         }
 
         let mut matching_groups: Vec<usize> = all_aliases
@@ -662,13 +865,16 @@ impl FiscalYearConfig {
         matching_groups.sort_unstable();
         matching_groups.dedup();
 
-        let parsed_rank = tokens.iter().find_map(|t| parse_fiscal_year_start(t));
+        let parsed_rank = tokens
+            .iter()
+            .find_map(|t| parse_fiscal_year_start(t.as_ref()));
 
         let group_id = if matching_groups.is_empty() {
             let gid = self.group_display.len();
             let rank = parsed_rank.map(|y| y as i64);
             self.group_display.push(display.to_string());
             self.group_rank.push(rank);
+            self.group_ranges.push(None);
             gid
         } else {
             let primary_gid = matching_groups[0];
@@ -682,6 +888,11 @@ impl FiscalYearConfig {
                 for &sec_gid in &matching_groups[1..] {
                     if self.group_rank[primary_gid].is_none() {
                         self.group_rank[primary_gid] = self.group_rank[sec_gid];
+                    }
+                    if self.group_ranges.get(primary_gid).and_then(|r| r.as_ref()).is_none() {
+                        if let Some(sec_range) = self.group_ranges.get(sec_gid).and_then(|r| r.clone()) {
+                            self.group_ranges[primary_gid] = Some(sec_range);
+                        }
                     }
                     if parse_fiscal_year_start(&self.group_display[primary_gid]).is_none()
                         && parse_fiscal_year_start(&self.group_display[sec_gid]).is_some()
@@ -708,6 +919,7 @@ impl FiscalYearConfig {
         for alias in all_aliases {
             self.alias_to_group.insert(alias, group_id);
         }
+        group_id
     }
 
     fn lookup_group_id(&self, trimmed: &str) -> Option<usize> {
@@ -753,6 +965,7 @@ impl FiscalYearConfig {
         let rank = parse_fiscal_year_start(trimmed).map(|y| y as i64);
         self.group_display.push(trimmed.to_string());
         self.group_rank.push(rank);
+        self.group_ranges.push(None);
         for alias in aliases {
             self.alias_to_group.insert(alias, gid);
         }
@@ -773,7 +986,56 @@ impl FiscalYearConfig {
         self.resolve_target_fiscal_year(None)
     }
 
+    pub fn resolve_fiscal_year_range(&self, fy_label: &str) -> Option<FiscalYearDateRange> {
+        let trimmed = fy_label.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(gid) = self.lookup_group_id(trimmed) {
+            if let Some(Some(range)) = self.group_ranges.get(gid) {
+                return Some(range.clone());
+            }
+        }
+        let start_year = parse_fiscal_year_start(trimmed)?;
+        Some(compute_bs_fiscal_year_range(
+            start_year,
+            self.start_month,
+            self.start_day,
+            Some(trimmed),
+        ))
+    }
+
+    pub fn infer_fiscal_year_from_date_str(&self, raw: &str) -> Option<String> {
+        if let Some((by, bm, bd)) = ad_date_str_to_bs_ymd(raw) {
+            let bs_str = format!("{:04}-{:02}-{:02}", by, bm, bd);
+            for (gid, range_opt) in self.group_ranges.iter().enumerate() {
+                if let Some(range) = range_opt {
+                    if bs_str >= range.start_bs && bs_str <= range.end_bs {
+                        if let Some(label) = self.group_display.get(gid) {
+                            return Some(label.clone());
+                        }
+                    }
+                }
+            }
+        }
+        infer_bs_fiscal_year_with_start(raw, self.start_month, self.start_day)
+    }
+
     pub fn resolve_target_fiscal_year(&self, requested: Option<&str>) -> String {
+        let today = chrono::Local::now().date_naive();
+        let date = crate::Date::from(crate::DateParams {
+            year: today.year(),
+            month: today.month() as i32,
+            day: today.day() as i32,
+        });
+        self.resolve_target_fiscal_year_for_date(requested, date)
+    }
+
+    pub fn resolve_target_fiscal_year_for_date(
+        &self,
+        requested: Option<&str>,
+        current_date: crate::Date,
+    ) -> String {
         if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(gid) = self.lookup_group_id(req) {
                 if let Some(label) = self.group_display.get(gid) {
@@ -824,7 +1086,11 @@ impl FiscalYearConfig {
             return rule_fy.clone();
         }
 
-        "2083/2084".to_string()
+        infer_bs_fiscal_year_from_date(current_date, self.start_month, self.start_day)
+            .and_then(|short| {
+                parse_fiscal_year_start(&short).map(|y| format!("{:04}/{:04}", y, y + 1))
+            })
+            .unwrap_or_else(|| "2083/2084".to_string())
     }
 }
 
@@ -832,6 +1098,17 @@ pub fn resolve_bill_fiscal_year(
     inner: &Value,
     fy_config: &mut FiscalYearConfig,
 ) -> Option<String> {
+    let infer_with_config = |inner: &Value, cfg: &FiscalYearConfig| -> Option<String> {
+        ["periodStart", "billingDate", "paidAt", "periodEnd"]
+            .into_iter()
+            .find_map(|key| {
+                inner
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .and_then(|s| cfg.infer_fiscal_year_from_date_str(s))
+            })
+    };
+
     let bill_fy_id = extract_string_or_int(inner.get("fiscalYearId"));
     let bill_fy_label = extract_string_or_int(inner.get("fiscalYear"));
     if let (Some(ref fy_id), Some(ref fy_label)) = (&bill_fy_id, &bill_fy_label) {
@@ -847,7 +1124,7 @@ pub fn resolve_bill_fiscal_year(
                         .get(&y)
                         .is_some_and(|sid| !sid.eq_ignore_ascii_case(fy_id));
                     if !conflicting_setting {
-                        fy_config.register_group(fy_label, &[fy_id.clone(), fy_label.clone()]);
+                        fy_config.register_group(fy_label, &[fy_id.as_str(), fy_label.as_str()]);
                     }
                 }
             }
@@ -858,11 +1135,15 @@ pub fn resolve_bill_fiscal_year(
 
     if let Some(fy) = bill_fy_raw {
         if parse_fiscal_year_start(&fy).is_some() {
-            fy_config.register_group(&fy, &[fy.clone()]);
+            fy_config.register_group(&fy, &[fy.as_str()]);
             return Some(fy);
         }
 
-        if let Some(period_fy) = extract_bill_period_start_fiscal_year(inner) {
+        if let Some(period_fy) = inner
+            .get("periodStart")
+            .and_then(Value::as_str)
+            .and_then(|s| fy_config.infer_fiscal_year_from_date_str(s))
+        {
             let conflicting_setting = parse_fiscal_year_start(&period_fy).is_some_and(|y| {
                 fy_config
                     .setting_year_to_id
@@ -870,15 +1151,15 @@ pub fn resolve_bill_fiscal_year(
                     .is_some_and(|sid| !sid.eq_ignore_ascii_case(&fy))
             });
             if !conflicting_setting {
-                fy_config.register_group(&period_fy, &[fy, period_fy.clone()]);
+                fy_config.register_group(&period_fy, &[fy.as_str(), period_fy.as_str()]);
             } else {
-                fy_config.register_group(&period_fy, &[period_fy.clone()]);
+                fy_config.register_group(&period_fy, &[period_fy.as_str()]);
             }
             return Some(period_fy);
         }
 
         if !fy_config.has_ranked_group(&fy) {
-            if let Some(inferred_fy) = extract_bill_inferred_fiscal_year(inner) {
+            if let Some(inferred_fy) = infer_with_config(inner, fy_config) {
                 let conflicting_setting = parse_fiscal_year_start(&inferred_fy).is_some_and(|y| {
                     fy_config
                         .setting_year_to_id
@@ -886,7 +1167,7 @@ pub fn resolve_bill_fiscal_year(
                         .is_some_and(|sid| !sid.eq_ignore_ascii_case(&fy))
                 });
                 if !conflicting_setting {
-                    fy_config.register_group(&inferred_fy, &[fy.clone(), inferred_fy.clone()]);
+                    fy_config.register_group(&inferred_fy, &[fy.as_str(), inferred_fy.as_str()]);
                 }
             }
         }
@@ -894,15 +1175,56 @@ pub fn resolve_bill_fiscal_year(
         return Some(fy);
     }
 
-    if let Some(period_fy) = extract_bill_period_start_fiscal_year(inner) {
-        fy_config.register_group(&period_fy, &[period_fy.clone()]);
+    if let Some(period_fy) = inner
+        .get("periodStart")
+        .and_then(Value::as_str)
+        .and_then(|s| fy_config.infer_fiscal_year_from_date_str(s))
+    {
+        fy_config.register_group(&period_fy, &[period_fy.as_str()]);
         return Some(period_fy);
     }
 
-    if let Some(inferred_fy) = extract_bill_inferred_fiscal_year(inner) {
-        fy_config.register_group(&inferred_fy, &[inferred_fy.clone()]);
+    if let Some(inferred_fy) = infer_with_config(inner, fy_config) {
+        fy_config.register_group(&inferred_fy, &[inferred_fy.as_str()]);
         return Some(inferred_fy);
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_bs_fiscal_year_range_and_custom_ranges() {
+        let fy_2082 = compute_bs_fiscal_year_range(2082, 4, 1, Some("2082/83"));
+        assert_eq!(fy_2082.fiscal_year, "2082/83");
+        assert_eq!(fy_2082.start_bs, "2082-04-01");
+        assert_eq!(fy_2082.start_ad.as_deref(), Some("2025-07-17"));
+        assert!(fy_2082.end_bs.starts_with("2083-03-"));
+        assert!(fy_2082.end_ad.is_some());
+
+        let fy_2083 = compute_bs_fiscal_year_range(2083, 4, 1, Some("2083/84"));
+        assert_eq!(fy_2083.start_bs, "2083-04-01");
+        assert_eq!(fy_2083.start_ad.as_deref(), Some("2026-07-17"));
+        assert!(fy_2083.end_bs.starts_with("2084-03-"));
+
+        let custom = parse_custom_date_range(Some("2083-04-01"), Some("2083-08-15")).unwrap();
+        assert_eq!(custom.start_bs, "2083-04-01");
+        assert_eq!(custom.end_bs, "2083-08-15");
+        assert!(custom.start_ad.is_some());
+        assert!(custom.end_ad.is_some());
+
+        let cfg = FiscalYearConfig::default().with_start_month_day(Some(1), Some(1));
+        let baisakh_start = cfg.resolve_fiscal_year_range("2083/84").unwrap();
+        assert_eq!(baisakh_start.start_bs, "2083-01-01");
+        assert!(baisakh_start.end_bs.starts_with("2083-12-"));
+
+        let dyn_target = FiscalYearConfig::default().resolve_target_fiscal_year_for_date(
+            None,
+            crate::DateParams::from("2027-08-01").into(),
+        );
+        assert_eq!(dyn_target, "2084/2085");
+    }
 }

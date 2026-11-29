@@ -152,7 +152,7 @@ pub async fn rollback_action(
 
             s_data
                 .db
-                .update_resource(ResourceName::BillResource, bill_id, res.clone())
+                .update_resource(ResourceName::BillResource, bill_id, &res)
                 .await
                 .map_err(|e| format!("Failed to update database during rollback: {:?}", e))?;
 
@@ -185,7 +185,7 @@ pub async fn rollback_action(
 
             s_data
                 .db
-                .update_resource(ResourceName::BillResource, bill_id, res.clone())
+                .update_resource(ResourceName::BillResource, bill_id, &res)
                 .await
                 .map_err(|e| format!("Failed to update database during rollback: {:?}", e))?;
 
@@ -195,7 +195,7 @@ pub async fn rollback_action(
         ActionType::Create => {
             // Revert creation: mark newly created bill as CANCELLED / ROLLED_BACK
             let current = s_data.cache.read().await.read(ResourceName::BillResource, bill_id);
-            let mut inner = current.and_then(|r| r.inner_content).unwrap_or(serde_json::json!({}));
+            let mut inner = current.and_then(|r| r.inner_content).unwrap_or_else(|| serde_json::json!({}));
             if let Some(obj) = inner.as_object_mut() {
                 obj.insert("status".to_string(), Value::String("ROLLED_BACK".to_string()));
                 obj.insert("rolledBackAt".to_string(), Value::String(now_str.clone()));
@@ -211,7 +211,7 @@ pub async fn rollback_action(
 
             s_data
                 .db
-                .update_resource(ResourceName::BillResource, bill_id, res.clone())
+                .update_resource(ResourceName::BillResource, bill_id, &res)
                 .await
                 .map_err(|e| format!("Failed to update database during rollback: {:?}", e))?;
 
@@ -439,7 +439,7 @@ async fn persist_batch_to_db(sink: &ActionLogDbSink, batch: &[ActionLogEntry]) {
                 for mut res in chunk_vec {
                     match sink
                         .db
-                        .create_resource(ResourceName::ActionLogsResource, res.clone())
+                        .create_resource(ResourceName::ActionLogsResource, &res)
                         .await
                     {
                         Ok(id) => {

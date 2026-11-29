@@ -563,7 +563,7 @@ pub fn is_allowed(
         }
     }
 
-    let canon_res = resolve_catalog_resource_name(resource).unwrap_or(resource.trim());
+    let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
     let norm_act = normalize_action_token(action_name);
 
     // System audit/log resources are strictly append-only in code even if legacy DB docs differ.
@@ -592,7 +592,7 @@ pub fn is_allowed(
 
 /// Returns true if `(resource, action)` is configured in `p.require_audit`.
 pub fn requires_audit(p: &RolePermissionPolicy, resource: &str, action_name: &str) -> bool {
-    let canon_res = resolve_catalog_resource_name(resource).unwrap_or(resource.trim());
+    let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
     let norm_act = normalize_action_token(action_name);
     p.require_audit.iter().any(|pair| {
         if let Some((r, a)) = pair.split_once(':') {

@@ -101,7 +101,7 @@ pub async fn get_resolved_settings_handler(
         .await
         .unwrap_or_default();
 
-    if !is_admin(req) {
+    if !is_admin(&req) {
         if !settings.notifications.sms.api_key.trim().is_empty() {
             settings.notifications.sms.api_key = "[REDACTED]".to_string();
         }

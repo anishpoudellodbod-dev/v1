@@ -500,44 +500,39 @@ impl Default for AppSettings {
 impl AppSettings {
     /// Parses both the new unified nested `SettingResource` schema and legacy flat keys.
     pub fn from_inner_value(inner: &Value) -> Self {
-        let mut settings: AppSettings =
-            serde_json::from_value(inner.clone()).unwrap_or_default();
+        let mut settings: AppSettings = AppSettings::deserialize(inner).unwrap_or_default();
 
         if inner.pointer("/billing/vat").is_none() {
             if let Some(v) = inner.get("vat") {
-                if let Ok(parsed) = serde_json::from_value::<VatSettings>(v.clone()) {
+                if let Ok(parsed) = VatSettings::deserialize(v) {
                     settings.billing.vat = parsed;
                 }
             }
         }
         if inner.pointer("/billing/arrears").is_none() {
             if let Some(a) = inner.get("arrears") {
-                if let Ok(parsed) = serde_json::from_value::<ArrearsSettings>(a.clone()) {
+                if let Ok(parsed) = ArrearsSettings::deserialize(a) {
                     settings.billing.arrears = parsed;
                 }
             }
         }
         if inner.pointer("/billing/linkedFeeRules").is_none() {
             if let Some(l) = inner.get("linkedFeeRules") {
-                if let Ok(parsed) = serde_json::from_value::<LinkedFeeRulesSettings>(l.clone()) {
+                if let Ok(parsed) = LinkedFeeRulesSettings::deserialize(l) {
                     settings.billing.linked_fee_rules = parsed;
                 }
             }
         }
         if inner.pointer("/receipts/cancellation").is_none() {
             if let Some(c) = inner.get("receiptCancelWindow") {
-                if let Ok(parsed) =
-                    serde_json::from_value::<ReceiptCancellationSettings>(c.clone())
-                {
+                if let Ok(parsed) = ReceiptCancellationSettings::deserialize(c) {
                     settings.receipts.cancellation = parsed;
                 }
             }
         }
         if inner.pointer("/insurance/eligibility").is_none() {
             if let Some(e) = inner.get("insuranceEligibility") {
-                if let Ok(parsed) =
-                    serde_json::from_value::<InsuranceEligibilitySettings>(e.clone())
-                {
+                if let Ok(parsed) = InsuranceEligibilitySettings::deserialize(e) {
                     settings.insurance.eligibility = parsed;
                 }
             }
@@ -547,14 +542,14 @@ impl AppSettings {
         }
         if inner.pointer("/notifications/sms").is_none() {
             if let Some(s) = inner.get("smsSettings").or_else(|| inner.get("sms_settings")) {
-                if let Ok(parsed) = serde_json::from_value::<SmsNotificationSettings>(s.clone()) {
+                if let Ok(parsed) = SmsNotificationSettings::deserialize(s) {
                     settings.notifications.sms = parsed;
                 }
             }
         }
         if inner.pointer("/vehicleManagement/displacedTagging").is_none() {
             if let Some(d) = inner.get("displacedTagging") {
-                if let Ok(parsed) = serde_json::from_value::<DisplacedTaggingSettings>(d.clone()) {
+                if let Ok(parsed) = DisplacedTaggingSettings::deserialize(d) {
                     settings.vehicle_management.displaced_tagging = parsed;
                 }
             }

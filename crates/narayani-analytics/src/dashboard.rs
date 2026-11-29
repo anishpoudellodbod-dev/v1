@@ -1,7 +1,13 @@
 use chrono::{DateTime, Datelike, Utc};
-pub use narayani_core::{extract_bill_vehicle, extract_string_or_int, is_bill_ignored, normalize_vehicle_number};
+pub use narayani_core::{
+    extract_bill_vehicle, extract_string_or_int, is_bill_ignored, normalize_vehicle_number,
+};
 use narayani_core::resource::{DatabaseResource, ResourceName};
-use narayani_date::{Date, DateParams, resolve_bill_fiscal_year, FiscalYearConfig};
+use narayani_date::{
+    ad_date_str_to_bs_ymd, parse_custom_date_range, resolve_bill_fiscal_year, Date, DateParams,
+    FiscalYearConfig, FiscalYearDateRange,
+};
+use narayani_plate::canonical_normalized_key;
 use narayani_settings::is_displaced_tagging_enabled_in_resources;
 use narayani_storage::Cache;
 use narayani_vehicle_history::extract_all_identifiers_from_history;
@@ -12,6 +18,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DashBoardStatistics {
     pub fiscal_year: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fiscal_year_range: Option<FiscalYearDateRange>,
     pub total_users_year: usize,
     pub total_active_users_year: usize,
     pub new_users_year: usize,
@@ -27,9 +35,28 @@ pub struct DashboardQuery {
     pub fiscal_year_camel: Option<String>,
     #[serde(rename = "fiscalYearId")]
     pub fiscal_year_id: Option<String>,
+    pub start_date: Option<String>,
+    #[serde(rename = "startDate")]
+    pub start_date_camel: Option<String>,
+    pub end_date: Option<String>,
+    #[serde(rename = "endDate")]
+    pub end_date_camel: Option<String>,
+    pub start_month: Option<u32>,
+    #[serde(rename = "startMonth")]
+    pub start_month_camel: Option<u32>,
+    pub start_day: Option<u32>,
+    #[serde(rename = "startDay")]
+    pub start_day_camel: Option<u32>,
 }
 
 impl DashboardQuery {
+    pub fn with_path_fiscal_year(mut self, fiscal_year: Option<String>) -> Self {
+        if fiscal_year.is_some() {
+            self.fiscal_year = fiscal_year;
+        }
+        self
+    }
+
     pub fn requested_fiscal_year(&self) -> Option<&str> {
         self.fiscal_year
             .as_deref()
@@ -37,6 +64,34 @@ impl DashboardQuery {
             .or(self.fiscal_year_id.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn requested_start_date(&self) -> Option<&str> {
+        self.start_date
+            .as_deref()
+            .or(self.start_date_camel.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn requested_end_date(&self) -> Option<&str> {
+        self.end_date
+            .as_deref()
+            .or(self.end_date_camel.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_custom_date_range(&self) -> bool {
+        self.requested_start_date().is_some() || self.requested_end_date().is_some()
+    }
+
+    pub fn requested_start_month(&self) -> Option<u32> {
+        self.start_month.or(self.start_month_camel)
+    }
+
+    pub fn requested_start_day(&self) -> Option<u32> {
+        self.start_day.or(self.start_day_camel)
     }
 }
 
@@ -50,25 +105,40 @@ pub struct VehicleIndex<'a> {
     #[allow(dead_code)]
     pub canonical_count: usize,
     pub canonical_vehicles: Vec<&'a DatabaseResource>,
+    parent: Vec<usize>,
     by_db_id: HashMap<i32, usize>,
     by_vehicle_id: HashMap<String, usize>,
     by_vehicle_number: HashMap<String, usize>,
+    by_canonical_plate: HashMap<String, usize>,
     by_external_id: HashMap<String, String>,
     by_external_number: HashMap<String, String>,
+    by_external_canonical: HashMap<String, String>,
 }
 
-fn extract_vehicle_fields(
+fn extract_vehicle_identifiers(
     res: &DatabaseResource,
-) -> (Option<i32>, Option<String>, Option<String>) {
+) -> (Option<i32>, Option<String>, Option<String>, Option<String>) {
     let v_id = res
         .inner_content
         .as_ref()
         .and_then(|inner| extract_string_or_int(inner.get("VehicleId")));
+    let raw_num = res
+        .inner_content
+        .as_ref()
+        .and_then(|inner| {
+            inner
+                .get("VehicleNumber")
+                .or_else(|| inner.get("NormalizedVehicleNumber"))
+                .and_then(Value::as_str)
+        });
     let v_num = res
         .inner_content
         .as_ref()
         .and_then(extract_normalized_number_from_vehicle);
-    (res.id, v_id, v_num)
+    let canon = raw_num
+        .and_then(canonical_normalized_key)
+        .or_else(|| v_num.as_deref().and_then(canonical_normalized_key));
+    (res.id, v_id, v_num, canon)
 }
 
 impl<'a> VehicleIndex<'a> {
@@ -85,230 +155,319 @@ impl<'a> VehicleIndex<'a> {
         db_vehicles: &[DatabaseResource],
         vehicle_histories: &[&DatabaseResource],
     ) -> Self {
-        let cap = cached_vehicles.len();
-        let mut canonical_vehicles = Vec::with_capacity(cap);
-        let mut by_db_id = HashMap::with_capacity(cap);
-        let mut by_vehicle_id = HashMap::with_capacity(cap);
-        let mut by_vehicle_number = HashMap::with_capacity(cap);
-        let mut has_duplicates = false;
+        // Rank newest-first by (createdTime, id) so lowest index in any union component
+        // always represents the latest canonical VehicleResource record.
+        let mut ranked: Vec<(Option<DateTime<Utc>>, Option<i32>, &'a DatabaseResource)> =
+            cached_vehicles
+                .iter()
+                .map(|&res| (extract_vehicle_created_time(res), res.id, res))
+                .collect();
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
-        // Fast linear pass: when cache already contains unique vehicles, avoid parsing timestamps or sorting.
-        for &res in cached_vehicles {
-            let (db_id, v_id, v_num) = extract_vehicle_fields(res);
+        let cap = ranked.len();
+        let canonical_vehicles: Vec<&'a DatabaseResource> =
+            ranked.into_iter().map(|(_, _, r)| r).collect();
+        let parent: Vec<usize> = (0..cap).collect();
 
-            let is_duplicate = v_id
-                .as_ref()
-                .is_some_and(|id| by_vehicle_id.contains_key(id))
-                || v_num
-                    .as_ref()
-                    .is_some_and(|num| by_vehicle_number.contains_key(num))
-                || db_id.is_some_and(|id| by_db_id.contains_key(&id));
+        let mut idx = Self {
+            canonical_count: cap,
+            canonical_vehicles,
+            parent,
+            by_db_id: HashMap::with_capacity(cap),
+            by_vehicle_id: HashMap::with_capacity(cap),
+            by_vehicle_number: HashMap::with_capacity(cap),
+            by_canonical_plate: HashMap::with_capacity(cap),
+            by_external_id: HashMap::new(),
+            by_external_number: HashMap::new(),
+            by_external_canonical: HashMap::new(),
+        };
 
-            if is_duplicate {
-                has_duplicates = true;
-                break;
-            }
-
-            let idx = canonical_vehicles.len();
-            canonical_vehicles.push(res);
-
-            if let Some(id) = db_id {
-                by_db_id.insert(id, idx);
-            }
-            if let Some(id) = v_id {
-                by_vehicle_id.insert(id, idx);
-            }
-            if let Some(num) = v_num {
-                by_vehicle_number.insert(num, idx);
-            }
+        for pos in 0..cap {
+            let res = idx.canonical_vehicles[pos];
+            let (db_id, v_id, v_num, canon) = extract_vehicle_identifiers(res);
+            idx.link_canonical_group(
+                db_id.as_slice(),
+                v_id.as_slice(),
+                v_num.as_slice(),
+                canon.as_slice(),
+                Some(pos),
+            );
         }
 
-        if has_duplicates {
-            canonical_vehicles.clear();
-            by_db_id.clear();
-            by_vehicle_id.clear();
-            by_vehicle_number.clear();
-
-            let mut ranked: Vec<(Option<DateTime<Utc>>, Option<i32>, &'a DatabaseResource)> =
-                cached_vehicles
-                    .iter()
-                    .map(|&res| (extract_vehicle_created_time(res), res.id, res))
-                    .collect();
-            ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-
-            for (_, _, res) in ranked {
-                let (db_id, v_id, v_num) = extract_vehicle_fields(res);
-
-                let existing_idx = v_id
-                    .as_ref()
-                    .and_then(|id| by_vehicle_id.get(id).copied())
-                    .or_else(|| v_num.as_ref().and_then(|num| by_vehicle_number.get(num).copied()))
-                    .or_else(|| db_id.and_then(|id| by_db_id.get(&id).copied()));
-
-                let idx = if let Some(idx) = existing_idx {
-                    idx
-                } else {
-                    let new_idx = canonical_vehicles.len();
-                    canonical_vehicles.push(res);
-                    new_idx
-                };
-
-                if let Some(id) = db_id {
-                    by_db_id.entry(id).or_insert(idx);
-                }
-                if let Some(id) = v_id {
-                    by_vehicle_id.entry(id).or_insert(idx);
-                }
-                if let Some(num) = v_num {
-                    by_vehicle_number.entry(num).or_insert(idx);
-                }
-            }
-        }
-
-        // Link previous DB vehicle configurations back to their canonical latest vehicle.
+        // Link previous DB vehicle configurations back to their canonical vehicle.
         for db_v in db_vehicles {
-            let (db_id, v_id, v_num) = extract_vehicle_fields(db_v);
-
-            let matched_idx = db_id
-                .and_then(|id| by_db_id.get(&id).copied())
-                .or_else(|| v_id.as_ref().and_then(|id| by_vehicle_id.get(id).copied()))
-                .or_else(|| v_num.as_ref().and_then(|num| by_vehicle_number.get(num).copied()));
-
-            if let Some(idx) = matched_idx {
-                if let Some(id) = db_id {
-                    by_db_id.entry(id).or_insert(idx);
-                }
-                if let Some(id) = v_id {
-                    by_vehicle_id.entry(id).or_insert(idx);
-                }
-                if let Some(num) = v_num {
-                    by_vehicle_number.entry(num).or_insert(idx);
-                }
-            }
+            let (db_id, v_id, v_num, canon) = extract_vehicle_identifiers(db_v);
+            idx.link_canonical_group(
+                db_id.as_slice(),
+                v_id.as_slice(),
+                v_num.as_slice(),
+                canon.as_slice(),
+                None,
+            );
         }
-
-        let mut by_external_id = HashMap::new();
-        let mut by_external_number = HashMap::new();
 
         // Link all historical IDs/numbers recorded in VehicleHistoryResource linked lists
-        // to the same canonical vehicle (or unified external group) even if both ID & number changed.
+        // to ONE unified canonical component (or ONE external group) even when both ID & number changed.
         for hist_res in vehicle_histories {
             let Some(inner) = hist_res.inner_content.as_ref() else {
                 continue;
             };
-            let (h_db_ids, h_vids, h_nums) =
-                extract_all_identifiers_from_history(inner);
-            let matched_idx = h_db_ids
+            let (h_db_ids, h_vids, h_nums) = extract_all_identifiers_from_history(inner);
+            let mut h_canons: Vec<String> = h_nums
                 .iter()
-                .find_map(|id| by_db_id.get(id).copied())
-                .or_else(|| h_vids.iter().find_map(|vid| by_vehicle_id.get(vid).copied()))
-                .or_else(|| h_nums.iter().find_map(|num| by_vehicle_number.get(num).copied()));
+                .filter_map(|n| canonical_normalized_key(n))
+                .collect();
+            h_canons.sort();
+            h_canons.dedup();
 
-            if let Some(idx) = matched_idx {
-                for id in h_db_ids {
-                    by_db_id.entry(id).or_insert(idx);
+            if let Some(_root) =
+                idx.link_canonical_group(&h_db_ids, &h_vids, &h_nums, &h_canons, None)
+            {
+                continue;
+            }
+
+            let fallback_key = inner
+                .get("vehicleUid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|uid| format!("hist:{}", uid))
+                .or_else(|| h_vids.first().map(|id| format!("id:{}", id)))
+                .or_else(|| h_nums.first().map(|n| format!("num:{}", n)));
+
+            if let Some(default_key) = fallback_key {
+                let mut existing_keys = Vec::new();
+                for vid in &h_vids {
+                    if let Some(k) = idx.by_external_id.get(vid) {
+                        existing_keys.push(k.clone());
+                    }
                 }
+                for num in &h_nums {
+                    if let Some(k) = idx.by_external_number.get(num) {
+                        existing_keys.push(k.clone());
+                    }
+                }
+                for c in &h_canons {
+                    if let Some(k) = idx.by_external_canonical.get(c) {
+                        existing_keys.push(k.clone());
+                    }
+                }
+                let unified_key = if existing_keys.is_empty() {
+                    default_key
+                } else {
+                    let chosen = existing_keys[0].clone();
+                    for old_k in existing_keys.into_iter().skip(1) {
+                        if old_k != chosen {
+                            idx.rekey_external(&old_k, &chosen);
+                        }
+                    }
+                    chosen
+                };
+
                 for vid in h_vids {
-                    by_vehicle_id.entry(vid).or_insert(idx);
+                    idx.by_external_id.insert(vid, unified_key.clone());
                 }
                 for num in h_nums {
-                    by_vehicle_number.entry(num).or_insert(idx);
+                    idx.by_external_number.insert(num, unified_key.clone());
                 }
-            } else {
-                let ext_group_key = inner
-                    .get("vehicleUid")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|uid| format!("hist:{}", uid))
-                    .or_else(|| h_vids.first().map(|id| format!("id:{}", id)))
-                    .or_else(|| h_nums.first().map(|n| format!("num:{}", n)));
-                if let Some(key) = ext_group_key {
-                    for vid in h_vids {
-                        by_external_id.entry(vid).or_insert_with(|| key.clone());
-                    }
-                    for num in h_nums {
-                        by_external_number.entry(num).or_insert_with(|| key.clone());
-                    }
+                for c in h_canons {
+                    idx.by_external_canonical.insert(c, unified_key.clone());
                 }
             }
         }
 
-        Self {
-            canonical_count: canonical_vehicles.len(),
-            canonical_vehicles,
-            by_db_id,
-            by_vehicle_id,
-            by_vehicle_number,
-            by_external_id,
-            by_external_number,
+        // Normalize all canonical maps to compressed DisjointSet roots without cloning `parent`.
+        for i in 0..idx.parent.len() {
+            let _ = idx.find_root(i);
         }
+        for v in idx.by_db_id.values_mut() {
+            *v = idx.parent[*v];
+        }
+        for v in idx.by_vehicle_id.values_mut() {
+            *v = idx.parent[*v];
+        }
+        for v in idx.by_vehicle_number.values_mut() {
+            *v = idx.parent[*v];
+        }
+        for v in idx.by_canonical_plate.values_mut() {
+            *v = idx.parent[*v];
+        }
+
+        idx
+    }
+
+    fn find_root(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let gp = self.parent[self.parent[x]];
+            self.parent[x] = gp;
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn find_root_immutable(&self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union_keep_min(&mut self, a: usize, b: usize) -> usize {
+        let ra = self.find_root(a);
+        let rb = self.find_root(b);
+        let (keep, drop) = if ra <= rb { (ra, rb) } else { (rb, ra) };
+        self.parent[drop] = keep;
+        keep
+    }
+
+    fn rekey_external(&mut self, old_key: &str, new_key: &str) {
+        for v in self.by_external_id.values_mut() {
+            if v == old_key {
+                *v = new_key.to_string();
+            }
+        }
+        for v in self.by_external_number.values_mut() {
+            if v == old_key {
+                *v = new_key.to_string();
+            }
+        }
+        for v in self.by_external_canonical.values_mut() {
+            if v == old_key {
+                *v = new_key.to_string();
+            }
+        }
+    }
+
+    fn link_canonical_group(
+        &mut self,
+        db_ids: &[i32],
+        v_ids: &[String],
+        v_nums: &[String],
+        canons: &[String],
+        seed_idx: Option<usize>,
+    ) -> Option<usize> {
+        let mut matched: Vec<usize> = seed_idx.into_iter().collect();
+
+        for id in db_ids {
+            if let Some(&idx) = self.by_db_id.get(id) {
+                matched.push(idx);
+            }
+        }
+        for vid in v_ids {
+            if let Some(&idx) = self.by_vehicle_id.get(vid) {
+                matched.push(idx);
+            }
+        }
+        for num in v_nums {
+            if let Some(&idx) = self.by_vehicle_number.get(num) {
+                matched.push(idx);
+            }
+        }
+        for c in canons {
+            if let Some(&idx) = self.by_canonical_plate.get(c) {
+                matched.push(idx);
+            }
+        }
+
+        let first = *matched.first()?;
+        let mut root = self.find_root(first);
+        for other in matched.into_iter().skip(1) {
+            root = self.union_keep_min(root, other);
+        }
+
+        for &id in db_ids {
+            self.by_db_id.insert(id, root);
+        }
+        for vid in v_ids {
+            self.by_vehicle_id.insert(vid.clone(), root);
+        }
+        for num in v_nums {
+            self.by_vehicle_number.insert(num.clone(), root);
+        }
+        for c in canons {
+            self.by_canonical_plate.insert(c.clone(), root);
+        }
+
+        Some(root)
     }
 
     pub fn register_bill_vehicle_with_norm(
         &mut self,
         vid_trimmed: Option<&str>,
-        norm: Option<&str>,
+        raw_or_norm_num: Option<&str>,
     ) {
-        let canonical_idx = norm
+        let norm = raw_or_norm_num.and_then(normalize_vehicle_number);
+        let canon = raw_or_norm_num
+            .and_then(canonical_normalized_key)
+            .or_else(|| norm.as_deref().and_then(canonical_normalized_key));
+
+        // Do not union two distinct canonical VehicleResources via bill fields;
+        // cross-ID/number linking of stored vehicles belongs to VehicleHistoryResource.
+        let canonical_root = norm
+            .as_deref()
             .and_then(|n| self.by_vehicle_number.get(n).copied())
             .or_else(|| {
-                vid_trimmed.and_then(|vid| {
-                    self.by_vehicle_id
-                        .get(vid)
-                        .copied()
-                        .or_else(|| vid.parse::<i32>().ok().and_then(|id| self.by_db_id.get(&id).copied()))
-                })
-            });
+                canon
+                    .as_deref()
+                    .and_then(|c| self.by_canonical_plate.get(c).copied())
+            })
+            .or_else(|| vid_trimmed.and_then(|vid| self.by_vehicle_id.get(vid).copied()))
+            .map(|idx| self.find_root(idx));
 
-        if let Some(idx) = canonical_idx {
+        if let Some(root) = canonical_root {
             if let Some(vid) = vid_trimmed {
-                if !self.by_vehicle_id.contains_key(vid) {
-                    self.by_vehicle_id.insert(vid.to_string(), idx);
-                }
+                self.by_vehicle_id.entry(vid.to_string()).or_insert(root);
             }
             if let Some(n) = norm {
-                if !self.by_vehicle_number.contains_key(n) {
-                    self.by_vehicle_number.insert(n.to_string(), idx);
-                }
+                self.by_vehicle_number.entry(n).or_insert(root);
+            }
+            if let Some(c) = canon {
+                self.by_canonical_plate.entry(c).or_insert(root);
             }
             return;
         }
 
-        let key_from_num = norm.and_then(|n| self.by_external_number.get(n).cloned());
-        let key_from_id = vid_trimmed.and_then(|vid| self.by_external_id.get(vid).cloned());
-
-        let ext_key = match (key_from_num, key_from_id) {
-            (Some(kn), Some(ki)) if kn != ki => {
-                for v in self.by_external_number.values_mut() {
-                    if *v == ki {
-                        *v = kn.clone();
-                    }
-                }
-                for v in self.by_external_id.values_mut() {
-                    if *v == ki {
-                        *v = kn.clone();
-                    }
-                }
-                Some(kn)
+        let mut ext_keys = Vec::new();
+        if let Some(ref n) = norm {
+            if let Some(k) = self.by_external_number.get(n) {
+                ext_keys.push(k.clone());
             }
-            (Some(kn), _) => Some(kn),
-            (None, Some(ki)) => Some(ki),
-            (None, None) => norm
-                .map(|n| format!("num:{n}"))
-                .or_else(|| vid_trimmed.map(|vid| format!("id:{vid}"))),
+        }
+        if let Some(ref c) = canon {
+            if let Some(k) = self.by_external_canonical.get(c) {
+                ext_keys.push(k.clone());
+            }
+        }
+        if let Some(vid) = vid_trimmed {
+            if let Some(k) = self.by_external_id.get(vid) {
+                ext_keys.push(k.clone());
+            }
+        }
+
+        let ext_key = if let Some(first) = ext_keys.first().cloned() {
+            for other in ext_keys.into_iter().skip(1) {
+                if other != first {
+                    self.rekey_external(&other, &first);
+                }
+            }
+            Some(first)
+        } else {
+            canon
+                .as_ref()
+                .map(|c| format!("canon:{c}"))
+                .or_else(|| norm.as_ref().map(|n| format!("num:{n}")))
+                .or_else(|| vid_trimmed.map(|vid| format!("id:{vid}")))
         };
 
         if let Some(key) = ext_key {
             if let Some(vid) = vid_trimmed {
-                if !self.by_external_id.contains_key(vid) {
-                    self.by_external_id.insert(vid.to_string(), key.clone());
-                }
+                self.by_external_id.insert(vid.to_string(), key.clone());
             }
             if let Some(n) = norm {
-                if !self.by_external_number.contains_key(n) {
-                    self.by_external_number.insert(n.to_string(), key);
-                }
+                self.by_external_number.insert(n, key.clone());
+            }
+            if let Some(c) = canon {
+                self.by_external_canonical.insert(c, key);
             }
         }
     }
@@ -320,7 +479,10 @@ impl<'a> VehicleIndex<'a> {
     ) -> Option<VehicleKey> {
         let vid_trimmed = vehicle_id.map(str::trim).filter(|s| !s.is_empty());
         let norm = vehicle_number.and_then(normalize_vehicle_number);
-        self.resolve_with_norm(vid_trimmed, norm.as_deref())
+        let canon = vehicle_number
+            .and_then(canonical_normalized_key)
+            .or_else(|| norm.as_deref().and_then(canonical_normalized_key));
+        self.resolve_with_keys(vid_trimmed, norm.as_deref(), canon.as_deref())
     }
 
     pub fn resolve_with_norm(
@@ -328,25 +490,45 @@ impl<'a> VehicleIndex<'a> {
         vid_trimmed: Option<&str>,
         norm: Option<&str>,
     ) -> Option<VehicleKey> {
+        let canon = norm.and_then(canonical_normalized_key);
+        self.resolve_with_keys(vid_trimmed, norm, canon.as_deref())
+    }
+
+    pub fn resolve_with_keys(
+        &self,
+        vid_trimmed: Option<&str>,
+        norm: Option<&str>,
+        canon: Option<&str>,
+    ) -> Option<VehicleKey> {
         if let Some(n) = norm {
             if let Some(&idx) = self.by_vehicle_number.get(n) {
-                return Some(VehicleKey::Canonical(idx));
+                return Some(VehicleKey::Canonical(self.find_root_immutable(idx)));
+            }
+        }
+        if let Some(c) = canon {
+            if let Some(&idx) = self.by_canonical_plate.get(c) {
+                return Some(VehicleKey::Canonical(self.find_root_immutable(idx)));
             }
         }
 
         if let Some(vid) = vid_trimmed {
             if let Some(&idx) = self.by_vehicle_id.get(vid) {
-                return Some(VehicleKey::Canonical(idx));
+                return Some(VehicleKey::Canonical(self.find_root_immutable(idx)));
             }
             if let Ok(db_id) = vid.parse::<i32>() {
                 if let Some(&idx) = self.by_db_id.get(&db_id) {
-                    return Some(VehicleKey::Canonical(idx));
+                    return Some(VehicleKey::Canonical(self.find_root_immutable(idx)));
                 }
             }
         }
 
         if let Some(n) = norm {
             if let Some(ext) = self.by_external_number.get(n) {
+                return Some(VehicleKey::External(ext.clone()));
+            }
+        }
+        if let Some(c) = canon {
+            if let Some(ext) = self.by_external_canonical.get(c) {
                 return Some(VehicleKey::External(ext.clone()));
             }
         }
@@ -357,6 +539,9 @@ impl<'a> VehicleIndex<'a> {
             }
         }
 
+        if let Some(c) = canon {
+            return Some(VehicleKey::External(format!("canon:{c}")));
+        }
         if let Some(n) = norm {
             return Some(VehicleKey::External(format!("num:{n}")));
         }
@@ -365,12 +550,54 @@ impl<'a> VehicleIndex<'a> {
     }
 }
 
+pub fn extract_bill_bs_date(inner: &Value, external: Option<&Value>) -> Option<String> {
+    let raw = ["periodStart", "billingDate", "paidAt", "periodEnd"]
+        .into_iter()
+        .find_map(|key| {
+            inner
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('<'))
+        })
+        .or_else(|| {
+            external
+                .and_then(|ext| ext.get("createdTime"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })?;
+
+    let (by, bm, bd) = ad_date_str_to_bs_ymd(raw)?;
+    Some(format!("{:04}-{:02}-{:02}", by, bm, bd))
+}
+
 pub fn is_member_record_within_fiscal_year(
     member: &DatabaseResource,
     target_group_id: usize,
     target_rank: Option<i64>,
+    custom_end_bs: Option<&str>,
     fy_config: &FiscalYearConfig,
 ) -> bool {
+    if let Some(end_bs) = custom_end_bs {
+        let member_date_raw = member
+            .external_content
+            .as_ref()
+            .and_then(|ext| ext.get("createdTime"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                member
+                    .inner_content
+                    .as_ref()
+                    .and_then(|inner| inner.get("taggedAt"))
+                    .and_then(Value::as_str)
+            });
+        if let Some((by, bm, bd)) = member_date_raw.and_then(ad_date_str_to_bs_ymd) {
+            let member_bs = format!("{:04}-{:02}-{:02}", by, bm, bd);
+            return member_bs.as_str() <= end_bs;
+        }
+    }
+
     let member_fy = member
         .inner_content
         .as_ref()
@@ -391,7 +618,7 @@ pub fn is_member_record_within_fiscal_year(
                         .and_then(|inner| inner.get("taggedAt"))
                         .and_then(Value::as_str)
                 })
-                .and_then(narayani_date::infer_bs_fiscal_year_from_date_str)
+                .and_then(|raw| fy_config.infer_fiscal_year_from_date_str(raw))
         });
 
     let Some(member_fy) = member_fy else {
@@ -471,25 +698,31 @@ pub fn is_member_displaced(inner: &Value) -> bool {
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"))
 }
 
-fn count_displaced_vehicles(
+pub fn collect_displaced_vehicles(
     members: Vec<&DatabaseResource>,
     index: &VehicleIndex<'_>,
     target_group_id: usize,
     target_rank: Option<i64>,
+    custom_end_bs: Option<&str>,
     fy_config: &FiscalYearConfig,
-) -> usize {
+) -> Vec<DatabaseResource> {
     if members.is_empty() {
-        return 0;
+        return Vec::new();
     }
 
     let mut latest_by_vehicle: HashMap<
         VehicleKey,
         (&DatabaseResource, Option<Option<DateTime<Utc>>>, bool),
     > = HashMap::with_capacity(members.len());
-    let mut displaced_count = 0usize;
 
     for member in members {
-        if !is_member_record_within_fiscal_year(member, target_group_id, target_rank, fy_config) {
+        if !is_member_record_within_fiscal_year(
+            member,
+            target_group_id,
+            target_rank,
+            custom_end_bs,
+            fy_config,
+        ) {
             continue;
         }
         let Some(inner) = &member.inner_content else {
@@ -510,9 +743,6 @@ fn count_displaced_vehicles(
         let displaced = is_member_displaced(inner);
         match latest_by_vehicle.get_mut(&key) {
             None => {
-                if displaced {
-                    displaced_count += 1;
-                }
                 latest_by_vehicle.insert(key, (member, None, displaced));
             }
             Some((prev_member, prev_ts_opt, prev_displaced)) => {
@@ -520,13 +750,6 @@ fn count_displaced_vehicles(
                     *prev_ts_opt.get_or_insert_with(|| extract_member_timestamp(prev_member));
                 let new_ts = extract_member_timestamp(member);
                 if (new_ts, member.id) > (prev_ts, prev_member.id) {
-                    if displaced != *prev_displaced {
-                        if displaced {
-                            displaced_count += 1;
-                        } else {
-                            displaced_count -= 1;
-                        }
-                    }
                     *prev_member = member;
                     *prev_ts_opt = Some(new_ts);
                     *prev_displaced = displaced;
@@ -535,25 +758,84 @@ fn count_displaced_vehicles(
         }
     }
 
-    displaced_count
+    let mut displaced_pairs: Vec<(VehicleKey, DatabaseResource)> = latest_by_vehicle
+        .into_iter()
+        .filter_map(|(key, (member, _, is_displaced))| {
+            if !is_displaced {
+                return None;
+            }
+            let resource = match &key {
+                VehicleKey::Canonical(idx) => index.canonical_vehicles[*idx].clone(),
+                VehicleKey::External(_) => member.clone(),
+            };
+            Some((key, resource))
+        })
+        .collect();
+
+    displaced_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    displaced_pairs.into_iter().map(|(_, res)| res).collect()
 }
 
-pub fn current_date() -> Date {
-    let today = chrono::Local::now().date_naive();
-    DateParams {
-        year: today.year(),
-        month: today.month() as i32,
-        day: today.day() as i32,
+pub fn synthesize_external_vehicle_resource(inner: &Value) -> DatabaseResource {
+    let vehicle_inner = inner.get("vehicle").cloned().unwrap_or_else(|| {
+        let (v_id, v_num) = extract_bill_vehicle(inner);
+        serde_json::json!({
+            "id": v_id,
+            "vehicleNumber": v_num,
+        })
+    });
+
+    DatabaseResource {
+        id: None,
+        resource_name: Some(ResourceName::VehicleResource),
+        inner_content: Some(vehicle_inner),
+        external_content: None,
     }
-    .into()
 }
 
-pub fn compute_statistics(
-    fiscal_year: Option<&str>,
-    cache: &Cache,
+pub struct ComputedMemberBuckets {
+    pub fiscal_year: String,
+    pub fiscal_year_range: Option<FiscalYearDateRange>,
+    pub total_users: Vec<DatabaseResource>,
+    pub total_active_users: Vec<DatabaseResource>,
+    pub new_users: Vec<DatabaseResource>,
+    pub displaced_users: Vec<DatabaseResource>,
+    pub inactive_year: Vec<DatabaseResource>,
+    pub total_inactive_users: Vec<DatabaseResource>,
+    pub date: Date,
+}
+
+enum ResolvedEntry<'a> {
+    Canonical(usize),
+    External(&'a Value),
+}
+
+impl<'a> ResolvedEntry<'a> {
+    fn into_resource(self, canonical_vehicles: &[&DatabaseResource]) -> DatabaseResource {
+        match self {
+            ResolvedEntry::Canonical(idx) => canonical_vehicles[idx].clone(),
+            ResolvedEntry::External(inner) => synthesize_external_vehicle_resource(inner),
+        }
+    }
+}
+
+struct ComputedKeyBuckets<'a> {
+    fiscal_year: String,
+    fiscal_year_range: Option<FiscalYearDateRange>,
+    index: VehicleIndex<'a>,
+    member_entries: HashMap<VehicleKey, ResolvedEntry<'a>>,
+    active_keys: HashSet<VehicleKey>,
+    billed_in_prior: HashSet<VehicleKey>,
+    displaced: Vec<(VehicleKey, &'a DatabaseResource)>,
+    date: Date,
+}
+
+fn compute_member_key_buckets<'a>(
+    query: &DashboardQuery,
+    cache: &'a Cache,
     db_vehicles: &[DatabaseResource],
     current_date: Date,
-) -> DashBoardStatistics {
+) -> ComputedKeyBuckets<'a> {
     let cached_vehicles: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::VehicleResource)
         .unwrap_or_default();
@@ -567,21 +849,34 @@ pub fn compute_statistics(
     let settings: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::SettingResource)
         .unwrap_or_default();
-    let mut fy_config = FiscalYearConfig::from_settings(&settings);
+    let mut fy_config = FiscalYearConfig::from_settings(&settings)
+        .with_start_month_day(query.requested_start_month(), query.requested_start_day());
 
     let billing_rules: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::BillingRuleResource)
         .unwrap_or_default();
     fy_config.apply_billing_rules(&billing_rules);
 
+    let custom_range = if query.has_custom_date_range() {
+        parse_custom_date_range(query.requested_start_date(), query.requested_end_date())
+    } else {
+        None
+    };
+
     let bills: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::BillResource)
         .unwrap_or_default();
 
-    // Single pass over bills: filter ignored entries once, normalize vehicle keys once, resolve
-    // fiscal year groupings, and prepare compact tuples for metric counting.
-    let mut prepared_bills: Vec<(Option<String>, Option<String>, String)> =
-        Vec::with_capacity(bills.len());
+    struct PreparedBill<'a> {
+        v_id: Option<String>,
+        norm_num: Option<String>,
+        canon_plate: Option<String>,
+        bill_fy: Option<String>,
+        bill_bs_date: Option<String>,
+        inner: &'a Value,
+    }
+
+    let mut prepared_bills: Vec<PreparedBill<'_>> = Vec::with_capacity(bills.len());
 
     for bill in bills {
         let Some(inner) = &bill.inner_content else {
@@ -592,84 +887,297 @@ pub fn compute_statistics(
         }
 
         let (v_id, v_num) = extract_bill_vehicle(inner);
-        let norm_num = v_num.and_then(normalize_vehicle_number);
-        if v_id.is_some() || norm_num.is_some() {
-            index.register_bill_vehicle_with_norm(v_id.as_deref(), norm_num.as_deref());
-        }
+        let norm_num = v_num.as_deref().and_then(normalize_vehicle_number);
+        let canon_plate = v_num
+            .as_deref()
+            .and_then(canonical_normalized_key)
+            .or_else(|| norm_num.as_deref().and_then(canonical_normalized_key));
 
-        let Some(resolved_bill_fy) = resolve_bill_fiscal_year(inner, &mut fy_config) else {
+        if v_id.is_some() || norm_num.is_some() || canon_plate.is_some() {
+            index.register_bill_vehicle_with_norm(
+                v_id.as_deref(),
+                v_num.as_deref().or(norm_num.as_deref()),
+            );
+        } else {
             continue;
-        };
-
-        if v_id.is_some() || norm_num.is_some() {
-            prepared_bills.push((v_id, norm_num, resolved_bill_fy));
         }
+
+        let bill_fy = resolve_bill_fiscal_year(inner, &mut fy_config);
+        let bill_bs_date = extract_bill_bs_date(inner, bill.external_content.as_ref());
+
+        if bill_fy.is_none() && custom_range.is_none() {
+            continue;
+        }
+
+        prepared_bills.push(PreparedBill {
+            v_id,
+            norm_num,
+            canon_plate,
+            bill_fy,
+            bill_bs_date,
+            inner,
+        });
     }
 
-    let target_fiscal_year = fy_config.resolve_target_fiscal_year(fiscal_year);
+    let target_fiscal_year = if let Some(ref cr) = custom_range {
+        cr.fiscal_year.clone()
+    } else {
+        fy_config.resolve_target_fiscal_year_for_date(query.requested_fiscal_year(), current_date)
+    };
+    let fiscal_year_range = custom_range
+        .clone()
+        .or_else(|| fy_config.resolve_fiscal_year_range(&target_fiscal_year));
+
     let (target_group_id, target_rank) = fy_config.canonicalize(&target_fiscal_year);
 
-    let mut member_keys: HashSet<VehicleKey> = HashSet::with_capacity(prepared_bills.len());
-    let mut active_in_target: HashSet<VehicleKey> = HashSet::with_capacity(prepared_bills.len());
-    let mut billed_in_prior_fy: HashSet<VehicleKey> = HashSet::new();
+    let mut member_entries: HashMap<VehicleKey, ResolvedEntry<'a>> =
+        HashMap::with_capacity(prepared_bills.len());
+    let mut active_keys: HashSet<VehicleKey> = HashSet::with_capacity(prepared_bills.len());
+    let mut billed_in_prior: HashSet<VehicleKey> = HashSet::new();
 
-    for (v_id, norm_num, bill_fy) in prepared_bills {
-        let Some(vehicle_key) = index.resolve_with_norm(v_id.as_deref(), norm_num.as_deref()) else {
+    for pb in prepared_bills {
+        let Some(vehicle_key) = index.resolve_with_keys(
+            pb.v_id.as_deref(),
+            pb.norm_num.as_deref(),
+            pb.canon_plate.as_deref(),
+        ) else {
             continue;
         };
 
-        let (bill_group_id, bill_rank) = fy_config.canonicalize(&bill_fy);
+        member_entries
+            .entry(vehicle_key.clone())
+            .or_insert(match vehicle_key {
+                VehicleKey::Canonical(idx) => ResolvedEntry::Canonical(idx),
+                VehicleKey::External(_) => ResolvedEntry::External(pb.inner),
+            });
+
+        if let Some(ref cr) = custom_range {
+            if let Some(ref b_date) = pb.bill_bs_date {
+                if b_date >= &cr.start_bs && b_date <= &cr.end_bs {
+                    active_keys.insert(vehicle_key);
+                } else if b_date < &cr.start_bs {
+                    billed_in_prior.insert(vehicle_key);
+                }
+            }
+            continue;
+        }
+
+        let Some(ref b_fy) = pb.bill_fy else {
+            continue;
+        };
+        let (bill_group_id, bill_rank) = fy_config.canonicalize(b_fy);
         if bill_group_id == target_group_id {
-            member_keys.insert(vehicle_key.clone());
-            active_in_target.insert(vehicle_key);
-        } else {
-            let is_prior = match (bill_rank, target_rank) {
-                (Some(br), Some(tr)) => br < tr,
-                _ => true,
-            };
-            if is_prior {
-                member_keys.insert(vehicle_key.clone());
-                billed_in_prior_fy.insert(vehicle_key);
+            active_keys.insert(vehicle_key);
+        } else if let (Some(br), Some(tr)) = (bill_rank, target_rank) {
+            if br < tr {
+                billed_in_prior.insert(vehicle_key);
             }
         }
     }
 
-    let total_users_year = member_keys.len();
-    let total_active_users_year = active_in_target.len();
-    let new_users_year = active_in_target
-        .iter()
-        .filter(|key| !billed_in_prior_fy.contains(*key))
-        .count();
-
-    let total_inactive_users_year = member_keys
-        .iter()
-        .filter(|key| !active_in_target.contains(*key))
-        .count();
-
     let members: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::MemberResource)
         .unwrap_or_default();
-    let displaced_users_year =
-        if is_displaced_tagging_enabled_in_resources(settings.iter().copied()) {
-            count_displaced_vehicles(
-                members,
-                &index,
-                target_group_id,
-                target_rank,
-                &fy_config,
-            )
-        } else {
-            0
-        };
+    let displaced = if is_displaced_tagging_enabled_in_resources(settings.iter().copied()) {
+        collect_displaced_refs(
+            members,
+            &index,
+            target_group_id,
+            target_rank,
+            custom_range.as_ref().map(|r| r.end_bs.as_str()),
+            &fy_config,
+        )
+    } else {
+        Vec::new()
+    };
 
-    DashBoardStatistics {
+    ComputedKeyBuckets {
         fiscal_year: target_fiscal_year,
-        total_users_year,
-        total_active_users_year,
-        new_users_year,
-        displaced_users_year,
-        total_inactive_users_year,
+        fiscal_year_range,
+        index,
+        member_entries,
+        active_keys,
+        billed_in_prior,
+        displaced,
         date: current_date,
     }
 }
 
+fn collect_displaced_refs<'a>(
+    members: Vec<&'a DatabaseResource>,
+    index: &VehicleIndex<'a>,
+    target_group_id: usize,
+    target_rank: Option<i64>,
+    custom_end_bs: Option<&str>,
+    fy_config: &FiscalYearConfig,
+) -> Vec<(VehicleKey, &'a DatabaseResource)> {
+    if members.is_empty() {
+        return Vec::new();
+    }
+
+    let mut latest_by_vehicle: HashMap<
+        VehicleKey,
+        (&'a DatabaseResource, Option<Option<DateTime<Utc>>>, bool),
+    > = HashMap::with_capacity(members.len());
+
+    for member in members {
+        if !is_member_record_within_fiscal_year(
+            member,
+            target_group_id,
+            target_rank,
+            custom_end_bs,
+            fy_config,
+        ) {
+            continue;
+        }
+        let Some(inner) = &member.inner_content else {
+            continue;
+        };
+
+        let v_id = extract_string_or_int(inner.get("vehicleId"))
+            .or_else(|| extract_string_or_int(inner.get("VehicleId")));
+        let v_num = inner
+            .get("vehicleNumber")
+            .or_else(|| inner.get("VehicleNumber"))
+            .and_then(Value::as_str);
+
+        let Some(key) = index.resolve(v_id.as_deref(), v_num) else {
+            continue;
+        };
+
+        let displaced = is_member_displaced(inner);
+        match latest_by_vehicle.get_mut(&key) {
+            None => {
+                latest_by_vehicle.insert(key, (member, None, displaced));
+            }
+            Some((prev_member, prev_ts_opt, prev_displaced)) => {
+                let prev_ts =
+                    *prev_ts_opt.get_or_insert_with(|| extract_member_timestamp(prev_member));
+                let new_ts = extract_member_timestamp(member);
+                if (new_ts, member.id) > (prev_ts, prev_member.id) {
+                    *prev_member = member;
+                    *prev_ts_opt = Some(new_ts);
+                    *prev_displaced = displaced;
+                }
+            }
+        }
+    }
+
+    let mut displaced_pairs: Vec<(VehicleKey, &'a DatabaseResource)> = latest_by_vehicle
+        .into_iter()
+        .filter_map(|(key, (member, _, is_displaced))| {
+            if !is_displaced {
+                return None;
+            }
+            let res_ref = match &key {
+                VehicleKey::Canonical(idx) => index.canonical_vehicles[*idx],
+                VehicleKey::External(_) => member,
+            };
+            Some((key, res_ref))
+        })
+        .collect();
+
+    displaced_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    displaced_pairs
+}
+
+pub fn compute_member_buckets(
+    query: &DashboardQuery,
+    cache: &Cache,
+    db_vehicles: &[DatabaseResource],
+    current_date: Date,
+) -> ComputedMemberBuckets {
+    let kb = compute_member_key_buckets(query, cache, db_vehicles, current_date);
+
+    let mut member_pairs: Vec<(VehicleKey, ResolvedEntry<'_>)> =
+        kb.member_entries.into_iter().collect();
+    member_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut total_users = Vec::with_capacity(member_pairs.len());
+    let mut total_active_users = Vec::with_capacity(kb.active_keys.len());
+    let mut new_users = Vec::new();
+    let mut inactive_year = Vec::with_capacity(member_pairs.len().saturating_sub(kb.active_keys.len()));
+
+    for (key, entry) in member_pairs {
+        let res = entry.into_resource(&kb.index.canonical_vehicles);
+        if kb.active_keys.contains(&key) {
+            if !kb.billed_in_prior.contains(&key) {
+                new_users.push(res.clone());
+            }
+            total_active_users.push(res.clone());
+        } else {
+            inactive_year.push(res.clone());
+        }
+        total_users.push(res);
+    }
+
+    let displaced_users: Vec<DatabaseResource> = kb
+        .displaced
+        .into_iter()
+        .map(|(_, res)| res.clone())
+        .collect();
+    let total_inactive_users = inactive_year.clone();
+
+    ComputedMemberBuckets {
+        fiscal_year: kb.fiscal_year,
+        fiscal_year_range: kb.fiscal_year_range,
+        total_users,
+        total_active_users,
+        new_users,
+        displaced_users,
+        inactive_year,
+        total_inactive_users,
+        date: kb.date,
+    }
+}
+
+pub fn current_date() -> Date {
+    let today = chrono::Local::now().date_naive();
+    DateParams {
+        year: today.year(),
+        month: today.month() as i32,
+        day: today.day() as i32,
+    }
+    .into()
+}
+
+pub fn compute_statistics_with_query(
+    query: &DashboardQuery,
+    cache: &Cache,
+    db_vehicles: &[DatabaseResource],
+    current_date: Date,
+) -> DashBoardStatistics {
+    let kb = compute_member_key_buckets(query, cache, db_vehicles, current_date);
+    let total_users_year = kb.member_entries.len();
+    let total_active_users_year = kb.active_keys.len();
+    let new_users_year = kb
+        .active_keys
+        .iter()
+        .filter(|key| !kb.billed_in_prior.contains(*key))
+        .count();
+    let total_inactive_users_year = total_users_year.saturating_sub(total_active_users_year);
+
+    DashBoardStatistics {
+        fiscal_year: kb.fiscal_year,
+        fiscal_year_range: kb.fiscal_year_range,
+        total_users_year,
+        total_active_users_year,
+        new_users_year,
+        displaced_users_year: kb.displaced.len(),
+        total_inactive_users_year,
+        date: kb.date,
+    }
+}
+
+pub fn compute_statistics(
+    fiscal_year: Option<&str>,
+    cache: &Cache,
+    db_vehicles: &[DatabaseResource],
+    current_date: Date,
+) -> DashBoardStatistics {
+    let query = DashboardQuery {
+        fiscal_year: fiscal_year.map(str::to_string),
+        ..Default::default()
+    };
+    compute_statistics_with_query(&query, cache, db_vehicles, current_date)
+}

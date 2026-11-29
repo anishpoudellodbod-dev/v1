@@ -598,7 +598,7 @@ async fn persist_audit_batch_to_db(sink: &AuditTrailDbSink, batch: &[AuditTrailE
                 for mut res in chunk_vec {
                     match sink
                         .db
-                        .create_resource(ResourceName::AuditTrailResource, res.clone())
+                        .create_resource(ResourceName::AuditTrailResource, &res)
                         .await
                     {
                         Ok(id) => {

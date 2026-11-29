@@ -517,7 +517,7 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
 
         match s_data
             .db
-            .create_resource(VehicleResource, new_res.clone())
+            .create_resource(VehicleResource, &new_res)
             .await
         {
             Ok(created_id) => {
@@ -1179,7 +1179,7 @@ pub async fn sync_vehicle_tqms_concurrency_limited(
             let failed = failed.clone();
 
             async move {
-                match db.create_resource(VehicleResource, vehicle.clone()).await {
+                match db.create_resource(VehicleResource, &vehicle).await {
                     Ok(id) => {
                         successful.fetch_add(1, Ordering::Relaxed);
                         Some((id, vehicle))
@@ -1549,7 +1549,7 @@ async fn sync_stream_batch(
             async move {
                 match op {
                     PendingVehicleDbOp::Create { idx, mut resource } => {
-                        match db.create_resource(VehicleResource, resource.clone()).await {
+                        match db.create_resource(VehicleResource, &resource).await {
                             Ok(new_id) => {
                                 resource.id = Some(new_id);
                                 let vehicle_val =
@@ -1576,7 +1576,7 @@ async fn sync_stream_batch(
                         }
                     }
                     PendingVehicleDbOp::Update { idx, id, resource } => {
-                        match db.update_resource(VehicleResource, id, resource.clone()).await {
+                        match db.update_resource(VehicleResource, id, &resource).await {
                             Ok(()) => {
                                 let vehicle_val =
                                     resource.inner_content.clone().unwrap_or(Value::Null);

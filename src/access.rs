@@ -688,7 +688,7 @@ pub async fn get_permission_by_user_id(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    if !is_admin(req) {
+    if !is_admin(&req) {
         return HttpResponse::Forbidden().json(serde_json::json!({
             "success": false,
             "message": "Admin access required"
@@ -735,7 +735,7 @@ pub async fn create_permission(
             audit_required
         }
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-            if !is_admin(req.clone()) {
+            if !is_admin(&req) {
                 crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
                     req: Some(&req),
                     category: crate::audit::AuditCategory::AccessControl,
@@ -861,7 +861,7 @@ pub async fn update_permission_by_user_id(
         }
         crate::permissions::PermissionCheckOutcome::Allowed { .. } => {}
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-            if !is_admin(req.clone()) {
+            if !is_admin(&req) {
                 crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
                     req: Some(&req),
                     category: crate::audit::AuditCategory::AccessControl,

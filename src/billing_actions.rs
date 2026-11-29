@@ -830,7 +830,7 @@ pub async fn submit_vehicle_payment(
     let db_timeout = std::time::Duration::from_secs(5);
     let created_id = match tokio::time::timeout(
         db_timeout,
-        s_data.db.create_resource(ResourceName::BillResource, db_res.clone()),
+        s_data.db.create_resource(ResourceName::BillResource, &db_res),
     )
     .await
     {
@@ -933,11 +933,6 @@ pub async fn submit_vehicle_payment(
         duplicate: false,
     };
 
-    get_idempotency_store()
-        .write()
-        .unwrap()
-        .insert(idempotency_key, (payload.clone(), success_result.clone()));
-
     crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
         req: Some(&req),
         category: crate::audit::AuditCategory::Integration,
@@ -951,7 +946,7 @@ pub async fn submit_vehicle_payment(
             payload.lodbod_payment_reference_id, payload.vehicle_id, created_id
         ),
         after_state: bill_after_state,
-        branch_override: payload.sangh_branch,
+        branch_override: payload.sangh_branch.clone(),
         request_id_override: Some(req_id.clone()),
         metadata: Some(serde_json::json!({
             "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
@@ -961,6 +956,11 @@ pub async fn submit_vehicle_payment(
         })),
         ..Default::default()
     });
+
+    get_idempotency_store()
+        .write()
+        .unwrap()
+        .insert(idempotency_key, (payload, success_result.clone()));
 
     HttpResponse::Created().json(ApiResponse {
         success: true,
@@ -1459,7 +1459,7 @@ pub async fn create_bill(
         }
     }
 
-    let id = match s_data.db.create_resource(ResourceName::BillResource, resource.clone()).await {
+    let id = match s_data.db.create_resource(ResourceName::BillResource, &resource).await {
         Ok(id) => id,
         Err(err) => {
             crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
@@ -1662,7 +1662,7 @@ pub async fn modify_bill(
             inner_content: Some(amended_inner),
             external_content: original.external_content,
         };
-        let _ = s_data.db.update_resource(ResourceName::BillResource, old_id, updated_orig.clone()).await;
+        let _ = s_data.db.update_resource(ResourceName::BillResource, old_id, &updated_orig).await;
         s_data.cache.write().await.write(ResourceName::BillResource, old_id, updated_orig);
         crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, old_id, false).await;
     }
@@ -1672,7 +1672,7 @@ pub async fn modify_bill(
         inner["supersedesBillId"] = Value::Number(old_id.into());
     }
 
-    let new_id = match s_data.db.create_resource(ResourceName::BillResource, new_resource.clone()).await {
+    let new_id = match s_data.db.create_resource(ResourceName::BillResource, &new_resource).await {
         Ok(id) => id,
         Err(err) => return HttpResponse::InternalServerError().body(format!("Failed to create modified bill: {:?}", err)),
     };
@@ -1833,11 +1833,12 @@ pub async fn delete_bill(
         inner["deletedAt"] = Value::String(Utc::now().to_rfc3339());
     }
 
-    if let Err(err) = s_data.db.update_resource(ResourceName::BillResource, id, resource.clone()).await {
+    if let Err(err) = s_data.db.update_resource(ResourceName::BillResource, id, &resource).await {
         return HttpResponse::InternalServerError().body(format!("Failed to soft delete bill: {:?}", err));
     }
 
-    s_data.cache.write().await.write(ResourceName::BillResource, id, resource.clone());
+    let new_state = resource.inner_content.clone();
+    s_data.cache.write().await.write(ResourceName::BillResource, id, resource);
     crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, id, false).await;
 
     // Record audit log
@@ -1853,7 +1854,7 @@ pub async fn delete_bill(
         performed_by,
         performed_at: Utc::now().to_rfc3339(),
         previous_state: orig_inner.clone(),
-        new_state: resource.inner_content.clone(),
+        new_state: new_state.clone(),
         details: Some(format!("Soft-deleted bill {}", id)),
         is_rolled_back: false,
         rolled_back_at: None,
@@ -1869,7 +1870,7 @@ pub async fn delete_bill(
         resource_id: Some(id.to_string()),
         summary: format!("Soft-deleted bill {}", id),
         before_state: orig_inner,
-        after_state: resource.inner_content.clone(),
+        after_state: new_state,
         metadata: if del_audit_required {
             Some(serde_json::json!({ "auditRequired": true }))
         } else {

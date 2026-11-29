@@ -20,6 +20,28 @@ pub enum ResourceName {
 
 impl ResourceName {
     #[inline]
+    pub const fn table_name(self) -> &'static str {
+        match self {
+            Self::VehicleResource => "vehicleresource",
+            Self::UserResource => "userresource",
+            Self::BillResource => "billresource",
+            Self::MemberResource => "memberresource",
+            Self::ReportResource => "reportresource",
+            Self::SettingResource => "settingresource",
+            Self::PermissionResource => "permissionresource",
+            Self::CacheResource => "cacheresource",
+            Self::VehicleCategoryResource => "vehiclecategoryresource",
+            Self::BillingRuleResource => "billingruleresource",
+            Self::BillingEntityResource => "billingentityresource",
+            Self::BranchResource => "branchresource",
+            Self::ActionLogsResource => "actionlogsresource",
+            Self::AuditTrailResource => "audittrailresource",
+            Self::VehicleHistoryResource => "vehiclehistoryresource",
+            Self::FileResource => "fileresource",
+        }
+    }
+
+    #[inline]
     pub fn from_str_case_insensitive(s: &str) -> Option<Self> {
         let trimmed = s.trim();
         if trimmed.eq_ignore_ascii_case("VehicleResource") {
@@ -237,6 +259,31 @@ mod tests {
         set.insert(ResourceName::UserResource);
         assert!(set.contains(&r2));
         assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn test_resource_name_table_name_matches_lowercase() {
+        let all = [
+            ResourceName::VehicleResource,
+            ResourceName::UserResource,
+            ResourceName::BillResource,
+            ResourceName::MemberResource,
+            ResourceName::ReportResource,
+            ResourceName::SettingResource,
+            ResourceName::PermissionResource,
+            ResourceName::CacheResource,
+            ResourceName::VehicleCategoryResource,
+            ResourceName::BillingRuleResource,
+            ResourceName::BillingEntityResource,
+            ResourceName::BranchResource,
+            ResourceName::ActionLogsResource,
+            ResourceName::AuditTrailResource,
+            ResourceName::VehicleHistoryResource,
+            ResourceName::FileResource,
+        ];
+        for r in all {
+            assert_eq!(r.table_name(), r.to_string().to_lowercase());
+        }
     }
 
     #[test]

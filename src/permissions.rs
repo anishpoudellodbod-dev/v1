@@ -286,7 +286,7 @@ pub async fn enforce_request_permission(
     branch: Option<i64>,
 ) -> PermissionCheckOutcome {
     let caller = extract_caller_snapshot(req);
-    let canon_res = resolve_catalog_resource_name(resource).unwrap_or(resource.trim());
+    let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
     let norm_act = normalize_action_token(action_name);
 
     let tenant_id = if let Some(raw_hdr) = req

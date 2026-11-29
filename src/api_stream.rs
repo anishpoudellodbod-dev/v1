@@ -61,7 +61,7 @@ pub async fn search(
             if resource_name == ResourceName::UserResource {
                 return HttpResponse::Forbidden().body("Search in UserResource is forbidden");
             }
-            if !crate::actions::is_admin(req) {
+            if !crate::actions::is_admin(&req) {
                 return HttpResponse::Forbidden().body("Admin access required");
             }
         }
@@ -121,7 +121,7 @@ pub async fn search(
         let cache = s_data.cache.read().await;
 
         cache.search_innercontent_batch(
-            resource_name.clone(),
+            resource_name,
             &search_item,
             &search_query,
             batch_limit,
@@ -148,7 +148,6 @@ pub async fn search(
         initial_state,
         move |mut state| {
             let s_data = s_data.clone();
-            let resource_name = resource_name.clone();
             let search_item = search_item.clone();
             let search_query = search_query.clone();
 
@@ -168,7 +167,7 @@ pub async fn search(
                         let cache = s_data.cache.read().await;
 
                         cache.search_innercontent_batch(
-                            resource_name.clone(),
+                            resource_name,
                             &search_item,
                             &search_query,
                             batch_limit,
