@@ -447,12 +447,7 @@ async fn resolve_single_vehicle_billing_details(
             "vehicleCategory": vtype.clone().unwrap_or_else(|| Value::String("Vehicle".to_string())),
             "vehicleType": vtype.unwrap_or_else(|| Value::String("Commercial".to_string()))
         }));
-        let mut generated = generate_applicable_fees(v_details, Some(selected_fy), &paid_history);
-        for fee in &mut generated {
-            fee.periods
-                .retain(|p| p.payable && !p.status.eq_ignore_ascii_case("PAID"));
-        }
-        generated
+        generate_applicable_fees(v_details, Some(selected_fy), &paid_history)
     } else {
         vec![]
     };
@@ -6312,11 +6307,26 @@ mod tests {
         assert_eq!(parsed_without.data[0].fees[0].fee_id, "FEE-01");
         assert_eq!(parsed_without.data[0].fees[1].fee_id, "FEE-02");
         assert!(parsed_without.data[0].payment_history.is_empty());
-        assert_eq!(parsed_without.data[0].fees[0].periods.len(), 11);
-        assert!(!parsed_without.data[0].fees[0]
+        assert_eq!(parsed_without.data[0].fees[0].periods.len(), 12);
+        let p_2083_07_wo = parsed_without.data[0].fees[0]
             .periods
             .iter()
-            .any(|p| p.period_id == "2083-07"));
+            .find(|p| p.period_id == "2083-07")
+            .expect("2083-07 period present");
+        assert_eq!(p_2083_07_wo.status, "PAID");
+        assert!(!p_2083_07_wo.payable);
+        assert!(p_2083_07_wo.receipt_number.is_some());
+        assert!(p_2083_07_wo.payment_date.is_some());
+        assert!(p_2083_07_wo.payment_method.is_some());
+        assert!(parsed_without.data[0].fees[0]
+            .periods
+            .iter()
+            .filter(|p| p.period_id != "2083-07")
+            .all(|p| p.status == "UNPAID"
+                && p.payable
+                && p.receipt_number.is_none()
+                && p.payment_date.is_none()
+                && p.payment_method.is_none()));
         assert_eq!(parsed_without.data[0].fees[1].periods.len(), 1);
         assert_eq!(parsed_without.data[0].is_sample_billing_data, Some(true));
         assert_eq!(
@@ -6377,11 +6387,26 @@ mod tests {
         assert_eq!(parsed_with.data.len(), 1);
         assert_eq!(parsed_with.data[0].vehicle_status, "ELIGIBLE");
         assert!(parsed_with.data[0].payment_history.is_empty());
-        assert_eq!(parsed_with.data[0].fees[0].periods.len(), 11);
-        assert!(!parsed_with.data[0].fees[0]
+        assert_eq!(parsed_with.data[0].fees[0].periods.len(), 12);
+        let p_2083_07_w = parsed_with.data[0].fees[0]
             .periods
             .iter()
-            .any(|p| p.period_id == "2083-07"));
+            .find(|p| p.period_id == "2083-07")
+            .expect("2083-07 period present");
+        assert_eq!(p_2083_07_w.status, "PAID");
+        assert!(!p_2083_07_w.payable);
+        assert!(p_2083_07_w.receipt_number.is_some());
+        assert!(p_2083_07_w.payment_date.is_some());
+        assert!(p_2083_07_w.payment_method.is_some());
+        assert!(parsed_with.data[0].fees[0]
+            .periods
+            .iter()
+            .filter(|p| p.period_id != "2083-07")
+            .all(|p| p.status == "UNPAID"
+                && p.payable
+                && p.receipt_number.is_none()
+                && p.payment_date.is_none()
+                && p.payment_method.is_none()));
         assert_eq!(parsed_with.data[0].is_sample_billing_data, None);
         assert_eq!(parsed_with.data[0].sample_source_branch, None);
         assert_eq!(parsed_with.data[0].message, None);
@@ -7948,7 +7973,7 @@ mod tests {
         assert_eq!(status_json["data"]["vehicles"][0]["receiptStatus"], "GENERATED");
         assert_eq!(status_json["data"]["vehicles"][0]["receiptUrl"], generated_url);
 
-        // 3. After payment: paid period 2083-07 is removed from billing-details
+        // 3. After payment: period 2083-07 is marked PAID (payable=false) with receipt details; remaining periods stay UNPAID (payable=true)
         let after_resp = get_vehicle_billing_details(
             actix_web::test::TestRequest::post()
                 .insert_header(("Authorization", "Bearer lodbod-service-secret"))
@@ -7968,11 +7993,26 @@ mod tests {
             &actix_web::body::to_bytes(after_resp.into_body()).await.unwrap(),
         )
         .unwrap();
-        assert_eq!(after_parsed.data[0].fees[0].periods.len(), 11);
-        assert!(!after_parsed.data[0].fees[0]
+        assert_eq!(after_parsed.data[0].fees[0].periods.len(), 12);
+        let paid_07 = after_parsed.data[0].fees[0]
             .periods
             .iter()
-            .any(|p| p.period_id == "2083-07"));
+            .find(|p| p.period_id == "2083-07")
+            .expect("paid period 2083-07 present");
+        assert_eq!(paid_07.status, "PAID");
+        assert!(!paid_07.payable);
+        assert!(paid_07.receipt_number.is_some());
+        assert!(paid_07.payment_date.is_some());
+        assert_eq!(paid_07.payment_method.as_deref(), Some("eSewa"));
+
+        let unpaid_08 = after_parsed.data[0].fees[0]
+            .periods
+            .iter()
+            .find(|p| p.period_id == "2083-08")
+            .expect("unpaid period 2083-08 present");
+        assert_eq!(unpaid_08.status, "UNPAID");
+        assert!(unpaid_08.payable);
+        assert!(unpaid_08.receipt_number.is_none());
     }
 
     #[actix_web::test]
@@ -8073,7 +8113,7 @@ mod tests {
         assert_eq!(resp_1.status(), StatusCode::CREATED);
         let _ = actix_web::body::to_bytes(resp_1.into_body()).await.unwrap();
 
-        // Loadboard sthaniya now shows 11 periods (2082-07 removed), while Lumbini Truck still shows 12!
+        // Loadboard sthaniya marks 2082-07 as PAID (payable=false), while Lumbini Truck still shows 2082-07 as UNPAID (payable=true)
         let split_details_resp = get_vehicle_billing_details(
             actix_web::test::TestRequest::post()
                 .insert_header(("Authorization", "Bearer lodbod-service-secret"))
@@ -8102,8 +8142,26 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(split_parsed.data[0].fees[0].periods.len(), 11);
+        assert_eq!(split_parsed.data[0].fees[0].periods.len(), 12);
+        let br0_07 = split_parsed.data[0].fees[0]
+            .periods
+            .iter()
+            .find(|p| p.period_id == "2082-07")
+            .unwrap();
+        assert_eq!(br0_07.status, "PAID");
+        assert!(!br0_07.payable);
+        assert!(br0_07.receipt_number.is_some());
+        assert!(br0_07.payment_date.is_some());
+        assert!(br0_07.payment_method.is_some());
+
         assert_eq!(split_parsed.data[1].fees[0].periods.len(), 12);
+        let br1_07 = split_parsed.data[1].fees[0]
+            .periods
+            .iter()
+            .find(|p| p.period_id == "2082-07")
+            .unwrap();
+        assert_eq!(br1_07.status, "UNPAID");
+        assert!(br1_07.payable);
 
         // 3. Repeated bill for the SAME vehicle, SAME duration (2082-07), and SAME fee head (FEE-01)
         // succeeds when billed to a unique sanghBranch ("Lumbini Truck Yatayat Byawasayi Sangh")

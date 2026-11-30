@@ -1090,11 +1090,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
             "GET",
             format!("/api/v1/read/{r_str}/{{id}}"),
             "Bearer JWT (User|Admin|Operator|SuperAdmin)",
-            serde_json::json!({
-                "pathParams": { "id": sample_id },
-                "queryParams": { "batch_size": "25 (optional positive integer or 'none'; used when id=all)" },
-                "note": "Numeric id returns JSON; id=all returns SSE (first event=metadata for all items, subsequent events=data chunks; also accepts /{batch_size})"
-            }),
+            serde_json::json!({ "pathParams": { "id": sample_id }, "note": "supports id=all" }),
             r_samples.clone(),
         );
         push_route(
@@ -2014,10 +2010,6 @@ async fn main() -> std::io::Result<()> {
                         web::get().to(tqms_integration::read_all_vehicle_types),
                     )
                     .route("/read/{resource_name}/{id}", web::get().to(actions::read))
-                    .route(
-                        "/read/{resource_name}/{id}/{batch_size}",
-                        web::get().to(actions::read_with_batch_size),
-                    )
                     .route(
                         "/get_vehicles_tqms",
                         web::get().to(tqms_integration::get_vehicle_from_tqms),

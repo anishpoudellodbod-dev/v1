@@ -221,236 +221,6 @@ fn user_payload_targets_super_admin(inner: &serde_json::Value) -> bool {
         .is_some_and(crate::permissions::is_super_admin_role)
 }
 
-const DEFAULT_READ_ALL_BATCH_SIZE: usize = 25;
-
-#[derive(Debug, serde::Deserialize, Default)]
-struct ReadAllQuery {
-    batch_size: Option<String>,
-    #[serde(rename = "batchSize")]
-    batch_size_camel: Option<String>,
-}
-
-fn parse_read_all_batch_size(
-    path_batch_size: Option<&str>,
-    req: &actix_web::HttpRequest,
-) -> Result<usize, &'static str> {
-    let q = web::Query::<ReadAllQuery>::from_query(req.query_string())
-        .map(|q| q.into_inner())
-        .unwrap_or_default();
-    let raw = path_batch_size
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            q.batch_size
-                .as_deref()
-                .or(q.batch_size_camel.as_deref())
-                .map(str::trim)
-        });
-    match raw {
-        None | Some("") => Ok(DEFAULT_READ_ALL_BATCH_SIZE),
-        Some(s) if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("null") => {
-            Ok(DEFAULT_READ_ALL_BATCH_SIZE)
-        }
-        Some(s) => match s.parse::<usize>() {
-            Ok(n) if n > 0 => Ok(n),
-            _ => Err("Invalid batch_size: must be a positive integer"),
-        },
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReadAllItemMetadata {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sangh_branch: Option<String>,
-    content_keys: Vec<String>,
-    has_external_content: bool,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReadAllMetadataEvent {
-    resource_name: String,
-    total_items: usize,
-    batch_size: usize,
-    total_batches: usize,
-    ids: Vec<i32>,
-    sangh_branches: Vec<String>,
-    content_keys: Vec<String>,
-    item_metadata: Vec<ReadAllItemMetadata>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReadAllDataEvent {
-    resource_name: String,
-    batch_index: usize,
-    total_batches: usize,
-    batch_size: usize,
-    count: usize,
-    offset: usize,
-    has_more: bool,
-    items: Vec<DatabaseResource>,
-}
-
-fn build_read_all_sse_response(
-    resource_name: ResourceName,
-    mut items: Vec<DatabaseResource>,
-    batch_size: usize,
-) -> HttpResponse {
-    use actix_web::{error::ErrorInternalServerError, http::header, Error};
-    use bytes::Bytes;
-    use futures_util::stream;
-    use std::collections::BTreeSet;
-
-    items.sort_by_key(|r| r.id.unwrap_or(i32::MAX));
-    let total_items = items.len();
-    let effective_batch_size = batch_size.max(1);
-    let total_batches = total_items.div_ceil(effective_batch_size);
-    let resource_name_str = resource_name.to_string();
-
-    let mut ids = Vec::with_capacity(total_items);
-    let mut branches_set = BTreeSet::new();
-    let mut all_keys_set = BTreeSet::new();
-    let mut item_metadata = Vec::with_capacity(total_items);
-
-    for item in &items {
-        if let Some(id) = item.id {
-            ids.push(id);
-        }
-        let branch = extract_sangh_branch_from_resource(item);
-        if let Some(ref b) = branch {
-            branches_set.insert(b.clone());
-        }
-        let mut item_keys = Vec::new();
-        if let Some(serde_json::Value::Object(ref map)) = item.inner_content {
-            for k in map.keys() {
-                all_keys_set.insert(k.clone());
-                item_keys.push(k.clone());
-            }
-            item_keys.sort();
-        }
-        item_metadata.push(ReadAllItemMetadata {
-            id: item.id,
-            sangh_branch: branch,
-            content_keys: item_keys,
-            has_external_content: item.external_content.is_some(),
-        });
-    }
-
-    let metadata_payload = ReadAllMetadataEvent {
-        resource_name: resource_name_str.clone(),
-        total_items,
-        batch_size: effective_batch_size,
-        total_batches,
-        ids,
-        sangh_branches: branches_set.into_iter().collect(),
-        content_keys: all_keys_set.into_iter().collect(),
-        item_metadata,
-    };
-
-    items.reverse();
-
-    enum ReadAllSsePhase {
-        Metadata(Option<ReadAllMetadataEvent>),
-        Data {
-            batch_index: usize,
-            offset: usize,
-            next_event_id: usize,
-        },
-        Done,
-    }
-
-    let sse_stream = stream::unfold(
-        (ReadAllSsePhase::Metadata(Some(metadata_payload)), items),
-        move |(phase, mut remaining)| {
-            let resource_name_str = resource_name_str.clone();
-            async move {
-                match phase {
-                    ReadAllSsePhase::Metadata(mut opt) => {
-                        let meta = opt.take()?;
-                        let frame = serde_json::to_string(&meta)
-                            .map(|json| {
-                                Bytes::from(format!("id: 1\nevent: metadata\ndata: {json}\n\n"))
-                            })
-                            .map_err(ErrorInternalServerError);
-                        Some((
-                            frame,
-                            (
-                                ReadAllSsePhase::Data {
-                                    batch_index: 1,
-                                    offset: 0,
-                                    next_event_id: 2,
-                                },
-                                remaining,
-                            ),
-                        ))
-                    }
-                    ReadAllSsePhase::Data {
-                        batch_index,
-                        offset,
-                        next_event_id,
-                    } => {
-                        if remaining.is_empty() {
-                            return None;
-                        }
-                        if batch_index > 1 {
-                            tokio::task::yield_now().await;
-                        }
-                        let take = remaining.len().min(effective_batch_size);
-                        let split_at = remaining.len() - take;
-                        let mut batch: Vec<DatabaseResource> =
-                            remaining.drain(split_at..).collect();
-                        batch.reverse();
-                        let count = batch.len();
-                        let has_more = !remaining.is_empty();
-                        let batch_event = ReadAllDataEvent {
-                            resource_name: resource_name_str,
-                            batch_index,
-                            total_batches,
-                            batch_size: effective_batch_size,
-                            count,
-                            offset,
-                            has_more,
-                            items: batch,
-                        };
-                        let frame = serde_json::to_string(&batch_event)
-                            .map(|json| {
-                                Bytes::from(format!(
-                                    "id: {next_event_id}\nevent: data\ndata: {json}\n\n"
-                                ))
-                            })
-                            .map_err(ErrorInternalServerError);
-                        let next_phase = if has_more {
-                            ReadAllSsePhase::Data {
-                                batch_index: batch_index + 1,
-                                offset: offset + count,
-                                next_event_id: next_event_id + 1,
-                            }
-                        } else {
-                            ReadAllSsePhase::Done
-                        };
-                        Some((frame, (next_phase, remaining)))
-                    }
-                    ReadAllSsePhase::Done => None,
-                }
-            }
-        },
-    );
-
-    HttpResponse::Ok()
-        .insert_header((header::CONTENT_TYPE, "text/event-stream; charset=utf-8"))
-        .insert_header((header::CACHE_CONTROL, "no-cache, no-store, no-transform"))
-        .insert_header((header::CONTENT_ENCODING, "identity"))
-        .insert_header(("X-Accel-Buffering", "no"))
-        .insert_header(("X-Batch-Size", effective_batch_size.to_string()))
-        .insert_header(("X-Total-Items", total_items.to_string()))
-        .insert_header(("X-Total-Batches", total_batches.to_string()))
-        .streaming::<_, Error>(sse_stream)
-}
-
 async fn read_uncached_resource_from_db(
     resource_name: ResourceName,
     id: Option<String>,
@@ -458,7 +228,6 @@ async fn read_uncached_resource_from_db(
     tenant_ctx: &TenantContext,
     resource_label: &str,
     resource_id_log: Option<String>,
-    read_all_batch_size: Option<usize>,
 ) -> (HttpResponse, String, Option<String>, Option<String>) {
     if id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
         let mut db_resources = match s_data
@@ -498,9 +267,8 @@ async fn read_uncached_resource_from_db(
             );
         }
         let count = db_resources.len();
-        let batch_size = read_all_batch_size.unwrap_or(DEFAULT_READ_ALL_BATCH_SIZE);
         return (
-            build_read_all_sse_response(resource_name, db_resources, batch_size),
+            HttpResponse::Ok().json(db_resources),
             resource_label.to_string(),
             resource_id_log,
             Some(format!("Read {} {} row(s)", count, resource_label)),
@@ -1845,29 +1613,10 @@ pub async fn read(
     s_data: web::Data<Arc<ServerData>>,
     req: actix_web::HttpRequest,
 ) -> HttpResponse {
-    let (resource_name_raw, id_raw) = path.into_inner();
-    read_with_optional_batch_size(resource_name_raw, id_raw, None, s_data, req).await
-}
-
-pub async fn read_with_batch_size(
-    path: web::Path<(String, String, Option<String>)>,
-    s_data: web::Data<Arc<ServerData>>,
-    req: actix_web::HttpRequest,
-) -> HttpResponse {
-    let (resource_name_raw, id_raw, batch_size) = path.into_inner();
-    read_with_optional_batch_size(resource_name_raw, Some(id_raw), batch_size, s_data, req).await
-}
-
-async fn read_with_optional_batch_size(
-    resource_name_raw: String,
-    id_raw: Option<String>,
-    path_batch_size: Option<String>,
-    s_data: web::Data<Arc<ServerData>>,
-    req: actix_web::HttpRequest,
-) -> HttpResponse {
     let started_at = std::time::Instant::now();
+    let (resource_name_raw, id_raw) = path.into_inner();
     let (response, resource_label, resource_id, details, policy_denied) =
-        read_inner(resource_name_raw, id_raw, path_batch_size, s_data, &req).await;
+        read_inner(resource_name_raw, id_raw, s_data, &req).await;
 
     crate::log::record_http_action_async(
         Some(&req),
@@ -1900,7 +1649,6 @@ async fn read_with_optional_batch_size(
 async fn read_inner(
     resource_name_raw: String,
     id: Option<String>,
-    path_batch_size: Option<String>,
     s_data: web::Data<Arc<ServerData>>,
     req: &actix_web::HttpRequest,
 ) -> (HttpResponse, String, Option<String>, Option<String>, bool) {
@@ -1943,24 +1691,6 @@ async fn read_inner(
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
     };
 
-    let is_read_all = id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all"));
-    let read_all_batch_size = if is_read_all {
-        match parse_read_all_batch_size(path_batch_size.as_deref(), req) {
-            Ok(bs) => Some(bs),
-            Err(msg) => {
-                return (
-                    HttpResponse::BadRequest().body(msg),
-                    resource_label,
-                    resource_id_log,
-                    Some(msg.to_string()),
-                    false,
-                );
-            }
-        }
-    } else {
-        None
-    };
-
     let tenant_ctx = resolve_request_tenant_context(req, &s_data).await;
     let allow_sms_secrets = is_super_admin(req);
 
@@ -1981,7 +1711,6 @@ async fn read_inner(
             &tenant_ctx,
             &resource_label,
             resource_id_log,
-            read_all_batch_size,
         )
         .await;
         return (resp, lbl, rid, det, false);
@@ -2019,28 +1748,30 @@ async fn read_inner(
             &tenant_ctx,
             &resource_label,
             resource_id_log,
-            read_all_batch_size,
         )
         .await;
         return (resp, lbl, rid, det, false);
     }
 
-    if is_read_all {
-        let batch_size = read_all_batch_size.unwrap_or(DEFAULT_READ_ALL_BATCH_SIZE);
+    if id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
         {
             let cache = s_data.cache.read().await;
             if cache.is_fully_loaded(resource_name) {
                 if let Ok(cache_result) = cache.read_all_scoped(resource_name, &tenant_ctx) {
                     if !cache_result.is_empty() {
                         let count = cache_result.len();
-                        let mut items: Vec<DatabaseResource> =
-                            cache_result.into_iter().cloned().collect();
-                        if resource_name == ResourceName::SettingResource && !allow_sms_secrets {
-                            for r in &mut items {
+                        let resp = if resource_name == ResourceName::SettingResource
+                            && !allow_sms_secrets
+                        {
+                            let mut sanitized: Vec<DatabaseResource> =
+                                cache_result.into_iter().cloned().collect();
+                            for r in &mut sanitized {
                                 redact_sms_secrets_on_resource(r, false);
                             }
-                        }
-                        let resp = build_read_all_sse_response(resource_name, items, batch_size);
+                            HttpResponse::Ok().json(sanitized)
+                        } else {
+                            HttpResponse::Ok().json(cache_result)
+                        };
                         return (
                             resp,
                             resource_label,
@@ -2105,7 +1836,7 @@ async fn read_inner(
             redact_sms_secrets_on_resource(r, allow_sms_secrets);
         }
         let count = scoped_rows.len();
-        let response = build_read_all_sse_response(resource_name, scoped_rows, batch_size);
+        let response = HttpResponse::Ok().json(&scoped_rows);
 
         return (
             response,
@@ -3378,72 +3109,6 @@ mod tests {
         serde_json::from_slice(&bytes).expect("parse HttpResponse JSON")
     }
 
-    async fn parse_read_all_sse(
-        resp: HttpResponse,
-    ) -> (
-        ReadAllMetadataEvent,
-        Vec<ReadAllDataEvent>,
-        Vec<DatabaseResource>,
-    ) {
-        assert_eq!(
-            resp.headers()
-                .get(actix_web::http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("text/event-stream; charset=utf-8")
-        );
-        let bytes = actix_web::body::to_bytes(resp.into_body())
-            .await
-            .expect("read SSE HttpResponse body");
-        let text = String::from_utf8(bytes.to_vec()).expect("valid UTF-8 SSE stream");
-
-        let mut frames = Vec::new();
-        for raw_frame in text.split("\n\n") {
-            let trimmed = raw_frame.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut id_val = None;
-            let mut event_val = None;
-            let mut data_val = None;
-            for line in trimmed.lines() {
-                if let Some(rest) = line.strip_prefix("id:") {
-                    id_val = Some(rest.trim().to_string());
-                } else if let Some(rest) = line.strip_prefix("event:") {
-                    event_val = Some(rest.trim().to_string());
-                } else if let Some(rest) = line.strip_prefix("data:") {
-                    data_val = Some(rest.trim().to_string());
-                }
-            }
-            frames.push((
-                id_val.expect("SSE id"),
-                event_val.expect("SSE event"),
-                data_val.expect("SSE data"),
-            ));
-        }
-
-        assert!(
-            !frames.is_empty(),
-            "expected at least metadata SSE event in stream"
-        );
-        assert_eq!(frames[0].0, "1");
-        assert_eq!(frames[0].1, "metadata");
-        let metadata: ReadAllMetadataEvent =
-            serde_json::from_str(&frames[0].2).expect("parse metadata SSE JSON");
-
-        let mut chunks = Vec::new();
-        let mut flat_items = Vec::new();
-        for (idx, (id_str, ev_name, data_str)) in frames.iter().skip(1).enumerate() {
-            assert_eq!(id_str, &(idx + 2).to_string());
-            assert_eq!(ev_name, "data");
-            let chunk: ReadAllDataEvent =
-                serde_json::from_str(data_str).expect("parse data SSE chunk JSON");
-            flat_items.extend(chunk.items.iter().cloned());
-            chunks.push(chunk);
-        }
-
-        (metadata, chunks, flat_items)
-    }
-
     #[actix_web::test]
     async fn test_creating_and_updating_user_resource_does_not_hide_existing_users_or_pollute_cache()
     {
@@ -3497,7 +3162,7 @@ mod tests {
         }
         let admin_req = make_req_with_role(Some(crate::roles::Roles::Admin));
 
-        // 1. Before write: read("UserResource", "all") streams SSE metadata + both seeded users
+        // 1. Before write: read("UserResource", "all") returns single JSON array with both seeded users
         let r_all_1 = read(
             web::Path::from(("UserResource".to_string(), Some("all".to_string()))),
             s_data.clone(),
@@ -3505,9 +3170,14 @@ mod tests {
         )
         .await;
         assert_eq!(r_all_1.status(), actix_web::http::StatusCode::OK);
-        let (meta_1, _, users_1) = parse_read_all_sse(r_all_1).await;
-        assert_eq!(meta_1.total_items, 2);
-        assert_eq!(meta_1.batch_size, DEFAULT_READ_ALL_BATCH_SIZE);
+        assert_eq!(
+            r_all_1
+                .headers()
+                .get(actix_web::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let users_1: Vec<DatabaseResource> = parse_http_json(r_all_1).await;
         assert_eq!(users_1.len(), 2);
 
         // 2. Create 3rd UserResource -> must not pollute Cache or mask users 1 & 2
@@ -3543,8 +3213,7 @@ mod tests {
         )
         .await;
         assert_eq!(r_all_2.status(), actix_web::http::StatusCode::OK);
-        let (meta_2, _, users_2) = parse_read_all_sse(r_all_2).await;
-        assert_eq!(meta_2.total_items, 3);
+        let users_2: Vec<DatabaseResource> = parse_http_json(r_all_2).await;
         assert_eq!(users_2.len(), 3);
 
         let r_one = read(
@@ -3695,7 +3364,7 @@ mod tests {
             .await
             .is_fully_loaded(ResourceName::BranchResource));
 
-        // read("BranchResource", "all") must still fetch DB and return all 3 branches (1, 2, 3) via SSE
+        // read("BranchResource", "all") must still fetch DB and return all 3 branches (1, 2, 3) in JSON
         let r_all_1 = read(
             web::Path::from(("BranchResource".to_string(), Some("all".to_string()))),
             s_data.clone(),
@@ -3703,8 +3372,14 @@ mod tests {
         )
         .await;
         assert_eq!(r_all_1.status(), actix_web::http::StatusCode::OK);
-        let (meta_1, _, list_1) = parse_read_all_sse(r_all_1).await;
-        assert_eq!(meta_1.total_items, 3);
+        assert_eq!(
+            r_all_1
+                .headers()
+                .get(actix_web::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let list_1: Vec<DatabaseResource> = parse_http_json(r_all_1).await;
         assert_eq!(list_1.len(), 3);
         assert!(s_data
             .cache
@@ -3712,7 +3387,7 @@ mod tests {
             .await
             .is_fully_loaded(ResourceName::BranchResource));
 
-        // Subsequent create of BranchResource id=4 updates already-hydrated cache -> read("all") returns 4 via SSE
+        // Subsequent create of BranchResource id=4 updates already-hydrated cache -> read("all") returns 4 in JSON
         let w_b4 = write(
             web::Path::from(ResourceName::BranchResource),
             web::Json(DatabaseResource {
@@ -3735,8 +3410,7 @@ mod tests {
         )
         .await;
         assert_eq!(r_all_2.status(), actix_web::http::StatusCode::OK);
-        let (meta_2, _, list_2) = parse_read_all_sse(r_all_2).await;
-        assert_eq!(meta_2.total_items, 4);
+        let list_2: Vec<DatabaseResource> = parse_http_json(r_all_2).await;
         assert_eq!(list_2.len(), 4);
     }
 
@@ -4491,7 +4165,7 @@ mod tests {
         )
         .await;
         assert_eq!(alpha_all.status(), actix_web::http::StatusCode::OK);
-        let (_, _, alpha_items) = parse_read_all_sse(alpha_all).await;
+        let alpha_items: Vec<DatabaseResource> = parse_http_json(alpha_all).await;
         assert_eq!(alpha_items.len(), 1);
         assert_eq!(alpha_items[0].id, Some(1001));
 
@@ -4543,7 +4217,7 @@ mod tests {
         )
         .await;
         assert_eq!(super_all_resp.status(), actix_web::http::StatusCode::OK);
-        let (_, _, super_all_items) = parse_read_all_sse(super_all_resp).await;
+        let super_all_items: Vec<DatabaseResource> = parse_http_json(super_all_resp).await;
         assert_eq!(super_all_items.len(), 2);
 
         // SuperAdmin with X-Sangh-Branch filters down to Branch Beta
@@ -4568,172 +4242,8 @@ mod tests {
         )
         .await;
         assert_eq!(super_beta_resp.status(), actix_web::http::StatusCode::OK);
-        let (_, _, super_beta_items) = parse_read_all_sse(super_beta_resp).await;
+        let super_beta_items: Vec<DatabaseResource> = parse_http_json(super_beta_resp).await;
         assert_eq!(super_beta_items.len(), 1);
         assert_eq!(super_beta_items[0].id, Some(1002));
-    }
-
-    #[actix_web::test]
-    async fn test_read_all_sse_default_batch_25_custom_batch_metadata_and_single_id_json() {
-        let mut state = crate::access::test_helpers::MockDbState::default();
-        for i in 1..=60_i32 {
-            let branch = if i <= 35 { "Branch Alpha" } else { "Branch Beta" };
-            let ext = if i % 2 == 0 {
-                Some(serde_json::json!({ "synced": true }))
-            } else {
-                None
-            };
-            state.seed(
-                ResourceName::VehicleResource,
-                DatabaseResource {
-                    id: Some(i),
-                    resource_name: Some(ResourceName::VehicleResource),
-                    inner_content: Some(serde_json::json!({
-                        "vehicleNumber": format!("BA-01-PA-{i:04}"),
-                        "ownerName": format!("Owner {i}"),
-                        "SanghBranch": branch
-                    })),
-                    external_content: ext,
-                    sangh_branch: Some(branch.to_string()),
-                },
-            );
-        }
-        let (s_data, _) =
-            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
-
-        let make_super_uri = |uri: &str| {
-            let req = actix_web::test::TestRequest::get()
-                .uri(uri)
-                .to_http_request();
-            req.extensions_mut().insert(crate::auth::Claims {
-                sub: "root@platform.com".to_string(),
-                exp: 9999999999,
-                iat: 1000000000,
-                role: crate::roles::Roles::SuperAdmin,
-                user_id: Some(1),
-                jti: None,
-                role_name: Some("SuperAdmin".to_string()),
-                tenant_id: None,
-                sangh_branch: None,
-            });
-            req
-        };
-
-        // 1. Default batch_size (omitted -> 25): 60 items = chunks [25, 25, 10]
-        let resp_default = read(
-            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
-            s_data.clone(),
-            make_super_uri("/api/v1/read/VehicleResource/all"),
-        )
-        .await;
-        assert_eq!(resp_default.status(), actix_web::http::StatusCode::OK);
-        assert_eq!(
-            resp_default
-                .headers()
-                .get("X-Batch-Size")
-                .and_then(|v| v.to_str().ok()),
-            Some("25")
-        );
-        assert_eq!(
-            resp_default
-                .headers()
-                .get("X-Total-Items")
-                .and_then(|v| v.to_str().ok()),
-            Some("60")
-        );
-        let (meta_def, chunks_def, items_def) = parse_read_all_sse(resp_default).await;
-        assert_eq!(meta_def.resource_name, "VehicleResource");
-        assert_eq!(meta_def.total_items, 60);
-        assert_eq!(meta_def.batch_size, 25);
-        assert_eq!(meta_def.total_batches, 3);
-        assert_eq!(meta_def.ids.len(), 60);
-        assert_eq!(meta_def.item_metadata.len(), 60);
-        assert_eq!(
-            meta_def.sangh_branches,
-            vec!["Branch Alpha".to_string(), "Branch Beta".to_string()]
-        );
-        assert!(meta_def.content_keys.contains(&"vehicleNumber".to_string()));
-        assert!(meta_def.content_keys.contains(&"ownerName".to_string()));
-        assert_eq!(meta_def.item_metadata[1].has_external_content, true);
-        assert_eq!(meta_def.item_metadata[0].has_external_content, false);
-        assert_eq!(chunks_def.len(), 3);
-        assert_eq!(chunks_def[0].count, 25);
-        assert!(chunks_def[0].has_more);
-        assert_eq!(chunks_def[1].count, 25);
-        assert!(chunks_def[1].has_more);
-        assert_eq!(chunks_def[2].count, 10);
-        assert!(!chunks_def[2].has_more);
-        assert_eq!(items_def.len(), 60);
-
-        // 2. Explicit batch_size=none -> falls back to default 25
-        let resp_none = read(
-            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
-            s_data.clone(),
-            make_super_uri("/api/v1/read/VehicleResource/all?batch_size=none"),
-        )
-        .await;
-        assert_eq!(resp_none.status(), actix_web::http::StatusCode::OK);
-        let (meta_none, chunks_none, _) = parse_read_all_sse(resp_none).await;
-        assert_eq!(meta_none.batch_size, 25);
-        assert_eq!(chunks_none.len(), 3);
-
-        // 3. Query ?batch_size=10 -> 6 chunks of 10
-        let resp_q10 = read(
-            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
-            s_data.clone(),
-            make_super_uri("/api/v1/read/VehicleResource/all?batch_size=10"),
-        )
-        .await;
-        assert_eq!(resp_q10.status(), actix_web::http::StatusCode::OK);
-        let (meta_q10, chunks_q10, items_q10) = parse_read_all_sse(resp_q10).await;
-        assert_eq!(meta_q10.batch_size, 10);
-        assert_eq!(meta_q10.total_batches, 6);
-        assert_eq!(chunks_q10.len(), 6);
-        assert_eq!(items_q10.len(), 60);
-
-        // 4. Optional path /{batch_size} = 15 -> 4 chunks of 15
-        let resp_p15 = read_with_batch_size(
-            web::Path::from((
-                "VehicleResource".to_string(),
-                "all".to_string(),
-                Some("15".to_string()),
-            )),
-            s_data.clone(),
-            make_super_uri("/api/v1/read/VehicleResource/all/15"),
-        )
-        .await;
-        assert_eq!(resp_p15.status(), actix_web::http::StatusCode::OK);
-        let (meta_p15, chunks_p15, items_p15) = parse_read_all_sse(resp_p15).await;
-        assert_eq!(meta_p15.batch_size, 15);
-        assert_eq!(meta_p15.total_batches, 4);
-        assert_eq!(chunks_p15.len(), 4);
-        assert_eq!(items_p15.len(), 60);
-
-        // 5. Invalid batch_size rejected cleanly
-        let resp_zero = read(
-            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
-            s_data.clone(),
-            make_super_uri("/api/v1/read/VehicleResource/all?batch_size=0"),
-        )
-        .await;
-        assert_eq!(resp_zero.status(), actix_web::http::StatusCode::BAD_REQUEST);
-
-        // 6. Single numeric ID continues returning standard JSON (not SSE)
-        let resp_one = read(
-            web::Path::from(("VehicleResource".to_string(), Some("1".to_string()))),
-            s_data,
-            make_super_uri("/api/v1/read/VehicleResource/1"),
-        )
-        .await;
-        assert_eq!(resp_one.status(), actix_web::http::StatusCode::OK);
-        assert_eq!(
-            resp_one
-                .headers()
-                .get(actix_web::http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/json")
-        );
-        let single: DatabaseResource = parse_http_json(resp_one).await;
-        assert_eq!(single.id, Some(1));
     }
 }
