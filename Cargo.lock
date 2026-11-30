@@ -1400,6 +1400,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "narayani-pdf-pubsub"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "narayani-core",
+ "narayani-date",
+ "narayani-file-upload",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "narayani-plate"
 version = "0.1.0"
 
@@ -2587,6 +2601,7 @@ dependencies = [
  "narayani-date",
  "narayani-file-upload",
  "narayani-integrations",
+ "narayani-pdf-pubsub",
  "narayani-plate",
  "narayani-settings",
  "narayani-storage",

@@ -26,6 +26,13 @@ pub struct Claims {
     pub role_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
+    #[serde(
+        rename = "sanghBranch",
+        alias = "sangh_branch",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sangh_branch: Option<String>,
 }
 
 impl Claims {
@@ -36,6 +43,22 @@ impl Claims {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(|| String::from(self.role.clone()))
+    }
+
+    pub fn is_super_admin(&self) -> bool {
+        self.role.is_super_admin()
+            || self
+                .role_name
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(crate::policy::is_super_admin_role)
+    }
+
+    pub fn effective_sangh_branch(&self) -> Option<&str> {
+        self.sangh_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -177,6 +200,17 @@ pub fn create_jwt_with_context(
     role_name: Option<String>,
     tenant_id: Option<String>,
 ) -> Result<String, JwtError> {
+    create_jwt_with_tenant_context(user_email, role, user_id, role_name, tenant_id, None)
+}
+
+pub fn create_jwt_with_tenant_context(
+    user_email: &str,
+    role: &Roles,
+    user_id: Option<i32>,
+    role_name: Option<String>,
+    tenant_id: Option<String>,
+    sangh_branch: Option<String>,
+) -> Result<String, JwtError> {
     let now = Utc::now();
     let expiration = now
         .checked_add_signed(Duration::hours(24))
@@ -194,6 +228,9 @@ pub fn create_jwt_with_context(
         jti: Some(jti),
         role_name,
         tenant_id,
+        sangh_branch: sangh_branch
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty()),
     };
 
     encode(&Header::new(Algorithm::RS512), &claims, get_encoding_key())
@@ -315,6 +352,7 @@ mod tests {
             jti: None,
             role_name: None,
             tenant_id: None,
+            sangh_branch: None,
         };
 
         let token = encode(&Header::new(Algorithm::RS512), &expired_claims, get_encoding_key())

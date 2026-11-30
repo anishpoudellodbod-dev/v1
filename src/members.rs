@@ -1,17 +1,23 @@
 use crate::dashboard_statistics::{current_date, get_cached_db_vehicles, DashboardQuery};
 use crate::resource::DatabaseResource;
 use crate::ServerData;
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 pub use narayani_analytics::members::*;
 use std::sync::Arc;
 
 async fn load_members_for_query(
     query: &DashboardQuery,
+    req: &HttpRequest,
     s_data: &Arc<ServerData>,
 ) -> DashboardMembers {
     let db_vehicles = get_cached_db_vehicles(s_data).await;
     let cache = s_data.cache.read().await;
-    compute_members_with_query(query, &cache, &db_vehicles, current_date())
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+        req,
+        &cache,
+        query.requested_sangh_branch(),
+    );
+    compute_members_with_query_and_tenant(query, &cache, &db_vehicles, current_date(), &tenant_ctx)
 }
 
 fn normalize_path_fy(path: web::Path<String>) -> Option<String> {
@@ -26,109 +32,122 @@ fn normalize_path_fy(path: web::Path<String>) -> Option<String> {
 
 async fn respond_member_list(
     query: &DashboardQuery,
+    req: &HttpRequest,
     s_data: &Arc<ServerData>,
     select: fn(&DashboardMembers) -> &[DatabaseResource],
 ) -> HttpResponse {
-    let members = load_members_for_query(query, s_data).await;
+    let members = load_members_for_query(query, req, s_data).await;
     HttpResponse::Ok().json(select(&members))
 }
 
 pub async fn get_members(
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let members = load_members_for_query(&query.into_inner(), &s_data).await;
+    let members = load_members_for_query(&query.into_inner(), &req, &s_data).await;
     HttpResponse::Ok().json(members)
 }
 
 pub async fn get_members_by_fy(
     path: web::Path<String>,
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    let members = load_members_for_query(&effective, &s_data).await;
+    let members = load_members_for_query(&effective, &req, &s_data).await;
     HttpResponse::Ok().json(members)
 }
 
 pub async fn get_total_users(
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(&query.into_inner(), &s_data, |m| &m.total_users).await
+    respond_member_list(&query.into_inner(), &req, &s_data, |m| &m.total_users).await
 }
 
 pub async fn get_total_users_by_fy(
     path: web::Path<String>,
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    respond_member_list(&effective, &s_data, |m| &m.total_users).await
+    respond_member_list(&effective, &req, &s_data, |m| &m.total_users).await
 }
 
 pub async fn get_total_active_users(
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(&query.into_inner(), &s_data, |m| &m.total_active_users).await
+    respond_member_list(&query.into_inner(), &req, &s_data, |m| &m.total_active_users).await
 }
 
 pub async fn get_total_active_users_by_fy(
     path: web::Path<String>,
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    respond_member_list(&effective, &s_data, |m| &m.total_active_users).await
+    respond_member_list(&effective, &req, &s_data, |m| &m.total_active_users).await
 }
 
 pub async fn get_new_users(
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(&query.into_inner(), &s_data, |m| &m.new_users).await
+    respond_member_list(&query.into_inner(), &req, &s_data, |m| &m.new_users).await
 }
 
 pub async fn get_new_users_by_fy(
     path: web::Path<String>,
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    respond_member_list(&effective, &s_data, |m| &m.new_users).await
+    respond_member_list(&effective, &req, &s_data, |m| &m.new_users).await
 }
 
 pub async fn get_displaced_users(
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(&query.into_inner(), &s_data, |m| &m.displaced_users).await
+    respond_member_list(&query.into_inner(), &req, &s_data, |m| &m.displaced_users).await
 }
 
 pub async fn get_displaced_users_by_fy(
     path: web::Path<String>,
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    respond_member_list(&effective, &s_data, |m| &m.displaced_users).await
+    respond_member_list(&effective, &req, &s_data, |m| &m.displaced_users).await
 }
 
 pub async fn get_inactive_year(
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(&query.into_inner(), &s_data, |m| &m.inactive_year).await
+    respond_member_list(&query.into_inner(), &req, &s_data, |m| &m.inactive_year).await
 }
 
 pub async fn get_inactive_year_by_fy(
     path: web::Path<String>,
     query: web::Query<DashboardQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    respond_member_list(&effective, &s_data, |m| &m.inactive_year).await
+    respond_member_list(&effective, &req, &s_data, |m| &m.inactive_year).await
 }
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
@@ -195,6 +214,7 @@ mod tests {
                 "Owners": [{ "Name": "Test Owner", "Phone": "9800000000" }]
             })),
             external_content: created_time.map(|ct| json!({ "createdTime": ct })),
+            sangh_branch: None,
         }
     }
 
@@ -224,6 +244,7 @@ mod tests {
             resource_name: Some(ResourceName::BillResource),
             inner_content: Some(inner),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -245,6 +266,7 @@ mod tests {
                 "status": status
             })),
             external_content: created_time.map(|ct| json!({ "createdTime": ct })),
+            sangh_branch: None,
         }
     }
 
@@ -270,6 +292,7 @@ mod tests {
                     ]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -538,6 +561,7 @@ mod tests {
                         }
                     })),
                     external_content: None,
+                    sangh_branch: None,
                 },
             );
         };
@@ -605,6 +629,7 @@ mod tests {
                     "auditHistory": [{ "at": "2026-11-27T08:32:00.913Z", "action": "CANCELLED", "reason": "hjkl" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -626,6 +651,7 @@ mod tests {
                     "billingType": "MEMBERSHIP"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -647,6 +673,7 @@ mod tests {
                     "billingType": "MEMBERSHIP"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -679,6 +706,7 @@ mod tests {
                 resource_name: Some(ResourceName::VehicleHistoryResource),
                 inner_content: Some(chain.to_json_value()),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -739,6 +767,7 @@ mod tests {
                         "billingType": "MEMBERSHIP"
                     })),
                     external_content: None,
+                    sangh_branch: None,
                 },
             );
         }
@@ -811,6 +840,7 @@ mod tests {
                     "vehicleManagement": { "displacedTagging": { "enabled": true } }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -887,6 +917,7 @@ mod tests {
                 resource_name: Some(ResourceName::VehicleHistoryResource),
                 inner_content: Some(chain_3.to_json_value()),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -903,6 +934,7 @@ mod tests {
                 resource_name: Some(ResourceName::VehicleHistoryResource),
                 inner_content: Some(chain_6.to_json_value()),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -919,6 +951,7 @@ mod tests {
                 resource_name: Some(ResourceName::VehicleHistoryResource),
                 inner_content: Some(chain_7.to_json_value()),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -961,6 +994,7 @@ mod tests {
                     resource_name: Some(ResourceName::BillResource),
                     inner_content: Some(inner),
                     external_content: None,
+                    sangh_branch: None,
                 },
             );
         }

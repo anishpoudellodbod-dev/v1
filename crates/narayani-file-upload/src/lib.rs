@@ -86,6 +86,7 @@ impl FileMetadata {
             resource_name: Some(ResourceName::FileResource),
             inner_content: Some(serde_json::to_value(self).unwrap_or_default()),
             external_content: None,
+            sangh_branch: None,
         }
     }
 }
@@ -386,13 +387,18 @@ pub fn parse_upload_payload(
     })
 }
 
-pub async fn save_file_to_disk(
+struct PreparedFileWrite {
+    target_path: PathBuf,
+    metadata: FileMetadata,
+}
+
+fn prepare_file_write(
     config: &FileUploadConfig,
     original_name: &str,
     content_type: Option<&str>,
     data: &[u8],
     uploaded_by: Option<String>,
-) -> Result<FileMetadata, FileUploadError> {
+) -> Result<PreparedFileWrite, FileUploadError> {
     if data.is_empty() {
         return Err(FileUploadError::EmptyFile);
     }
@@ -415,10 +421,7 @@ pub async fn save_file_to_disk(
         return Err(FileUploadError::InvalidFilename(stored_name));
     }
 
-    tokio::fs::create_dir_all(&config.upload_dir).await?;
     let target_path = config.upload_dir.join(&stored_name);
-    tokio::fs::write(&target_path, data).await?;
-
     let resolved_content_type = content_type
         .map(str::trim)
         .filter(|ct| !ct.is_empty() && !ct.eq_ignore_ascii_case("application/octet-stream"))
@@ -428,16 +431,45 @@ pub async fn save_file_to_disk(
     let base = config.public_base_path.trim_end_matches('/');
     let url = format!("{base}/{stored_name}");
 
-    Ok(FileMetadata {
-        original_name: safe_original,
-        stored_name,
-        content_type: resolved_content_type,
-        size_bytes: data.len(),
-        url,
-        disk_path: target_path.to_string_lossy().into_owned(),
-        uploaded_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        uploaded_by,
+    Ok(PreparedFileWrite {
+        metadata: FileMetadata {
+            original_name: safe_original,
+            stored_name,
+            content_type: resolved_content_type,
+            size_bytes: data.len(),
+            url,
+            disk_path: target_path.to_string_lossy().into_owned(),
+            uploaded_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            uploaded_by,
+        },
+        target_path,
     })
+}
+
+pub fn save_file_to_disk_sync(
+    config: &FileUploadConfig,
+    original_name: &str,
+    content_type: Option<&str>,
+    data: &[u8],
+    uploaded_by: Option<String>,
+) -> Result<FileMetadata, FileUploadError> {
+    let prepared = prepare_file_write(config, original_name, content_type, data, uploaded_by)?;
+    std::fs::create_dir_all(&config.upload_dir)?;
+    std::fs::write(&prepared.target_path, data)?;
+    Ok(prepared.metadata)
+}
+
+pub async fn save_file_to_disk(
+    config: &FileUploadConfig,
+    original_name: &str,
+    content_type: Option<&str>,
+    data: &[u8],
+    uploaded_by: Option<String>,
+) -> Result<FileMetadata, FileUploadError> {
+    let prepared = prepare_file_write(config, original_name, content_type, data, uploaded_by)?;
+    tokio::fs::create_dir_all(&config.upload_dir).await?;
+    tokio::fs::write(&prepared.target_path, data).await?;
+    Ok(prepared.metadata)
 }
 
 pub async fn read_file_from_disk(

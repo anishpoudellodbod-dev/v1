@@ -58,14 +58,25 @@ pub async fn search(
         }
         crate::permissions::PermissionCheckOutcome::Allowed { .. } => {}
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-            if resource_name == ResourceName::UserResource {
-                return HttpResponse::Forbidden().body("Search in UserResource is forbidden");
+            if resource_name == ResourceName::UserResource
+                || resource_name == ResourceName::PermissionResource
+            {
+                return HttpResponse::Forbidden()
+                    .body(format!("Search in {:?} is forbidden", resource_name));
+            }
+            if (resource_name == ResourceName::ActionLogsResource
+                || resource_name == ResourceName::AuditTrailResource)
+                && !crate::actions::is_super_admin(&req)
+            {
+                return HttpResponse::Forbidden().body("SuperAdmin access required");
             }
             if !crate::actions::is_admin(&req) {
                 return HttpResponse::Forbidden().body("Admin access required");
             }
         }
     }
+
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
 
     let batch_limit: usize = if batch_limit.eq_ignore_ascii_case("all") {
         5000
@@ -120,12 +131,13 @@ pub async fn search(
     let first_batch = {
         let cache = s_data.cache.read().await;
 
-        cache.search_innercontent_batch(
+        cache.search_innercontent_batch_scoped(
             resource_name,
             &search_item,
             &search_query,
             batch_limit,
             starting_offset,
+            &tenant_ctx,
         )
     };
 
@@ -150,6 +162,7 @@ pub async fn search(
             let s_data = s_data.clone();
             let search_item = search_item.clone();
             let search_query = search_query.clone();
+            let tenant_ctx = tenant_ctx.clone();
 
             async move {
                 loop {
@@ -166,12 +179,13 @@ pub async fn search(
                     let resources = {
                         let cache = s_data.cache.read().await;
 
-                        cache.search_innercontent_batch(
+                        cache.search_innercontent_batch_scoped(
                             resource_name,
                             &search_item,
                             &search_query,
                             batch_limit,
                             state.next_offset,
+                            &tenant_ctx,
                         )
                     };
 

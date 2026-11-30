@@ -1,7 +1,7 @@
 use chrono::NaiveDate;
 use narayani_core::{
-    extract_bill_vehicle, extract_string_or_int, is_bill_ignored, normalize_key,
-    normalize_vehicle_number, DatabaseResource,
+    extract_bill_vehicle, extract_sangh_branch_from_resource, extract_string_or_int,
+    is_bill_ignored, normalize_key, normalize_vehicle_number, DatabaseResource,
 };
 use narayani_date::{
     canonical_fiscal_year_short, parse_naive_date_converting_bs_to_ad, resolve_bill_fiscal_year,
@@ -36,6 +36,8 @@ pub struct ProjectedReceipt {
     pub branch_name: String,
     pub branch_name_lower: String,
     pub branch_code: String,
+    #[serde(default)]
+    pub sangh_branch: String,
     pub fiscal_year_id: String,
     pub fiscal_year_canonical: String,
     pub created_by_id: String,
@@ -249,6 +251,7 @@ impl ProjectedReceipt {
             })
             .unwrap_or_default();
         let branch_name_lower = normalize_key(&branch_name);
+        let sangh_branch = extract_sangh_branch_from_resource(res).unwrap_or_default();
 
         let raw_receipt_num = s_opt(inner.get("receiptNumber").or_else(|| inner.get("billNumber")));
         let receipt_number = if !raw_receipt_num.is_empty() {
@@ -463,6 +466,7 @@ impl ProjectedReceipt {
             branch_name,
             branch_name_lower,
             branch_code,
+            sangh_branch,
             fiscal_year_id,
             fiscal_year_canonical,
             created_by_id,
@@ -876,6 +880,7 @@ mod tests {
                 "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 2000 }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let proj = ProjectedReceipt::from_bill(&lodbod_bill, &mut fy).unwrap();
         assert_eq!(proj.status, "PAID");
@@ -892,24 +897,28 @@ mod tests {
             resource_name: Some(ResourceName::VehicleCategoryResource),
             inner_content: Some(json!({ "category_name": "बस", "vehicle_types": ["Bus"] })),
             external_content: None,
+            sangh_branch: None,
         };
         let cat_new = DatabaseResource {
             id: Some(10),
             resource_name: Some(ResourceName::VehicleCategoryResource),
             inner_content: Some(json!({ "category": "ट्रक", "vehicle_types": ["10 pangree"] })),
             external_content: None,
+            sangh_branch: None,
         };
         let branch = DatabaseResource {
             id: Some(3),
             resource_name: Some(ResourceName::BranchResource),
             inner_content: Some(json!({ "id": "3", "name": "चितवन", "BranchCode": "CIT" })),
             external_content: None,
+            sangh_branch: None,
         };
         let user = DatabaseResource {
             id: Some(5),
             resource_name: Some(ResourceName::UserResource),
             inner_content: Some(json!({ "name": "Staff", "email": "s@test.com", "branchId": "3", "branchName": null })),
             external_content: None,
+            sangh_branch: None,
         };
         let fy = FiscalYearConfig::from_settings(&[]);
         let mut idx = ReportIndex::new();

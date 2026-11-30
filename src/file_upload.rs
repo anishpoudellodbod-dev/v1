@@ -91,10 +91,18 @@ pub async fn upload_file(
         }
     };
 
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
     let mut resource = metadata.to_file_resource();
+    if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut resource) {
+        let _ = tokio::fs::remove_file(&metadata.disk_path).await;
+        return HttpResponse::Forbidden().json(serde_json::json!({
+            "success": false,
+            "message": msg
+        }));
+    }
     let created_id = match s_data
         .db
-        .create_resource(ResourceName::FileResource, &resource)
+        .create_resource_scoped(ResourceName::FileResource, &resource, &tenant_ctx)
         .await
     {
         Ok(id) => id,
@@ -198,8 +206,15 @@ mod tests {
         )
         .await;
 
-        let token = auth::create_jwt_with_role("admin@narayanisangh.com", &Roles::Admin)
-            .expect("JWT creation should succeed");
+        let token = auth::create_jwt_with_tenant_context(
+            "admin@narayanisangh.com",
+            &Roles::Admin,
+            Some(1),
+            None,
+            Some("loadboard-sthaniya".to_string()),
+            Some("Loadboard sthaniya".to_string()),
+        )
+        .expect("JWT creation should succeed");
 
         let boundary = "----NarayaniTestBoundary123";
         let file_bytes = b"\x89PNG\r\n\x1a\ntest-image-payload";

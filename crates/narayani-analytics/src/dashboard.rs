@@ -1,6 +1,7 @@
 use chrono::{DateTime, Datelike, Utc};
 pub use narayani_core::{
-    extract_bill_vehicle, extract_string_or_int, is_bill_ignored, normalize_vehicle_number,
+    extract_bill_vehicle, extract_sangh_branch_from_value, extract_string_or_int, is_bill_ignored,
+    normalize_vehicle_number, TenantContext,
 };
 use narayani_core::resource::{DatabaseResource, ResourceName};
 use narayani_date::{
@@ -47,9 +48,20 @@ pub struct DashboardQuery {
     pub start_day: Option<u32>,
     #[serde(rename = "startDay")]
     pub start_day_camel: Option<u32>,
+    pub sangh_branch: Option<String>,
+    #[serde(rename = "sanghBranch")]
+    pub sangh_branch_camel: Option<String>,
 }
 
 impl DashboardQuery {
+    pub fn requested_sangh_branch(&self) -> Option<&str> {
+        self.sangh_branch
+            .as_deref()
+            .or(self.sangh_branch_camel.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn with_path_fiscal_year(mut self, fiscal_year: Option<String>) -> Self {
         if fiscal_year.is_some() {
             self.fiscal_year = fiscal_year;
@@ -777,11 +789,13 @@ pub fn collect_displaced_vehicles(
 }
 
 pub fn synthesize_external_vehicle_resource(inner: &Value) -> DatabaseResource {
+    let sangh_branch = extract_sangh_branch_from_value(inner);
     let vehicle_inner = inner.get("vehicle").cloned().unwrap_or_else(|| {
         let (v_id, v_num) = extract_bill_vehicle(inner);
         serde_json::json!({
             "id": v_id,
             "vehicleNumber": v_num,
+            "sanghBranch": sangh_branch,
         })
     });
 
@@ -790,6 +804,7 @@ pub fn synthesize_external_vehicle_resource(inner: &Value) -> DatabaseResource {
         resource_name: Some(ResourceName::VehicleResource),
         inner_content: Some(vehicle_inner),
         external_content: None,
+        sangh_branch,
     }
 }
 
@@ -835,16 +850,25 @@ fn compute_member_key_buckets<'a>(
     cache: &'a Cache,
     db_vehicles: &[DatabaseResource],
     current_date: Date,
+    tenant: &TenantContext,
 ) -> ComputedKeyBuckets<'a> {
     let cached_vehicles: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleResource)
+        .read_all_scoped(ResourceName::VehicleResource, tenant)
         .unwrap_or_default();
+    let scoped_db_vehicles: Vec<DatabaseResource> = db_vehicles
+        .iter()
+        .filter(|v| tenant.allows_resource(v))
+        .cloned()
+        .collect();
     let vehicle_histories: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
+        .read_all_scoped(ResourceName::VehicleHistoryResource, tenant)
         .unwrap_or_default();
 
-    let mut index =
-        VehicleIndex::build_with_history(&cached_vehicles, db_vehicles, &vehicle_histories);
+    let mut index = VehicleIndex::build_with_history(
+        &cached_vehicles,
+        &scoped_db_vehicles,
+        &vehicle_histories,
+    );
 
     let settings: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::SettingResource)
@@ -864,7 +888,7 @@ fn compute_member_key_buckets<'a>(
     };
 
     let bills: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::BillResource)
+        .read_all_scoped(ResourceName::BillResource, tenant)
         .unwrap_or_default();
 
     struct PreparedBill<'a> {
@@ -976,7 +1000,7 @@ fn compute_member_key_buckets<'a>(
     }
 
     let members: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::MemberResource)
+        .read_all_scoped(ResourceName::MemberResource, tenant)
         .unwrap_or_default();
     let displaced = if is_displaced_tagging_enabled_in_resources(settings.iter().copied()) {
         collect_displaced_refs(
@@ -1087,7 +1111,23 @@ pub fn compute_member_buckets(
     db_vehicles: &[DatabaseResource],
     current_date: Date,
 ) -> ComputedMemberBuckets {
-    let kb = compute_member_key_buckets(query, cache, db_vehicles, current_date);
+    compute_member_buckets_with_tenant(
+        query,
+        cache,
+        db_vehicles,
+        current_date,
+        &TenantContext::SuperAdmin,
+    )
+}
+
+pub fn compute_member_buckets_with_tenant(
+    query: &DashboardQuery,
+    cache: &Cache,
+    db_vehicles: &[DatabaseResource],
+    current_date: Date,
+    tenant: &TenantContext,
+) -> ComputedMemberBuckets {
+    let kb = compute_member_key_buckets(query, cache, db_vehicles, current_date, tenant);
 
     let mut member_pairs: Vec<(VehicleKey, ResolvedEntry<'_>)> =
         kb.member_entries.into_iter().collect();
@@ -1147,7 +1187,23 @@ pub fn compute_statistics_with_query(
     db_vehicles: &[DatabaseResource],
     current_date: Date,
 ) -> DashBoardStatistics {
-    let kb = compute_member_key_buckets(query, cache, db_vehicles, current_date);
+    compute_statistics_with_query_and_tenant(
+        query,
+        cache,
+        db_vehicles,
+        current_date,
+        &TenantContext::SuperAdmin,
+    )
+}
+
+pub fn compute_statistics_with_query_and_tenant(
+    query: &DashboardQuery,
+    cache: &Cache,
+    db_vehicles: &[DatabaseResource],
+    current_date: Date,
+    tenant: &TenantContext,
+) -> DashBoardStatistics {
+    let kb = compute_member_key_buckets(query, cache, db_vehicles, current_date, tenant);
     let total_users_year = kb.member_entries.len();
     let total_active_users_year = kb.active_keys.len();
     let new_users_year = kb

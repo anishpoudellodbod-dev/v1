@@ -183,24 +183,43 @@ fn resolve_tenant_from_cache(cache: &Cache) -> Option<String> {
     None
 }
 
-/// Resolves the tenant slug for a request (`X-Tenant-Id` -> `Claims.tenant_id` -> `SettingResource` -> `"default"`).
+/// Resolves the tenant slug for a request.
+/// Header overrides (`X-Tenant-Id` / `X-Sangh-Branch`) are accepted only for unauthenticated
+/// unit-test requests or authenticated `SuperAdmin` callers; non-SuperAdmin callers cannot spoof tenant headers.
 pub async fn resolve_request_tenant_id(req: Option<&HttpRequest>, s_data: &ServerData) -> String {
     if let Some(r) = req {
-        if let Some(raw_hdr) = r.headers().get("X-Tenant-Id").and_then(|v| v.to_str().ok()) {
-            let slug = normalize_tenant_id(raw_hdr);
-            if !slug.is_empty() {
-                return slug;
+        let claims_opt = r.extensions().get::<crate::auth::Claims>().cloned();
+        let allow_header_override = claims_opt
+            .as_ref()
+            .is_none_or(|c| c.is_super_admin());
+
+        if allow_header_override {
+            if let Some(raw_hdr) = r
+                .headers()
+                .get("X-Tenant-Id")
+                .or_else(|| r.headers().get("X-Sangh-Branch"))
+                .and_then(|v| v.to_str().ok())
+            {
+                let slug = normalize_tenant_id(raw_hdr);
+                if !slug.is_empty() {
+                    return slug;
+                }
             }
         }
-        let claim_tenant = {
-            let ext = r.extensions();
-            ext.get::<crate::auth::Claims>()
-                .and_then(|c| c.tenant_id.as_deref())
-                .map(normalize_tenant_id)
-                .filter(|s| !s.is_empty())
-        };
-        if let Some(t) = claim_tenant {
-            return t;
+
+        if let Some(claims) = claims_opt {
+            if let Some(sb) = claims.effective_sangh_branch() {
+                let slug = normalize_tenant_id(sb);
+                if !slug.is_empty() {
+                    return slug;
+                }
+            }
+            if let Some(t) = claims.tenant_id.as_deref() {
+                let slug = normalize_tenant_id(t);
+                if !slug.is_empty() {
+                    return slug;
+                }
+            }
         }
     }
 
@@ -219,6 +238,8 @@ struct CallerSnapshot {
     user_id: Option<i32>,
     role_name: String,
     tenant_id: Option<String>,
+    sangh_branch: Option<String>,
+    is_super_admin: bool,
 }
 
 fn extract_caller_snapshot(req: &HttpRequest) -> Option<CallerSnapshot> {
@@ -227,6 +248,8 @@ fn extract_caller_snapshot(req: &HttpRequest) -> Option<CallerSnapshot> {
         user_id: c.user_id,
         role_name: c.effective_role_name(),
         tenant_id: c.tenant_id.clone(),
+        sangh_branch: c.effective_sangh_branch().map(String::from),
+        is_super_admin: c.is_super_admin(),
     })
 }
 
@@ -289,19 +312,32 @@ pub async fn enforce_request_permission(
     let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
     let norm_act = normalize_action_token(action_name);
 
-    let tenant_id = if let Some(raw_hdr) = req
-        .headers()
-        .get("X-Tenant-Id")
-        .and_then(|v| v.to_str().ok())
-    {
-        let slug = normalize_tenant_id(raw_hdr);
-        if slug.is_empty() {
-            resolve_request_tenant_id(Some(req), s_data).await
+    let allow_header_override = caller.as_ref().is_none_or(|s| s.is_super_admin);
+    let tenant_id = if allow_header_override {
+        if let Some(raw_hdr) = req
+            .headers()
+            .get("X-Tenant-Id")
+            .or_else(|| req.headers().get("X-Sangh-Branch"))
+            .and_then(|v| v.to_str().ok())
+        {
+            let slug = normalize_tenant_id(raw_hdr);
+            if slug.is_empty() {
+                resolve_request_tenant_id(Some(req), s_data).await
+            } else {
+                slug
+            }
         } else {
-            slug
+            resolve_request_tenant_id(Some(req), s_data).await
         }
     } else if let Some(ref snap) = caller {
-        if let Some(ref t) = snap.tenant_id {
+        if let Some(ref sb) = snap.sangh_branch {
+            let slug = normalize_tenant_id(sb);
+            if !slug.is_empty() {
+                slug
+            } else {
+                resolve_request_tenant_id(Some(req), s_data).await
+            }
+        } else if let Some(ref t) = snap.tenant_id {
             let slug = normalize_tenant_id(t);
             if !slug.is_empty() {
                 slug
@@ -317,7 +353,7 @@ pub async fn enforce_request_permission(
 
     // Platform SuperAdmin works across tenants in code, still respecting system immutable logs/audit
     if let Some(ref snap) = caller {
-        if is_super_admin_role(&snap.role_name) {
+        if snap.is_super_admin || is_super_admin_role(&snap.role_name) {
             if is_system_immutable_blocked(canon_res, &norm_act) {
                 let msg = format!(
                     "System resource '{}' forbids '{}' even for Platform SuperAdmin",
@@ -433,9 +469,15 @@ pub async fn enforce_request_permission(
 }
 
 fn caller_is_legacy_admin(req: &HttpRequest) -> bool {
+    req.extensions().get::<crate::auth::Claims>().is_some_and(|c| {
+        c.role.is_admin_or_above() || is_super_admin_role(&c.effective_role_name())
+    })
+}
+
+fn caller_is_super_admin(req: &HttpRequest) -> bool {
     req.extensions()
         .get::<crate::auth::Claims>()
-        .is_some_and(|c| c.role == crate::roles::Roles::Admin)
+        .is_some_and(crate::auth::Claims::is_super_admin)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -578,11 +620,16 @@ pub async fn list_role_policies(
         _ => {}
     }
 
-    let tenant_filter = query
-        .into_inner()
-        .tenant_id
-        .map(|s| normalize_tenant_id(&s))
-        .filter(|s| !s.is_empty());
+    let caller_is_sa = caller_is_super_admin(&req);
+    let tenant_filter = if caller_is_sa {
+        query
+            .into_inner()
+            .tenant_id
+            .map(|s| normalize_tenant_id(&s))
+            .filter(|s| !s.is_empty())
+    } else {
+        Some(resolve_request_tenant_id(Some(&req), &s_data).await)
+    };
 
     let mut policies = find_all_role_policies_in_db(&s_data.db)
         .await
@@ -632,6 +679,15 @@ pub async fn get_role_policy_by_tenant_role(
 
     let (raw_tenant, role) = path.into_inner();
     let tenant = normalize_tenant_id(&raw_tenant);
+    if !caller_is_super_admin(&req) {
+        let caller_tenant = resolve_request_tenant_id(Some(&req), &s_data).await;
+        if tenant != caller_tenant {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "success": false,
+                "message": "Forbidden: cannot read policies from another tenant"
+            }));
+        }
+    }
     if is_super_admin_role(&role) {
         return HttpResponse::BadRequest().json(serde_json::json!({
             "success": false,
@@ -688,10 +744,10 @@ pub async fn create_role_permission(
             }));
         }
         PermissionCheckOutcome::FallbackLegacy => {
-            if !caller_is_legacy_admin(&req) {
+            if !caller_is_super_admin(&req) {
                 return HttpResponse::Forbidden().json(serde_json::json!({
                     "success": false,
-                    "message": "Admin access required"
+                    "message": "SuperAdmin access required"
                 }));
             }
             true
@@ -771,10 +827,10 @@ pub async fn update_role_permission_by_id(
             }));
         }
         PermissionCheckOutcome::FallbackLegacy => {
-            if !caller_is_legacy_admin(&req) {
+            if !caller_is_super_admin(&req) {
                 return HttpResponse::Forbidden().json(serde_json::json!({
                     "success": false,
-                    "message": "Admin access required"
+                    "message": "SuperAdmin access required"
                 }));
             }
             true
@@ -938,10 +994,10 @@ pub async fn seed_default_role_policies(
                 "message": message
             }));
         }
-        PermissionCheckOutcome::FallbackLegacy if !caller_is_legacy_admin(&req) => {
+        PermissionCheckOutcome::FallbackLegacy if !caller_is_super_admin(&req) => {
             return HttpResponse::Forbidden().json(serde_json::json!({
                 "success": false,
-                "message": "Admin access required"
+                "message": "SuperAdmin access required"
             }));
         }
         _ => {}
@@ -1030,10 +1086,10 @@ pub async fn repair_access_control(
                 "message": message
             }));
         }
-        PermissionCheckOutcome::FallbackLegacy if !caller_is_legacy_admin(&req) => {
+        PermissionCheckOutcome::FallbackLegacy if !caller_is_super_admin(&req) => {
             return HttpResponse::Forbidden().json(serde_json::json!({
                 "success": false,
-                "message": "Admin access required"
+                "message": "SuperAdmin access required"
             }));
         }
         _ => {}
@@ -1237,6 +1293,43 @@ mod tests {
             "REPAIR_ACCESS_CONTROL",
             None
         ));
+
+        let admin_default = default_admin_policy("loadboard-sthaniya", Some(1));
+        assert!(!is_allowed(
+            &admin_default,
+            "loadboard-sthaniya",
+            "PermissionResource",
+            "REPAIR_ACCESS_CONTROL",
+            None
+        ));
+        assert!(!is_allowed(
+            &admin_default,
+            "loadboard-sthaniya",
+            "ActionLogsResource",
+            "READ",
+            None
+        ));
+        assert!(!is_allowed(
+            &admin_default,
+            "loadboard-sthaniya",
+            "BillingRuleResource",
+            "DELETE",
+            None
+        ));
+        assert!(is_allowed(
+            &policy,
+            "loadboard-sthaniya",
+            "ActionLogsResource",
+            "READ",
+            None
+        ));
+        assert!(is_allowed(
+            &policy,
+            "loadboard-sthaniya",
+            "BillingRuleResource",
+            "DELETE",
+            None
+        ));
         assert!(!is_allowed(
             &policy,
             "loadboard-sthaniya",
@@ -1312,6 +1405,20 @@ mod tests {
             jti: None,
             role_name: Some("Admin".to_string()),
             tenant_id: Some("loadboard-sthaniya".to_string()),
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        });
+
+        let super_req = actix_web::test::TestRequest::default().to_http_request();
+        super_req.extensions_mut().insert(crate::auth::Claims {
+            sub: "superadmin@narayani.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::SuperAdmin,
+            user_id: Some(99),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: None,
+            sangh_branch: None,
         });
 
         let cashier_email = format!("cashier-{}@narayani.com", audit::generate_audit_id());
@@ -1325,6 +1432,7 @@ mod tests {
             jti: None,
             role_name: Some("Cashier".to_string()),
             tenant_id: Some("loadboard-sthaniya".to_string()),
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
         });
 
         // 0. Catalog endpoint returns all 16 resources
@@ -1337,13 +1445,25 @@ mod tests {
         assert_eq!(cat_body["schemaVersion"], PERMISSION_SCHEMA_VERSION);
         assert_eq!(cat_body["resources"].as_array().unwrap().len(), 16);
 
-        // 1. Seed default Admin, Cashier ([1,2]), Viewer policies
-        let seed_resp = seed_default_role_policies(
+        // Tenant Admin is denied (403) seeding/mutating role policies; SuperAdmin succeeds (200)
+        let denied_seed = seed_default_role_policies(
             web::Json(SeedDefaultsRequest {
                 tenant_id: Some("Loadboard sthaniya".to_string()),
                 cashier_branch_ids: Some(vec![1, 2]),
             }),
             admin_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(denied_seed.status(), StatusCode::FORBIDDEN);
+
+        // 1. Seed default Admin, Cashier ([1,2]), Viewer policies as SuperAdmin
+        let seed_resp = seed_default_role_policies(
+            web::Json(SeedDefaultsRequest {
+                tenant_id: Some("Loadboard sthaniya".to_string()),
+                cashier_branch_ids: Some(vec![1, 2]),
+            }),
+            super_req.clone(),
             s_data.clone(),
         )
         .await;
@@ -1383,7 +1503,7 @@ mod tests {
         .unwrap();
         let cashier_id = cashier_res.id.unwrap();
 
-        let upd_resp = update_role_permission_by_id(
+        let denied_upd = update_role_permission_by_id(
             web::Path::from(cashier_id),
             web::Json(serde_json::json!({
                 "schemaVersion": "1.0",
@@ -1398,6 +1518,23 @@ mod tests {
             s_data.clone(),
         )
         .await;
+        assert_eq!(denied_upd.status(), StatusCode::FORBIDDEN);
+
+        let upd_resp = update_role_permission_by_id(
+            web::Path::from(cashier_id),
+            web::Json(serde_json::json!({
+                "schemaVersion": "1.0",
+                "tenantId": "loadboard-sthaniya",
+                "role": "Cashier",
+                "status": "ACTIVE",
+                "branchIds": [1, 2, 4],
+                "allow": cashier_res.inner_content.allow,
+                "deny": {}
+            })),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
         assert_eq!(upd_resp.status(), StatusCode::OK);
 
         // 2. Duplicate creation for (loadboard-sthaniya, Cashier) must return 409 Conflict
@@ -1409,7 +1546,7 @@ mod tests {
                 "branchIds": [1],
                 "allow": { "BillResource": ["READ"] }
             })),
-            admin_req.clone(),
+            super_req.clone(),
             s_data.clone(),
         )
         .await;
@@ -1457,8 +1594,11 @@ mod tests {
         assert_eq!(chk_body["allowed"], true);
         assert_eq!(chk_body["auditRequired"], true);
 
-        // 5. Repair endpoint re-hydrates role_policies from DB
-        let repair_resp = repair_access_control(admin_req, s_data.clone()).await;
+        // 5. Repair endpoint requires SuperAdmin and re-hydrates role_policies from DB
+        let denied_repair = repair_access_control(admin_req, s_data.clone()).await;
+        assert_eq!(denied_repair.status(), StatusCode::FORBIDDEN);
+
+        let repair_resp = repair_access_control(super_req, s_data.clone()).await;
         assert_eq!(repair_resp.status(), StatusCode::OK);
         let repair_body: Value = serde_json::from_slice(
             &actix_web::body::to_bytes(repair_resp.into_body())

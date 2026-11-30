@@ -458,6 +458,7 @@ mod tests {
                     }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let too_long =
@@ -726,6 +727,7 @@ mod tests {
                 }
             })),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -860,6 +862,7 @@ mod tests {
                 }
             })),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -1035,6 +1038,7 @@ mod tests {
                 }
             })),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -1475,6 +1479,7 @@ mod tests {
                 }
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         let sms_settings = extract_sms_notification_settings([&setting]).unwrap();

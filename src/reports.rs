@@ -495,6 +495,7 @@ mod tests {
                 resource_name: Some(ResourceName::BranchResource),
                 inner_content: Some(json!({ "id": "1", "name": "Main Branch", "BranchCode": "MAIN" })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         mock_db.seed(
@@ -504,6 +505,7 @@ mod tests {
                 resource_name: Some(ResourceName::BranchResource),
                 inner_content: Some(json!({ "id": "3", "name": "चितवन", "BranchCode": "CIT" })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         mock_db.seed(
@@ -519,6 +521,7 @@ mod tests {
                     "branchName": null
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         mock_db.seed(
@@ -534,6 +537,7 @@ mod tests {
                     "displayOrder": 1
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         mock_db.seed(
@@ -543,6 +547,7 @@ mod tests {
                 resource_name: Some(ResourceName::VehicleCategoryResource),
                 inner_content: Some(json!({ "category": "ट्रक", "vehicle_types": ["10 pangree"] })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         mock_db.seed(
@@ -559,6 +564,7 @@ mod tests {
                     "Owners": [{ "Name": "Ram", "Phone": "9800000001" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         mock_db.seed(
@@ -572,6 +578,7 @@ mod tests {
                     "memberNumber": "MEM-101"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         mock_db.seed(
@@ -594,6 +601,7 @@ mod tests {
                     "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 2000 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         mock_db.seed(
@@ -615,6 +623,7 @@ mod tests {
                     "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 500 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -624,9 +633,14 @@ mod tests {
             cache.load_from_db(&s_data.db).await;
         }
 
-        let admin_tok =
-            create_jwt_with_context("admin@narayanisangh.com", &Roles::Admin, Some(1), None, None)
-                .unwrap();
+        let admin_tok = create_jwt_with_context(
+            "superadmin@narayanisangh.com",
+            &Roles::SuperAdmin,
+            Some(1),
+            Some("SuperAdmin".into()),
+            None,
+        )
+        .unwrap();
         let staff_tok = create_jwt_with_context(
             "chitwan@test.com",
             &Roles::Operator,

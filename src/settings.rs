@@ -1,4 +1,3 @@
-use crate::actions::is_admin;
 use crate::cache::Cache;
 use crate::resource::{DatabaseResource, ResourceName};
 use crate::ServerData;
@@ -101,7 +100,7 @@ pub async fn get_resolved_settings_handler(
         .await
         .unwrap_or_default();
 
-    if !is_admin(&req) {
+    if !crate::actions::is_super_admin(&req) {
         if !settings.notifications.sms.api_key.trim().is_empty() {
             settings.notifications.sms.api_key = "[REDACTED]".to_string();
         }
@@ -128,12 +127,14 @@ pub async fn calculate_vat_handler(
 pub async fn evaluate_vehicle_arrears_handler(
     path: web::Path<String>,
     query: web::Query<ArrearsQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let vehicle = path.into_inner();
     let settings = load_settings_from_server_data(&s_data)
         .await
         .unwrap_or_default();
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
 
     let as_of_ad = query
         .as_of_date
@@ -142,7 +143,9 @@ pub async fn evaluate_vehicle_arrears_handler(
         .unwrap_or_else(|| chrono::Local::now().date_naive());
 
     let cache = s_data.cache.read().await;
-    let bills = cache.read_all(ResourceName::BillResource).unwrap_or_default();
+    let bills = cache
+        .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
+        .unwrap_or_default();
     let billing_rules = cache
         .read_all(ResourceName::BillingRuleResource)
         .unwrap_or_default();
@@ -160,15 +163,19 @@ pub async fn evaluate_vehicle_arrears_handler(
 
 pub async fn evaluate_linked_fees_handler(
     body: web::Json<LinkedFeeEvalRequest>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let settings = load_settings_from_server_data(&s_data)
         .await
         .unwrap_or_default();
     let payload = body.into_inner();
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
 
     let cache = s_data.cache.read().await;
-    let all_bills = cache.read_all(ResourceName::BillResource).unwrap_or_default();
+    let all_bills = cache
+        .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
+        .unwrap_or_default();
     let billing_rules = cache
         .read_all(ResourceName::BillingRuleResource)
         .unwrap_or_default();
@@ -244,15 +251,19 @@ pub async fn check_receipt_cancellation_handler(
 pub async fn evaluate_insurance_eligibility_handler(
     path: web::Path<String>,
     query: web::Query<InsuranceEligibilityQuery>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let vehicle = path.into_inner();
     let settings = load_settings_from_server_data(&s_data)
         .await
         .unwrap_or_default();
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
 
     let cache = s_data.cache.read().await;
-    let bills = cache.read_all(ResourceName::BillResource).unwrap_or_default();
+    let bills = cache
+        .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
+        .unwrap_or_default();
 
     let result = evaluate_insurance_eligibility(
         &settings.insurance.eligibility,
@@ -456,6 +467,7 @@ mod tests {
                 }
             })),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -610,6 +622,7 @@ mod tests {
                 "feeHead": { "id": 3, "name": "Monthly Fee" }
             })),
             external_content: None,
+            sangh_branch: None,
         }];
         let rule_refs: Vec<&DatabaseResource> = rules.iter().collect();
 
@@ -626,6 +639,7 @@ mod tests {
                     "items": [{ "ruleId": "45", "amount": 7200 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(11),
@@ -637,6 +651,7 @@ mod tests {
                     "items": [{ "ruleId": "5", "amount": 600 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             // Vehicle V2: partial 4 months on 2083/2084 + expired rule 5
             DatabaseResource {
@@ -650,6 +665,7 @@ mod tests {
                     "items": [{ "feeHeadId": "3", "amount": 2400 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(21),
@@ -661,6 +677,7 @@ mod tests {
                     "items": [{ "ruleId": "5", "amount": 600 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             // Cancelled bill must be ignored
             DatabaseResource {
@@ -674,6 +691,7 @@ mod tests {
                     "items": [{ "ruleId": "45", "amount": 7200 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         ];
         let bill_refs: Vec<&DatabaseResource> = bills.iter().collect();
@@ -730,6 +748,7 @@ mod tests {
                 "resourceType": "FEE_HEAD"
             })),
             external_content: None,
+            sangh_branch: None,
         }];
         let rule_refs: Vec<&DatabaseResource> = rules.iter().collect();
 
@@ -767,6 +786,7 @@ mod tests {
                 "items": [{ "feeHeadId": "21", "amount": 500 }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let res_skip = evaluate_linked_fee_rules(
             &settings.billing.linked_fee_rules,
@@ -822,18 +842,21 @@ mod tests {
             resource_name: Some(ResourceName::BillResource),
             inner_content: Some(serde_json::json!({ "paidAt": "2026-11-21T10:00:00Z" })),
             external_content: None,
+            sangh_branch: None,
         };
         let exact_24h_bill = DatabaseResource {
             id: Some(2),
             resource_name: Some(ResourceName::BillResource),
             inner_content: Some(serde_json::json!({ "paidAt": "2026-11-22T12:00:00Z" })),
             external_content: None,
+            sangh_branch: None,
         };
         let ext_ts_bill = DatabaseResource {
             id: Some(3),
             resource_name: Some(ResourceName::BillResource),
             inner_content: Some(serde_json::json!({})),
             external_content: Some(serde_json::json!({ "createdTime": "2026-11-23T06:00:00Z" })),
+            sangh_branch: None,
         };
 
         // Disabled -> old bill allowed
@@ -864,6 +887,7 @@ mod tests {
                     "items": [{ "ruleId": "5" }, { "ruleId": "5" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(2),
@@ -875,6 +899,7 @@ mod tests {
                     "items": [{ "ruleId": "12" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(3),
@@ -886,6 +911,7 @@ mod tests {
                     "items": [{ "ruleId": "99" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         ];
         let bill_refs: Vec<&DatabaseResource> = bills.iter().collect();
@@ -995,6 +1021,7 @@ mod tests {
                         "items": [{ "ruleId": "45", "amount": 5000 }]
                     })),
                     external_content: None,
+                    sangh_branch: None,
                 },
             );
         }
@@ -1006,7 +1033,7 @@ mod tests {
         )
         .await;
 
-        // 1. Resolved endpoint masks secrets for non-admin, reveals for Admin
+        // 1. Resolved endpoint masks SMS secrets for non-SuperAdmin (including tenant Admin), reveals for SuperAdmin
         let user_resp = web_test::call_service(
             &app,
             web_test::TestRequest::get()
@@ -1031,10 +1058,29 @@ mod tests {
             jti: None,
             role_name: None,
             tenant_id: None,
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
         });
         let admin_resp = web_test::call_service(&app, admin_req).await;
         let admin_json: Value = web_test::read_body_json(admin_resp).await;
-        assert_eq!(admin_json["notifications"]["sms"]["apiKey"], "36A1291E165814");
+        assert_eq!(admin_json["notifications"]["sms"]["apiKey"], "[REDACTED]");
+
+        let super_req = web_test::TestRequest::get()
+            .uri("/api/v1/settings/resolved")
+            .to_request();
+        super_req.extensions_mut().insert(crate::auth::Claims {
+            sub: "superadmin@test.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::SuperAdmin,
+            user_id: Some(2),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: None,
+            sangh_branch: None,
+        });
+        let super_resp = web_test::call_service(&app, super_req).await;
+        let super_json: Value = web_test::read_body_json(super_resp).await;
+        assert_eq!(super_json["notifications"]["sms"]["apiKey"], "36A1291E165814");
 
         // 2. VAT endpoint
         let vat_resp = web_test::call_service(

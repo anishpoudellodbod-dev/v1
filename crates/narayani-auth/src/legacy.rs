@@ -204,7 +204,7 @@ pub struct PermissionInnerContent {
 impl PermissionInnerContent {
     pub fn default_allowed_for_role(role: &Roles) -> Vec<AllowedRule> {
         match role {
-            Roles::Admin => vec![AllowedRule {
+            Roles::SuperAdmin | Roles::Admin => vec![AllowedRule {
                 actions: AllowedScope::All,
                 resources: AllowedScope::All,
             }],
@@ -264,6 +264,7 @@ impl PermissionResource {
             resource_name: Some(ResourceName::PermissionResource),
             inner_content: serde_json::to_value(&self.inner_content).ok(),
             external_content: self.external_content.clone(),
+            sangh_branch: None,
         }
     }
 

@@ -195,14 +195,19 @@ fn vehicle_matches_search_params(
     vehicle_matches_non_number_filters(inner, params)
 }
 
-fn search_cache_vehicles_with_id_lookup(
+fn search_cache_vehicles_with_id_lookup_scoped(
     cache: &crate::cache::Cache,
     params: &VehicleSearchParameters,
     tqms_items: &[Value],
+    tenant: Option<&narayani_core::TenantContext>,
 ) -> Vec<(Option<i32>, Value)> {
-    let Ok(cached_vehicles) = cache.read_all(VehicleResource) else {
+    let Ok(raw_cached_vehicles) = cache.read_all(VehicleResource) else {
         return Vec::new();
     };
+    let cached_vehicles: Vec<&DatabaseResource> = raw_cached_vehicles
+        .into_iter()
+        .filter(|res| tenant.is_none_or(|ctx| ctx.allows_resource(res)))
+        .collect();
 
     let normalized_params: std::borrow::Cow<'_, VehicleSearchParameters> = if params
         .vehicle_number
@@ -523,11 +528,13 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
         }
 
         let now_str = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let sangh_branch = narayani_core::extract_sangh_branch_from_value(&clean_item);
         let mut new_res = DatabaseResource {
             id: None,
             resource_name: Some(VehicleResource),
             inner_content: Some(clean_item),
             external_content: Some(json!({ "createdTime": now_str })),
+            sangh_branch,
         };
 
         match s_data
@@ -576,6 +583,15 @@ fn merge_and_annotate_vehicle_results(
     params: &VehicleSearchParameters,
     tqms_result: Result<Value>,
 ) -> Result<Value> {
+    merge_and_annotate_vehicle_results_scoped(cache, params, tqms_result, None)
+}
+
+fn merge_and_annotate_vehicle_results_scoped(
+    cache: &crate::cache::Cache,
+    params: &VehicleSearchParameters,
+    tqms_result: Result<Value>,
+    tenant: Option<&narayani_core::TenantContext>,
+) -> Result<Value> {
     let mut tqms_payload = None;
     let mut tqms_items: Vec<Value> = Vec::new();
     let mut tqms_err = None;
@@ -592,7 +608,14 @@ fn merge_and_annotate_vehicle_results(
         }
     }
 
-    let raw_cache_hits = search_cache_vehicles_with_id_lookup(cache, params, &tqms_items);
+    if let Some(ctx) = tenant {
+        if !ctx.is_unrestricted_super_admin() {
+            tqms_items.retain(|item| ctx.allows_value(item));
+        }
+    }
+
+    let raw_cache_hits =
+        search_cache_vehicles_with_id_lookup_scoped(cache, params, &tqms_items, tenant);
 
     let mut tqms_ids: HashSet<String> = HashSet::with_capacity(tqms_items.len());
     let mut tqms_norms: HashSet<String> = HashSet::with_capacity(tqms_items.len() * 2);
@@ -705,6 +728,7 @@ fn merge_and_annotate_vehicle_results(
 
 pub async fn search_vehicles(
     vehicle_search_parameters: web::Json<VehicleSearchParameters>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let mut params = vehicle_search_parameters.into_inner();
@@ -713,6 +737,16 @@ pub async fn search_vehicles(
     }
     if params.is_empty() {
         return HttpResponse::BadRequest().body("At least one search parameter must be provided");
+    }
+
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    if !tenant_ctx.is_super_admin() {
+        if let Some(sb) = tenant_ctx
+            .sangh_branch()
+            .and_then(narayani_core::primary_sangh_branch)
+        {
+            params.sangh_branch = Some(sb);
+        }
     }
 
     let tqms_result = s_data.tqms_client.search_vehicles(params.clone()).await;
@@ -748,7 +782,8 @@ pub async fn search_vehicles(
 
     let cache = s_data.cache.read().await;
 
-    match merge_and_annotate_vehicle_results(&cache, &params, tqms_result) {
+    match merge_and_annotate_vehicle_results_scoped(&cache, &params, tqms_result, Some(&tenant_ctx))
+    {
         Ok(result) => HttpResponse::Ok().json(result),
         Err(e) => HttpResponse::InternalServerError()
             .body(format!("Failed to search vehicles: {e:?}")),
@@ -1106,6 +1141,7 @@ async fn prepare_new_vehicles_for_sync(
             inner_content: Some(vehicle),
             external_content: None,
             resource_name: Some(VehicleResource),
+            sangh_branch: None,
         })
         .collect();
 
@@ -1231,13 +1267,17 @@ pub async fn sync_vehicle_tqms_concurrency_limited(
     }))
 }
 
-pub async fn read_all_vehicle_types(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
+pub async fn read_all_vehicle_types(
+    req: HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
     let cache = s_data.cache.read().await;
 
     // Count using borrowed `&str` keys first so we only allocate Strings for unique vehicle types
     let mut counts: HashMap<&str, u64> = HashMap::new();
 
-    if let Ok(vehicle_resources) = cache.read_all(VehicleResource) {
+    if let Ok(vehicle_resources) = cache.read_all_scoped(VehicleResource, &tenant_ctx) {
         for resource in vehicle_resources {
             if let Some(vehicle_type) = resource
                 .inner_content
@@ -1543,6 +1583,7 @@ async fn sync_stream_batch(
                             resource_name: Some(VehicleResource),
                             inner_content: Some(clean_vehicle),
                             external_content: existing_res.external_content.clone(),
+                            sangh_branch: None,
                         },
                     });
                 }
@@ -1557,6 +1598,7 @@ async fn sync_stream_batch(
                 resource_name: Some(VehicleResource),
                 inner_content: Some(clean_vehicle),
                 external_content: Some(json!({ "createdTime": now_str })),
+                sangh_branch: None,
             },
         });
     }
@@ -2137,6 +2179,7 @@ mod tests {
                 "Owners": [{ "Name": owner, "SanghBranch": "Main Branch" }]
             })),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -2346,21 +2389,21 @@ mod tests {
         String::from_utf8_lossy(&buf[start..end]).to_string()
     }
 
-    fn decode_bind_json_params(body: &[u8]) -> (Option<Value>, Option<Value>) {
+    fn decode_bind_insert_params(body: &[u8]) -> (Option<Value>, Option<Value>, Option<String>) {
         let mut pos = 0usize;
         let _portal = decode_cstr(body, &mut pos);
         let _stmt = decode_cstr(body, &mut pos);
         if pos + 2 > body.len() {
-            return (None, None);
+            return (None, None, None);
         }
         let fmt_count = i16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
         pos += 2 + fmt_count * 2;
         if pos + 2 > body.len() {
-            return (None, None);
+            return (None, None, None);
         }
         let param_count = i16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
         pos += 2;
-        let mut parsed = Vec::with_capacity(param_count);
+        let mut raw_params: Vec<Option<Vec<u8>>> = Vec::with_capacity(param_count);
         for _ in 0..param_count {
             if pos + 4 > body.len() {
                 break;
@@ -2368,23 +2411,32 @@ mod tests {
             let len = i32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
             pos += 4;
             if len < 0 {
-                parsed.push(None);
+                raw_params.push(None);
             } else {
                 let ulen = len as usize;
                 let end = (pos + ulen).min(body.len());
-                let slice = &body[pos..end];
+                raw_params.push(Some(body[pos..end].to_vec()));
                 pos = end;
-                let json_bytes = if slice.first() == Some(&1) {
-                    &slice[1..]
-                } else {
-                    slice
-                };
-                parsed.push(serde_json::from_slice::<Value>(json_bytes).ok());
             }
         }
+        let parse_jsonb = |opt: Option<&Option<Vec<u8>>>| -> Option<Value> {
+            let slice = opt?.as_ref()?;
+            let json_bytes = if slice.first() == Some(&1) {
+                &slice[1..]
+            } else {
+                slice
+            };
+            serde_json::from_slice::<Value>(json_bytes).ok()
+        };
+        let sangh_branch = raw_params
+            .get(2)
+            .and_then(|p| p.as_ref())
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .filter(|s| !s.trim().is_empty());
         (
-            parsed.first().cloned().flatten(),
-            parsed.get(1).cloned().flatten(),
+            parse_jsonb(raw_params.first()),
+            parse_jsonb(raw_params.get(1)),
+            sangh_branch,
         )
     }
 
@@ -2428,7 +2480,8 @@ mod tests {
             }
 
             let mut current_query = QueryKind::InsertVehicle;
-            let mut pending_insert: (Option<Value>, Option<Value>) = (None, None);
+            let mut pending_insert: (Option<Value>, Option<Value>, Option<String>) =
+                (None, None, None);
             let mut resp_buf: Vec<u8> = Vec::new();
             let mut other_insert_id: i32 = 50_000;
 
@@ -2468,9 +2521,9 @@ mod tests {
                                 QueryKind::SelectVehicles | QueryKind::SelectOther => {
                                     // 0 parameters
                                     push_pg_msg(&mut resp_buf, b't', &0i16.to_be_bytes());
-                                    // 3 columns: id, inner_content, external_content
+                                    // 4 columns: id, inner_content, external_content, sangh_branch
                                     let mut fields = Vec::new();
-                                    fields.extend_from_slice(&3i16.to_be_bytes());
+                                    fields.extend_from_slice(&4i16.to_be_bytes());
                                     append_row_desc_field(&mut fields, "id", 23, 4);
                                     append_row_desc_field(&mut fields, "inner_content", 3802, -1);
                                     append_row_desc_field(
@@ -2479,13 +2532,14 @@ mod tests {
                                         3802,
                                         -1,
                                     );
+                                    append_row_desc_field(&mut fields, "sangh_branch", 25, -1);
                                     push_pg_msg(&mut resp_buf, b'T', &fields);
                                 }
                                 QueryKind::InsertVehicle | QueryKind::InsertOther => {
-                                    // 2 JSONB params (3802)
+                                    // 3 params: JSONB (3802), JSONB (3802), TEXT (25)
                                     resp_buf.extend_from_slice(&[
-                                        b't', 0, 0, 0, 14, 0, 2, 0, 0, 0x0e, 0xda, 0, 0, 0x0e,
-                                        0xda,
+                                        b't', 0, 0, 0, 18, 0, 3, 0, 0, 0x0e, 0xda, 0, 0, 0x0e,
+                                        0xda, 0, 0, 0, 25,
                                     ]);
                                     let mut fields = Vec::new();
                                     fields.extend_from_slice(&1i16.to_be_bytes());
@@ -2497,7 +2551,7 @@ mod tests {
                     }
                     b'B' => {
                         if matches!(current_query, QueryKind::InsertVehicle) {
-                            pending_insert = decode_bind_json_params(&body);
+                            pending_insert = decode_bind_insert_params(&body);
                         }
                         resp_buf.extend_from_slice(&[b'2', 0, 0, 0, 4]);
                     }
@@ -2508,7 +2562,7 @@ mod tests {
                                 guard.select_calls += 1;
                                 for row in &guard.rows {
                                     let mut row_buf = Vec::new();
-                                    row_buf.extend_from_slice(&3i16.to_be_bytes());
+                                    row_buf.extend_from_slice(&4i16.to_be_bytes());
                                     // col 0: id (i32)
                                     let id_val = row.id.unwrap_or_default();
                                     row_buf.extend_from_slice(&4i32.to_be_bytes());
@@ -2533,6 +2587,14 @@ mod tests {
                                     } else {
                                         row_buf.extend_from_slice(&(-1i32).to_be_bytes());
                                     }
+                                    // col 3: sangh_branch
+                                    if let Some(sb) = &row.sangh_branch {
+                                        let sb_bytes = sb.as_bytes();
+                                        row_buf.extend_from_slice(&(sb_bytes.len() as i32).to_be_bytes());
+                                        row_buf.extend_from_slice(sb_bytes);
+                                    } else {
+                                        row_buf.extend_from_slice(&(-1i32).to_be_bytes());
+                                    }
                                     push_pg_msg(&mut resp_buf, b'D', &row_buf);
                                 }
                                 let complete = format!("SELECT {}\0", guard.rows.len());
@@ -2544,12 +2606,13 @@ mod tests {
                             QueryKind::InsertVehicle => {
                                 let assigned_id = guard.next_id;
                                 guard.next_id += 1;
-                                let (inner_val, ext_val) = pending_insert.clone();
+                                let (inner_val, ext_val, sangh_branch) = pending_insert.clone();
                                 let new_row = DatabaseResource {
                                     id: Some(assigned_id),
                                     resource_name: Some(VehicleResource),
                                     inner_content: inner_val,
                                     external_content: ext_val,
+                                    sangh_branch,
                                 };
                                 guard.rows.push(new_row.clone());
                                 guard.inserted.push(new_row);
@@ -2976,6 +3039,7 @@ mod tests {
                 resource_name: Some(VehicleResource),
                 inner_content: Some(unchanged_vehicle.clone()),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -2985,6 +3049,7 @@ mod tests {
                 resource_name: Some(VehicleResource),
                 inner_content: Some(existing_outdated_vehicle),
                 external_content: Some(json!({ "createdTime": "2026-01-01T00:00:00Z" })),
+                sangh_branch: None,
             },
         );
 
@@ -3421,6 +3486,7 @@ mod tests {
                 resource_name: Some(crate::resource::ResourceName::VehicleHistoryResource),
                 inner_content: Some(chain.to_json_value()),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -3631,6 +3697,7 @@ mod tests {
                 resource_name: Some(crate::resource::ResourceName::VehicleHistoryResource),
                 inner_content: Some(chain.to_json_value()),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 

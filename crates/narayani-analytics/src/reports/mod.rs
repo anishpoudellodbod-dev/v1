@@ -37,12 +37,14 @@ mod tests {
                 resource_name: Some(ResourceName::BranchResource),
                 inner_content: Some(json!({ "id": "1", "name": "Main Branch", "BranchCode": "MAIN" })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(3),
                 resource_name: Some(ResourceName::BranchResource),
                 inner_content: Some(json!({ "id": "3", "name": "चितवन", "BranchCode": "CIT" })),
                 external_content: None,
+                sangh_branch: None,
             },
         ];
         let users = vec![DatabaseResource {
@@ -56,6 +58,7 @@ mod tests {
                 "branchName": null
             })),
             external_content: None,
+            sangh_branch: None,
         }];
         let rules = vec![
             DatabaseResource {
@@ -69,6 +72,7 @@ mod tests {
                     "displayOrder": 1
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(11),
@@ -81,6 +85,7 @@ mod tests {
                     "displayOrder": 2
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         ];
         let cats = vec![DatabaseResource {
@@ -88,6 +93,7 @@ mod tests {
             resource_name: Some(ResourceName::VehicleCategoryResource),
             inner_content: Some(json!({ "category": "ट्रक", "vehicle_types": ["10 pangree"] })),
             external_content: None,
+            sangh_branch: None,
         }];
         let vehicles = vec![DatabaseResource {
             id: Some(50),
@@ -101,6 +107,7 @@ mod tests {
                 "Owners": [{ "Name": "Ram", "Phone": "9800000001" }]
             })),
             external_content: None,
+            sangh_branch: None,
         }];
         let members = vec![DatabaseResource {
             id: Some(1),
@@ -111,6 +118,7 @@ mod tests {
                 "memberNumber": "MEM-001"
             })),
             external_content: None,
+            sangh_branch: None,
         }];
         let bills = vec![
             // Bill 1: Live-DB null status & Lodbod null billingType, Chitwan branch, previous vehicle alias!
@@ -132,6 +140,7 @@ mod tests {
                     "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 2000 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             // Bill 2: Main Branch GENERAL bill
             DatabaseResource {
@@ -151,6 +160,7 @@ mod tests {
                     "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 500 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             // Bill 3: CANCELLED bill (should contribute 0 to monetary sums)
             DatabaseResource {
@@ -170,6 +180,7 @@ mod tests {
                     "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 9999 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         ];
 
@@ -202,6 +213,7 @@ mod tests {
             jti: None,
             role_name: Some("Staff".into()),
             tenant_id: None,
+            sangh_branch: None,
         };
         let caller = resolve_caller_branch_context(Some(&staff_claims), &users, &idx);
         assert!(!caller.is_admin);
@@ -253,6 +265,7 @@ mod tests {
         // Fee head wise prunes unused "99" head
         let admin_caller = CallerBranchContext {
             is_admin: true,
+            is_super_admin: true,
             ..Default::default()
         };
         let fhw = fee_head_wise::compute_fee_head_wise_report(
@@ -285,6 +298,7 @@ mod tests {
         let (idx, aliases, users, vehicles, members, settings) = sample_fixture();
         let admin = CallerBranchContext {
             is_admin: true,
+            is_super_admin: true,
             ..Default::default()
         };
 

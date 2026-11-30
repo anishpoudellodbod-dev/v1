@@ -370,6 +370,7 @@ impl RolePermissionResource {
             resource_name: Some(ResourceName::PermissionResource),
             inner_content: serde_json::to_value(&self.inner_content).ok(),
             external_content: self.external_content.clone(),
+            sangh_branch: None,
         }
     }
 
@@ -608,7 +609,9 @@ pub fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
 
-/// Full explicit Admin policy listing every catalog resource/action explicitly (no `"*"` allow wildcard).
+/// Tenant-scoped Admin policy: grants tenant operational permissions while moving
+/// destructive deletes, logs/audit trails, permissions/branch/rule governance,
+/// invoice repair/void, SMS/fiscal-year settings, and cache clear to SuperAdmin.
 pub fn default_admin_policy(tenant_id: &str, actor_id: Option<i32>) -> RolePermissionPolicy {
     let mut allow = BTreeMap::new();
     allow.insert(
@@ -621,8 +624,6 @@ pub fn default_admin_policy(tenant_id: &str, actor_id: Option<i32>) -> RolePermi
             action::CORRECT,
             action::PRINT,
             action::REPRINT,
-            action::REPAIR_INVOICE,
-            action::VOID,
         ]),
     );
     allow.insert(
@@ -631,9 +632,7 @@ pub fn default_admin_policy(tenant_id: &str, actor_id: Option<i32>) -> RolePermi
             action::CREATE,
             action::READ,
             action::UPDATE,
-            action::DELETE,
             action::CHANGE_OWNER,
-            action::RECONCILE,
             action::BLACKLIST,
             action::UNBLACKLIST,
         ]),
@@ -644,36 +643,26 @@ pub fn default_admin_policy(tenant_id: &str, actor_id: Option<i32>) -> RolePermi
             action::CREATE,
             action::READ,
             action::UPDATE,
-            action::DELETE,
             action::CONFIRM_NUMBER_CHANGE,
             action::DISPLACE,
             action::BLACKLIST,
             action::UNBLACKLIST,
         ]),
     );
-    allow.insert("VehicleCategoryResource".to_string(), svec(CRUD_BASIC));
     allow.insert(
-        "BillingRuleResource".to_string(),
-        svec(&[
-            action::CREATE,
-            action::READ,
-            action::UPDATE,
-            action::DELETE,
-            action::ACTIVATE,
-            action::DEACTIVATE,
-        ]),
+        "VehicleCategoryResource".to_string(),
+        svec(&[action::READ, action::CREATE, action::UPDATE]),
     );
-    allow.insert("BillingEntityResource".to_string(), svec(CRUD_BASIC));
-    allow.insert("BranchResource".to_string(), svec(CRUD_BASIC));
+    allow.insert("BillingRuleResource".to_string(), svec(&[action::READ]));
+    allow.insert(
+        "BillingEntityResource".to_string(),
+        svec(&[action::READ, action::CREATE, action::UPDATE]),
+    );
+    allow.insert("BranchResource".to_string(), svec(&[action::READ]));
     allow.insert("ReportResource".to_string(), svec(&[action::READ, action::EXPORT]));
     allow.insert(
         "SettingResource".to_string(),
-        svec(&[
-            action::READ,
-            action::UPDATE,
-            action::MANAGE_FISCAL_YEAR,
-            action::MANAGE_SMS,
-        ]),
+        svec(&[action::READ, action::UPDATE]),
     );
     allow.insert(
         "UserResource".to_string(),
@@ -681,58 +670,91 @@ pub fn default_admin_policy(tenant_id: &str, actor_id: Option<i32>) -> RolePermi
             action::CREATE,
             action::READ,
             action::UPDATE,
-            action::DELETE,
             action::RESET_PASSWORD,
             action::ACTIVATE,
             action::DEACTIVATE,
         ]),
     );
-    allow.insert(
-        "PermissionResource".to_string(),
-        svec(&[
-            action::CREATE,
-            action::READ,
-            action::UPDATE,
-            action::ASSIGN,
-            action::REPAIR_ACCESS_CONTROL,
-        ]),
-    );
-    allow.insert("CacheResource".to_string(), svec(&[action::READ, action::CLEAR]));
-    allow.insert(
-        "ActionLogsResource".to_string(),
-        svec(&[action::READ, action::EXPORT]),
-    );
-    allow.insert(
-        "AuditTrailResource".to_string(),
-        svec(&[action::READ, action::EXPORT]),
-    );
+    allow.insert("PermissionResource".to_string(), svec(&[action::READ]));
+    allow.insert("CacheResource".to_string(), svec(&[action::READ]));
     allow.insert(
         "VehicleHistoryResource".to_string(),
         svec(&[action::READ, action::CREATE, action::UPDATE]),
     );
-    allow.insert("FileResource".to_string(), svec(CRUD_BASIC));
+    allow.insert(
+        "FileResource".to_string(),
+        svec(&[action::READ, action::CREATE, action::UPDATE]),
+    );
 
     let mut deny = BTreeMap::new();
-    deny.insert("BillResource".to_string(), svec(&[action::DELETE]));
-    deny.insert("PermissionResource".to_string(), svec(&[action::DELETE]));
     deny.insert(
-        "ActionLogsResource".to_string(),
+        "BillResource".to_string(),
+        svec(&[action::DELETE, action::REPAIR_INVOICE, action::VOID]),
+    );
+    deny.insert(
+        "MemberResource".to_string(),
+        svec(&[action::DELETE, action::RECONCILE]),
+    );
+    deny.insert("VehicleResource".to_string(), svec(&[action::DELETE]));
+    deny.insert("VehicleCategoryResource".to_string(), svec(&[action::DELETE]));
+    deny.insert(
+        "BillingRuleResource".to_string(),
+        svec(&[
+            action::CREATE,
+            action::UPDATE,
+            action::DELETE,
+            action::ACTIVATE,
+            action::DEACTIVATE,
+        ]),
+    );
+    deny.insert("BillingEntityResource".to_string(), svec(&[action::DELETE]));
+    deny.insert(
+        "BranchResource".to_string(),
         svec(&[action::CREATE, action::UPDATE, action::DELETE]),
     );
     deny.insert(
+        "SettingResource".to_string(),
+        svec(&[action::MANAGE_FISCAL_YEAR, action::MANAGE_SMS]),
+    );
+    deny.insert("UserResource".to_string(), svec(&[action::DELETE]));
+    deny.insert(
+        "PermissionResource".to_string(),
+        svec(&[
+            action::CREATE,
+            action::UPDATE,
+            action::DELETE,
+            action::ASSIGN,
+            action::REPAIR_ACCESS_CONTROL,
+        ]),
+    );
+    deny.insert("CacheResource".to_string(), svec(&[action::CLEAR]));
+    deny.insert("FileResource".to_string(), svec(&[action::DELETE]));
+    deny.insert(
+        "ActionLogsResource".to_string(),
+        svec(&[
+            action::READ,
+            action::CREATE,
+            action::UPDATE,
+            action::DELETE,
+            action::EXPORT,
+        ]),
+    );
+    deny.insert(
         "AuditTrailResource".to_string(),
-        svec(&[action::CREATE, action::UPDATE, action::DELETE]),
+        svec(&[
+            action::READ,
+            action::CREATE,
+            action::UPDATE,
+            action::DELETE,
+            action::EXPORT,
+        ]),
     );
 
     let require_audit = svec(&[
         "BillResource:CANCEL",
         "BillResource:CORRECT",
-        "BillResource:REPAIR_INVOICE",
-        "BillResource:VOID",
         "VehicleResource:CONFIRM_NUMBER_CHANGE",
         "MemberResource:CHANGE_OWNER",
-        "PermissionResource:ASSIGN",
-        "PermissionResource:REPAIR_ACCESS_CONTROL",
         "UserResource:RESET_PASSWORD",
     ]);
 

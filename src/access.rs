@@ -696,8 +696,20 @@ pub async fn get_permission_by_user_id(
     }
 
     let target_user_id = path.into_inner();
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
     match find_permission_by_user_id_in_db(&s_data.db, target_user_id).await {
-        Ok(Some(perm)) => HttpResponse::Ok().json(perm),
+        Ok(Some(perm)) => {
+            if !tenant_ctx.is_super_admin() {
+                let target_branch = perm.inner_content.sthaniya_branch.as_deref();
+                if !tenant_ctx.allows_branch(target_branch) {
+                    return HttpResponse::Forbidden().json(serde_json::json!({
+                        "success": false,
+                        "message": "Forbidden: cannot access user permission from another tenant"
+                    }));
+                }
+            }
+            HttpResponse::Ok().json(perm)
+        }
         Ok(None) => HttpResponse::NotFound().json(serde_json::json!({
             "success": false,
             "message": format!("PermissionResource not found for userId {}", target_user_id)
@@ -709,7 +721,7 @@ pub async fn get_permission_by_user_id(
     }
 }
 
-/// `POST /api/v1/access/permission` — Admin-only 1:1 creation; follows creator's `SanghBranch`.
+/// `POST /api/v1/access/permission` — SuperAdmin-only 1:1 creation; follows creator's or payload's `SanghBranch`.
 pub async fn create_permission(
     payload: web::Json<CreatePermissionRequest>,
     req: HttpRequest,
@@ -735,7 +747,7 @@ pub async fn create_permission(
             audit_required
         }
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-            if !is_admin(&req) {
+            if !crate::actions::is_super_admin(&req) {
                 crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
                     req: Some(&req),
                     category: crate::audit::AuditCategory::AccessControl,
@@ -743,12 +755,12 @@ pub async fn create_permission(
                     status_code: actix_web::http::StatusCode::FORBIDDEN.as_u16(),
                     started_at: Some(started_at),
                     resource_name: Some("PermissionResource".to_string()),
-                    summary: "Non-admin create_permission rejected".to_string(),
+                    summary: "Non-SuperAdmin create_permission rejected".to_string(),
                     ..Default::default()
                 });
                 return HttpResponse::Forbidden().json(serde_json::json!({
                     "success": false,
-                    "message": "Admin access required"
+                    "message": "SuperAdmin access required"
                 }));
             }
             true
@@ -861,7 +873,7 @@ pub async fn update_permission_by_user_id(
         }
         crate::permissions::PermissionCheckOutcome::Allowed { .. } => {}
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-            if !is_admin(&req) {
+            if !crate::actions::is_super_admin(&req) {
                 crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
                     req: Some(&req),
                     category: crate::audit::AuditCategory::AccessControl,
@@ -870,7 +882,7 @@ pub async fn update_permission_by_user_id(
                     started_at: Some(started_at),
                     resource_name: Some("PermissionResource".to_string()),
                     summary: format!(
-                        "Non-admin update_permission_by_user_id rejected for userId {}",
+                        "Non-SuperAdmin update_permission_by_user_id rejected for userId {}",
                         target_user_id
                     ),
                     metadata: Some(serde_json::json!({ "targetUserId": target_user_id })),
@@ -878,7 +890,7 @@ pub async fn update_permission_by_user_id(
                 });
                 return HttpResponse::Forbidden().json(serde_json::json!({
                     "success": false,
-                    "message": "Admin access required"
+                    "message": "SuperAdmin access required"
                 }));
             }
         }
@@ -997,6 +1009,10 @@ pub(crate) mod test_helpers {
     pub struct MockDbState {
         pub tables: HashMap<String, Vec<DatabaseResource>>,
         pub next_ids: HashMap<String, i32>,
+        pub rls_filter_active: bool,
+        pub current_rls_is_super_admin: Option<String>,
+        pub current_rls_sangh_branch: Option<String>,
+        pub rls_history: Vec<(String, String)>,
     }
 
     impl MockDbState {
@@ -1011,14 +1027,32 @@ pub(crate) mod test_helpers {
             if id >= *next {
                 *next = id + 1;
             }
-            let stored = DatabaseResource {
+            let mut stored = DatabaseResource {
                 id: Some(id),
                 resource_name: Some(resource_name),
                 inner_content: resource.inner_content,
                 external_content: resource.external_content,
+                sangh_branch: resource.sangh_branch,
             };
+            if stored.sangh_branch.is_none() {
+                stored.sangh_branch = narayani_core::extract_sangh_branch_from_resource(&stored);
+            }
             self.tables.entry(table).or_default().push(stored);
             id
+        }
+
+        fn row_visible_under_mock_rls(&self, row: &DatabaseResource) -> bool {
+            if !self.rls_filter_active {
+                return true;
+            }
+            if self.current_rls_is_super_admin.as_deref() == Some("true") {
+                return true;
+            }
+            let allowed = self.current_rls_sangh_branch.as_deref().unwrap_or("");
+            let row_branch = narayani_core::extract_sangh_branch_from_resource(row);
+            row_branch
+                .as_deref()
+                .is_some_and(|b| narayani_core::sangh_branch_list_matches(allowed, b))
         }
     }
 
@@ -1029,14 +1063,27 @@ pub(crate) mod test_helpers {
         Insert(String),
         Update(String),
         Delete(String),
+        SetConfig,
         ReportProjectionNoOp(Vec<u32>),
     }
 
     fn classify_query(sql: &str) -> QueryKind {
         let lower = sql.trim().to_lowercase();
-        if let Some(rest) = lower.strip_prefix("select id, inner_content, external_content from ") {
-            let table = rest.trim_end_matches(';').trim().to_string();
-            QueryKind::SelectAll(table)
+        if lower.starts_with("select set_config(") {
+            QueryKind::SetConfig
+        } else if lower.starts_with("select id, inner_content, external_content") && lower.contains(" from ") {
+            let after_from = lower.split(" from ").nth(1).unwrap_or("");
+            let table = after_from
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(';')
+                .to_string();
+            if lower.contains(" where id = ") {
+                QueryKind::SelectById(table)
+            } else {
+                QueryKind::SelectAll(table)
+            }
         } else if lower.starts_with("select * from ") {
             let after = lower.strip_prefix("select * from ").unwrap();
             let table = after
@@ -1048,8 +1095,8 @@ pub(crate) mod test_helpers {
             QueryKind::SelectById(table)
         } else if lower.starts_with("insert into report_receipts") {
             QueryKind::ReportProjectionNoOp(vec![
-                23, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 23,
-                701, 701, 701, 701, 25, 25, 25,
+                23, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+                23, 701, 701, 701, 701, 25, 25, 25,
             ])
         } else if lower.starts_with("insert into report_receipt_items") {
             QueryKind::ReportProjectionNoOp(vec![23, 23, 25, 25, 25, 701])
@@ -1168,6 +1215,19 @@ pub(crate) mod test_helpers {
     pub async fn create_mock_server_data_with_state(
         initial_state: MockDbState,
     ) -> (web::Data<Arc<ServerData>>, Arc<AsyncMutex<MockDbState>>) {
+        create_mock_server_data_with_state_rls(initial_state, false).await
+    }
+
+    pub async fn create_mock_rls_server_data_with_state(
+        initial_state: MockDbState,
+    ) -> (web::Data<Arc<ServerData>>, Arc<AsyncMutex<MockDbState>>) {
+        create_mock_server_data_with_state_rls(initial_state, true).await
+    }
+
+    async fn create_mock_server_data_with_state_rls(
+        initial_state: MockDbState,
+        rls_enabled: bool,
+    ) -> (web::Data<Arc<ServerData>>, Arc<AsyncMutex<MockDbState>>) {
         let db_state = Arc::new(AsyncMutex::new(initial_state));
         let server_state = db_state.clone();
         let (client_io, mut server_io) = tokio::io::duplex(262_144);
@@ -1205,6 +1265,26 @@ pub(crate) mod test_helpers {
                 }
 
                 match tag {
+                    b'Q' => {
+                        let mut pos = 0;
+                        let sql = read_cstr(&body, &mut pos).trim().to_ascii_uppercase();
+                        let tag_bytes: &[u8] = if sql.starts_with("BEGIN") {
+                            b"BEGIN\0"
+                        } else if sql.starts_with("COMMIT") {
+                            b"COMMIT\0"
+                        } else if sql.starts_with("ROLLBACK") {
+                            b"ROLLBACK\0"
+                        } else {
+                            b"SELECT 0\0"
+                        };
+                        push_pg_msg(&mut resp_buf, b'C', tag_bytes);
+                        push_pg_msg(&mut resp_buf, b'Z', &[b'I']);
+                        if server_io.write_all(&resp_buf).await.is_err() {
+                            break;
+                        }
+                        let _ = server_io.flush().await;
+                        resp_buf.clear();
+                    }
                     b'P' => {
                         let mut pos = 0;
                         let stmt_name = read_cstr(&body, &mut pos);
@@ -1227,6 +1307,7 @@ pub(crate) mod test_helpers {
                                                 ("id", 23, 4),
                                                 ("inner_content", 3802, -1),
                                                 ("external_content", 3802, -1),
+                                                ("sangh_branch", 25, -1),
                                             ]),
                                         );
                                     }
@@ -1239,6 +1320,7 @@ pub(crate) mod test_helpers {
                                                 ("id", 23, 4),
                                                 ("inner_content", 3802, -1),
                                                 ("external_content", 3802, -1),
+                                                ("sangh_branch", 25, -1),
                                             ]),
                                         );
                                     }
@@ -1246,7 +1328,7 @@ pub(crate) mod test_helpers {
                                         push_pg_msg(
                                             &mut resp_buf,
                                             b't',
-                                            &build_param_desc(&[3802, 3802]),
+                                            &build_param_desc(&[3802, 3802, 25]),
                                         );
                                         push_pg_msg(
                                             &mut resp_buf,
@@ -1258,13 +1340,28 @@ pub(crate) mod test_helpers {
                                         push_pg_msg(
                                             &mut resp_buf,
                                             b't',
-                                            &build_param_desc(&[3802, 3802, 23]),
+                                            &build_param_desc(&[3802, 3802, 25, 23]),
                                         );
                                         push_pg_msg(&mut resp_buf, b'n', &[]);
                                     }
                                     QueryKind::Delete(_) => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[23]));
                                         push_pg_msg(&mut resp_buf, b'n', &[]);
+                                    }
+                                    QueryKind::SetConfig => {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b't',
+                                            &build_param_desc(&[25, 25]),
+                                        );
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("set_config", 25, -1),
+                                                ("set_config", 25, -1),
+                                            ]),
+                                        );
                                     }
                                     QueryKind::ReportProjectionNoOp(oids) => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(oids));
@@ -1306,12 +1403,21 @@ pub(crate) mod test_helpers {
                             let mut st = server_state.lock().await;
                             match kind {
                                 QueryKind::SelectAll(table) => {
-                                    let rows = st.tables.get(&table).cloned().unwrap_or_default();
+                                    let rows: Vec<DatabaseResource> = st
+                                        .tables
+                                        .get(&table)
+                                        .into_iter()
+                                        .flat_map(|v| v.iter())
+                                        .filter(|r| st.row_visible_under_mock_rls(r))
+                                        .cloned()
+                                        .collect();
                                     let count = rows.len();
                                     for r in rows {
                                         let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
                                         let inner_bytes = encode_jsonb_opt(&r.inner_content);
                                         let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
                                         push_pg_msg(
                                             &mut resp_buf,
                                             b'D',
@@ -1319,6 +1425,7 @@ pub(crate) mod test_helpers {
                                                 Some(id_bytes),
                                                 inner_bytes,
                                                 ext_bytes,
+                                                branch_bytes,
                                             ]),
                                         );
                                     }
@@ -1335,11 +1442,14 @@ pub(crate) mod test_helpers {
                                         .tables
                                         .get(&table)
                                         .and_then(|rows| rows.iter().find(|r| r.id == Some(target_id)))
+                                        .filter(|r| st.row_visible_under_mock_rls(r))
                                         .cloned();
                                     if let Some(r) = found {
                                         let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
                                         let inner_bytes = encode_jsonb_opt(&r.inner_content);
                                         let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
                                         push_pg_msg(
                                             &mut resp_buf,
                                             b'D',
@@ -1347,6 +1457,7 @@ pub(crate) mod test_helpers {
                                                 Some(id_bytes),
                                                 inner_bytes,
                                                 ext_bytes,
+                                                branch_bytes,
                                             ]),
                                         );
                                         push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
@@ -1357,6 +1468,11 @@ pub(crate) mod test_helpers {
                                 QueryKind::Insert(table) => {
                                     let inner = decode_jsonb_opt(params.first().unwrap_or(&None));
                                     let ext = decode_jsonb_opt(params.get(1).unwrap_or(&None));
+                                    let sangh_branch = params
+                                        .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .filter(|s| !s.trim().is_empty());
                                     let rname = ResourceName::from_str_case_insensitive(&table);
                                     let id = st.seed(
                                         rname.unwrap_or(ResourceName::PermissionResource),
@@ -1365,6 +1481,7 @@ pub(crate) mod test_helpers {
                                             resource_name: rname,
                                             inner_content: inner,
                                             external_content: ext,
+                                            sangh_branch,
                                         },
                                     );
                                     push_pg_msg(
@@ -1377,8 +1494,13 @@ pub(crate) mod test_helpers {
                                 QueryKind::Update(table) => {
                                     let inner = decode_jsonb_opt(params.first().unwrap_or(&None));
                                     let ext = decode_jsonb_opt(params.get(1).unwrap_or(&None));
-                                    let target_id = params
+                                    let sangh_branch = params
                                         .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .filter(|s| !s.trim().is_empty());
+                                    let target_id = params
+                                        .get(3)
                                         .and_then(|p| p.as_ref())
                                         .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
                                         .unwrap_or(-1);
@@ -1387,6 +1509,9 @@ pub(crate) mod test_helpers {
                                         if let Some(row) = rows.iter_mut().find(|r| r.id == Some(target_id)) {
                                             row.inner_content = inner;
                                             row.external_content = ext;
+                                            if sangh_branch.is_some() {
+                                                row.sangh_branch = sangh_branch;
+                                            }
                                             updated = 1;
                                         }
                                     }
@@ -1400,13 +1525,57 @@ pub(crate) mod test_helpers {
                                         .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
                                         .unwrap_or(-1);
                                     let mut deleted = 0;
+                                    let rls_active = st.rls_filter_active;
+                                    let is_sa =
+                                        st.current_rls_is_super_admin.as_deref() == Some("true");
+                                    let allowed_branch = st
+                                        .current_rls_sangh_branch
+                                        .clone()
+                                        .unwrap_or_default();
                                     if let Some(rows) = st.tables.get_mut(&table) {
                                         let before = rows.len();
-                                        rows.retain(|r| r.id != Some(target_id));
+                                        rows.retain(|r| {
+                                            if r.id != Some(target_id) {
+                                                return true;
+                                            }
+                                            if !rls_active || is_sa {
+                                                return false;
+                                            }
+                                            let row_b = narayani_core::extract_sangh_branch_from_resource(r);
+                                            let vis = row_b.as_deref().is_some_and(|b| {
+                                                narayani_core::sangh_branch_list_matches(&allowed_branch, b)
+                                            });
+                                            !vis
+                                        });
                                         deleted = before.saturating_sub(rows.len());
                                     }
                                     let tag_str = format!("DELETE {deleted}\0");
                                     push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::SetConfig => {
+                                    let sa_flag = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let branch_val = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    st.rls_filter_active = true;
+                                    st.current_rls_is_super_admin = Some(sa_flag.clone());
+                                    st.current_rls_sangh_branch = Some(branch_val.clone());
+                                    st.rls_history.push((sa_flag.clone(), branch_val.clone()));
+                                    push_pg_msg(
+                                        &mut resp_buf,
+                                        b'D',
+                                        &build_data_row(&[
+                                            Some(sa_flag.into_bytes()),
+                                            Some(branch_val.into_bytes()),
+                                        ]),
+                                    );
+                                    push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
                                 }
                                 QueryKind::ReportProjectionNoOp(_) => {
                                     push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
@@ -1436,8 +1605,13 @@ pub(crate) mod test_helpers {
             let _ = connection.await;
         });
 
+        let db = if rls_enabled {
+            Database::new(Arc::new(client)).with_rls_session()
+        } else {
+            Database::new(Arc::new(client))
+        };
         let s_data = web::Data::new(Arc::new(ServerData {
-            db: Arc::new(Database::new(Arc::new(client))),
+            db: Arc::new(db),
             tqms_client: Arc::new(crate::tqms_integration::TQMSClient::new().await),
             cache: Arc::new(tokio::sync::RwLock::new(Cache::new())),
         }));
@@ -1457,6 +1631,7 @@ mod tests {
             resource_name: Some(ResourceName::SettingResource),
             inner_content: Some(serde_json::json!({ "SanghBranch": branch })),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -1479,6 +1654,7 @@ mod tests {
             resource_name: Some(ResourceName::UserResource),
             inner_content: Some(Value::Object(map)),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -1895,10 +2071,24 @@ mod tests {
             jti: None,
             role_name: None,
             tenant_id: None,
+            sangh_branch: Some("Branch A".to_string()),
         });
 
-        // Update logged-out user 402 -> DB PermissionResource syncs, cache stays empty
-        let update_resp = crate::actions::update(
+        let super_req = web_test::TestRequest::default().to_http_request();
+        super_req.extensions_mut().insert(auth::Claims {
+            sub: "superadmin@test.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: Roles::SuperAdmin,
+            user_id: Some(901),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: None,
+            sangh_branch: None,
+        });
+
+        // Tenant Admin of Branch A cannot reassign user 402 to Branch B or delete users
+        let denied_cross_branch = crate::actions::update(
             web::Path::from((ResourceName::UserResource, 402)),
             web::Json(make_user(
                 Some(402),
@@ -1908,6 +2098,22 @@ mod tests {
                 Some("Branch B"),
             )),
             admin_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(denied_cross_branch.status(), actix_web::http::StatusCode::FORBIDDEN);
+
+        // SuperAdmin updates logged-out user 402 across branches -> DB PermissionResource syncs, cache stays empty
+        let update_resp = crate::actions::update(
+            web::Path::from((ResourceName::UserResource, 402)),
+            web::Json(make_user(
+                Some(402),
+                "target402@test.com",
+                "pw",
+                "Operator",
+                Some("Branch B"),
+            )),
+            super_req.clone(),
             s_data.clone(),
         )
         .await;
@@ -1946,7 +2152,7 @@ mod tests {
                 "User",
                 Some("Branch C"),
             )),
-            admin_req.clone(),
+            super_req.clone(),
             s_data.clone(),
         )
         .await;
@@ -1961,11 +2167,19 @@ mod tests {
             );
         }
 
-        // Delete user 402 -> deletes 1:1 PermissionResource from DB and cache
-        let delete_resp = crate::actions::delete(
+        // Tenant Admin cannot delete users (403); SuperAdmin deletes user 402 -> deletes 1:1 PermissionResource
+        let denied_delete = crate::actions::delete(
             web::Path::from((ResourceName::UserResource, 402)),
             s_data.clone(),
             admin_req,
+        )
+        .await;
+        assert_eq!(denied_delete.status(), actix_web::http::StatusCode::FORBIDDEN);
+
+        let delete_resp = crate::actions::delete(
+            web::Path::from((ResourceName::UserResource, 402)),
+            s_data.clone(),
+            super_req,
         )
         .await;
         assert_eq!(delete_resp.status(), actix_web::http::StatusCode::OK);
@@ -2046,7 +2260,40 @@ mod tests {
             jti: None,
             role_name: None,
             tenant_id: None,
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
         });
+
+        let super_req = actix_web::test::TestRequest::default().to_http_request();
+        super_req.extensions_mut().insert(crate::auth::Claims {
+            sub: admin_email.clone(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: Roles::SuperAdmin,
+            user_id: Some(99),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: None,
+            sangh_branch: None,
+        });
+
+        // Tenant Admin is rejected (403) on PermissionResource grant
+        let denied_create = create_permission(
+            web::Json(CreatePermissionRequest {
+                user_id: 801,
+                user_role: Some(Roles::User),
+                sthaniya_branch: Some("Loadboard sthaniya".to_string()),
+                user_permissions: Some(serde_json::json!({ "canBill": true })),
+                allowed: Some(vec![AllowedRule {
+                    actions: AllowedScope::Ids(vec![ScopeId::Str("read".to_string())]),
+                    resources: AllowedScope::Ids(vec![ScopeId::Str("BillResource".to_string())]),
+                }]),
+                external_content: None,
+            }),
+            admin_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(denied_create.status(), actix_web::http::StatusCode::FORBIDDEN);
 
         let create_resp = create_permission(
             web::Json(CreatePermissionRequest {
@@ -2060,7 +2307,7 @@ mod tests {
                 }]),
                 external_content: None,
             }),
-            admin_req.clone(),
+            super_req.clone(),
             s_data.clone(),
         )
         .await;
@@ -2078,7 +2325,7 @@ mod tests {
                 }]),
                 external_content: None,
             }),
-            admin_req,
+            super_req,
             s_data,
         )
         .await;
@@ -2109,5 +2356,95 @@ mod tests {
             .expect("PermissionUpdate audit entry");
         assert!(upd_entry.changes.iter().any(|c| c.path == "userRole"));
         assert!(upd_entry.changes.iter().any(|c| c.path == "Allowed"));
+    }
+
+    #[actix_web::test]
+    async fn test_db_rls_session_scopes_reads_and_records_set_config_history() {
+        let mut state = MockDbState::default();
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "vehicleNumber": "BA-01-PA-0001",
+                    "SanghBranch": "Branch Alpha"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Alpha".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "vehicleNumber": "LU-02-KHA-0002",
+                    "SanghBranch": "Branch Beta"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Beta".to_string()),
+            },
+        );
+
+        let (s_data, db_state) =
+            super::test_helpers::create_mock_rls_server_data_with_state(state).await;
+        assert!(s_data.db.is_rls_session_enabled());
+
+        let alpha_all = s_data
+            .db
+            .read_all_resource_scoped(
+                ResourceName::VehicleResource,
+                &narayani_core::TenantContext::tenant("Branch Alpha"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alpha_all.len(), 1);
+        assert_eq!(alpha_all[0].id, Some(1));
+
+        let alpha_cross_get = s_data
+            .db
+            .read_resource_scoped(
+                ResourceName::VehicleResource,
+                2,
+                &narayani_core::TenantContext::tenant("Branch Alpha"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alpha_cross_get.id, None);
+        assert_eq!(alpha_cross_get.inner_content, None);
+
+        let super_all = s_data
+            .db
+            .read_all_resource_scoped(
+                ResourceName::VehicleResource,
+                &narayani_core::TenantContext::super_admin(None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(super_all.len(), 2);
+
+        let super_beta = s_data
+            .db
+            .read_all_resource_scoped(
+                ResourceName::VehicleResource,
+                &narayani_core::TenantContext::super_admin(Some("Branch Beta")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(super_beta.len(), 1);
+        assert_eq!(super_beta[0].id, Some(2));
+
+        let guard = db_state.lock().await;
+        assert_eq!(
+            guard.rls_history,
+            vec![
+                ("false".to_string(), "Branch Alpha".to_string()),
+                ("false".to_string(), "Branch Alpha".to_string()),
+                ("true".to_string(), "".to_string()),
+                ("false".to_string(), "Branch Beta".to_string()),
+            ]
+        );
     }
 }

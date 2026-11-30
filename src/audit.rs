@@ -562,6 +562,7 @@ async fn persist_audit_batch_to_db(sink: &AuditTrailDbSink, batch: &[AuditTrailE
                     "action": entry.action.as_str(),
                     "outcome": entry.outcome.as_str(),
                 })),
+                sangh_branch: None,
             }),
             Err(err) => {
                 eprintln!(
@@ -1568,6 +1569,7 @@ mod tests {
                 resource_name: Some(ResourceName::AuditTrailResource),
                 inner_content: Some(serde_json::to_value(&seeded_entry).unwrap()),
                 external_content: Some(serde_json::json!({ "createdTime": "2026-11-24T05:00:00Z" })),
+                sangh_branch: None,
             },
         );
 
@@ -1632,6 +1634,7 @@ mod tests {
             crate::access::test_helpers::MockDbState {
                 tables: guard.tables.clone(),
                 next_ids: guard.next_ids.clone(),
+                ..Default::default()
             }
         };
         drop(logger_1);

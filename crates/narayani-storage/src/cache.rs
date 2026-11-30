@@ -1,5 +1,6 @@
 use crate::report_index::ReportIndex;
 use narayani_core::resource::{DatabaseResource, ResourceName};
+use narayani_core::{extract_sangh_branch_from_resource, TenantContext};
 use narayani_date::FiscalYearConfig;
 use narayani_settings::{load_settings_from_resources, AppSettings};
 use narayani_vehicle_history::VehicleAliasMap;
@@ -118,6 +119,105 @@ impl Cache {
             .ok_or(())
     }
 
+    /// Tenant-scoped single read.
+    pub fn read_scoped(
+        &self,
+        resource_name: ResourceName,
+        id: i32,
+        ctx: &TenantContext,
+    ) -> Option<DatabaseResource> {
+        self.read_ref_scoped(resource_name, id, ctx).cloned()
+    }
+
+    /// Tenant-scoped single reference read.
+    #[inline]
+    pub fn read_ref_scoped(
+        &self,
+        resource_name: ResourceName,
+        id: i32,
+        ctx: &TenantContext,
+    ) -> Option<&DatabaseResource> {
+        let res = self.read_ref(resource_name, id)?;
+        ctx.allows_resource(res).then_some(res)
+    }
+
+    /// Tenant-scoped collection read.
+    pub fn read_all_scoped(
+        &self,
+        resource_name: ResourceName,
+        ctx: &TenantContext,
+    ) -> Result<Vec<&DatabaseResource>, ()> {
+        self.cache
+            .get(&resource_name)
+            .map(|resources| {
+                resources
+                    .values()
+                    .filter(|res| ctx.allows_resource(res))
+                    .collect()
+            })
+            .ok_or(())
+    }
+
+    /// Tenant-scoped inner-content batch search.
+    pub fn search_innercontent_batch_scoped(
+        &self,
+        resource_name: ResourceName,
+        field_name: &str,
+        search_query: &str,
+        limit: usize,
+        starting_from: usize,
+        ctx: &TenantContext,
+    ) -> Vec<DatabaseResource> {
+        if search_query.is_empty() {
+            return self
+                .cache
+                .get(&resource_name)
+                .into_iter()
+                .flat_map(|r| r.values())
+                .filter(|res| ctx.allows_resource(res))
+                .skip(starting_from)
+                .take(limit)
+                .cloned()
+                .collect();
+        }
+
+        self.filter_matching_scoped(&resource_name, field_name, search_query, Some(ctx))
+            .skip(starting_from)
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// Tenant-scoped inner-content search with total match count.
+    pub fn search_innercontent_scoped(
+        &self,
+        resource_name: ResourceName,
+        field_name: &str,
+        search_query: &str,
+        limit: usize,
+        ctx: &TenantContext,
+    ) -> (Vec<DatabaseResource>, usize) {
+        let total_available = self
+            .cache
+            .get(&resource_name)
+            .map_or(0, |m| m.len());
+
+        let initial_capacity = limit.min(total_available);
+        let mut matches = Vec::with_capacity(initial_capacity);
+        let mut found_count = 0;
+
+        for resource in
+            self.filter_matching_scoped(&resource_name, field_name, search_query, Some(ctx))
+        {
+            found_count += 1;
+            if matches.len() < limit {
+                matches.push(resource.clone());
+            }
+        }
+
+        (matches, found_count)
+    }
+
     /// Recursively traverses the JSON tree and checks the predicate in a single pass,
     /// eliminating all intermediate `Vec<&Value>` heap allocations.
     fn matches_path(value: &Value, path: &[&str], query_lower: &str) -> bool {
@@ -186,11 +286,25 @@ impl Cache {
     where
         'a: 'b,
     {
+        self.filter_matching_scoped(resource_name, field_name, search_query, None)
+    }
+
+    fn filter_matching_scoped<'a, 'b>(
+        &'a self,
+        resource_name: &ResourceName,
+        field_name: &'b str,
+        search_query: &str,
+        tenant: Option<&'b TenantContext>,
+    ) -> Box<dyn Iterator<Item = &'a DatabaseResource> + 'b>
+    where
+        'a: 'b,
+    {
         let items = self
             .cache
             .get(resource_name)
             .into_iter()
-            .flat_map(|resources| resources.values());
+            .flat_map(|resources| resources.values())
+            .filter(move |res| tenant.is_none_or(|ctx| ctx.allows_resource(res)));
 
         // Fast-path: if search query is empty, return all cached items
         if search_query.trim().is_empty() {
@@ -211,7 +325,10 @@ impl Cache {
         let vehicle_expansion = if is_vehicle_number_search {
             let histories = self.cache.get(&ResourceName::VehicleHistoryResource);
             Some(narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-                histories.into_iter().flat_map(|m| m.values()),
+                histories
+                    .into_iter()
+                    .flat_map(|m| m.values())
+                    .filter(|h| tenant.is_none_or(|ctx| ctx.allows_resource(h))),
                 effective_query.as_ref(),
             ))
         } else {
@@ -310,6 +427,9 @@ impl Cache {
     pub fn write(&mut self, resource_name: ResourceName, id: i32, mut resource: DatabaseResource) {
         if resource.id.is_none() {
             resource.id = Some(id);
+        }
+        if resource.sangh_branch.is_none() {
+            resource.sangh_branch = extract_sangh_branch_from_resource(&resource);
         }
 
         match resource_name {
@@ -690,6 +810,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -1071,6 +1192,7 @@ mod tests {
                 resource_name: Some(ResourceName::VehicleHistoryResource),
                 inner_content: Some(chain.to_json_value()),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1133,6 +1255,7 @@ mod tests {
                     "Owners": [{ "Name": "Ascii Owner 777" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         cache.write(
@@ -1158,6 +1281,7 @@ mod tests {
                     "Amount": 500
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 

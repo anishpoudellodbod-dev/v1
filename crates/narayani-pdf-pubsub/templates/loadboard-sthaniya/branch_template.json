@@ -1,0 +1,34 @@
+{
+  "branchName": "Loadboard sthaniya",
+  "branchSlug": "loadboard-sthaniya",
+  "aliases": [
+    "Loadboard sthaniya",
+    "loadboard-sthaniya",
+    "Loadboard Sthaniya"
+  ],
+  "layout": "narayani_a4_landscape_v1",
+  "samplePdfFile": "sample_receipt.pdf",
+  "previewHtmlFile": "NarayaniReceiptTemplatePreview.html",
+  "specMarkdownFile": "NarayaniReceiptTemplate.md",
+  "templateHtmlFile": "NarayaniReceiptTemplate.html",
+  "logoFile": "narayani-logo.jpeg",
+  "fontFile": "Fontasy_Himali_TT.ttf",
+  "branding": {
+    "organizationName": "नारायणी यातायात व्यवसायी संघ",
+    "officeAddress": "मुख्य कार्यालय, हेटौंडा - ४, परिजातपथ",
+    "regionalOfficeText": "(क्षेत्रीय तथा शाखा कार्यालयहरू: चितवन, परासी, काठमाडौं, पोखरा)",
+    "organizationPurpose": "सदस्यता / सदस्यता नवीकरण / हितकोष शुल्क",
+    "receiptTitle": "नगदी रसिद",
+    "registrationNumber": "8/038.039",
+    "panNumber": "601168051",
+    "defaultBranchCode": "MAIN",
+    "defaultBranchName": "Main Branch",
+    "contactBranches": [
+      { "name": "हेटौंडा", "phones": "०५७ ५२०६७०" },
+      { "name": "चितवन", "phones": "०५६ ५९५२०८" },
+      { "name": "बीरगंज", "phones": "०५१ ४१९१०१" },
+      { "name": "काठमाडौं", "phones": "०१ ५१९५४७७" },
+      { "name": "पथलैया", "phones": "९८४५०५९४७५" }
+    ]
+  }
+}

@@ -200,14 +200,14 @@ async fn login_inner(
         );
     };
 
-    let (role, is_builtin_legacy_role) = if raw_role_name == "Admin" {
+    let (role, is_builtin_legacy_role) = if crate::permissions::is_super_admin_role(&raw_role_name) {
+        (roles::Roles::SuperAdmin, false)
+    } else if raw_role_name == "Admin" {
         (roles::Roles::Admin, true)
     } else if raw_role_name == "Operator" {
         (roles::Roles::Operator, true)
     } else if raw_role_name == "User" {
         (roles::Roles::User, true)
-    } else if crate::permissions::is_super_admin_role(&raw_role_name) {
-        (roles::Roles::Admin, false)
     } else {
         // Custom v1.0 role names (e.g. Cashier, Viewer) map to base Roles::User for route scopes
         // while preserving exact role name in Claims.role_name.
@@ -228,25 +228,32 @@ async fn login_inner(
         );
     };
 
+    let is_super_admin = role.is_super_admin() || crate::permissions::is_super_admin_role(&raw_role_name);
+    let explicit_sangh_branch = crate::access::extract_sangh_branch(user_resource);
     let raw_tenant = user_resource
         .get("tenantId")
         .or_else(|| user_resource.get("tenant_id"))
         .and_then(serde_json::Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| crate::access::extract_sangh_branch(user_resource));
-    let setting_branch = if raw_tenant.is_none() {
+        .or_else(|| explicit_sangh_branch.clone());
+    let setting_branch = if raw_tenant.is_none() || (explicit_sangh_branch.is_none() && !is_super_admin) {
         crate::access::get_setting_sangh_branch(&s_data).await
     } else {
         None
     };
+    let effective_sangh_branch = explicit_sangh_branch.or_else(|| {
+        if is_super_admin {
+            None
+        } else {
+            setting_branch.clone()
+        }
+    });
     let tenant_id = raw_tenant
         .or(setting_branch)
         .map(|t| crate::permissions::normalize_tenant_id(&t))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "default".to_string());
-
-    let is_super_admin = crate::permissions::is_super_admin_role(&raw_role_name);
     if is_super_admin {
         response_data.insert("isSuperAdmin".to_owned(), serde_json::json!(true));
     } else {
@@ -303,12 +310,13 @@ async fn login_inner(
         }
     }
 
-    let token = match auth::create_jwt_with_context(
+    let token = match auth::create_jwt_with_tenant_context(
         &credentials.email,
         &role,
         Some(user_id),
         Some(raw_role_name),
         Some(tenant_id.clone()),
+        effective_sangh_branch.clone(),
     ) {
         Ok(token) => token,
         Err(error) => {
@@ -332,6 +340,11 @@ async fn login_inner(
     response_data
         .entry("tenantId".to_owned())
         .or_insert_with(|| serde_json::json!(tenant_id));
+    if let Some(sb) = effective_sangh_branch {
+        response_data
+            .entry("sanghBranch".to_owned())
+            .or_insert_with(|| serde_json::json!(sb));
+    }
     response_data.insert(
         "token".to_owned(),
         serde_json::Value::String(token),
@@ -401,6 +414,7 @@ mod tests {
                     "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let (s_data, _) =
@@ -485,6 +499,7 @@ mod tests {
                     "integrations": { "tqms": { "SanghBranch": "Loadboard sthaniya" } }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -499,6 +514,7 @@ mod tests {
                     "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -512,6 +528,7 @@ mod tests {
                     "role": "SuperAdmin"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let (s_data, _) =

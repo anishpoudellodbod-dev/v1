@@ -1,10 +1,14 @@
 use crate::resource::{DatabaseResource, ResourceName};
 use crate::tqms_integration::VehicleSearchParameters;
 use crate::ServerData;
-use actix_web::{http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse};
+use actix_web::{http::header, http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse};
 use chrono::Utc;
+use futures_util::stream;
 pub use narayani_billing::lodbod::*;
 pub use narayani_integrations::send_payment_update_to_lodbod;
+use narayani_pdf_pubsub::{
+    BranchPdfRenderer, FileUploadPdfStorage, PdfPubSubBroker, PdfRenderJob, PdfRenderStatus,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -12,6 +16,109 @@ use std::sync::{Arc, OnceLock, RwLock};
 static IDEMPOTENCY_STORE: OnceLock<narayani_billing::IdempotencyCache<SubmitVehiclePaymentRequest, VehiclePaymentResult>> = OnceLock::new();
 static RECONCILIATION_STORE: OnceLock<RwLock<HashMap<String, Vec<VehiclePaymentResult>>>> = OnceLock::new();
 static RECEIPT_COUNTER: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+static PDF_BROKER: OnceLock<Arc<PdfPubSubBroker>> = OnceLock::new();
+
+fn build_pdf_storage() -> FileUploadPdfStorage {
+    #[cfg(test)]
+    {
+        let mut cfg = narayani_file_upload::FileUploadConfig::from_env();
+        cfg.upload_dir = std::env::temp_dir().join("narayani_test_pdf_uploads");
+        FileUploadPdfStorage::new(cfg)
+    }
+    #[cfg(not(test))]
+    {
+        FileUploadPdfStorage::from_env()
+    }
+}
+
+pub fn init_pdf_pubsub_workers(worker_count: usize) {
+    let _ = PDF_BROKER.get_or_init(|| {
+        Arc::new(PdfPubSubBroker::start_workers(
+            worker_count,
+            Arc::new(BranchPdfRenderer::default_renderer()),
+            Arc::new(build_pdf_storage()),
+        ))
+    });
+}
+
+fn get_pdf_broker() -> &'static Arc<PdfPubSubBroker> {
+    PDF_BROKER.get_or_init(|| {
+        let count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .max(2);
+        Arc::new(PdfPubSubBroker::start_workers(
+            count,
+            Arc::new(BranchPdfRenderer::default_renderer()),
+            Arc::new(build_pdf_storage()),
+        ))
+    })
+}
+
+fn resolve_selected_fiscal_year_from_cache(cache: &crate::cache::Cache) -> String {
+    if let Some(app_settings) = crate::settings::load_settings_from_cache(cache) {
+        if let Some(fy) = app_settings
+            .fiscal_year
+            .active_fiscal_years
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty() && narayani_date::parse_fiscal_year_start(s).is_some())
+        {
+            return fy.to_string();
+        }
+    }
+
+    if let Ok(settings_res) = cache.read_all(ResourceName::SettingResource) {
+        let mut sorted: Vec<&DatabaseResource> = settings_res;
+        sorted.sort_by_key(|r| std::cmp::Reverse(r.id.unwrap_or(0)));
+        for res in sorted {
+            let Some(inner) = res.inner_content.as_ref() else {
+                continue;
+            };
+            if let Some(fy_obj) = inner.get("fiscalYear").and_then(Value::as_object) {
+                for key in ["selectedFiscalYear", "currentFiscalYear", "activeFiscalYear"] {
+                    if let Some(s) = fy_obj.get(key).and_then(Value::as_str).map(str::trim) {
+                        if !s.is_empty() && narayani_date::parse_fiscal_year_start(s).is_some() {
+                            return s.to_string();
+                        }
+                    }
+                }
+                if let Some(years) = fy_obj.get("years").and_then(Value::as_array) {
+                    for entry in years {
+                        let is_active = entry.get("isCurrent").and_then(Value::as_bool) == Some(true)
+                            || entry.get("isActive").and_then(Value::as_bool) == Some(true)
+                            || entry
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .is_some_and(|st| st.trim().eq_ignore_ascii_case("ACTIVE"));
+                        if is_active {
+                            for k in ["fiscalYear", "label", "name"] {
+                                if let Some(s) = entry.get(k).and_then(Value::as_str).map(str::trim)
+                                {
+                                    if !s.is_empty()
+                                        && narayani_date::parse_fiscal_year_start(s).is_some()
+                                    {
+                                        return s.to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for key in ["selectedFiscalYear", "currentFiscalYear", "activeFiscalYear"] {
+                if let Some(s) = inner.get(key).and_then(Value::as_str).map(str::trim) {
+                    if !s.is_empty() && narayani_date::parse_fiscal_year_start(s).is_some() {
+                        return s.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let cur = crate::settings::current_bs_fiscal_year_start_year();
+    format!("{}/{}", cur, cur + 1)
+}
 
 fn get_idempotency_store() -> &'static narayani_billing::IdempotencyCache<SubmitVehiclePaymentRequest, VehiclePaymentResult> {
     IDEMPOTENCY_STORE.get_or_init(narayani_billing::IdempotencyCache::new)
@@ -168,11 +275,12 @@ async fn resolve_single_vehicle_billing_details(
         }
     }
 
-    let ((resolved_outcome, has_sangh_rules), cache_update) = {
+    let ((resolved_outcome, has_sangh_rules, selected_fy), cache_update) = {
         let cache = s_data.cache.read().await;
         let default_sangh = crate::settings::resolve_tqms_sangh_branch_from_cache(&cache)
             .unwrap_or_else(|| REQUIRED_STHANIYA_BRANCH.to_string());
         let has_sangh_rules = has_billing_rule_for_sangh(&cache, requested_branch, &default_sangh);
+        let selected_fy = resolve_selected_fiscal_year_from_cache(&cache);
 
         let vehicles_map = cache.cache.get(&ResourceName::VehicleResource);
 
@@ -239,6 +347,7 @@ async fn resolve_single_vehicle_billing_details(
                                 resource_name: cached.resource_name,
                                 inner_content: Some(fresh_inner.clone()),
                                 external_content: cached.external_content.clone(),
+                                sangh_branch: None,
                             },
                         ))
                     }
@@ -270,10 +379,23 @@ async fn resolve_single_vehicle_billing_details(
                 .unwrap_or(q_num)
                 .to_string();
 
-            (inner, actual_id, actual_num, cached_is_blacklisted)
+            let paid_history = cache
+                .cache
+                .get(&ResourceName::BillResource)
+                .map(|bm| {
+                    extract_payment_history_for_branch_from_iter(
+                        &actual_id,
+                        &actual_num,
+                        Some(requested_branch),
+                        bm.values(),
+                    )
+                })
+                .unwrap_or_default();
+
+            (inner, actual_id, actual_num, cached_is_blacklisted, paid_history)
         });
 
-        ((outcome, has_sangh_rules), cache_update)
+        ((outcome, has_sangh_rules, selected_fy), cache_update)
     };
 
     if let Some((cache_id, updated_res)) = cache_update {
@@ -284,7 +406,7 @@ async fn resolve_single_vehicle_billing_details(
             .write(ResourceName::VehicleResource, cache_id, updated_res);
     }
 
-    let Some((inner, actual_id, actual_num, cached_is_blacklisted)) = resolved_outcome
+    let Some((inner, actual_id, actual_num, cached_is_blacklisted, paid_history)) = resolved_outcome
     else {
         return Ok(VehicleBillingDetails {
             vehicle_id: q_id.to_string(),
@@ -325,9 +447,10 @@ async fn resolve_single_vehicle_billing_details(
             "vehicleCategory": vtype.clone().unwrap_or_else(|| Value::String("Vehicle".to_string())),
             "vehicleType": vtype.unwrap_or_else(|| Value::String("Commercial".to_string()))
         }));
-        let mut generated = generate_applicable_fees(v_details, None, &[]);
+        let mut generated = generate_applicable_fees(v_details, Some(selected_fy), &paid_history);
         for fee in &mut generated {
-            fee.periods.clear();
+            fee.periods
+                .retain(|p| p.payable && !p.status.eq_ignore_ascii_case("PAID"));
         }
         generated
     } else {
@@ -564,7 +687,14 @@ pub async fn submit_vehicle_payment(
 
     let payload = body.into_inner();
 
-    // Idempotency check via header or fallback key
+    // Idempotency check via header or fallback key (scoped by sanghBranch when present)
+    let req_branch_key = payload
+        .sangh_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
     let idempotency_key = req
         .headers()
         .get("Idempotency-Key")
@@ -573,7 +703,10 @@ pub async fn submit_vehicle_payment(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| {
-            format!("{}:{}", payload.lodbod_payment_reference_id, payload.vehicle_id)
+            format!(
+                "{}:{}:{}",
+                payload.lodbod_payment_reference_id, payload.vehicle_id, req_branch_key
+            )
         });
 
     {
@@ -701,6 +834,15 @@ pub async fn submit_vehicle_payment(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    struct ResolvedVehicleMeta {
+        owner_name: String,
+        vehicle_type: String,
+        phone: Option<String>,
+        address: Option<String>,
+        route: Option<String>,
+        operator_name: Option<String>,
+    }
+
     let (branch_unavailable, resolved_branch, resolved_vehicle_meta, duplicate_bill_id) = {
         let cache = s_data.cache.read().await;
         match resolve_and_validate_cached_vehicle_branch(&cache, q_id, &q_norm, req_branch) {
@@ -709,20 +851,53 @@ pub async fn submit_vehicle_payment(
                 let resolved_meta = matched_vehicle
                     .and_then(|v_res| v_res.inner_content.as_ref())
                     .map(|v_inner| {
-                        let owner_name = v_inner
+                        let first_owner = v_inner
                             .get("Owners")
                             .and_then(Value::as_array)
-                            .and_then(|arr| arr.first())
+                            .and_then(|arr| arr.first());
+                        let owner_name = first_owner
                             .and_then(|o| o.get("Name"))
                             .and_then(Value::as_str)
+                            .or_else(|| v_inner.get("OwnerName").and_then(Value::as_str))
                             .unwrap_or("Vehicle Owner")
                             .to_string();
+                        let phone = first_owner
+                            .and_then(|o| o.get("Phone").or_else(|| o.get("SmsPhone")))
+                            .and_then(Value::as_str)
+                            .or_else(|| v_inner.get("Phone").and_then(Value::as_str))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let address = first_owner
+                            .and_then(|o| o.get("Address"))
+                            .and_then(Value::as_str)
+                            .or_else(|| v_inner.get("Address").and_then(Value::as_str))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let operator_name = v_inner
+                            .get("OperatorName")
+                            .or_else(|| v_inner.get("operatorName"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let route = v_inner
+                            .get("Route")
+                            .or_else(|| v_inner.get("route"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
                         let vehicle_type = v_inner
                             .get("VehicleType")
                             .and_then(Value::as_str)
                             .unwrap_or("Vehicle")
                             .to_string();
-                        (owner_name, vehicle_type)
+                        ResolvedVehicleMeta {
+                            owner_name,
+                            vehicle_type,
+                            phone,
+                            address,
+                            route,
+                            operator_name,
+                        }
                     });
 
                 let mut probe_bill = serde_json::json!({
@@ -772,7 +947,7 @@ pub async fn submit_vehicle_payment(
     }
 
     // If vehicle could not be found or has invalid state, preserve verified payment for reconciliation
-    let Some((owner_name, vehicle_type)) = resolved_vehicle_meta else {
+    let Some(vehicle_meta) = resolved_vehicle_meta else {
         let recon_result = record_reconciliation_and_idempotency(
             idempotency_key,
             payload,
@@ -786,6 +961,25 @@ pub async fn submit_vehicle_payment(
             request_id: req_id,
         });
     };
+
+    let mut vehicle_json = serde_json::json!({
+        "id": payload.vehicle_id,
+        "vehicleNumber": payload.vehicle_number,
+        "ownerName": vehicle_meta.owner_name,
+        "vehicleType": vehicle_meta.vehicle_type,
+    });
+    if let Some(ref ph) = vehicle_meta.phone {
+        vehicle_json["phone"] = Value::String(ph.clone());
+    }
+    if let Some(ref addr) = vehicle_meta.address {
+        vehicle_json["address"] = Value::String(addr.clone());
+    }
+    if let Some(ref route) = vehicle_meta.route {
+        vehicle_json["route"] = Value::String(route.clone());
+    }
+    if let Some(ref op) = vehicle_meta.operator_name {
+        vehicle_json["operatorName"] = Value::String(op.clone());
+    }
 
     let mut new_bill_content = serde_json::json!({
         "note": "Online payment via LODBOD eSewa",
@@ -803,21 +997,18 @@ pub async fn submit_vehicle_payment(
         "billingDate": billing_date,
         "paymentVerifiedAt": payload.payment_verified_at,
         "paidAt": processed_at,
-        "vehicle": {
-            "id": payload.vehicle_id,
-            "vehicleNumber": payload.vehicle_number,
-            "ownerName": owner_name,
-            "vehicleType": vehicle_type
-        },
+        "vehicle": vehicle_json,
         "paymentMethod": "eSewa",
         "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
         "esewaTransactionId": payload.esewa_transaction_id,
         "receiptNumber": receipt_number,
-        "fiscalYearId": fiscal_year_id,
-        "status": "PAID"
+        "receiptStatus": "GENERATING_RECEIPT",
+        "fiscalYear": fiscal_year_id,
+        "status": "PAID",
+        "createdBy": { "name": payload.payment_verified_by }
     });
-    if let Some(branch) = resolved_branch {
-        new_bill_content["sanghBranch"] = Value::String(branch);
+    if let Some(ref branch) = resolved_branch {
+        new_bill_content["sanghBranch"] = Value::String(branch.clone());
     }
 
     let db_res = DatabaseResource {
@@ -825,6 +1016,7 @@ pub async fn submit_vehicle_payment(
         resource_name: Some(ResourceName::BillResource),
         inner_content: Some(new_bill_content),
         external_content: None,
+        sangh_branch: resolved_branch.clone(),
     };
 
     let db_timeout = std::time::Duration::from_secs(5);
@@ -915,19 +1107,25 @@ pub async fn submit_vehicle_payment(
     let mut db_res_with_id = db_res;
     db_res_with_id.id = Some(created_id);
     let bill_after_state = db_res_with_id.inner_content.clone();
-    s_data.cache.write().await.write(ResourceName::BillResource, created_id, db_res_with_id);
-    crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, created_id, false).await;
+    s_data
+        .cache
+        .write()
+        .await
+        .write(ResourceName::BillResource, created_id, db_res_with_id);
+    crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, created_id, false)
+        .await;
 
-    let success_result = VehiclePaymentResult {
+    let billing_id = format!("BILL-{}", created_id);
+    let generating_result = VehiclePaymentResult {
         lodbod_payment_reference_id: payload.lodbod_payment_reference_id.clone(),
         esewa_transaction_id: payload.esewa_transaction_id.clone(),
         vehicle_id: payload.vehicle_id.clone(),
         status: "SUCCESS".to_string(),
-        billing_id: Some(format!("BILL-{}", created_id)),
-        receipt_number: Some(receipt_number),
-        receipt_status: Some("GENERATED".to_string()),
+        billing_id: Some(billing_id.clone()),
+        receipt_number: Some(receipt_number.clone()),
+        receipt_status: Some("GENERATING_RECEIPT".to_string()),
         receipt_url: None,
-        processed_at: Some(processed_at),
+        processed_at: Some(processed_at.clone()),
         reason_code: None,
         message: None,
         duplicate: false,
@@ -945,14 +1143,14 @@ pub async fn submit_vehicle_payment(
             "Processed Lodbod vehicle payment {} for vehicle {} (Bill {})",
             payload.lodbod_payment_reference_id, payload.vehicle_id, created_id
         ),
-        after_state: bill_after_state,
+        after_state: bill_after_state.clone(),
         branch_override: payload.sangh_branch.clone(),
         request_id_override: Some(req_id.clone()),
         metadata: Some(serde_json::json!({
             "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
             "esewaTransactionId": payload.esewa_transaction_id,
             "vehicleId": payload.vehicle_id,
-            "receiptNumber": success_result.receipt_number,
+            "receiptNumber": generating_result.receipt_number,
         })),
         ..Default::default()
     });
@@ -960,13 +1158,163 @@ pub async fn submit_vehicle_payment(
     get_idempotency_store()
         .write()
         .unwrap()
-        .insert(idempotency_key, (payload, success_result.clone()));
+        .insert(idempotency_key.clone(), (payload.clone(), generating_result.clone()));
 
-    HttpResponse::Created().json(ApiResponse {
-        success: true,
-        data: success_result,
-        request_id: req_id,
-    })
+    let job = PdfRenderJob {
+        job_id: format!("pdf-{}-{}", created_id, Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+        bill_id: created_id,
+        billing_id,
+        lodbod_payment_reference_id: payload.lodbod_payment_reference_id.clone(),
+        esewa_transaction_id: payload.esewa_transaction_id.clone(),
+        vehicle_id: payload.vehicle_id.clone(),
+        vehicle_number: payload.vehicle_number.clone(),
+        sangh_branch: resolved_branch.or_else(|| payload.sangh_branch.clone()),
+        receipt_number,
+        paid_amount: payload.paid_amount.clone(),
+        currency: payload.currency.clone(),
+        processed_at,
+        bill_payload: bill_after_state.unwrap_or_else(|| serde_json::json!({})),
+    };
+
+    let (sse_tx, sse_rx) = tokio::sync::oneshot::channel::<(&'static str, VehiclePaymentResult)>();
+
+    match get_pdf_broker().publish(job) {
+        Ok(sub) => {
+            let s_data_bg = s_data.get_ref().clone();
+            let idemp_key_bg = idempotency_key;
+            let payload_bg = payload;
+            let base_res_bg = generating_result.clone();
+            tokio::spawn(async move {
+                let Some(event) = sub.recv().await else {
+                    let mut failed_res = base_res_bg;
+                    failed_res.receipt_status = Some("FAILED".to_string());
+                    failed_res.message = Some("PDF worker channel closed".to_string());
+                    let _ = sse_tx.send(("receipt_failed", failed_res));
+                    return;
+                };
+
+                let (event_name, final_res) = match event.status {
+                    PdfRenderStatus::Generated => {
+                        let mut res = base_res_bg;
+                        res.receipt_status = Some("GENERATED".to_string());
+                        res.receipt_url = event.receipt_url.clone();
+                        ("receipt_generated", res)
+                    }
+                    PdfRenderStatus::Failed | PdfRenderStatus::GeneratingReceipt => {
+                        let mut res = base_res_bg;
+                        res.receipt_status = Some("FAILED".to_string());
+                        res.receipt_url = None;
+                        res.message = event.error;
+                        ("receipt_failed", res)
+                    }
+                };
+
+                let updated_resource = {
+                    let mut cache = s_data_bg.cache.write().await;
+                    if let Some(existing_ref) = cache.read_ref(ResourceName::BillResource, created_id)
+                    {
+                        let mut updated = existing_ref.clone();
+                        if let Some(Value::Object(ref mut map)) = updated.inner_content {
+                            map.insert(
+                                "receiptStatus".to_string(),
+                                Value::String(
+                                    final_res
+                                        .receipt_status
+                                        .clone()
+                                        .unwrap_or_else(|| "GENERATED".to_string()),
+                                ),
+                            );
+                            if let Some(ref url) = final_res.receipt_url {
+                                map.insert("receiptUrl".to_string(), Value::String(url.clone()));
+                            }
+                        }
+                        cache.write(ResourceName::BillResource, created_id, updated.clone());
+                        Some(updated)
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(ref updated) = updated_resource {
+                    let _ = s_data_bg
+                        .db
+                        .update_resource(ResourceName::BillResource, created_id, updated)
+                        .await;
+                }
+
+                get_idempotency_store()
+                    .write()
+                    .unwrap()
+                    .insert(idemp_key_bg, (payload_bg, final_res.clone()));
+
+                let _ = sse_tx.send((event_name, final_res));
+            });
+        }
+        Err(err) => {
+            let mut failed_res = generating_result.clone();
+            failed_res.receipt_status = Some("FAILED".to_string());
+            failed_res.message = Some(err);
+            let _ = sse_tx.send(("receipt_failed", failed_res));
+        }
+    }
+
+    enum PaymentSsePhase {
+        EmitGenerating(Option<(VehiclePaymentResult, tokio::sync::oneshot::Receiver<(&'static str, VehiclePaymentResult)>)>),
+        AwaitGenerated(Option<tokio::sync::oneshot::Receiver<(&'static str, VehiclePaymentResult)>>),
+        Done,
+    }
+
+    let req_id_stream = req_id.clone();
+    let initial_phase = PaymentSsePhase::EmitGenerating(Some((generating_result, sse_rx)));
+
+    let sse_stream = stream::unfold(initial_phase, move |phase| {
+        let req_id = req_id_stream.clone();
+        async move {
+            match phase {
+                PaymentSsePhase::EmitGenerating(mut opt) => {
+                    let (gen_res, rx) = opt.take()?;
+                    let data_json = serde_json::to_string(&ApiResponse {
+                        success: true,
+                        data: gen_res,
+                        request_id: req_id,
+                    })
+                    .unwrap_or_else(|_| "{}".to_string());
+                    let chunk = format!(
+                        "id: 1\nevent: generating_receipt\ndata: {data_json}\n\n"
+                    );
+                    Some((
+                        Ok::<web::Bytes, actix_web::Error>(web::Bytes::from(chunk)),
+                        PaymentSsePhase::AwaitGenerated(Some(rx)),
+                    ))
+                }
+                PaymentSsePhase::AwaitGenerated(mut opt) => {
+                    let rx = opt.take()?;
+                    let (event_name, final_res) = match rx.await {
+                        Ok(pair) => pair,
+                        Err(_) => return None,
+                    };
+                    let data_json = serde_json::to_string(&ApiResponse {
+                        success: true,
+                        data: final_res,
+                        request_id: req_id,
+                    })
+                    .unwrap_or_else(|_| "{}".to_string());
+                    let chunk = format!("id: 2\nevent: {event_name}\ndata: {data_json}\n\n");
+                    Some((
+                        Ok::<web::Bytes, actix_web::Error>(web::Bytes::from(chunk)),
+                        PaymentSsePhase::Done,
+                    ))
+                }
+                PaymentSsePhase::Done => None,
+            }
+        }
+    });
+
+    HttpResponse::Created()
+        .insert_header((header::CONTENT_TYPE, "text/event-stream; charset=utf-8"))
+        .insert_header((header::CACHE_CONTROL, "no-cache, no-store, no-transform"))
+        .insert_header(("X-Accel-Buffering", "no"))
+        .streaming(sse_stream)
 }
 
 fn compute_overall_payment_status(vehicles: &[PaymentStatusVehicleItem]) -> &'static str {
@@ -1004,13 +1352,23 @@ fn extract_bill_status_item(bill: &DatabaseResource, inner: &Value) -> PaymentSt
         .get("receiptNumber")
         .and_then(Value::as_str)
         .map(String::from);
+    let receipt_status = inner
+        .get("receiptStatus")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| "GENERATED".to_string());
+    let receipt_url = inner
+        .get("receiptUrl")
+        .and_then(Value::as_str)
+        .map(String::from);
 
     PaymentStatusVehicleItem {
         vehicle_id,
         status: "SUCCESS".to_string(),
         billing_id,
         receipt_number,
-        receipt_status: Some("GENERATED".to_string()),
+        receipt_status: Some(receipt_status),
+        receipt_url,
     }
 }
 
@@ -1028,6 +1386,7 @@ fn push_recon_status_item(
         billing_id: item.billing_id.clone(),
         receipt_number: item.receipt_number.clone(),
         receipt_status: item.receipt_status.clone(),
+        receipt_url: item.receipt_url.clone(),
     });
 }
 
@@ -1218,8 +1577,21 @@ pub async fn create_bill(
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
-        crate::permissions::PermissionCheckOutcome::FallbackLegacy => false,
+        crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
     };
+
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut resource) {
+        return HttpResponse::Forbidden().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "TENANT_FORBIDDEN".to_string(),
+                message: msg,
+                details: vec![],
+            },
+            request_id: extract_request_id(&req),
+        });
+    }
 
     if let Some(ref mut candidate_inner) = resource.inner_content {
         let (cand_vid, cand_vnum) = extract_bill_vehicle_identity(candidate_inner);
@@ -1288,6 +1660,7 @@ pub async fn create_bill(
                                         &billing_rules,
                                     );
                                 let cand_norm = normalize_vehicle_number(&cand_vnum);
+                                let cand_branch = extract_bill_sangh_branch(candidate_inner);
                                 let vehicle_bills: Vec<&DatabaseResource> = cache
                                     .read_all(ResourceName::BillResource)
                                     .unwrap_or_default()
@@ -1295,6 +1668,17 @@ pub async fn create_bill(
                                     .filter(|b| {
                                         b.inner_content.as_ref().is_some_and(|inner| {
                                             if crate::dashboard_statistics::is_bill_ignored(inner) {
+                                                return false;
+                                            }
+                                            let bill_branch = extract_bill_sangh_branch(inner);
+                                            let same_branch =
+                                                match (cand_branch.as_deref(), bill_branch.as_deref())
+                                                {
+                                                    (Some(cb), Some(eb)) => branch_matches(cb, eb),
+                                                    (None, None) => true,
+                                                    _ => false,
+                                                };
+                                            if !same_branch {
                                                 return false;
                                             }
                                             let (b_vid, b_vnum) = extract_bill_vehicle_identity(inner);
@@ -1564,8 +1948,21 @@ pub async fn modify_bill(
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
-        crate::permissions::PermissionCheckOutcome::FallbackLegacy => false,
+        crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
     };
+
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut new_resource) {
+        return HttpResponse::Forbidden().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "TENANT_FORBIDDEN".to_string(),
+                message: msg,
+                details: vec![],
+            },
+            request_id: extract_request_id(&req),
+        });
+    }
 
     if let Some(ref mut new_inner) = new_resource.inner_content {
         let (cand_vid, cand_vnum) = extract_bill_vehicle_identity(new_inner);
@@ -1650,6 +2047,18 @@ pub async fn modify_bill(
         },
     };
 
+    if !tenant_ctx.allows_resource(&original) {
+        return HttpResponse::Forbidden().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "TENANT_FORBIDDEN".to_string(),
+                message: "Forbidden: cannot modify bill from another sanghBranch tenant".to_string(),
+                details: vec![],
+            },
+            request_id: extract_request_id(&req),
+        });
+    }
+
     let orig_inner = original.inner_content.clone();
 
     // Mark original as AMENDED in DB & Cache to keep it intact as historical record
@@ -1661,6 +2070,7 @@ pub async fn modify_bill(
             resource_name: Some(ResourceName::BillResource),
             inner_content: Some(amended_inner),
             external_content: original.external_content,
+            sangh_branch: original.sangh_branch.clone(),
         };
         let _ = s_data.db.update_resource(ResourceName::BillResource, old_id, &updated_orig).await;
         s_data.cache.write().await.write(ResourceName::BillResource, old_id, updated_orig);
@@ -1748,7 +2158,7 @@ pub async fn delete_bill(
         &req,
         &s_data,
         "BillResource",
-        crate::permissions::action::CANCEL,
+        crate::permissions::action::DELETE,
         del_branch_id,
     )
     .await
@@ -1767,7 +2177,22 @@ pub async fn delete_bill(
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
-        crate::permissions::PermissionCheckOutcome::FallbackLegacy => false,
+        crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
+            if req.extensions().get::<crate::auth::Claims>().is_some()
+                && !crate::actions::is_super_admin(&req)
+            {
+                return HttpResponse::Forbidden().json(ApiErrorResponse {
+                    success: false,
+                    error: ApiErrorDetails {
+                        code: "PERMISSION_DENIED".to_string(),
+                        message: "SuperAdmin access required to delete bill".to_string(),
+                        details: vec![],
+                    },
+                    request_id: extract_request_id(&req),
+                });
+            }
+            true
+        }
     };
 
     let mut resource = match existing {
@@ -1916,7 +2341,22 @@ pub async fn rollback_bill(
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
-        crate::permissions::PermissionCheckOutcome::FallbackLegacy => false,
+        crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
+            if req.extensions().get::<crate::auth::Claims>().is_some()
+                && !crate::actions::is_super_admin(&req)
+            {
+                return HttpResponse::Forbidden().json(ApiErrorResponse {
+                    success: false,
+                    error: ApiErrorDetails {
+                        code: "PERMISSION_DENIED".to_string(),
+                        message: "SuperAdmin access required to rollback bill".to_string(),
+                        details: vec![],
+                    },
+                    request_id: extract_request_id(&req),
+                });
+            }
+            true
+        }
     };
 
     let admin_user = req
@@ -1973,19 +2413,45 @@ pub async fn rollback_bill(
     }
 }
 
-/// Get all bill audit logs (allowed for Admin)
+/// Get all bill audit logs (SuperAdmin only)
 /// GET /api/v1/bills/logs
-pub async fn get_bill_logs(_req: HttpRequest) -> HttpResponse {
+pub async fn get_bill_logs(req: HttpRequest) -> HttpResponse {
+    if req.extensions().get::<crate::auth::Claims>().is_some()
+        && !crate::actions::is_super_admin(&req)
+    {
+        return HttpResponse::Forbidden().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "PERMISSION_DENIED".to_string(),
+                message: "SuperAdmin access required for bill logs".to_string(),
+                details: vec![],
+            },
+            request_id: extract_request_id(&req),
+        });
+    }
     let logs = crate::log::get_all_logs();
     HttpResponse::Ok().json(logs)
 }
 
-/// Get bill audit logs for a specific bill (allowed for Admin)
+/// Get bill audit logs for a specific bill (SuperAdmin only)
 /// GET /api/v1/bills/logs/{bill_id}
 pub async fn get_bill_logs_by_bill_id(
     path: web::Path<i32>,
-    _req: HttpRequest,
+    req: HttpRequest,
 ) -> HttpResponse {
+    if req.extensions().get::<crate::auth::Claims>().is_some()
+        && !crate::actions::is_super_admin(&req)
+    {
+        return HttpResponse::Forbidden().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "PERMISSION_DENIED".to_string(),
+                message: "SuperAdmin access required for bill logs".to_string(),
+                details: vec![],
+            },
+            request_id: extract_request_id(&req),
+        });
+    }
     let bill_id = path.into_inner();
     let logs = crate::log::get_logs_for_bill(bill_id);
     HttpResponse::Ok().json(logs)
@@ -2185,6 +2651,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         let bill2 = DatabaseResource {
@@ -2208,6 +2675,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         let history = extract_payment_history_for_vehicle("101", "BA-00-PA-0000", &[bill1, bill2]);
@@ -2347,6 +2815,32 @@ mod tests {
         assert!(serde_json::from_str::<GetVehicleBillingDetailsRequest>(missing_branch_json).is_err());
     }
 
+    fn parse_sse_payment_events(body: &[u8]) -> Vec<(String, Value)> {
+        let text = String::from_utf8_lossy(body);
+        let mut out = Vec::new();
+        for block in text.split("\n\n") {
+            let trimmed = block.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut event_name = String::new();
+            let mut data_raw = String::new();
+            for line in trimmed.lines() {
+                if let Some(ev) = line.strip_prefix("event:") {
+                    event_name = ev.trim().to_string();
+                } else if let Some(d) = line.strip_prefix("data:") {
+                    data_raw = d.trim().to_string();
+                }
+            }
+            if !data_raw.is_empty() {
+                let parsed: Value =
+                    serde_json::from_str(&data_raw).expect("valid JSON in SSE data field");
+                out.push((event_name, parsed));
+            }
+        }
+        out
+    }
+
     #[test]
     fn test_payment_status_response_serialization() {
         let status_data = PaymentStatusResponseData {
@@ -2360,6 +2854,7 @@ mod tests {
                     billing_id: Some("BILL-501".to_string()),
                     receipt_number: Some("ONL-000123".to_string()),
                     receipt_status: Some("GENERATED".to_string()),
+                    receipt_url: Some("/files/receipt-ONL-000123.pdf".to_string()),
                 },
                 PaymentStatusVehicleItem {
                     vehicle_id: "VH-102".to_string(),
@@ -2367,6 +2862,7 @@ mod tests {
                     billing_id: None,
                     receipt_number: None,
                     receipt_status: Some("NOT_CREATED".to_string()),
+                    receipt_url: None,
                 },
             ],
         };
@@ -2884,6 +3380,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         let bill_by_num = DatabaseResource {
@@ -2903,6 +3400,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         let bill_unrelated = DatabaseResource {
@@ -2922,6 +3420,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         let all_bills = vec![bill_by_id, bill_by_num, bill_unrelated];
@@ -2947,6 +3446,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         let history = extract_payment_history_for_vehicle("VH-10", "BA-10-PA-1010", &[bill_defaults]);
@@ -3354,6 +3854,7 @@ mod tests {
                 "status": "PAID"
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         // Reversed item order, same date, same vehicle, same total
@@ -3425,9 +3926,10 @@ mod tests {
                     b'D' => {
                         if body.first() == Some(&b'S') {
                             if last_query_is_returning {
-                                // ParameterDescription ('t', len=14, count=2, JSONB=3802, JSONB=3802)
+                                // ParameterDescription ('t', len=18, count=3, JSONB=3802, JSONB=3802, TEXT=25)
                                 resp_buf.extend_from_slice(&[
-                                    b't', 0, 0, 0, 14, 0, 2, 0, 0, 0x0e, 0xda, 0, 0, 0x0e, 0xda,
+                                    b't', 0, 0, 0, 18, 0, 3, 0, 0, 0x0e, 0xda, 0, 0, 0x0e, 0xda,
+                                    0, 0, 0, 25,
                                 ]);
                                 // RowDescription ('T', 1 field "id\0", table=0, col=0, type=23 INT4, size=4, mod=-1, fmt=1 binary)
                                 resp_buf.extend_from_slice(&[
@@ -3435,10 +3937,10 @@ mod tests {
                                     0, 0, 23, 0, 4, 0xff, 0xff, 0xff, 0xff, 0, 1,
                                 ]);
                             } else {
-                                // ParameterDescription ('t', len=18, count=3, JSONB=3802, JSONB=3802, INT4=23)
+                                // ParameterDescription ('t', len=22, count=4, JSONB=3802, JSONB=3802, TEXT=25, INT4=23)
                                 resp_buf.extend_from_slice(&[
-                                    b't', 0, 0, 0, 18, 0, 3, 0, 0, 0x0e, 0xda, 0, 0, 0x0e, 0xda,
-                                    0, 0, 0, 23,
+                                    b't', 0, 0, 0, 22, 0, 4, 0, 0, 0x0e, 0xda, 0, 0, 0x0e, 0xda,
+                                    0, 0, 0, 25, 0, 0, 0, 23,
                                 ]);
                                 // NoData ('n', len=4)
                                 resp_buf.extend_from_slice(&[b'n', 0, 0, 0, 4]);
@@ -3527,6 +4029,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         // 1. First bill creation succeeds with 201 Created
@@ -3570,6 +4073,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let req3 = actix_web::test::TestRequest::post().to_http_request();
         let resp3 = create_bill(web::Json(different_payment_bill), req3, s_data.clone()).await;
@@ -3594,6 +4098,7 @@ mod tests {
                     "Owners": [{ "Name": "Gopal Thapa", "Phone": "9841000000" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -3688,6 +4193,7 @@ mod tests {
                     "Owners": [{ "Name": "Krishna Prasad", "Phone": "9855000000" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -3745,6 +4251,7 @@ mod tests {
                     }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -4012,6 +4519,7 @@ mod tests {
                     }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -4080,6 +4588,7 @@ mod tests {
                     "Owners": [{ "Name": "Old Owner", "Phone": "9800000000" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -4209,6 +4718,7 @@ mod tests {
                     "Owners": [{ "Name": "Clean Entry Owner", "Phone": "9844444444" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -4229,6 +4739,7 @@ mod tests {
                     "metadata": { "tags": ["blacklisted"] }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -4272,6 +4783,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         // 1. Create bill
@@ -4315,6 +4827,7 @@ mod tests {
                     "Owners": [{ "Name": "Bishnu Maya", "Phone": "9801112222" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -4340,6 +4853,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let req_create = actix_web::test::TestRequest::post().to_http_request();
         let resp_create = create_bill(web::Json(manual_bill), req_create, s_data.clone()).await;
@@ -4402,6 +4916,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         // 1. Create original bill
@@ -4429,6 +4944,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let req_mod = actix_web::test::TestRequest::put().to_http_request();
         let resp_mod = modify_bill(web::Path::from(orig_id), web::Json(modified_bill.clone()), req_mod, s_data.clone()).await;
@@ -4714,6 +5230,7 @@ mod tests {
                     ]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -4740,6 +5257,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp1 = create_bill(
             web::Json(bill_branch_1.clone()),
@@ -4785,6 +5303,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp_branch_2 = create_bill(
             web::Json(bill_branch_2),
@@ -4809,6 +5328,7 @@ mod tests {
                 "items": [{ "title": "Entry", "amount": 500.0, "feeHeadId": "29" }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp_bad = create_bill(
             web::Json(bill_bad_branch),
@@ -4916,6 +5436,7 @@ mod tests {
                     "Owners": [{ "Name": "No Branch Owner", "SanghBranch": null }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let bill_null_vehicle_branch = DatabaseResource {
@@ -4931,6 +5452,7 @@ mod tests {
                 "items": [{ "title": "Entry", "amount": 500.0, "feeHeadId": "29" }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp_null = create_bill(
             web::Json(bill_null_vehicle_branch),
@@ -4970,6 +5492,7 @@ mod tests {
                         "vehicle": { "id": "VH-9101" }
                     })),
                     external_content: None,
+                    sangh_branch: None,
                 },
             );
             cache.write(
@@ -4985,6 +5508,7 @@ mod tests {
                         "vehicle": { "id": "VH-9102" }
                     })),
                     external_content: None,
+                    sangh_branch: None,
                 },
             );
         }
@@ -5267,6 +5791,7 @@ mod tests {
                     "Owners": [{ "Name": "Owner One", "Phone": "9800000001" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -5289,6 +5814,7 @@ mod tests {
                     }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -5308,6 +5834,7 @@ mod tests {
                     "Owners": [{ "Name": "Other Branch Owner", "Phone": "9800000003" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -5326,6 +5853,7 @@ mod tests {
                     "Owners": [{ "Name": "No Branch Owner", "Phone": "9800000004" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -5355,17 +5883,15 @@ mod tests {
         let bytes_ok = actix_web::body::to_bytes(resp_ok.into_body()).await.unwrap();
         let raw_ok: Value = serde_json::from_slice(&bytes_ok).unwrap();
         assert!(raw_ok["data"][0].get("paymentHistory").is_none());
-        assert!(raw_ok["data"][0]["fees"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|f| f.get("periods").is_none()));
+        assert_eq!(
+            raw_ok["data"][0]["fees"][0]["periods"].as_array().map(|a| a.len()),
+            Some(12)
+        );
         assert!(raw_ok["data"][1].get("paymentHistory").is_none());
-        assert!(raw_ok["data"][1]["fees"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|f| f.get("periods").is_none()));
+        assert_eq!(
+            raw_ok["data"][1]["fees"][0]["periods"].as_array().map(|a| a.len()),
+            Some(12)
+        );
         let parsed_ok: ApiResponse<Vec<VehicleBillingDetails>> =
             serde_json::from_slice(&bytes_ok).unwrap();
         assert_eq!(parsed_ok.data.len(), 2);
@@ -5375,16 +5901,19 @@ mod tests {
             Some("Loadboard sthaniya")
         );
         assert!(parsed_ok.data[0].payment_history.is_empty());
-        assert!(parsed_ok.data[0].fees.iter().all(|f| f.periods.is_empty()));
+        assert_eq!(parsed_ok.data[0].fees[0].periods.len(), 12);
+        assert!(parsed_ok.data[0].fees[0].periods.iter().all(|p| p.payable));
+        assert_eq!(parsed_ok.data[0].fees[1].periods.len(), 1);
+        assert!(parsed_ok.data[0].fees[1].periods[0].payable);
         assert_eq!(parsed_ok.data[0].is_sample_billing_data, None);
         assert_eq!(parsed_ok.data[0].message, None);
         assert_eq!(parsed_ok.data[1].vehicle_status, "ELIGIBLE");
         assert!(parsed_ok.data[1].payment_history.is_empty());
-        assert!(parsed_ok.data[1].fees.iter().all(|f| f.periods.is_empty()));
+        assert_eq!(parsed_ok.data[1].fees[0].periods.len(), 12);
         assert_eq!(parsed_ok.data[1].is_sample_billing_data, None);
 
         // 2. Non-Loadboard valid branch in Vehicle's SanghBranch without billing rules
-        // returns 200 OK with Loadboard sthaniya sample billing data and explicit notice
+        // returns 200 OK with Loadboard sthaniya sample billing data, payable periods, and explicit notice
         let req_non_loadboard = actix_web::test::TestRequest::post()
             .insert_header(("Authorization", "Bearer lodbod-service-secret"))
             .to_http_request();
@@ -5417,17 +5946,11 @@ mod tests {
             .unwrap();
         let raw_non_loadboard: Value = serde_json::from_slice(&bytes_non_loadboard).unwrap();
         assert!(raw_non_loadboard["data"][0].get("paymentHistory").is_none());
-        assert!(raw_non_loadboard["data"][0]["fees"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|f| f.get("periods").is_none()));
+        assert_eq!(
+            raw_non_loadboard["data"][0]["fees"][0]["periods"].as_array().map(|a| a.len()),
+            Some(12)
+        );
         assert!(raw_non_loadboard["data"][1].get("paymentHistory").is_none());
-        assert!(raw_non_loadboard["data"][1]["fees"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|f| f.get("periods").is_none()));
         let parsed_non_loadboard: ApiResponse<Vec<VehicleBillingDetails>> =
             serde_json::from_slice(&bytes_non_loadboard).unwrap();
         assert_eq!(parsed_non_loadboard.data.len(), 2);
@@ -5438,10 +5961,8 @@ mod tests {
         );
         assert_eq!(parsed_non_loadboard.data[0].fees.len(), 2);
         assert!(parsed_non_loadboard.data[0].payment_history.is_empty());
-        assert!(parsed_non_loadboard.data[0]
-            .fees
-            .iter()
-            .all(|f| f.periods.is_empty()));
+        assert_eq!(parsed_non_loadboard.data[0].fees[0].periods.len(), 12);
+        assert_eq!(parsed_non_loadboard.data[0].fees[1].periods.len(), 1);
         assert_eq!(parsed_non_loadboard.data[0].is_sample_billing_data, Some(true));
         assert_eq!(
             parsed_non_loadboard.data[0].sample_source_branch.as_deref(),
@@ -5599,6 +6120,7 @@ mod tests {
                     "Owners": [{ "Name": "Owner One", "Phone": "9800000001" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         s_data.cache.write().await.write(
@@ -5616,6 +6138,7 @@ mod tests {
                     "Owners": [{ "Name": "Owner Two", "Phone": "9800000002" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -5725,6 +6248,7 @@ mod tests {
                     "Owners": [{ "Name": "Owner One", "Phone": "9800000001" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -5753,11 +6277,12 @@ mod tests {
                     }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
         // 1. Without billing rule for "Lumbini Truck Yatayat Byawasayi Sangh":
-        // displays placeholder fee heads of "Loadboard sthaniya" without periods/paymentHistory
+        // displays placeholder fee heads of "Loadboard sthaniya" with unpaid periods (paid 2083-07 removed)
         let req_without_rules = actix_web::test::TestRequest::post()
             .insert_header(("Authorization", "Bearer lodbod-service-secret"))
             .to_http_request();
@@ -5779,11 +6304,6 @@ mod tests {
             .unwrap();
         let raw_without: Value = serde_json::from_slice(&bytes_without).unwrap();
         assert!(raw_without["data"][0].get("paymentHistory").is_none());
-        assert!(raw_without["data"][0]["fees"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|f| f.get("periods").is_none()));
         let parsed_without: ApiResponse<Vec<VehicleBillingDetails>> =
             serde_json::from_slice(&bytes_without).unwrap();
         assert_eq!(parsed_without.data.len(), 1);
@@ -5792,7 +6312,12 @@ mod tests {
         assert_eq!(parsed_without.data[0].fees[0].fee_id, "FEE-01");
         assert_eq!(parsed_without.data[0].fees[1].fee_id, "FEE-02");
         assert!(parsed_without.data[0].payment_history.is_empty());
-        assert!(parsed_without.data[0].fees.iter().all(|f| f.periods.is_empty()));
+        assert_eq!(parsed_without.data[0].fees[0].periods.len(), 11);
+        assert!(!parsed_without.data[0].fees[0]
+            .periods
+            .iter()
+            .any(|p| p.period_id == "2083-07"));
+        assert_eq!(parsed_without.data[0].fees[1].periods.len(), 1);
         assert_eq!(parsed_without.data[0].is_sample_billing_data, Some(true));
         assert_eq!(
             parsed_without.data[0].sample_source_branch.as_deref(),
@@ -5822,6 +6347,7 @@ mod tests {
                     "sthaniyaBranch": "Lumbini Truck Yatayat Byawasayi Sangh"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -5846,17 +6372,16 @@ mod tests {
             .unwrap();
         let raw_with: Value = serde_json::from_slice(&bytes_with).unwrap();
         assert!(raw_with["data"][0].get("paymentHistory").is_none());
-        assert!(raw_with["data"][0]["fees"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|f| f.get("periods").is_none()));
         let parsed_with: ApiResponse<Vec<VehicleBillingDetails>> =
             serde_json::from_slice(&bytes_with).unwrap();
         assert_eq!(parsed_with.data.len(), 1);
         assert_eq!(parsed_with.data[0].vehicle_status, "ELIGIBLE");
         assert!(parsed_with.data[0].payment_history.is_empty());
-        assert!(parsed_with.data[0].fees.iter().all(|f| f.periods.is_empty()));
+        assert_eq!(parsed_with.data[0].fees[0].periods.len(), 11);
+        assert!(!parsed_with.data[0].fees[0]
+            .periods
+            .iter()
+            .any(|p| p.period_id == "2083-07"));
         assert_eq!(parsed_with.data[0].is_sample_billing_data, None);
         assert_eq!(parsed_with.data[0].sample_source_branch, None);
         assert_eq!(parsed_with.data[0].message, None);
@@ -5881,6 +6406,7 @@ mod tests {
                     "Owners": [{ "Name": "Owner Test", "Phone": "9603265148" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -5923,14 +6449,21 @@ mod tests {
         )
         .await;
         assert_eq!(resp_multi.status(), StatusCode::CREATED);
-        let res_multi: ApiResponse<VehiclePaymentResult> = serde_json::from_slice(
+        let sse_multi = parse_sse_payment_events(
             &actix_web::body::to_bytes(resp_multi.into_body())
                 .await
                 .unwrap(),
-        )
-        .unwrap();
+        );
+        assert_eq!(sse_multi.len(), 2);
+        assert_eq!(sse_multi[0].0, "generating_receipt");
+        assert!(sse_multi[0].1["data"].get("receiptUrl").is_none());
+        assert_eq!(sse_multi[0].1["data"]["receiptStatus"], "GENERATING_RECEIPT");
+        assert_eq!(sse_multi[1].0, "receipt_generated");
+        let res_multi: ApiResponse<VehiclePaymentResult> =
+            serde_json::from_value(sse_multi[1].1.clone()).unwrap();
         assert_eq!(res_multi.data.status, "SUCCESS");
         assert_eq!(res_multi.data.receipt_status.as_deref(), Some("GENERATED"));
+        assert!(res_multi.data.receipt_url.as_deref().is_some_and(|u| u.starts_with("/files/")));
         let bill_id_1: i32 = res_multi
             .data
             .billing_id
@@ -5970,14 +6503,19 @@ mod tests {
         )
         .await;
         assert_eq!(resp_single.status(), StatusCode::CREATED);
-        let res_single: ApiResponse<VehiclePaymentResult> = serde_json::from_slice(
+        let sse_single = parse_sse_payment_events(
             &actix_web::body::to_bytes(resp_single.into_body())
                 .await
                 .unwrap(),
-        )
-        .unwrap();
+        );
+        assert_eq!(sse_single.len(), 2);
+        assert_eq!(sse_single[0].0, "generating_receipt");
+        assert!(sse_single[0].1["data"].get("receiptUrl").is_none());
+        let res_single: ApiResponse<VehiclePaymentResult> =
+            serde_json::from_value(sse_single[1].1.clone()).unwrap();
         assert_eq!(res_single.data.status, "SUCCESS");
         assert_eq!(res_single.data.receipt_status.as_deref(), Some("GENERATED"));
+        assert!(res_single.data.receipt_url.as_deref().is_some_and(|u| u.starts_with("/files/")));
         let bill_id_2: i32 = res_single
             .data
             .billing_id
@@ -6190,6 +6728,7 @@ mod tests {
                     "Owners": [{ "Name": "Auto Branch Owner", "SanghBranch": "Auto Branch One" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -6204,6 +6743,7 @@ mod tests {
                 "items": [{ "title": "Entry", "amount": 500.0, "feeHeadId": "29" }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp1 = create_bill(
             web::Json(omit_branch_bill.clone()),
@@ -6234,6 +6774,7 @@ mod tests {
                 "items": [{ "title": "Entry", "amount": 500.0, "feeHeadId": "29" }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp_dup = create_bill(
             web::Json(explicit_same_bill),
@@ -6255,6 +6796,7 @@ mod tests {
                 "items": [{ "title": "Entry", "amount": 600.0, "feeHeadId": "29" }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp_mod_bad = modify_bill(
             web::Path::from(created_id),
@@ -6301,6 +6843,7 @@ mod tests {
                 "items": [{ "title": "Entry", "amount": 500.0, "feeHeadId": "29" }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp_uncached = create_bill(
             web::Json(uncached_with_branch),
@@ -6343,6 +6886,7 @@ mod tests {
                 "items": [{ "title": "Special Fee", "amount": 900.0, "feeHeadId": "15" }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         let resp_create = create_bill(
@@ -6437,6 +6981,7 @@ mod tests {
                     "Owners": [{ "Name": "Sita Gurung", "SanghBranch": "Butwal Branch" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -6576,6 +7121,7 @@ mod tests {
                     "vehicle": { "id": "VH-SP-1" }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         get_reconciliation_store()
@@ -6755,6 +7301,7 @@ mod tests {
                         }
                     })),
                     external_content: None,
+                    sangh_branch: None,
                 },
             );
             cache.write(
@@ -6771,6 +7318,7 @@ mod tests {
                         "Owners": [{ "Name": "Test Owner", "Phone": "9841000000" }]
                     })),
                     external_content: None,
+                    sangh_branch: None,
                 },
             );
             cache.write(
@@ -6786,6 +7334,7 @@ mod tests {
                         "items": [{ "feeHeadId": "99", "amount": 100 }]
                     })),
                     external_content: None,
+                    sangh_branch: None,
                 },
             );
         }
@@ -6837,6 +7386,7 @@ mod tests {
                 "items": [{ "feeHeadId": "99", "amount": 500, "billingEntityId": "1" }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp_closed = create_bill(
             web::Json(closed_bill),
@@ -6862,6 +7412,7 @@ mod tests {
                 "items": [{ "feeHeadId": "3", "amount": 1000, "billingEntityId": "1" }]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp_missing_linked = create_bill(
             web::Json(missing_linked_bill),
@@ -6886,6 +7437,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp_valid = create_bill(
             web::Json(valid_linked_bill),
@@ -6918,6 +7470,7 @@ mod tests {
                 ]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let resp_repeat = create_bill(
             web::Json(repeat_linked_bill),
@@ -6959,6 +7512,7 @@ mod tests {
                     "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let (s_data, _) =
@@ -6980,6 +7534,22 @@ mod tests {
                 jti: None,
                 role_name: None,
                 tenant_id: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            });
+            req
+        };
+        let make_super_req = || {
+            let req = actix_web::test::TestRequest::default().to_http_request();
+            req.extensions_mut().insert(crate::auth::Claims {
+                sub: actor_email.clone(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role: crate::roles::Roles::SuperAdmin,
+                user_id: Some(99),
+                jti: None,
+                role_name: Some("SuperAdmin".to_string()),
+                tenant_id: None,
+                sangh_branch: None,
             });
             req
         };
@@ -6996,6 +7566,7 @@ mod tests {
                 "vehicle": { "id": "8801", "vehicleNumber": "BA-01-PA-8801" },
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let c_resp = create_bill(web::Json(bill_1), make_req(), s_data.clone()).await;
         assert_eq!(c_resp.status(), StatusCode::CREATED);
@@ -7015,6 +7586,7 @@ mod tests {
                 "vehicle": { "id": "8801", "vehicleNumber": "BA-01-PA-8801" },
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let m_resp = modify_bill(
             web::Path::from(bill_id),
@@ -7028,7 +7600,11 @@ mod tests {
         let modified_bill: DatabaseResource = serde_json::from_slice(&m_bytes).unwrap();
         let new_bill_id = modified_bill.id.unwrap();
 
-        let d_resp = delete_bill(web::Path::from(new_bill_id), make_req(), s_data).await;
+        // Tenant Admin cannot delete bills (403); SuperAdmin deletes bill -> 200
+        let denied_del = delete_bill(web::Path::from(new_bill_id), make_req(), s_data.clone()).await;
+        assert_eq!(denied_del.status(), StatusCode::FORBIDDEN);
+
+        let d_resp = delete_bill(web::Path::from(new_bill_id), make_super_req(), s_data).await;
         assert_eq!(d_resp.status(), StatusCode::OK);
 
         crate::audit::flush_audit_trail().await;
@@ -7091,6 +7667,7 @@ mod tests {
                     "integrations": { "tqms": { "SanghBranch": "Loadboard sthaniya" } }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -7104,6 +7681,7 @@ mod tests {
                     "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let (s_data, _) =
@@ -7141,6 +7719,7 @@ mod tests {
                 jti: None,
                 role_name: Some(role_name.to_string()),
                 tenant_id: Some("loadboard-sthaniya".to_string()),
+                sangh_branch: None,
             });
             req
         };
@@ -7160,6 +7739,7 @@ mod tests {
                     "vehicle": { "id": "9901", "vehicleNumber": "BA-01-PA-9901" }
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             mk_req(&cashier_email, crate::roles::Roles::User, "Cashier"),
             s_data.clone(),
@@ -7181,14 +7761,22 @@ mod tests {
         .await;
         assert_eq!(denied_cancel.status(), StatusCode::FORBIDDEN);
 
-        // Admin is allowed CANCEL on delete_bill and requireAudit marks auditRequired: true
-        let ok_cancel = delete_bill(
+        // Tenant Admin is denied DELETE on delete_bill -> 403; SuperAdmin succeeds -> 200
+        let denied_admin = delete_bill(
             web::Path::from(bill_id),
             mk_req(&admin_email, crate::roles::Roles::Admin, "Admin"),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(denied_admin.status(), StatusCode::FORBIDDEN);
+
+        let ok_super = delete_bill(
+            web::Path::from(bill_id),
+            mk_req(&admin_email, crate::roles::Roles::SuperAdmin, "SuperAdmin"),
             s_data,
         )
         .await;
-        assert_eq!(ok_cancel.status(), StatusCode::OK);
+        assert_eq!(ok_super.status(), StatusCode::OK);
 
         crate::audit::flush_audit_trail().await;
         let admin_logs = crate::audit::global_audit_logger()
@@ -7204,5 +7792,346 @@ mod tests {
                 .and_then(|m| m.get("auditRequired")),
             Some(&serde_json::json!(true))
         );
+    }
+
+    #[actix_web::test]
+    async fn test_submit_vehicle_payment_sse_sample_payload_generates_receipt_url_and_removes_paid_period() {
+        let s_data = create_mock_server_data().await;
+
+        s_data.cache.write().await.write(
+            ResourceName::SettingResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "fiscalYear": { "activeFiscalYears": ["2083/84"] }
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        s_data.cache.write().await.write(
+            ResourceName::VehicleResource,
+            34119,
+            DatabaseResource {
+                id: Some(34119),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 34119,
+                    "VehicleNumber": "Ko Pra-09-009-GHA-9090",
+                    "VehicleType": "Truck",
+                    "SanghBranch": "Loadboard sthaniya, Lumbini Truck Yatayat Byawasayi Sangh",
+                    "Registration": { "Status": "ACTIVE" },
+                    "Owners": [{ "Name": "Lumbini Owner", "Phone": "9800000010" }]
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        // 1. Before payment: all 12 payable periods for selected year 2083/84 (incl. 2083-07) are shown
+        let before_resp = get_vehicle_billing_details(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(GetVehicleBillingDetailsRequest {
+                vehicles: vec![LodbodVehicleQuery {
+                    vehicle_id: "34119".to_string(),
+                    sthaniya_branch: "Lumbini Truck Yatayat Byawasayi Sangh".to_string(),
+                    vehicle_number: "Ko Pra-09-009-GHA-9090".to_string(),
+                }],
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(before_resp.status(), StatusCode::OK);
+        let before_parsed: ApiResponse<Vec<VehicleBillingDetails>> = serde_json::from_slice(
+            &actix_web::body::to_bytes(before_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(before_parsed.data[0].fees[0].periods.len(), 12);
+        assert!(before_parsed.data[0].fees[0]
+            .periods
+            .iter()
+            .any(|p| p.period_id == "2083-07" && p.payable));
+
+        // 2. Submit sample payment (uses sthaniyaBranch in request JSON -> SSE publisher)
+        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let sample_ref = format!("LB-PAY-1100-{uniq}");
+        let sample_json = serde_json::json!({
+            "lodbodPaymentReferenceId": sample_ref,
+            "esewaTransactionId": "ESEWA-11021",
+            "paymentVerifiedBy": "LODBOD",
+            "paymentVerifiedAt": "2026-10-28T11:30:00+05:45",
+            "vehicleId": "34119",
+            "sthaniyaBranch": "Lumbini Truck Yatayat Byawasayi Sangh",
+            "vehicleNumber": "Ko Pra-09-009-GHA-9090",
+            "paidAmount": "2000.00",
+            "currency": "NPR",
+            "selectedFees": [
+                {
+                    "feeId": "FEE-01",
+                    "feeTitle": "Sadahitkosh Sulka",
+                    "fiscalYear": "2083/84",
+                    "billingPeriodType": "MONTH",
+                    "periods": [
+                        {
+                            "periodId": "2083-07",
+                            "amount": "2000.00"
+                        }
+                    ]
+                }
+            ]
+        });
+        let req_pay: SubmitVehiclePaymentRequest = serde_json::from_value(sample_json).unwrap();
+        let pay_resp = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(req_pay),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(pay_resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            pay_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream; charset=utf-8")
+        );
+
+        let sse_events = parse_sse_payment_events(
+            &actix_web::body::to_bytes(pay_resp.into_body()).await.unwrap(),
+        );
+        assert_eq!(sse_events.len(), 2);
+
+        // Event 1: GENERATING_RECEIPT without receiptUrl
+        assert_eq!(sse_events[0].0, "generating_receipt");
+        assert_eq!(sse_events[0].1["data"]["receiptStatus"], "GENERATING_RECEIPT");
+        assert!(sse_events[0].1["data"].get("receiptUrl").is_none());
+
+        // Event 2: GENERATED with receiptUrl
+        assert_eq!(sse_events[1].0, "receipt_generated");
+        assert_eq!(sse_events[1].1["data"]["receiptStatus"], "GENERATED");
+        let generated_url = sse_events[1].1["data"]["receiptUrl"]
+            .as_str()
+            .expect("receiptUrl set in GENERATED event");
+        assert!(generated_url.starts_with("/files/"));
+        let stored_name = generated_url.trim_start_matches("/files/");
+        let stored_path = std::env::temp_dir()
+            .join("narayani_test_pdf_uploads")
+            .join(stored_name);
+        let pdf_bytes = std::fs::read(&stored_path).expect("rendered receipt PDF written to disk");
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf_bytes.len() > 250_000);
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_text.contains("/FONTASYHIMALITTNORMAL"));
+        assert!(pdf_text.contains("/Width 1120 /Height 1100"));
+
+        // Verify GET status endpoint also exposes receiptStatus and receiptUrl
+        let status_resp = get_payment_receipt_status(
+            actix_web::test::TestRequest::get()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Path::from(sample_ref),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(status_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status_json["data"]["vehicles"][0]["receiptStatus"], "GENERATED");
+        assert_eq!(status_json["data"]["vehicles"][0]["receiptUrl"], generated_url);
+
+        // 3. After payment: paid period 2083-07 is removed from billing-details
+        let after_resp = get_vehicle_billing_details(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(GetVehicleBillingDetailsRequest {
+                vehicles: vec![LodbodVehicleQuery {
+                    vehicle_id: "34119".to_string(),
+                    sthaniya_branch: "Lumbini Truck Yatayat Byawasayi Sangh".to_string(),
+                    vehicle_number: "Ko Pra-09-009-GHA-9090".to_string(),
+                }],
+            }),
+            s_data,
+        )
+        .await;
+        assert_eq!(after_resp.status(), StatusCode::OK);
+        let after_parsed: ApiResponse<Vec<VehicleBillingDetails>> = serde_json::from_slice(
+            &actix_web::body::to_bytes(after_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_parsed.data[0].fees[0].periods.len(), 11);
+        assert!(!after_parsed.data[0].fees[0]
+            .periods
+            .iter()
+            .any(|p| p.period_id == "2083-07"));
+    }
+
+    #[actix_web::test]
+    async fn test_billing_details_uses_selected_year_in_settings_and_allows_repeated_bills_for_unique_sangh_branch() {
+        let s_data = create_mock_server_data().await;
+
+        s_data.cache.write().await.write(
+            ResourceName::SettingResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "fiscalYear": { "activeFiscalYears": ["2082/2083"] }
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        s_data.cache.write().await.write(
+            ResourceName::VehicleResource,
+            34120,
+            DatabaseResource {
+                id: Some(34120),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 34120,
+                    "VehicleNumber": "NA-02-KHA-4455",
+                    "VehicleType": "Truck",
+                    "SanghBranch": "Loadboard sthaniya, Lumbini Truck Yatayat Byawasayi Sangh",
+                    "Registration": { "Status": "ACTIVE" },
+                    "Owners": [{ "Name": "Multi Branch Owner", "Phone": "9800000020" }]
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        // 1. Billing details uses selected year 2082/2083 from SettingResource
+        let details_resp = get_vehicle_billing_details(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(GetVehicleBillingDetailsRequest {
+                vehicles: vec![LodbodVehicleQuery {
+                    vehicle_id: "34120".to_string(),
+                    sthaniya_branch: "Loadboard sthaniya".to_string(),
+                    vehicle_number: "NA-02-KHA-4455".to_string(),
+                }],
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(details_resp.status(), StatusCode::OK);
+        let details_parsed: ApiResponse<Vec<VehicleBillingDetails>> = serde_json::from_slice(
+            &actix_web::body::to_bytes(details_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(details_parsed.data[0].fees[0].fiscal_year, "2082/2083");
+        assert_eq!(details_parsed.data[0].fees[0].periods.len(), 12);
+        assert_eq!(details_parsed.data[0].fees[0].periods[0].period_id, "2082-04");
+        assert_eq!(details_parsed.data[0].fees[0].periods[11].period_id, "2083-03");
+        assert_eq!(details_parsed.data[0].fees[1].periods[0].period_id, "2082/2083");
+
+        // 2. Submit payment for 2082-07 on "Loadboard sthaniya" -> 201 Created
+        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let mut req_branch_1 = SubmitVehiclePaymentRequest {
+            lodbod_payment_reference_id: format!("LB-BR1-{uniq}"),
+            esewa_transaction_id: format!("ESEWA-BR1-{uniq}"),
+            payment_verified_by: "LODBOD".to_string(),
+            payment_verified_at: "2025-10-28T11:30:00+05:45".to_string(),
+            vehicle_id: "34120".to_string(),
+            vehicle_number: "NA-02-KHA-4455".to_string(),
+            paid_amount: "2000.00".to_string(),
+            currency: "NPR".to_string(),
+            selected_fees: vec![SelectedFee {
+                fee_id: "FEE-01".to_string(),
+                fee_title: "Sadahitkosh Sulka".to_string(),
+                fiscal_year: "2082/2083".to_string(),
+                billing_period_type: "MONTH".to_string(),
+                amount: None,
+                periods: vec![SelectedFeePeriod {
+                    period_id: "2082-07".to_string(),
+                    amount: "2000.00".to_string(),
+                }],
+            }],
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+        let resp_1 = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(req_branch_1.clone()),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_1.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(resp_1.into_body()).await.unwrap();
+
+        // Loadboard sthaniya now shows 11 periods (2082-07 removed), while Lumbini Truck still shows 12!
+        let split_details_resp = get_vehicle_billing_details(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(GetVehicleBillingDetailsRequest {
+                vehicles: vec![
+                    LodbodVehicleQuery {
+                        vehicle_id: "34120".to_string(),
+                        sthaniya_branch: "Loadboard sthaniya".to_string(),
+                        vehicle_number: "NA-02-KHA-4455".to_string(),
+                    },
+                    LodbodVehicleQuery {
+                        vehicle_id: "34120".to_string(),
+                        sthaniya_branch: "Lumbini Truck Yatayat Byawasayi Sangh".to_string(),
+                        vehicle_number: "NA-02-KHA-4455".to_string(),
+                    },
+                ],
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(split_details_resp.status(), StatusCode::OK);
+        let split_parsed: ApiResponse<Vec<VehicleBillingDetails>> = serde_json::from_slice(
+            &actix_web::body::to_bytes(split_details_resp.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(split_parsed.data[0].fees[0].periods.len(), 11);
+        assert_eq!(split_parsed.data[1].fees[0].periods.len(), 12);
+
+        // 3. Repeated bill for the SAME vehicle, SAME duration (2082-07), and SAME fee head (FEE-01)
+        // succeeds when billed to a unique sanghBranch ("Lumbini Truck Yatayat Byawasayi Sangh")
+        req_branch_1.lodbod_payment_reference_id = format!("LB-BR2-{uniq}");
+        req_branch_1.esewa_transaction_id = format!("ESEWA-BR2-{uniq}");
+        req_branch_1.sangh_branch = Some("Lumbini Truck Yatayat Byawasayi Sangh".to_string());
+        let resp_2 = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(req_branch_1.clone()),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_2.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(resp_2.into_body()).await.unwrap();
+
+        // 4. Duplicate attempt on the SAME branch returns 409 DUPLICATE_BILL
+        req_branch_1.lodbod_payment_reference_id = format!("LB-BR2-DUP-{uniq}");
+        req_branch_1.esewa_transaction_id = format!("ESEWA-BR2-DUP-{uniq}");
+        let resp_dup = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(req_branch_1),
+            s_data,
+        )
+        .await;
+        assert_eq!(resp_dup.status(), StatusCode::CONFLICT);
     }
 }

@@ -144,12 +144,19 @@ impl From<std::string::String> for ResourceName {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, Hash)]
 pub struct DatabaseResource {
     pub id: Option<i32>,
     pub resource_name: Option<ResourceName>,
     pub inner_content: Option<serde_json::Value>,
     pub external_content: Option<serde_json::Value>,
+    #[serde(
+        rename = "sanghBranch",
+        alias = "sangh_branch",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sangh_branch: Option<String>,
 }
 
 #[cfg(test)]
@@ -292,7 +299,8 @@ mod tests {
             id: Some(42),
             resource_name: Some(ResourceName::BillResource),
             inner_content: Some(serde_json::json!({ "total": 500, "note": "paid" })),
-            external_content: Some(serde_json::json!({ "verified": true }))
+            external_content: Some(serde_json::json!({ "verified": true })),
+            sangh_branch: None,
         };
 
         let serialized = serde_json::to_string(&resource).expect("serialization failed");
@@ -306,7 +314,8 @@ mod tests {
             id: None,
             resource_name: None,
             inner_content: None,
-            external_content: None
+            external_content: None,
+            sangh_branch: None,
         };
 
         let serialized = serde_json::to_string(&resource).expect("serialization failed");
@@ -321,6 +330,7 @@ mod tests {
             resource_name: Some(ResourceName::UserResource),
             inner_content: None,
             external_content: None,
+            sangh_branch: None,
         };
         let res2 = res1.clone();
         assert_eq!(res1, res2);
@@ -330,6 +340,7 @@ mod tests {
             resource_name: Some(ResourceName::UserResource),
             inner_content: None,
             external_content: None,
+            sangh_branch: None,
         };
         assert_ne!(res1, res3);
     }

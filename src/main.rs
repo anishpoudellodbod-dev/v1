@@ -553,14 +553,30 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         serde_json::json!({
             "body": {
                 "lodbodPaymentReferenceId": ctx.payment_ref,
+                "esewaTransactionId": "ESEWA-11021",
+                "paymentVerifiedBy": "LODBOD",
+                "paymentVerifiedAt": "2026-10-28T11:30:00+05:45",
                 "vehicleId": ctx.vehicle_id,
-                "vehicleNumber": ctx.vehicle_number,
-                "fiscalYear": ctx.fiscal_year,
                 "sthaniyaBranch": ctx.branch,
-                "items": [{ "feeHeadId": ctx.fee_head_id, "amount": 500 }]
+                "vehicleNumber": ctx.vehicle_number,
+                "paidAmount": "2000.00",
+                "currency": "NPR",
+                "selectedFees": [{
+                    "feeId": "FEE-01",
+                    "feeTitle": "Sadahitkosh Sulka",
+                    "fiscalYear": ctx.fiscal_year,
+                    "billingPeriodType": "MONTH",
+                    "periods": [{ "periodId": "2083-07", "amount": "2000.00" }]
+                }]
             }
         }),
-        serde_json::json!({ "success": true, "receipt": sample_bill }),
+        serde_json::json!({
+            "stream": "text/event-stream (SSE)",
+            "events": [
+                { "event": "generating_receipt", "receiptStatus": "GENERATING_RECEIPT" },
+                { "event": "receipt_generated", "receiptStatus": "GENERATED", "receiptUrl": "/files/receipt-ONL-000001.pdf", "sampleBill": sample_bill }
+            ]
+        }),
     );
     push_route(
         &mut routes,
@@ -786,7 +802,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/logs/actions",
-        "Bearer JWT (Admin)",
+        "Bearer JWT (SuperAdmin)",
         serde_json::json!({ "query": { "limit": 50 } }),
         sample_logs.clone(),
     );
@@ -794,7 +810,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/logs/actions/{resource_name}",
-        "Bearer JWT (Admin)",
+        "Bearer JWT (SuperAdmin)",
         serde_json::json!({ "pathParams": { "resource_name": "BillResource" } }),
         sample_logs,
     );
@@ -802,7 +818,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/audit",
-        "Bearer JWT (Admin)",
+        "Bearer JWT (SuperAdmin)",
         serde_json::json!({ "query": { "limit": 50 } }),
         sample_audit.clone(),
     );
@@ -810,7 +826,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/audit/entity/{resource_name}/{resource_id}",
-        "Bearer JWT (Admin)",
+        "Bearer JWT (SuperAdmin)",
         serde_json::json!({ "pathParams": { "resource_name": "BillResource", "resource_id": ctx.bill_id } }),
         sample_audit.clone(),
     );
@@ -818,7 +834,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/audit/summary",
-        "Bearer JWT (Admin)",
+        "Bearer JWT (SuperAdmin)",
         serde_json::json!({}),
         serde_json::json!({ "totalEntries": 0, "sampleEntries": sample_audit }),
     );
@@ -826,7 +842,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "POST",
         "/api/v1/migrations/run",
-        "Bearer JWT (Admin)",
+        "Bearer JWT (SuperAdmin)",
         serde_json::json!({}),
         serde_json::json!({
             "success": true,
@@ -1073,8 +1089,12 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
             &mut routes,
             "GET",
             format!("/api/v1/read/{r_str}/{{id}}"),
-            "Bearer JWT (User|Admin|Operator)",
-            serde_json::json!({ "pathParams": { "id": sample_id }, "note": "supports id=all" }),
+            "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+            serde_json::json!({
+                "pathParams": { "id": sample_id },
+                "queryParams": { "batch_size": "25 (optional positive integer or 'none'; used when id=all)" },
+                "note": "Numeric id returns JSON; id=all returns SSE (first event=metadata for all items, subsequent events=data chunks; also accepts /{batch_size})"
+            }),
             r_samples.clone(),
         );
         push_route(
@@ -1181,6 +1201,7 @@ pub async fn create_admin_user_if_not_exists(db: &Database) {
         inner_content: Some(admin_inner.clone()),
         external_content: None,
         resource_name: Some(resource::ResourceName::UserResource),
+        sangh_branch: None,
     };
     match db
         .create_resource(resource::ResourceName::UserResource, resource)
@@ -1206,6 +1227,115 @@ pub async fn create_admin_user_if_not_exists(db: &Database) {
             println!("Failed to create admin user: {:?}", err);
         }
     }
+}
+
+pub async fn create_super_admin_user_if_not_exists(db: &Database) {
+    let email = env::var("SUPER_ADMIN_EMAIL")
+        .unwrap_or_else(|_| "superadmin@narayanisangh.com".to_string());
+    let password =
+        env::var("SUPER_ADMIN_PASSWORD").unwrap_or_else(|_| "SuperAdmin@123".to_string());
+
+    if let Ok(users) = db.read_all_resource(resource::ResourceName::UserResource).await {
+        let exists = users.iter().any(|u| {
+            u.inner_content
+                .as_ref()
+                .and_then(|c| c.get("email"))
+                .and_then(|e| e.as_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(&email))
+                || u.inner_content
+                    .as_ref()
+                    .and_then(|c| c.get("role").or_else(|| c.get("userRole")))
+                    .and_then(|r| r.as_str())
+                    .is_some_and(crate::permissions::is_super_admin_role)
+        });
+        if exists {
+            return;
+        }
+    }
+
+    let super_admin_inner = serde_json::json!({
+        "email": email,
+        "password": password,
+        "role": "SuperAdmin",
+    });
+
+    let resource = DatabaseResource {
+        id: None,
+        inner_content: Some(super_admin_inner),
+        external_content: None,
+        resource_name: Some(resource::ResourceName::UserResource),
+        sangh_branch: None,
+    };
+    match db
+        .create_resource(resource::ResourceName::UserResource, resource)
+        .await
+    {
+        Ok(id) => println!("SuperAdmin user created successfully (id={id})"),
+        Err(err) => println!("Failed to create SuperAdmin user: {:?}", err),
+    }
+}
+
+pub async fn backfill_sangh_branch_for_all_resources(db: &Database) -> ResourceMigrationStats {
+    let mut stats = ResourceMigrationStats::default();
+    let default_branch = access::get_setting_sangh_branch_from_db(db)
+        .await
+        .unwrap_or_else(|| "Loadboard sthaniya".to_string());
+
+    for &resource_name in &db.resource_name {
+        let items = match db.read_all_resource(resource_name).await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        for mut item in items {
+            let Some(id) = item.id else {
+                continue;
+            };
+            let is_super_admin_user = resource_name == resource::ResourceName::UserResource
+                && item
+                    .inner_content
+                    .as_ref()
+                    .and_then(|v| v.get("role").or_else(|| v.get("userRole")))
+                    .and_then(|r| r.as_str())
+                    .is_some_and(crate::permissions::is_super_admin_role);
+            if is_super_admin_user {
+                stats.skipped += 1;
+                continue;
+            }
+            let existing_col = item
+                .sangh_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let derived = narayani_core::extract_sangh_branch_from_resource(&item)
+                .unwrap_or_else(|| default_branch.clone());
+            let needs_inner_update = item
+                .inner_content
+                .as_ref()
+                .and_then(narayani_core::extract_sangh_branch_from_value)
+                .is_none();
+            if existing_col.is_some() && !needs_inner_update {
+                stats.skipped += 1;
+                continue;
+            }
+            item.sangh_branch = Some(derived.clone());
+            if let Some(ref mut inner) = item.inner_content {
+                if needs_inner_update {
+                    narayani_core::set_sangh_branch_on_value(inner, &derived);
+                }
+            }
+            match db.update_resource(resource_name, id, &item).await {
+                Ok(()) => stats.updated += 1,
+                Err(_) => stats.failed += 1,
+            }
+        }
+    }
+
+    if let Err(err) = db.ensure_row_level_security().await {
+        eprintln!("Failed to enforce PostgreSQL RLS during backfill: {:?}", err);
+    }
+
+    stats
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -1377,9 +1507,10 @@ pub async fn migrate_fiscal_year_id_to_fiscal_year(db: &Database) {
 pub async fn run_migrations_handler(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
     let sthaniya_stats = run_sthaniya_branch_migration(&s_data.db).await;
     let fy_stats = run_fiscal_year_migration(&s_data.db).await;
+    let sangh_branch_stats = backfill_sangh_branch_for_all_resources(&s_data.db).await;
 
     let rules_changed = sthaniya_stats.updated > 0 || fy_stats.billing_rules.updated > 0;
-    let bills_changed = fy_stats.bills.updated > 0;
+    let bills_changed = fy_stats.bills.updated > 0 || sangh_branch_stats.updated > 0;
     let mut cache_refreshed = false;
 
     if rules_changed || bills_changed {
@@ -1431,6 +1562,7 @@ pub async fn run_migrations_handler(s_data: web::Data<Arc<ServerData>>) -> HttpR
                 "failed": sthaniya_stats.failed,
             },
             "fiscalYearIdToFiscalYear": fy_stats,
+            "sanghBranchBackfill": sangh_branch_stats,
         },
         "cacheRefreshed": cache_refreshed,
     }))
@@ -1483,11 +1615,12 @@ async fn main() -> std::io::Result<()> {
 
     // Create database tables if they don't exist
     let client = Arc::new(client);
-    let db = Database::new(client.clone());
+    let mut db = Database::new(client.clone());
 
     if env::args().any(|arg| arg == "--run-migrations") {
         add_sthaniya_branch_to_billing_rule_resources(&db).await;
         migrate_fiscal_year_id_to_fiscal_year(&db).await;
+        let _ = backfill_sangh_branch_for_all_resources(&db).await;
         println!("One-off migrations finished; exiting (--run-migrations).");
         return Ok(());
     }
@@ -1502,7 +1635,13 @@ async fn main() -> std::io::Result<()> {
     if let Err(e) = db.create_report_tables().await {
         eprintln!("Error creating report projection tables: {}", e);
     }
+    if let Err(e) = db.ensure_row_level_security().await {
+        eprintln!("Error enforcing PostgreSQL Row-Level Security: {}", e);
+    } else {
+        db.enable_rls_session();
+    }
     create_admin_user_if_not_exists(&db).await;
+    create_super_admin_user_if_not_exists(&db).await;
 
     let mut cache = cache::Cache::new();
     println!("Loading cache from database...");
@@ -1531,6 +1670,16 @@ async fn main() -> std::io::Result<()> {
     )
     .await;
     let _tls_config = load_tls_config()?;
+    let pdf_workers = env::var("PDF_WORKER_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+        });
+    billing_actions::init_pdf_pubsub_workers(pdf_workers);
     let app_port = env::var("APP_PORT").unwrap_or_else(|_| "5001".to_owned());
     println!("Starting server on port {}", app_port);
     // Create and start HTTPS server
@@ -1564,6 +1713,7 @@ async fn main() -> std::io::Result<()> {
                         roles::Roles::User,
                         roles::Roles::Admin,
                         roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
                     ]))
                     .configure(access::configure_routes),
             )
@@ -1573,6 +1723,7 @@ async fn main() -> std::io::Result<()> {
                         roles::Roles::User,
                         roles::Roles::Admin,
                         roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
                     ]))
                     .configure(permissions::configure_routes),
             )
@@ -1615,6 +1766,12 @@ async fn main() -> std::io::Result<()> {
             // )
             .service(
                 web::scope("/api/v1/dashboard")
+                    .wrap(middleware::AuthMiddleware::with_roles(&[
+                        roles::Roles::User,
+                        roles::Roles::Admin,
+                        roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
+                    ]))
                     .route(
                         "/statistics",
                         web::get().to(dashboard_statistics::get_dashboard_statistics),
@@ -1625,17 +1782,85 @@ async fn main() -> std::io::Result<()> {
                     )
                     .service(web::scope("/members").configure(members::configure_routes)),
             )
-            .service(web::scope("/api/v1/members").configure(members::configure_routes))
-            .service(web::scope("/api/v1/sms").configure(sms::configure_routes))
+            .service(
+                web::scope("/api/v1/members")
+                    .wrap(middleware::AuthMiddleware::with_roles(&[
+                        roles::Roles::User,
+                        roles::Roles::Admin,
+                        roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
+                    ]))
+                    .configure(members::configure_routes),
+            )
+            .service(
+                web::scope("/api/v1/sms")
+                    .wrap(middleware::AuthMiddleware::with_roles(&[
+                        roles::Roles::User,
+                        roles::Roles::Admin,
+                        roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
+                    ]))
+                    .configure(sms::configure_routes),
+            )
             .service(
                 web::scope("/api/v1/tqms")
-                    .route("/search", web::post().to(tqms_integration::search_vehicles))
-                    .route("/validate/{vehicle_number}", web::get().to(tqms_integration::validate_vehicle))
-                    .route("/vehicle_details/{vehicle_number}", web::get().to(tqms_integration::get_vehicle_details))
-                    .route("/vehicle_documents/{vehicle_number}", web::get().to(tqms_integration::get_vehicle_documents))
-                    .route("/sync", web::get().to(tqms_integration::sync_vehicles_tqms))
-                    .route("/sync/{concurency}", web::get().to(tqms_integration::sync_vehicle_tqms_concurrency_limited))
-                    .route("/stream_sync/{batch_size}/{concurrency}", web::get().to(tqms_integration::stream_sync_vehicles_tqms))
+                    .service(
+                        web::resource("/search")
+                            .route(web::post().to(tqms_integration::search_vehicles))
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
+                                roles::Roles::Admin,
+                                roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
+                            ])),
+                    )
+                    .service(
+                        web::resource("/validate/{vehicle_number}")
+                            .route(web::get().to(tqms_integration::validate_vehicle))
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
+                                roles::Roles::Admin,
+                                roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
+                            ])),
+                    )
+                    .service(
+                        web::resource("/vehicle_details/{vehicle_number}")
+                            .route(web::get().to(tqms_integration::get_vehicle_details))
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
+                                roles::Roles::Admin,
+                                roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
+                            ])),
+                    )
+                    .service(
+                        web::resource("/vehicle_documents/{vehicle_number}")
+                            .route(web::get().to(tqms_integration::get_vehicle_documents))
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
+                                roles::Roles::Admin,
+                                roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
+                            ])),
+                    )
+                    .service(
+                        web::resource("/sync")
+                            .route(web::get().to(tqms_integration::sync_vehicles_tqms))
+                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
+                    )
+                    .service(
+                        web::resource("/sync/{concurency}")
+                            .route(
+                                web::get().to(tqms_integration::sync_vehicle_tqms_concurrency_limited),
+                            )
+                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
+                    )
+                    .service(
+                        web::resource("/stream_sync/{batch_size}/{concurrency}")
+                            .route(web::get().to(tqms_integration::stream_sync_vehicles_tqms))
+                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
+                    ),
             )
             .service(
                 web::scope("/api/v1/streams")
@@ -1645,6 +1870,7 @@ async fn main() -> std::io::Result<()> {
                     roles::Roles::User,
                     roles::Roles::Admin,
                     roles::Roles::Operator,
+                    roles::Roles::SuperAdmin,
                 ]))
             )
             .service(
@@ -1671,6 +1897,7 @@ async fn main() -> std::io::Result<()> {
                                 roles::Roles::User,
                                 roles::Roles::Admin,
                                 roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
                             ])),
                     )
                     .service(
@@ -1679,27 +1906,28 @@ async fn main() -> std::io::Result<()> {
                             .wrap(middleware::AuthMiddleware::with_roles(&[
                                 roles::Roles::Admin,
                                 roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
                             ])),
                     )
                     .service(
                         web::resource("/delete/{id}")
                             .route(web::delete().to(billing_actions::delete_bill))
-                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin)),
+                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
                     )
                     .service(
                         web::resource("/rollback/{id}")
                             .route(web::post().to(billing_actions::rollback_bill))
-                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin)),
+                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
                     )
                     .service(
                         web::resource("/logs")
                             .route(web::get().to(billing_actions::get_bill_logs))
-                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin)),
+                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
                     )
                     .service(
                         web::resource("/logs/{bill_id}")
                             .route(web::get().to(billing_actions::get_bill_logs_by_bill_id))
-                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin)),
+                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
                     ),
             )
             .service(
@@ -1708,6 +1936,7 @@ async fn main() -> std::io::Result<()> {
                         roles::Roles::User,
                         roles::Roles::Admin,
                         roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
                     ]))
                     .configure(vehicle_history::configure_routes),
             )
@@ -1717,6 +1946,7 @@ async fn main() -> std::io::Result<()> {
                         roles::Roles::User,
                         roles::Roles::Admin,
                         roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
                     ]))
                     .configure(settings::configure_routes),
             )
@@ -1726,22 +1956,23 @@ async fn main() -> std::io::Result<()> {
                         roles::Roles::User,
                         roles::Roles::Admin,
                         roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
                     ]))
                     .configure(reports::configure_routes),
             )
             .service(
                 web::scope("/api/v1/logs")
-                    .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin))
+                    .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin))
                     .configure(log::configure_routes),
             )
             .service(
                 web::scope("/api/v1/audit")
-                    .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin))
+                    .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin))
                     .configure(audit::configure_routes),
             )
             .service(
                 web::scope("/api/v1/migrations")
-                    .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin))
+                    .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin))
                     .route("/run", web::post().to(run_migrations_handler)),
             )
             .route("/files/{filename}", web::get().to(file_upload::serve_public_file))
@@ -1752,6 +1983,7 @@ async fn main() -> std::io::Result<()> {
                         roles::Roles::User,
                         roles::Roles::Admin,
                         roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
                     ]))
                     .app_data(web::PayloadConfig::new(26 * 1024 * 1024))
                     .route("/upload", web::post().to(file_upload::upload_file)),
@@ -1770,6 +2002,7 @@ async fn main() -> std::io::Result<()> {
                         roles::Roles::User,
                         roles::Roles::Admin,
                         roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
                     ]))
                     .route("/create/{resource_name}", web::post().to(actions::write))
                     .route(
@@ -1781,6 +2014,10 @@ async fn main() -> std::io::Result<()> {
                         web::get().to(tqms_integration::read_all_vehicle_types),
                     )
                     .route("/read/{resource_name}/{id}", web::get().to(actions::read))
+                    .route(
+                        "/read/{resource_name}/{id}/{batch_size}",
+                        web::get().to(actions::read_with_batch_size),
+                    )
                     .route(
                         "/get_vehicles_tqms",
                         web::get().to(tqms_integration::get_vehicle_from_tqms),
@@ -1820,6 +2057,7 @@ mod tests {
                     "resourceType": "FEE_HEAD"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -1836,6 +2074,7 @@ mod tests {
                     "billingEntityId": 1
                 })),
                 external_content: Some(serde_json::json!({ "createdTime": "2026-11-16T10:11:27Z" })),
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -1849,6 +2088,7 @@ mod tests {
                     "sthaniyaBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1909,6 +2149,7 @@ mod tests {
                     "paymentMethod": "नगद"
                 })),
                 external_content: Some(serde_json::json!({ "createdTime": "2026-11-17T09:55:09Z" })),
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -1921,6 +2162,7 @@ mod tests {
                     "fiscalyearid": "any-value"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -1933,6 +2175,7 @@ mod tests {
                     "fiscalYear": "2083/2084"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1949,6 +2192,7 @@ mod tests {
                     "resourceType": "BILLING_RULE"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -1962,6 +2206,7 @@ mod tests {
                     "resourceType": "FEE_HEAD"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -1975,6 +2220,7 @@ mod tests {
                     "resourceType": "FEE_HEAD"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -2086,6 +2332,7 @@ mod tests {
                     "SanghBranch": "Gandaki Branch"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -2099,6 +2346,7 @@ mod tests {
                     "total": 1500
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -2112,6 +2360,7 @@ mod tests {
                     "role": "Operator"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -2125,6 +2374,7 @@ mod tests {
                     "url": "/files/12345-1-bluebook.png"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -2196,7 +2446,7 @@ mod tests {
             .find(|r| r["path"] == "/api/v1/migrations/run")
             .expect("migrations/run route documented");
         assert_eq!(migrations_route["method"], "POST");
-        assert_eq!(migrations_route["auth"], "Bearer JWT (Admin)");
+        assert_eq!(migrations_route["auth"], "Bearer JWT (SuperAdmin)");
     }
 
     #[actix_web::test]
@@ -2212,6 +2462,7 @@ mod tests {
                 "fiscalYearId": "legacy-fy-uuid-1"
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let bill_before = DatabaseResource {
             id: Some(601),
@@ -2222,6 +2473,7 @@ mod tests {
                 "totalAmount": 500
             })),
             external_content: None,
+            sangh_branch: None,
         };
         state.seed(ResourceName::BillingRuleResource, rule_before.clone());
         state.seed(ResourceName::BillResource, bill_before.clone());
@@ -2238,7 +2490,7 @@ mod tests {
                 .app_data(s_data.clone())
                 .service(
                     web::scope("/api/v1/migrations")
-                        .wrap(middleware::AuthMiddleware::with_role(roles::Roles::Admin))
+                        .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin))
                         .route("/run", web::post().to(run_migrations_handler)),
                 ),
         )
@@ -2257,30 +2509,29 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
-        // 2. Non-admin User -> 403
-        let user_token = auth::create_jwt_with_role("user@test.com", &roles::Roles::User)
-            .expect("user jwt");
-        let req_user = test::TestRequest::post()
-            .uri("/api/v1/migrations/run")
-            .insert_header((AUTHORIZATION, format!("Bearer {user_token}")))
-            .to_request();
-        let err_user = test::try_call_service(&app, req_user)
-            .await
-            .err()
-            .expect("expected forbidden");
-        assert_eq!(
-            err_user.as_response_error().status_code(),
-            StatusCode::FORBIDDEN
-        );
+        // 2. Non-SuperAdmin User and tenant Admin -> 403
+        for denied_role in [roles::Roles::User, roles::Roles::Admin] {
+            let token = auth::create_jwt_with_role("caller@test.com", &denied_role).expect("jwt");
+            let req = test::TestRequest::post()
+                .uri("/api/v1/migrations/run")
+                .insert_header((AUTHORIZATION, format!("Bearer {token}")))
+                .to_request();
+            let err = test::try_call_service(&app, req)
+                .await
+                .err()
+                .expect("expected forbidden");
+            assert_eq!(err.as_response_error().status_code(), StatusCode::FORBIDDEN);
+        }
 
-        // 3. Admin -> 200 and migrates both DB and cache
-        let admin_token = auth::create_jwt_with_role("admin@test.com", &roles::Roles::Admin)
-            .expect("admin jwt");
-        let req_admin = test::TestRequest::post()
+        // 3. SuperAdmin -> 200 and migrates DB, cache, and sanghBranch backfill
+        let super_token =
+            auth::create_jwt_with_role("superadmin@test.com", &roles::Roles::SuperAdmin)
+                .expect("super admin jwt");
+        let req_super = test::TestRequest::post()
             .uri("/api/v1/migrations/run")
-            .insert_header((AUTHORIZATION, format!("Bearer {admin_token}")))
+            .insert_header((AUTHORIZATION, format!("Bearer {super_token}")))
             .to_request();
-        let resp = test::call_service(&app, req_admin).await;
+        let resp = test::call_service(&app, req_super).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         let body: serde_json::Value = test::read_body_json(resp).await;
@@ -2355,7 +2606,7 @@ mod tests {
         // 4. Second run is idempotent with cacheRefreshed == false
         let req_second = test::TestRequest::post()
             .uri("/api/v1/migrations/run")
-            .insert_header((AUTHORIZATION, format!("Bearer {admin_token}")))
+            .insert_header((AUTHORIZATION, format!("Bearer {super_token}")))
             .to_request();
         let resp_second = test::call_service(&app, req_second).await;
         assert_eq!(resp_second.status(), StatusCode::OK);
@@ -2370,5 +2621,108 @@ mod tests {
             body_second["migrations"]["fiscalYearIdToFiscalYear"]["bills"]["updated"],
             0
         );
+    }
+
+    #[actix_web::test]
+    async fn test_create_super_admin_and_backfill_sangh_branch() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "integrations": { "tqms": { "SanghBranch": "Loadboard sthaniya" } }
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "vehicleNumber": "BA-01-PA-1010"
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(11),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "vehicleNumber": "LU-02-KHA-1111",
+                    "SanghBranch": "Branch Beta"
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        let (s_data, db_state) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+
+        create_super_admin_user_if_not_exists(&s_data.db).await;
+        create_super_admin_user_if_not_exists(&s_data.db).await;
+
+        {
+            let guard = db_state.lock().await;
+            let users = guard.tables.get("userresource").cloned().unwrap_or_default();
+            let super_users: Vec<_> = users
+                .iter()
+                .filter(|u| {
+                    u.inner_content
+                        .as_ref()
+                        .and_then(|c| c.get("role"))
+                        .and_then(|r| r.as_str())
+                        == Some("SuperAdmin")
+                })
+                .collect();
+            assert_eq!(super_users.len(), 1);
+            assert_eq!(super_users[0].sangh_branch, None);
+        }
+
+        let stats1 = backfill_sangh_branch_for_all_resources(&s_data.db).await;
+        assert_eq!(stats1.updated, 1);
+        assert_eq!(stats1.failed, 0);
+
+        {
+            let guard = db_state.lock().await;
+            let vehicles = guard
+                .tables
+                .get("vehicleresource")
+                .cloned()
+                .unwrap_or_default();
+            let v10 = vehicles.iter().find(|v| v.id == Some(10)).unwrap();
+            assert_eq!(v10.sangh_branch.as_deref(), Some("Loadboard sthaniya"));
+            assert_eq!(
+                v10.inner_content.as_ref().unwrap()["sanghBranch"],
+                "Loadboard sthaniya"
+            );
+            let v11 = vehicles.iter().find(|v| v.id == Some(11)).unwrap();
+            assert_eq!(v11.sangh_branch.as_deref(), Some("Branch Beta"));
+
+            let users = guard.tables.get("userresource").cloned().unwrap_or_default();
+            let super_user = users
+                .iter()
+                .find(|u| {
+                    u.inner_content
+                        .as_ref()
+                        .and_then(|c| c.get("role"))
+                        .and_then(|r| r.as_str())
+                        == Some("SuperAdmin")
+                })
+                .unwrap();
+            assert_eq!(super_user.sangh_branch, None);
+        }
+
+        let stats2 = backfill_sangh_branch_for_all_resources(&s_data.db).await;
+        assert_eq!(stats2.updated, 0);
+        assert_eq!(stats2.failed, 0);
     }
 }

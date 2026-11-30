@@ -42,6 +42,10 @@ pub struct BillResource {
     pub payment_method: Option<String>,
     #[serde(rename = "receiptNumber")]
     pub receipt_number: Option<String>,
+    #[serde(rename = "receiptStatus", default, skip_serializing_if = "Option::is_none")]
+    pub receipt_status: Option<String>,
+    #[serde(rename = "receiptUrl", default, skip_serializing_if = "Option::is_none")]
+    pub receipt_url: Option<String>,
     #[serde(rename = "lodbodPaymentReferenceId")]
     pub lodbod_payment_reference_id: Option<String>,
     #[serde(rename = "esewaTransactionId")]
@@ -297,7 +301,14 @@ pub struct SubmitVehiclePaymentRequest {
     pub currency: String,
     #[serde(rename = "selectedFees")]
     pub selected_fees: Vec<SelectedFee>,
-    #[serde(rename = "sanghBranch", alias = "SanghBranch", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "sanghBranch",
+        alias = "SanghBranch",
+        alias = "sthaniyaBranch",
+        alias = "SthaniyaBranch",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sangh_branch: Option<String>,
 }
 
@@ -338,6 +349,8 @@ pub struct PaymentStatusVehicleItem {
     pub receipt_number: Option<String>,
     #[serde(rename = "receiptStatus")]
     pub receipt_status: Option<String>,
+    #[serde(rename = "receiptUrl", default, skip_serializing_if = "Option::is_none")]
+    pub receipt_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -753,9 +766,9 @@ pub fn generate_applicable_fees(
 
     let mut sadahitkosh_periods = Vec::with_capacity(month_periods.len());
     for (pid, plabel, due) in month_periods {
-        let paid_match = paid_history
-            .iter()
-            .find(|h| h.fee_id == "FEE-01" && h.billing_period == pid);
+        let paid_match = paid_history.iter().find(|h| {
+            h.fee_id.eq_ignore_ascii_case("FEE-01") && h.billing_period.trim() == pid
+        });
 
         if let Some(hist) = paid_match {
             sadahitkosh_periods.push(PeriodItem {
@@ -795,10 +808,9 @@ pub fn generate_applicable_fees(
     };
 
     let membership_paid = paid_history.iter().find(|h| {
-        h.fee_id == "FEE-02"
-            && (h.fiscal_year == current_fiscal_year
-                || (current_fiscal_year == "2083/2084" && h.fiscal_year == "2083/84")
-                || (current_fiscal_year == "2083/84" && h.fiscal_year == "2083/2084"))
+        h.fee_id.eq_ignore_ascii_case("FEE-02")
+            && (h.fiscal_year.trim() == current_fiscal_year.trim()
+                || parse_fiscal_year(&h.fiscal_year) == (bs_start_year, bs_end_year))
     });
 
     let fee2_due = format!("{}-10-31", ad_start_year);
@@ -843,9 +855,10 @@ pub fn generate_applicable_fees(
     vec![fee1, fee2]
 }
 
-pub fn extract_payment_history_from_iter<'a, I>(
+pub fn extract_payment_history_for_branch_from_iter<'a, I>(
     vehicle_id: &str,
     vehicle_number: &str,
+    target_branch: Option<&str>,
     bills: I,
 ) -> Vec<PaymentHistoryItem>
 where
@@ -855,6 +868,7 @@ where
     let norm_req_num = normalize_vehicle_number(vehicle_number);
     let has_vid = !vehicle_id.is_empty();
     let has_vnum = !norm_req_num.is_empty();
+    let target_branch_trimmed = target_branch.map(str::trim).filter(|s| !s.is_empty());
 
     for bill in bills {
         let Some(inner) = &bill.inner_content else {
@@ -862,8 +876,22 @@ where
         };
 
         if let Some(status) = inner.get("status").and_then(Value::as_str) {
-            if status == "DELETED" {
+            let st = status.trim();
+            if st.eq_ignore_ascii_case("DELETED")
+                || st.eq_ignore_ascii_case("CANCELLED")
+                || st.eq_ignore_ascii_case("VOID")
+                || st.eq_ignore_ascii_case("AMENDED")
+                || st.eq_ignore_ascii_case("ROLLED_BACK")
+            {
                 continue;
+            }
+        }
+
+        if let Some(req_branch) = target_branch_trimmed {
+            if let Some(bill_branch) = extract_bill_sangh_branch(inner) {
+                if !branch_matches(&bill_branch, req_branch) {
+                    continue;
+                }
             }
         }
 
@@ -910,7 +938,8 @@ where
             .unwrap_or("REC-000000")
             .to_string();
         let fiscal_year = inner
-            .get("fiscalYearId")
+            .get("fiscalYear")
+            .or_else(|| inner.get("fiscalYearId"))
             .and_then(Value::as_str)
             .unwrap_or("2083/84")
             .to_string();
@@ -931,8 +960,17 @@ where
                 let amount_str = format!("{:.2}", amount_num);
                 let fee_id = item
                     .get("ruleId")
+                    .or_else(|| item.get("feeId"))
                     .and_then(Value::as_str)
-                    .map(|r| format!("FEE-0{}", r))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|r| {
+                        if r.len() >= 4 && r[..4].eq_ignore_ascii_case("FEE-") {
+                            r.to_uppercase()
+                        } else {
+                            format!("FEE-0{}", r)
+                        }
+                    })
                     .unwrap_or_else(|| format!("FEE-{:02}", idx + 1));
                 let period_id = item
                     .get("periodId")
@@ -960,6 +998,17 @@ where
     }
 
     history
+}
+
+pub fn extract_payment_history_from_iter<'a, I>(
+    vehicle_id: &str,
+    vehicle_number: &str,
+    bills: I,
+) -> Vec<PaymentHistoryItem>
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    extract_payment_history_for_branch_from_iter(vehicle_id, vehicle_number, None, bills)
 }
 
 pub fn extract_payment_history_for_vehicle(
@@ -1136,6 +1185,7 @@ pub fn extract_bill_total_cents(inner: &Value) -> Option<i64> {
 pub fn branch_matches(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
         || (!(a.is_ascii() && b.is_ascii()) && a.to_lowercase() == b.to_lowercase())
+        || narayani_core::sangh_branch_token_matches(a, b)
 }
 
 pub fn extract_trimmed_branch_str(val: Option<&Value>) -> Option<String> {
@@ -1178,23 +1228,25 @@ pub fn collect_branch_values(val: Option<&Value>, out: &mut Vec<String>) {
     }
 }
 
-/// Extracts `sanghBranch` / `SanghBranch` from a bill's top-level object, `vehicle`, `branch`, or `items`.
+/// Extracts `sanghBranch` / `SanghBranch` / `sthaniyaBranch` / `SthaniyaBranch`
+/// from a bill's top-level object, `vehicle`, `branch`, or `items`.
 pub fn extract_bill_sangh_branch(inner: &Value) -> Option<String> {
-    if let Some(b) = extract_trimmed_branch_str(
-        inner
-            .get("sanghBranch")
-            .or_else(|| inner.get("SanghBranch")),
-    ) {
+    fn from_obj(obj: &Value) -> Option<String> {
+        for key in ["sanghBranch", "SanghBranch", "sthaniyaBranch", "SthaniyaBranch"] {
+            if let Some(b) = extract_trimmed_branch_str(obj.get(key)) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    if let Some(b) = from_obj(inner) {
         return Some(b);
     }
 
     for nested_key in ["vehicle", "branch"] {
         if let Some(nested) = inner.get(nested_key) {
-            if let Some(b) = extract_trimmed_branch_str(
-                nested
-                    .get("sanghBranch")
-                    .or_else(|| nested.get("SanghBranch")),
-            ) {
+            if let Some(b) = from_obj(nested) {
                 return Some(b);
             }
         }
@@ -1202,10 +1254,7 @@ pub fn extract_bill_sangh_branch(inner: &Value) -> Option<String> {
 
     if let Some(items) = inner.get("items").and_then(Value::as_array) {
         for item in items {
-            if let Some(b) = extract_trimmed_branch_str(
-                item.get("sanghBranch")
-                    .or_else(|| item.get("SanghBranch")),
-            ) {
+            if let Some(b) = from_obj(item) {
                 return Some(b);
             }
         }
@@ -1498,6 +1547,27 @@ pub fn is_same_bill_date_vehicle_payment(candidate: &Value, existing: &Value) ->
     let exist_items = existing.get("items").and_then(Value::as_array);
     if let (Some(ci), Some(ei)) = (cand_items, exist_items) {
         if !ci.is_empty() && !ei.is_empty() {
+            let items_have_period_id = ci.iter().any(|i| {
+                i.get("periodId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            }) && ei.iter().any(|i| {
+                i.get("periodId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
+            if !items_have_period_id {
+                for key in ["periodStart", "periodEnd"] {
+                    if let (Some(cv), Some(ev)) = (
+                        candidate.get(key).and_then(Value::as_str).map(str::trim),
+                        existing.get(key).and_then(Value::as_str).map(str::trim),
+                    ) {
+                        if !cv.is_empty() && !ev.is_empty() && !cv.eq_ignore_ascii_case(ev) {
+                            return false;
+                        }
+                    }
+                }
+            }
             return items_represent_same_payment(ci, ei);
         }
     }

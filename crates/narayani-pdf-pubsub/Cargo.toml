@@ -1,0 +1,14 @@
+[package]
+name = "narayani-pdf-pubsub"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+narayani-core.workspace = true
+narayani-date.workspace = true
+narayani-file-upload.workspace = true

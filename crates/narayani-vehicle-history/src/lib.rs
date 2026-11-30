@@ -1173,6 +1173,7 @@ mod tests {
                 "previousVehicleNumbers": ["Na-1-KA-1000"]
             })),
             external_content: None,
+            sangh_branch: None,
         };
         let map = VehicleAliasMap::build([&v1], std::iter::empty());
 

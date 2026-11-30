@@ -1,7 +1,54 @@
-use narayani_core::resource::{DatabaseResource, ResourceName};
 use futures_util::future::try_join_all;
+use narayani_core::resource::{DatabaseResource, ResourceName};
+use narayani_core::{extract_sangh_branch_from_resource, TenantContext};
 use std::sync::Arc;
-use tokio_postgres::{self}; // Add ResourceName import assuming it's in the same module
+use tokio_postgres::{self};
+
+pub fn rls_policy_ddl_for_table(table: &str) -> String {
+    let clean = table.trim();
+    format!(
+        r#"
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sangh_branch TEXT;
+ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
+ALTER TABLE {table} FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS {table}_tenant_rls_policy ON {table};
+CREATE POLICY {table}_tenant_rls_policy ON {table}
+USING (
+    current_setting('app.is_super_admin', true) = 'true'
+    OR (
+        COALESCE(btrim(sangh_branch), '') <> ''
+        AND EXISTS (
+            SELECT 1
+            FROM regexp_split_to_table(COALESCE(current_setting('app.current_sangh_branch', true), ''), '[,;]') AS allowed(tok)
+            WHERE btrim(tok) <> ''
+              AND (
+                  lower(btrim(sangh_branch)) = lower(btrim(tok))
+                  OR btrim(regexp_replace(lower(btrim(sangh_branch)), '[^a-z0-9]+', '-', 'g'), '-')
+                   = btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-')
+              )
+        )
+    )
+)
+WITH CHECK (
+    current_setting('app.is_super_admin', true) = 'true'
+    OR (
+        COALESCE(btrim(sangh_branch), '') <> ''
+        AND EXISTS (
+            SELECT 1
+            FROM regexp_split_to_table(COALESCE(current_setting('app.current_sangh_branch', true), ''), '[,;]') AS allowed(tok)
+            WHERE btrim(tok) <> ''
+              AND (
+                  lower(btrim(sangh_branch)) = lower(btrim(tok))
+                  OR btrim(regexp_replace(lower(btrim(sangh_branch)), '[^a-z0-9]+', '-', 'g'), '-')
+                   = btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-')
+              )
+        )
+    )
+);
+"#,
+        table = clean
+    )
+}
 
 pub async fn connect_to_db(
     database_url: &str,
@@ -20,6 +67,8 @@ pub async fn connect_to_db(
 pub struct Database {
     pub resource_name: Vec<ResourceName>,
     pub client: Arc<tokio_postgres::Client>,
+    pub rls_lock: Arc<tokio::sync::Mutex<()>>,
+    pub rls_session_enabled: bool,
 }
 
 impl Database {
@@ -44,19 +93,110 @@ impl Database {
         Database {
             resource_name,
             client,
+            rls_lock: Arc::new(tokio::sync::Mutex::new(())),
+            rls_session_enabled: false,
+        }
+    }
+
+    pub fn with_rls_session(mut self) -> Self {
+        self.rls_session_enabled = true;
+        self
+    }
+
+    pub fn enable_rls_session(&mut self) {
+        self.rls_session_enabled = true;
+    }
+
+    pub fn is_rls_session_enabled(&self) -> bool {
+        self.rls_session_enabled
+    }
+
+    async fn begin_rls_tx(
+        &self,
+        ctx: &TenantContext,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, tokio_postgres::Error> {
+        if !self.rls_session_enabled {
+            return Ok(None);
+        }
+        let guard = self.rls_lock.lock().await;
+        if let Err(err) = self.client.batch_execute("BEGIN").await {
+            return Err(err);
+        }
+        if let Err(err) = self
+            .client
+            .query(
+                "SELECT set_config('app.is_super_admin', $1, true), set_config('app.current_sangh_branch', $2, true);",
+                &[&ctx.rls_is_super_admin_flag(), &ctx.rls_sangh_branch_setting()],
+            )
+            .await
+        {
+            let _ = self.client.batch_execute("ROLLBACK").await;
+            return Err(err);
+        }
+        Ok(Some(guard))
+    }
+
+    async fn finish_rls_tx<T>(
+        &self,
+        guard: Option<tokio::sync::MutexGuard<'_, ()>>,
+        res: Result<T, tokio_postgres::Error>,
+    ) -> Result<T, tokio_postgres::Error> {
+        let Some(_guard) = guard else {
+            return res;
+        };
+        match res {
+            Ok(val) => {
+                self.client.batch_execute("COMMIT").await?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.client.batch_execute("ROLLBACK").await;
+                Err(err)
+            }
         }
     }
 
     pub async fn create_tables(&self) -> Result<(), tokio_postgres::Error> {
         for resource in &self.resource_name {
+            let table = resource.table_name();
             let query = format!(
-                "CREATE TABLE IF NOT EXISTS {} (id SERIAL PRIMARY KEY, inner_content JSONB, external_content JSONB);",
-                resource.table_name()
+                "CREATE TABLE IF NOT EXISTS {table} (id SERIAL PRIMARY KEY, inner_content JSONB, external_content JSONB, sangh_branch TEXT);\
+                 ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sangh_branch TEXT;\
+                 CREATE INDEX IF NOT EXISTS idx_{table}_sangh_branch ON {table} (lower(btrim(sangh_branch)));",
+                table = table
             );
-            self.client.execute(&query[..], &[]).await?;
+            self.client.batch_execute(&query).await?;
         }
 
         Ok(())
+    }
+
+    pub async fn ensure_row_level_security(&self) -> Result<(), tokio_postgres::Error> {
+        for resource in &self.resource_name {
+            let ddl = rls_policy_ddl_for_table(&resource.table_name());
+            self.client.batch_execute(&ddl).await?;
+        }
+        let report_ddl = rls_policy_ddl_for_table("report_receipts");
+        self.client.batch_execute(&report_ddl).await?;
+        Ok(())
+    }
+
+    fn row_to_resource(resource_name: ResourceName, row: &tokio_postgres::Row) -> DatabaseResource {
+        let id: i32 = row.get(0);
+        let inner_content: Option<serde_json::Value> = row.get(1);
+        let external_content: Option<serde_json::Value> = row.get(2);
+        let sangh_branch: Option<String> = row.try_get(3).ok().flatten();
+        let mut res = DatabaseResource {
+            id: Some(id),
+            resource_name: Some(resource_name),
+            inner_content,
+            external_content,
+            sangh_branch,
+        };
+        if res.sangh_branch.is_none() {
+            res.sangh_branch = extract_sangh_branch_from_resource(&res);
+        }
+        res
     }
 
     pub async fn read_resource(
@@ -64,70 +204,79 @@ impl Database {
         resource_name: ResourceName,
         id: i32,
     ) -> Result<DatabaseResource, tokio_postgres::Error> {
+        self.read_resource_scoped(resource_name, id, &TenantContext::SuperAdmin)
+            .await
+    }
+
+    pub async fn read_resource_scoped(
+        &self,
+        resource_name: ResourceName,
+        id: i32,
+        ctx: &TenantContext,
+    ) -> Result<DatabaseResource, tokio_postgres::Error> {
         let query = format!(
-            "SELECT * FROM {} WHERE id = $1;",
+            "SELECT id, inner_content, external_content, sangh_branch FROM {} WHERE id = $1;",
             resource_name.table_name()
         );
-        let rows = self.client.query(&query[..], &[&id]).await?;
+        let guard = self.begin_rls_tx(ctx).await?;
+        let rows_res = self.client.query(&query[..], &[&id]).await;
+        let rows = self.finish_rls_tx(guard, rows_res).await?;
         if rows.is_empty() {
             return Ok(DatabaseResource {
                 id: None,
                 resource_name: Some(resource_name),
                 inner_content: None,
                 external_content: None,
+                sangh_branch: None,
             });
-        } else {
-            let row = &rows[0];
-            let id: i32 = row.get(0);
-            let inner_content: Option<serde_json::Value> = row.get(1);
-            let external_content: Option<serde_json::Value> = row.get(2);
-            let resource = DatabaseResource {
-                id: Some(id),
-                resource_name: Some(resource_name),
-                inner_content,
-                external_content,
-            };
-            Ok(resource)
         }
+        let resource = Self::row_to_resource(resource_name, &rows[0]);
+        if !ctx.allows_resource(&resource) {
+            return Ok(DatabaseResource {
+                id: None,
+                resource_name: Some(resource_name),
+                inner_content: None,
+                external_content: None,
+                sangh_branch: None,
+            });
+        }
+        Ok(resource)
     }
 
     pub async fn read_all_resource(
         &self,
         resource_name: ResourceName,
     ) -> Result<Vec<DatabaseResource>, tokio_postgres::Error> {
+        self.read_all_resource_scoped(resource_name, &TenantContext::SuperAdmin)
+            .await
+    }
+
+    pub async fn read_all_resource_scoped(
+        &self,
+        resource_name: ResourceName,
+        ctx: &TenantContext,
+    ) -> Result<Vec<DatabaseResource>, tokio_postgres::Error> {
         let query = format!(
-            "SELECT id, inner_content, external_content FROM {};",
+            "SELECT id, inner_content, external_content, sangh_branch FROM {};",
             resource_name.table_name()
         );
-        let rows = self.client.query(&query[..], &[]).await?;
+        let guard = self.begin_rls_tx(ctx).await?;
+        let rows_res = self.client.query(&query[..], &[]).await;
+        let rows = self.finish_rls_tx(guard, rows_res).await?;
         let mut resources = Vec::with_capacity(rows.len());
         for row in rows {
-            let id: i32 = row.get(0);
-            let inner_content: Option<serde_json::Value> = row.get(1);
-            let external_content: Option<serde_json::Value> = row.get(2);
-            let resource = DatabaseResource {
-                id: Some(id),
-                resource_name: Some(resource_name),
-                inner_content,
-                external_content,
-            };
-            resources.push(resource);
+            let resource = Self::row_to_resource(resource_name, &row);
+            if ctx.allows_resource(&resource) {
+                resources.push(resource);
+            }
         }
         Ok(resources)
     }
 
-    pub async fn create_resource(
-        &self,
-        resource_name: ResourceName,
-        resource: impl std::borrow::Borrow<DatabaseResource>,
-    ) -> Result<i32, tokio_postgres::Error> {
-        let resource = resource.borrow();
-        let query = format!(
-            "INSERT INTO {} (inner_content, external_content) VALUES ($1, $2) RETURNING id;",
-            resource_name.table_name()
-        );
-        // Stamp creation time (second precision) into external_content as `createdTime`
-        let mut external_content = resource.external_content.clone();
+    fn prepare_external_content_for_create(
+        external: &Option<serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        let mut external_content = external.clone();
         let created_time = serde_json::Value::String(
             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         );
@@ -138,18 +287,56 @@ impl Database {
             None | Some(serde_json::Value::Null) => {
                 external_content = Some(serde_json::json!({ "createdTime": created_time }));
             }
-            // Non-object external content cannot hold a key; leave it untouched
             Some(_) => {}
         }
-        let rows = self
+        external_content
+    }
+
+    pub async fn create_resource(
+        &self,
+        resource_name: ResourceName,
+        resource: impl std::borrow::Borrow<DatabaseResource>,
+    ) -> Result<i32, tokio_postgres::Error> {
+        self.create_resource_with_ctx(resource_name, resource.borrow(), &TenantContext::SuperAdmin)
+            .await
+    }
+
+    async fn create_resource_with_ctx(
+        &self,
+        resource_name: ResourceName,
+        resource: &DatabaseResource,
+        ctx: &TenantContext,
+    ) -> Result<i32, tokio_postgres::Error> {
+        let query = format!(
+            "INSERT INTO {} (inner_content, external_content, sangh_branch) VALUES ($1, $2, $3) RETURNING id;",
+            resource_name.table_name()
+        );
+        let external_content = Self::prepare_external_content_for_create(&resource.external_content);
+        let sangh_branch = extract_sangh_branch_from_resource(resource);
+        let guard = self.begin_rls_tx(ctx).await?;
+        let rows_res = self
             .client
             .query(
                 &query[..],
-                &[&resource.inner_content, &external_content],
+                &[&resource.inner_content, &external_content, &sangh_branch],
             )
-            .await?;
+            .await;
+        let rows = self.finish_rls_tx(guard, rows_res).await?;
         let id: i32 = rows[0].get(0);
         Ok(id)
+    }
+
+    pub async fn create_resource_scoped(
+        &self,
+        resource_name: ResourceName,
+        resource: &DatabaseResource,
+        ctx: &TenantContext,
+    ) -> Result<i32, String> {
+        let mut scoped = resource.clone();
+        ctx.enforce_write_on_resource(&mut scoped)?;
+        self.create_resource_with_ctx(resource_name, &scoped, ctx)
+            .await
+            .map_err(|e| format!("Database error: {}", e))
     }
 
     pub async fn batch_create_resources(
@@ -172,18 +359,56 @@ impl Database {
         id: i32,
         resource: impl std::borrow::Borrow<DatabaseResource>,
     ) -> Result<(), tokio_postgres::Error> {
-        let resource = resource.borrow();
+        self.update_resource_with_ctx(
+            resource_name,
+            id,
+            resource.borrow(),
+            &TenantContext::SuperAdmin,
+        )
+        .await
+    }
+
+    async fn update_resource_with_ctx(
+        &self,
+        resource_name: ResourceName,
+        id: i32,
+        resource: &DatabaseResource,
+        ctx: &TenantContext,
+    ) -> Result<(), tokio_postgres::Error> {
         let query = format!(
-            "UPDATE {} SET inner_content = $1, external_content = $2 WHERE id = $3;",
+            "UPDATE {} SET inner_content = $1, external_content = $2, sangh_branch = $3 WHERE id = $4;",
             resource_name.table_name()
         );
-        self.client
+        let sangh_branch = extract_sangh_branch_from_resource(resource);
+        let guard = self.begin_rls_tx(ctx).await?;
+        let exec_res = self
+            .client
             .execute(
                 &query[..],
-                &[&resource.inner_content, &resource.external_content, &id],
+                &[
+                    &resource.inner_content,
+                    &resource.external_content,
+                    &sangh_branch,
+                    &id,
+                ],
             )
-            .await?;
+            .await;
+        self.finish_rls_tx(guard, exec_res).await?;
         Ok(())
+    }
+
+    pub async fn update_resource_scoped(
+        &self,
+        resource_name: ResourceName,
+        id: i32,
+        resource: &DatabaseResource,
+        ctx: &TenantContext,
+    ) -> Result<(), String> {
+        let mut scoped = resource.clone();
+        ctx.enforce_write_on_resource(&mut scoped)?;
+        self.update_resource_with_ctx(resource_name, id, &scoped, ctx)
+            .await
+            .map_err(|e| format!("Database error: {}", e))
     }
 
     pub async fn delete_resource(
@@ -191,19 +416,34 @@ impl Database {
         resource_name: ResourceName,
         id: i32,
     ) -> Result<(), tokio_postgres::Error> {
+        self.delete_resource_scoped(resource_name, id, &TenantContext::SuperAdmin)
+            .await
+    }
+
+    pub async fn delete_resource_scoped(
+        &self,
+        resource_name: ResourceName,
+        id: i32,
+        ctx: &TenantContext,
+    ) -> Result<(), tokio_postgres::Error> {
         let query = format!(
             "DELETE FROM {} WHERE id = $1;",
             resource_name.table_name()
         );
-        self.client.execute(&query[..], &[&id]).await?;
+        let guard = self.begin_rls_tx(ctx).await?;
+        let exec_res = self.client.execute(&query[..], &[&id]).await;
+        self.finish_rls_tx(guard, exec_res).await?;
         Ok(())
     }
+
     pub async fn delete_all_resources(
         &self,
         resource_name: ResourceName,
     ) -> Result<(), tokio_postgres::Error> {
         let query = format!("DELETE FROM {};", resource_name.table_name());
-        self.client.execute(&query[..], &[]).await?;
+        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
+        let exec_res = self.client.execute(&query[..], &[]).await;
+        self.finish_rls_tx(guard, exec_res).await?;
         Ok(())
     }
     pub async fn delete_tables(&self) -> Result<(), tokio_postgres::Error> {
@@ -223,6 +463,7 @@ impl Database {
                 status TEXT NOT NULL DEFAULT 'PAID',
                 branch_id TEXT NOT NULL DEFAULT '',
                 branch_name_lower TEXT NOT NULL DEFAULT '',
+                sangh_branch TEXT NOT NULL DEFAULT '',
                 fiscal_year_id TEXT NOT NULL DEFAULT '',
                 fiscal_year_canonical TEXT NOT NULL DEFAULT '',
                 created_by_id TEXT NOT NULL DEFAULT '',
@@ -283,6 +524,9 @@ impl Database {
                 ON report_receipt_items (receipt_id);
             CREATE INDEX IF NOT EXISTS idx_rva_curr_vid
                 ON report_vehicle_aliases (current_vehicle_id);
+            ALTER TABLE report_receipts ADD COLUMN IF NOT EXISTS sangh_branch TEXT NOT NULL DEFAULT '';
+            CREATE INDEX IF NOT EXISTS idx_rr_sangh_branch
+                ON report_receipts (lower(btrim(sangh_branch)));
         "#;
         self.client.batch_execute(ddl).await
     }
@@ -311,7 +555,7 @@ impl Database {
         let stmt = r#"
             INSERT INTO report_receipts (
                 receipt_id, receipt_number, billing_type, status,
-                branch_id, branch_name_lower, fiscal_year_id, fiscal_year_canonical,
+                branch_id, branch_name_lower, sangh_branch, fiscal_year_id, fiscal_year_canonical,
                 created_by_id, created_by_name, created_by_username,
                 vehicle_id, vehicle_number_norm, vehicle_type_norm,
                 customer_name, customer_phone,
@@ -320,13 +564,13 @@ impl Database {
                 payment_method, paid_at, created_at
             ) VALUES (
                 $1, $2, $3, $4,
-                $5, $6, $7, $8,
-                $9, $10, $11,
-                $12, $13, $14,
-                $15, $16,
-                NULLIF($17, '')::date, NULLIF($18, '')::date, NULLIF($19, '')::date, NULLIF($20, '')::date,
-                $21, $22, $23, $24, $25,
-                $26, $27, $28
+                $5, $6, $7, $8, $9,
+                $10, $11, $12,
+                $13, $14, $15,
+                $16, $17,
+                NULLIF($18, '')::date, NULLIF($19, '')::date, NULLIF($20, '')::date, NULLIF($21, '')::date,
+                $22, $23, $24, $25, $26,
+                $27, $28, $29
             )
             ON CONFLICT (receipt_id) DO UPDATE SET
                 receipt_number = EXCLUDED.receipt_number,
@@ -334,6 +578,7 @@ impl Database {
                 status = EXCLUDED.status,
                 branch_id = EXCLUDED.branch_id,
                 branch_name_lower = EXCLUDED.branch_name_lower,
+                sangh_branch = EXCLUDED.sangh_branch,
                 fiscal_year_id = EXCLUDED.fiscal_year_id,
                 fiscal_year_canonical = EXCLUDED.fiscal_year_canonical,
                 created_by_id = EXCLUDED.created_by_id,
@@ -358,86 +603,96 @@ impl Database {
                 created_at = EXCLUDED.created_at;
         "#;
 
-        self.client
-            .execute(
-                stmt,
-                &[
-                    &proj.receipt_id,
-                    &proj.receipt_number,
-                    &proj.billing_type,
-                    &proj.status,
-                    &proj.branch_id,
-                    &proj.branch_name_lower,
-                    &proj.fiscal_year_id,
-                    &proj.fiscal_year_canonical,
-                    &proj.created_by_id,
-                    &proj.created_by_name,
-                    &proj.created_by_username,
-                    &proj.vehicle_id,
-                    &proj.vehicle_number_norm,
-                    &proj.vehicle_type_norm,
-                    &proj.customer_name,
-                    &proj.customer_phone,
-                    &pdate_iso,
-                    &bdate_iso,
-                    &pstart_iso,
-                    &pend_iso,
-                    &proj.billing_months,
-                    &proj.subtotal,
-                    &proj.discount,
-                    &proj.vat_amount,
-                    &proj.total_amount,
-                    &proj.payment_method,
-                    &proj.paid_at,
-                    &proj.created_at,
-                ],
-            )
-            .await?;
-
-        self.client
-            .execute(
-                "DELETE FROM report_receipt_items WHERE receipt_id = $1;",
-                &[&proj.receipt_id],
-            )
-            .await?;
-
-        let item_stmt = r#"
-            INSERT INTO report_receipt_items (
-                receipt_id, item_index, fee_head_id, fee_title_norm, billing_entity_id, amount
-            ) VALUES ($1, $2, $3, $4, $5, $6)
-            ON CONFLICT (receipt_id, item_index) DO UPDATE SET
-                fee_head_id = EXCLUDED.fee_head_id,
-                fee_title_norm = EXCLUDED.fee_title_norm,
-                billing_entity_id = EXCLUDED.billing_entity_id,
-                amount = EXCLUDED.amount;
-        "#;
-
-        for item in &proj.items {
-            let idx_i32 = item.item_index as i32;
+        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
+        let upsert_res: Result<(), tokio_postgres::Error> = async {
             self.client
                 .execute(
-                    item_stmt,
+                    stmt,
                     &[
                         &proj.receipt_id,
-                        &idx_i32,
-                        &item.fee_head_id,
-                        &item.fee_title_norm,
-                        &item.billing_entity_id,
-                        &item.amount,
+                        &proj.receipt_number,
+                        &proj.billing_type,
+                        &proj.status,
+                        &proj.branch_id,
+                        &proj.branch_name_lower,
+                        &proj.sangh_branch,
+                        &proj.fiscal_year_id,
+                        &proj.fiscal_year_canonical,
+                        &proj.created_by_id,
+                        &proj.created_by_name,
+                        &proj.created_by_username,
+                        &proj.vehicle_id,
+                        &proj.vehicle_number_norm,
+                        &proj.vehicle_type_norm,
+                        &proj.customer_name,
+                        &proj.customer_phone,
+                        &pdate_iso,
+                        &bdate_iso,
+                        &pstart_iso,
+                        &pend_iso,
+                        &proj.billing_months,
+                        &proj.subtotal,
+                        &proj.discount,
+                        &proj.vat_amount,
+                        &proj.total_amount,
+                        &proj.payment_method,
+                        &proj.paid_at,
+                        &proj.created_at,
                     ],
                 )
                 .await?;
+
+            self.client
+                .execute(
+                    "DELETE FROM report_receipt_items WHERE receipt_id = $1;",
+                    &[&proj.receipt_id],
+                )
+                .await?;
+
+            let item_stmt = r#"
+                INSERT INTO report_receipt_items (
+                    receipt_id, item_index, fee_head_id, fee_title_norm, billing_entity_id, amount
+                ) VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (receipt_id, item_index) DO UPDATE SET
+                    fee_head_id = EXCLUDED.fee_head_id,
+                    fee_title_norm = EXCLUDED.fee_title_norm,
+                    billing_entity_id = EXCLUDED.billing_entity_id,
+                    amount = EXCLUDED.amount;
+            "#;
+
+            for item in &proj.items {
+                let idx_i32 = item.item_index as i32;
+                self.client
+                    .execute(
+                        item_stmt,
+                        &[
+                            &proj.receipt_id,
+                            &idx_i32,
+                            &item.fee_head_id,
+                            &item.fee_title_norm,
+                            &item.billing_entity_id,
+                            &item.amount,
+                        ],
+                    )
+                    .await?;
+            }
+            Ok(())
         }
+        .await;
+        self.finish_rls_tx(guard, upsert_res).await?;
         Ok(())
     }
 
     pub async fn delete_report_receipt(&self, bill_id: i32) -> Result<(), tokio_postgres::Error> {
-        self.client
+        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
+        let exec_res = self
+            .client
             .execute(
                 "DELETE FROM report_receipts WHERE receipt_id = $1;",
                 &[&bill_id],
             )
-            .await?;
+            .await;
+        self.finish_rls_tx(guard, exec_res).await?;
         Ok(())
     }
 
@@ -506,10 +761,12 @@ impl Database {
         &self,
         index: &crate::report_index::ReportIndex,
     ) -> Result<usize, tokio_postgres::Error> {
-        let count_row = self
+        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
+        let count_res = self
             .client
             .query_one("SELECT COUNT(*) FROM report_receipts;", &[])
-            .await?;
+            .await;
+        let count_row = self.finish_rls_tx(guard, count_res).await?;
         let existing: i64 = count_row.get(0);
         if existing > 0 || index.receipts.is_empty() {
             return Ok(0);
@@ -520,5 +777,22 @@ impl Database {
             inserted += 1;
         }
         Ok(inserted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rls_policy_ddl_enforces_sangh_branch_and_super_admin_bypass() {
+        let ddl = rls_policy_ddl_for_table("vehicleresource");
+        assert!(ddl.contains("ADD COLUMN IF NOT EXISTS sangh_branch TEXT"));
+        assert!(ddl.contains("ENABLE ROW LEVEL SECURITY"));
+        assert!(ddl.contains("FORCE ROW LEVEL SECURITY"));
+        assert!(ddl.contains("CREATE POLICY vehicleresource_tenant_rls_policy ON vehicleresource"));
+        assert!(ddl.contains("current_setting('app.is_super_admin', true) = 'true'"));
+        assert!(ddl.contains("current_setting('app.current_sangh_branch', true)"));
+        assert!(ddl.contains("WITH CHECK"));
     }
 }

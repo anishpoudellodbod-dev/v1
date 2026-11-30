@@ -1,7 +1,8 @@
 use crate::access::PermissionErrorHttpExt;
 use crate::resource::{DatabaseResource, ResourceName};
 use crate::ServerData;
-use actix_web::{web, HttpResponse, HttpMessage};
+use actix_web::{web, HttpMessage, HttpResponse};
+use narayani_core::{extract_sangh_branch_from_resource, TenantContext};
 
 use std::sync::Arc;
 
@@ -12,15 +13,459 @@ fn is_uncached_resource(resource_name: ResourceName) -> bool {
     )
 }
 
+pub fn is_super_admin(req: &actix_web::HttpRequest) -> bool {
+    req.extensions()
+        .get::<crate::auth::Claims>()
+        .is_some_and(crate::auth::Claims::is_super_admin)
+}
+
+pub fn is_admin(req: &actix_web::HttpRequest) -> bool {
+    req.extensions()
+        .get::<crate::auth::Claims>()
+        .is_some_and(|claims| {
+            claims.role.is_admin_or_above()
+                || crate::permissions::is_super_admin_role(&claims.effective_role_name())
+        })
+}
+
+fn non_default_tenant_claim(claims: &crate::auth::Claims) -> Option<String> {
+    let t = claims.tenant_id.as_deref()?.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("default")
+        || t.eq_ignore_ascii_case("platform")
+    {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn find_user_branch_in_cache(
+    claims: &crate::auth::Claims,
+    cache: &crate::cache::Cache,
+) -> Option<String> {
+    let users = cache.read_all(ResourceName::UserResource).ok()?;
+    let matched = users.into_iter().find(|u| {
+        if let Some(uid) = claims.user_id {
+            if u.id == Some(uid) {
+                return true;
+            }
+        }
+        u.inner_content.as_ref().is_some_and(|inner| {
+            inner
+                .get("email")
+                .or_else(|| inner.get("username"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|e| e.trim().eq_ignore_ascii_case(claims.sub.trim()))
+        })
+    })?;
+    extract_sangh_branch_from_resource(matched)
+}
+
+fn requested_branch_filter(req: &actix_web::HttpRequest, query_branch: Option<&str>) -> Option<String> {
+    if let Some(hdr) = req
+        .headers()
+        .get("X-Sangh-Branch")
+        .or_else(|| req.headers().get("X-Tenant-Id"))
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = hdr.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("all") {
+            return Some(trimmed.to_string());
+        }
+    }
+    query_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(String::from)
+}
+
+pub fn resolve_request_tenant_context_from_cache(
+    req: &actix_web::HttpRequest,
+    cache: &crate::cache::Cache,
+    query_branch: Option<&str>,
+) -> TenantContext {
+    let claims_opt = req.extensions().get::<crate::auth::Claims>().cloned();
+    match claims_opt {
+        None => {
+            if let Some(hdr) = req
+                .headers()
+                .get("X-Sangh-Branch")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            {
+                TenantContext::tenant(hdr)
+            } else {
+                TenantContext::SuperAdmin
+            }
+        }
+        Some(claims) if claims.is_super_admin() => {
+            let filter = requested_branch_filter(req, query_branch);
+            TenantContext::super_admin(filter.as_deref())
+        }
+        Some(claims) => {
+            let branch = claims
+                .effective_sangh_branch()
+                .map(String::from)
+                .or_else(|| find_user_branch_in_cache(&claims, cache))
+                .or_else(|| non_default_tenant_claim(&claims))
+                .unwrap_or_default();
+            TenantContext::tenant(branch)
+        }
+    }
+}
+
+pub async fn resolve_request_tenant_context(
+    req: &actix_web::HttpRequest,
+    s_data: &ServerData,
+) -> TenantContext {
+    let claims_opt = req.extensions().get::<crate::auth::Claims>().cloned();
+    match claims_opt {
+        None => {
+            if let Some(hdr) = req
+                .headers()
+                .get("X-Sangh-Branch")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            {
+                TenantContext::tenant(hdr)
+            } else {
+                TenantContext::SuperAdmin
+            }
+        }
+        Some(claims) if claims.is_super_admin() => {
+            let filter = requested_branch_filter(req, None);
+            TenantContext::super_admin(filter.as_deref())
+        }
+        Some(claims) => {
+            if let Some(sb) = claims.effective_sangh_branch() {
+                return TenantContext::tenant(sb);
+            }
+            {
+                let cache = s_data.cache.read().await;
+                if let Some(b) = find_user_branch_in_cache(&claims, &cache) {
+                    return TenantContext::tenant(b);
+                }
+            }
+            if let Some(uid) = claims.user_id {
+                if let Ok(u) = s_data.db.read_resource(ResourceName::UserResource, uid).await {
+                    if let Some(b) = extract_sangh_branch_from_resource(&u) {
+                        return TenantContext::tenant(b);
+                    }
+                }
+            }
+            if let Ok(users) = s_data.db.read_all_resource(ResourceName::UserResource).await {
+                if let Some(matched) = users.iter().find(|u| {
+                    u.inner_content.as_ref().is_some_and(|inner| {
+                        inner
+                            .get("email")
+                            .or_else(|| inner.get("username"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|e| e.trim().eq_ignore_ascii_case(claims.sub.trim()))
+                    })
+                }) {
+                    if let Some(b) = extract_sangh_branch_from_resource(matched) {
+                        return TenantContext::tenant(b);
+                    }
+                }
+            }
+            TenantContext::tenant(non_default_tenant_claim(&claims).unwrap_or_default())
+        }
+    }
+}
+
+fn redact_sms_secrets_on_resource(res: &mut DatabaseResource, allow_secrets: bool) {
+    if allow_secrets || res.resource_name != Some(ResourceName::SettingResource) {
+        return;
+    }
+    fn redact_value(val: &mut serde_json::Value) {
+        if let Some(obj) = val.as_object_mut() {
+            for (k, v) in obj.iter_mut() {
+                let kl = k.to_ascii_lowercase();
+                if kl == "apikey"
+                    || kl == "api_key"
+                    || kl == "apisecret"
+                    || kl == "api_secret"
+                    || kl == "smsapikey"
+                    || kl == "smsapisecret"
+                {
+                    if let Some(s) = v.as_str() {
+                        if !s.trim().is_empty() {
+                            *v = serde_json::Value::String("[REDACTED]".to_string());
+                        }
+                    }
+                } else {
+                    redact_value(v);
+                }
+            }
+        } else if let Some(arr) = val.as_array_mut() {
+            for item in arr.iter_mut() {
+                redact_value(item);
+            }
+        }
+    }
+    if let Some(ref mut inner) = res.inner_content {
+        redact_value(inner);
+    }
+}
+
+fn user_payload_targets_super_admin(inner: &serde_json::Value) -> bool {
+    inner
+        .get("role")
+        .or_else(|| inner.get("userRole"))
+        .or_else(|| inner.get("user_role"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .is_some_and(crate::permissions::is_super_admin_role)
+}
+
+const DEFAULT_READ_ALL_BATCH_SIZE: usize = 25;
+
+#[derive(Debug, serde::Deserialize, Default)]
+struct ReadAllQuery {
+    batch_size: Option<String>,
+    #[serde(rename = "batchSize")]
+    batch_size_camel: Option<String>,
+}
+
+fn parse_read_all_batch_size(
+    path_batch_size: Option<&str>,
+    req: &actix_web::HttpRequest,
+) -> Result<usize, &'static str> {
+    let q = web::Query::<ReadAllQuery>::from_query(req.query_string())
+        .map(|q| q.into_inner())
+        .unwrap_or_default();
+    let raw = path_batch_size
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            q.batch_size
+                .as_deref()
+                .or(q.batch_size_camel.as_deref())
+                .map(str::trim)
+        });
+    match raw {
+        None | Some("") => Ok(DEFAULT_READ_ALL_BATCH_SIZE),
+        Some(s) if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("null") => {
+            Ok(DEFAULT_READ_ALL_BATCH_SIZE)
+        }
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err("Invalid batch_size: must be a positive integer"),
+        },
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadAllItemMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sangh_branch: Option<String>,
+    content_keys: Vec<String>,
+    has_external_content: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadAllMetadataEvent {
+    resource_name: String,
+    total_items: usize,
+    batch_size: usize,
+    total_batches: usize,
+    ids: Vec<i32>,
+    sangh_branches: Vec<String>,
+    content_keys: Vec<String>,
+    item_metadata: Vec<ReadAllItemMetadata>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadAllDataEvent {
+    resource_name: String,
+    batch_index: usize,
+    total_batches: usize,
+    batch_size: usize,
+    count: usize,
+    offset: usize,
+    has_more: bool,
+    items: Vec<DatabaseResource>,
+}
+
+fn build_read_all_sse_response(
+    resource_name: ResourceName,
+    mut items: Vec<DatabaseResource>,
+    batch_size: usize,
+) -> HttpResponse {
+    use actix_web::{error::ErrorInternalServerError, http::header, Error};
+    use bytes::Bytes;
+    use futures_util::stream;
+    use std::collections::BTreeSet;
+
+    items.sort_by_key(|r| r.id.unwrap_or(i32::MAX));
+    let total_items = items.len();
+    let effective_batch_size = batch_size.max(1);
+    let total_batches = total_items.div_ceil(effective_batch_size);
+    let resource_name_str = resource_name.to_string();
+
+    let mut ids = Vec::with_capacity(total_items);
+    let mut branches_set = BTreeSet::new();
+    let mut all_keys_set = BTreeSet::new();
+    let mut item_metadata = Vec::with_capacity(total_items);
+
+    for item in &items {
+        if let Some(id) = item.id {
+            ids.push(id);
+        }
+        let branch = extract_sangh_branch_from_resource(item);
+        if let Some(ref b) = branch {
+            branches_set.insert(b.clone());
+        }
+        let mut item_keys = Vec::new();
+        if let Some(serde_json::Value::Object(ref map)) = item.inner_content {
+            for k in map.keys() {
+                all_keys_set.insert(k.clone());
+                item_keys.push(k.clone());
+            }
+            item_keys.sort();
+        }
+        item_metadata.push(ReadAllItemMetadata {
+            id: item.id,
+            sangh_branch: branch,
+            content_keys: item_keys,
+            has_external_content: item.external_content.is_some(),
+        });
+    }
+
+    let metadata_payload = ReadAllMetadataEvent {
+        resource_name: resource_name_str.clone(),
+        total_items,
+        batch_size: effective_batch_size,
+        total_batches,
+        ids,
+        sangh_branches: branches_set.into_iter().collect(),
+        content_keys: all_keys_set.into_iter().collect(),
+        item_metadata,
+    };
+
+    items.reverse();
+
+    enum ReadAllSsePhase {
+        Metadata(Option<ReadAllMetadataEvent>),
+        Data {
+            batch_index: usize,
+            offset: usize,
+            next_event_id: usize,
+        },
+        Done,
+    }
+
+    let sse_stream = stream::unfold(
+        (ReadAllSsePhase::Metadata(Some(metadata_payload)), items),
+        move |(phase, mut remaining)| {
+            let resource_name_str = resource_name_str.clone();
+            async move {
+                match phase {
+                    ReadAllSsePhase::Metadata(mut opt) => {
+                        let meta = opt.take()?;
+                        let frame = serde_json::to_string(&meta)
+                            .map(|json| {
+                                Bytes::from(format!("id: 1\nevent: metadata\ndata: {json}\n\n"))
+                            })
+                            .map_err(ErrorInternalServerError);
+                        Some((
+                            frame,
+                            (
+                                ReadAllSsePhase::Data {
+                                    batch_index: 1,
+                                    offset: 0,
+                                    next_event_id: 2,
+                                },
+                                remaining,
+                            ),
+                        ))
+                    }
+                    ReadAllSsePhase::Data {
+                        batch_index,
+                        offset,
+                        next_event_id,
+                    } => {
+                        if remaining.is_empty() {
+                            return None;
+                        }
+                        if batch_index > 1 {
+                            tokio::task::yield_now().await;
+                        }
+                        let take = remaining.len().min(effective_batch_size);
+                        let split_at = remaining.len() - take;
+                        let mut batch: Vec<DatabaseResource> =
+                            remaining.drain(split_at..).collect();
+                        batch.reverse();
+                        let count = batch.len();
+                        let has_more = !remaining.is_empty();
+                        let batch_event = ReadAllDataEvent {
+                            resource_name: resource_name_str,
+                            batch_index,
+                            total_batches,
+                            batch_size: effective_batch_size,
+                            count,
+                            offset,
+                            has_more,
+                            items: batch,
+                        };
+                        let frame = serde_json::to_string(&batch_event)
+                            .map(|json| {
+                                Bytes::from(format!(
+                                    "id: {next_event_id}\nevent: data\ndata: {json}\n\n"
+                                ))
+                            })
+                            .map_err(ErrorInternalServerError);
+                        let next_phase = if has_more {
+                            ReadAllSsePhase::Data {
+                                batch_index: batch_index + 1,
+                                offset: offset + count,
+                                next_event_id: next_event_id + 1,
+                            }
+                        } else {
+                            ReadAllSsePhase::Done
+                        };
+                        Some((frame, (next_phase, remaining)))
+                    }
+                    ReadAllSsePhase::Done => None,
+                }
+            }
+        },
+    );
+
+    HttpResponse::Ok()
+        .insert_header((header::CONTENT_TYPE, "text/event-stream; charset=utf-8"))
+        .insert_header((header::CACHE_CONTROL, "no-cache, no-store, no-transform"))
+        .insert_header((header::CONTENT_ENCODING, "identity"))
+        .insert_header(("X-Accel-Buffering", "no"))
+        .insert_header(("X-Batch-Size", effective_batch_size.to_string()))
+        .insert_header(("X-Total-Items", total_items.to_string()))
+        .insert_header(("X-Total-Batches", total_batches.to_string()))
+        .streaming::<_, Error>(sse_stream)
+}
+
 async fn read_uncached_resource_from_db(
     resource_name: ResourceName,
     id: Option<String>,
     s_data: &ServerData,
+    tenant_ctx: &TenantContext,
     resource_label: &str,
     resource_id_log: Option<String>,
+    read_all_batch_size: Option<usize>,
 ) -> (HttpResponse, String, Option<String>, Option<String>) {
-    if id.as_deref() == Some("all") {
-        let db_resources = match s_data.db.read_all_resource(resource_name).await {
+    if id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
+        let mut db_resources = match s_data
+            .db
+            .read_all_resource_scoped(resource_name, tenant_ctx)
+            .await
+        {
             Ok(resources) => resources,
             Err(err) => {
                 let msg = format!("Failed to read {}: {:?}", resource_label, err);
@@ -32,6 +477,14 @@ async fn read_uncached_resource_from_db(
                 );
             }
         };
+
+        if !tenant_ctx.is_super_admin() && resource_name == ResourceName::UserResource {
+            db_resources.retain(|u| {
+                !u.inner_content
+                    .as_ref()
+                    .is_some_and(user_payload_targets_super_admin)
+            });
+        }
 
         if db_resources.is_empty() {
             return (
@@ -45,8 +498,9 @@ async fn read_uncached_resource_from_db(
             );
         }
         let count = db_resources.len();
+        let batch_size = read_all_batch_size.unwrap_or(DEFAULT_READ_ALL_BATCH_SIZE);
         return (
-            HttpResponse::Ok().json(db_resources),
+            build_read_all_sse_response(resource_name, db_resources, batch_size),
             resource_label.to_string(),
             resource_id_log,
             Some(format!("Read {} {} row(s)", count, resource_label)),
@@ -75,7 +529,11 @@ async fn read_uncached_resource_from_db(
         }
     };
 
-    let db_resource = match s_data.db.read_resource(resource_name, parsed_id).await {
+    let db_resource = match s_data
+        .db
+        .read_resource_scoped(resource_name, parsed_id, tenant_ctx)
+        .await
+    {
         Ok(resource) => resource,
         Err(err) => {
             let msg = format!("Failed to read {}: {:?}", resource_label, err);
@@ -88,7 +546,14 @@ async fn read_uncached_resource_from_db(
         }
     };
 
-    if db_resource.id.is_none() {
+    if db_resource.id.is_none()
+        || (!tenant_ctx.is_super_admin()
+            && resource_name == ResourceName::UserResource
+            && db_resource
+                .inner_content
+                .as_ref()
+                .is_some_and(user_payload_targets_super_admin))
+    {
         return (
             HttpResponse::NotFound().body(format!("Resource not found for id: {}", parsed_id)),
             resource_label.to_string(),
@@ -112,13 +577,13 @@ pub async fn search(
 ) -> HttpResponse {
     let started_at = std::time::Instant::now();
     let (resource_name, search_item, search_query, limit) = path.into_inner();
-    let is_admin_caller = is_admin(&req);
+    let is_super_admin_caller = is_super_admin(&req);
     let (response, resource_label, details, metadata, policy_denied) = search_inner(
         resource_name,
         search_item,
         search_query,
         limit,
-        is_admin_caller,
+        is_super_admin_caller,
         &req,
         &s_data,
     )
@@ -157,7 +622,7 @@ async fn search_inner(
     search_item: String,
     search_query: String,
     limit: String,
-    is_admin_caller: bool,
+    is_super_admin_caller: bool,
     req: &actix_web::HttpRequest,
     s_data: &Arc<ServerData>,
 ) -> (
@@ -216,13 +681,13 @@ async fn search_inner(
                 );
             } else if (resource_name == ResourceName::ActionLogsResource
                 || resource_name == ResourceName::AuditTrailResource)
-                && !is_admin_caller
+                && !is_super_admin_caller
             {
                 let label = resource_name.to_string();
                 return (
                     HttpResponse::Forbidden().body(format!("Access to {} is forbidden", label)),
                     label.clone(),
-                    Some(format!("Non-admin search {} rejected", label)),
+                    Some(format!("Non-SuperAdmin search {} rejected", label)),
                     None,
                     false,
                 );
@@ -247,6 +712,8 @@ async fn search_inner(
             }
         }
     };
+
+    let tenant_ctx = resolve_request_tenant_context(req, s_data).await;
 
     if !is_uncached_resource(resource_name) && !s_data.cache.read().await.is_fully_loaded(resource_name) {
         if let Ok(db_resources) = s_data.db.read_all_resource(resource_name).await {
@@ -283,8 +750,18 @@ async fn search_inner(
     }
 
     let cache = s_data.cache.read().await;
-    let db_resources =
-        cache.search_innercontent(resource_name, &search_item, &search_query, ulimit);
+    let mut db_resources = cache.search_innercontent_scoped(
+        resource_name,
+        &search_item,
+        &search_query,
+        ulimit,
+        &tenant_ctx,
+    );
+    if resource_name == ResourceName::SettingResource && !is_super_admin_caller {
+        for r in &mut db_resources.0 {
+            redact_sms_secrets_on_resource(r, false);
+        }
+    }
     let result_count = db_resources.1;
     let metadata = Some(serde_json::json!({
         "searchItem": search_item,
@@ -313,12 +790,6 @@ async fn search_inner(
             false,
         )
     }
-}
-
-pub fn is_admin(req: &actix_web::HttpRequest) -> bool {
-    req.extensions()
-        .get::<crate::auth::Claims>()
-        .is_some_and(|claims| claims.role == crate::roles::Roles::Admin)
 }
 
 pub async fn update(
@@ -380,7 +851,7 @@ pub async fn update(
 async fn update_inner(
     resource_name: ResourceName,
     id: i32,
-    db_resource: DatabaseResource,
+    mut db_resource: DatabaseResource,
     req: &actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> (
@@ -392,7 +863,7 @@ async fn update_inner(
     bool,
 ) {
     if resource_name == ResourceName::AuditTrailResource {
-        let msg = if is_admin(req) {
+        let msg = if is_super_admin(req) {
             "AuditTrailResource is immutable and cannot be modified"
         } else {
             "Access to AuditTrailResource is forbidden"
@@ -448,11 +919,13 @@ async fn update_inner(
         crate::permissions::PermissionCheckOutcome::FallbackLegacy
     );
 
+    let tenant_ctx = resolve_request_tenant_context(req, &s_data).await;
+
     if resource_name == ResourceName::PermissionResource {
-        if is_legacy && !is_admin(req) {
+        if is_legacy && !is_super_admin(req) {
             return (
-                HttpResponse::Forbidden().body("Access to PermissionResource is forbidden"),
-                Some("Non-admin update PermissionResource rejected".to_string()),
+                HttpResponse::Forbidden().body("SuperAdmin access required to update PermissionResource"),
+                Some("Non-SuperAdmin update PermissionResource rejected".to_string()),
                 None,
                 None,
                 false,
@@ -645,10 +1118,15 @@ async fn update_inner(
         );
     }
 
-    if is_legacy && resource_name == ResourceName::BillingRuleResource && !is_admin(req) {
+    if is_legacy
+        && (resource_name == ResourceName::BillingRuleResource
+            || resource_name == ResourceName::BranchResource)
+        && !is_super_admin(req)
+    {
+        let label = resource_name.to_string();
         return (
-            HttpResponse::Forbidden().body("Only Admin can modify BillingRuleResource"),
-            Some("Non-admin update BillingRuleResource rejected".to_string()),
+            HttpResponse::Forbidden().body(format!("Only SuperAdmin can modify {}", label)),
+            Some(format!("Non-SuperAdmin update {} rejected", label)),
             None,
             None,
             false,
@@ -656,10 +1134,10 @@ async fn update_inner(
         );
     }
 
-    if is_legacy && resource_name == ResourceName::ActionLogsResource && !is_admin(req) {
+    if is_legacy && resource_name == ResourceName::ActionLogsResource && !is_super_admin(req) {
         return (
             HttpResponse::Forbidden().body("Access to ActionLogsResource is forbidden"),
-            Some("Non-admin update ActionLogsResource rejected".to_string()),
+            Some("Non-SuperAdmin update ActionLogsResource rejected".to_string()),
             None,
             None,
             false,
@@ -690,12 +1168,24 @@ async fn update_inner(
     }
 
     let mut before_state: Option<serde_json::Value> = if !is_uncached_resource(resource_name) {
-        s_data
+        let cached = s_data
             .cache
             .read()
             .await
-            .read_ref(resource_name, id)
-            .and_then(|r| r.inner_content.clone())
+            .read(resource_name, id);
+        if let Some(ref existing) = cached {
+            if !tenant_ctx.allows_resource(existing) {
+                return (
+                    HttpResponse::Forbidden().body("Forbidden: resource belongs to another sanghBranch tenant"),
+                    Some("Cross-tenant update rejected".to_string()),
+                    None,
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+        }
+        cached.and_then(|r| r.inner_content)
     } else {
         None
     };
@@ -710,8 +1200,48 @@ async fn update_inner(
                 false,
                 audit_required,
             );
-        } else {
-            // If the caller is trying to update their own UserResource, deny it (read from DB since UserResource is uncached).
+        }
+        if !tenant_ctx.is_super_admin()
+            && db_resource
+                .inner_content
+                .as_ref()
+                .is_some_and(user_payload_targets_super_admin)
+        {
+            return (
+                HttpResponse::Forbidden().body("Only SuperAdmin can assign SuperAdmin role"),
+                Some("Tenant admin SuperAdmin promotion rejected".to_string()),
+                None,
+                None,
+                false,
+                audit_required,
+            );
+        }
+        if let Ok(resource) = s_data.db.read_resource(ResourceName::UserResource, id).await {
+            if resource.id.is_some() && !tenant_ctx.allows_resource(&resource) {
+                return (
+                    HttpResponse::Forbidden().body("Forbidden: cannot update user in another sanghBranch"),
+                    Some("Cross-tenant user update rejected".to_string()),
+                    None,
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+            if !tenant_ctx.is_super_admin()
+                && resource
+                    .inner_content
+                    .as_ref()
+                    .is_some_and(user_payload_targets_super_admin)
+            {
+                return (
+                    HttpResponse::Forbidden().body("Only SuperAdmin can modify a SuperAdmin account"),
+                    Some("Tenant admin modifying SuperAdmin rejected".to_string()),
+                    None,
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
             let caller_email = {
                 let extensions = req.extensions();
                 extensions
@@ -719,30 +1249,39 @@ async fn update_inner(
                     .map(|c| c.sub.clone())
             };
             if let Some(caller_email) = caller_email {
-                if let Ok(resource) = s_data.db.read_resource(ResourceName::UserResource, id).await {
-                    if let Some(inner_content) = &resource.inner_content {
-                        if let Some(email) = inner_content.get("email") {
-                            if email == &caller_email {
-                                return (
-                                    HttpResponse::Forbidden().body("Admin cannot update oneself"),
-                                    Some("Admin self-update rejected".to_string()),
-                                    None,
-                                    None,
-                                    false,
-                                    audit_required,
-                                );
-                            }
+                if let Some(inner_content) = &resource.inner_content {
+                    if let Some(email) = inner_content.get("email") {
+                        if email == &caller_email {
+                            return (
+                                HttpResponse::Forbidden().body("Admin cannot update oneself"),
+                                Some("Admin self-update rejected".to_string()),
+                                None,
+                                None,
+                                false,
+                                audit_required,
+                            );
                         }
                     }
-                    before_state = resource.inner_content;
                 }
             }
+            before_state = resource.inner_content;
         }
+    }
+
+    if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut db_resource) {
+        return (
+            HttpResponse::Forbidden().body(msg.clone()),
+            Some(msg),
+            before_state,
+            None,
+            false,
+            audit_required,
+        );
     }
 
     if let Err(err) = s_data
         .db
-        .update_resource(resource_name, id, &db_resource)
+        .update_resource_scoped(resource_name, id, &db_resource, &tenant_ctx)
         .await
     {
         let msg = format!("Failed to update resource: {:?}", err);
@@ -923,12 +1462,14 @@ async fn write_inner(
         crate::permissions::PermissionCheckOutcome::FallbackLegacy
     );
 
+    let tenant_ctx = resolve_request_tenant_context(req, &s_data).await;
+
     if resource_name == ResourceName::PermissionResource {
-        if is_legacy && !is_admin(req) {
+        if is_legacy && !is_super_admin(req) {
             return (
-                HttpResponse::Forbidden().body("Access to PermissionResource is forbidden"),
+                HttpResponse::Forbidden().body("SuperAdmin access required to create PermissionResource"),
                 None,
-                Some("Non-admin create PermissionResource rejected".to_string()),
+                Some("Non-SuperAdmin create PermissionResource rejected".to_string()),
                 None,
                 false,
                 audit_required,
@@ -1070,11 +1611,16 @@ async fn write_inner(
         };
     }
 
-    if is_legacy && resource_name == ResourceName::BillingRuleResource && !is_admin(req) {
+    if is_legacy
+        && (resource_name == ResourceName::BillingRuleResource
+            || resource_name == ResourceName::BranchResource)
+        && !is_super_admin(req)
+    {
+        let label = resource_name.to_string();
         return (
-            HttpResponse::Forbidden().body("Only Admin can modify BillingRuleResource"),
+            HttpResponse::Forbidden().body(format!("Only SuperAdmin can create {}", label)),
             None,
-            Some("Non-admin create BillingRuleResource rejected".to_string()),
+            Some(format!("Non-SuperAdmin create {} rejected", label)),
             None,
             false,
             audit_required,
@@ -1084,13 +1630,13 @@ async fn write_inner(
     if is_legacy
         && (resource_name == ResourceName::ActionLogsResource
             || resource_name == ResourceName::AuditTrailResource)
-        && !is_admin(req)
+        && !is_super_admin(req)
     {
         let label = resource_name.to_string();
         return (
             HttpResponse::Forbidden().body(format!("Access to {} is forbidden", label)),
             None,
-            Some(format!("Non-admin create {} rejected", label)),
+            Some(format!("Non-SuperAdmin create {} rejected", label)),
             None,
             false,
             audit_required,
@@ -1132,14 +1678,45 @@ async fn write_inner(
                 audit_required,
             );
         }
+        if !tenant_ctx.is_super_admin()
+            && db_resource
+                .inner_content
+                .as_ref()
+                .is_some_and(user_payload_targets_super_admin)
+        {
+            return (
+                HttpResponse::Forbidden().body("Only SuperAdmin can create a SuperAdmin account"),
+                None,
+                Some("Tenant admin creating SuperAdmin rejected".to_string()),
+                None,
+                false,
+                audit_required,
+            );
+        }
         let payload_branch = db_resource
             .inner_content
             .as_ref()
             .and_then(crate::access::extract_sangh_branch);
-        effective_user_branch =
-            crate::access::resolve_branch_for_new_creation(req, &s_data, payload_branch).await;
+        effective_user_branch = if !tenant_ctx.is_super_admin() {
+            match tenant_ctx.resolve_write_branch(payload_branch.as_deref()) {
+                Ok(b) => b,
+                Err(msg) => {
+                    return (
+                        HttpResponse::Forbidden().body(msg.clone()),
+                        None,
+                        Some(msg),
+                        None,
+                        false,
+                        audit_required,
+                    );
+                }
+            }
+        } else {
+            crate::access::resolve_branch_for_new_creation(req, &s_data, payload_branch).await
+        };
 
         if let Some(ref branch) = effective_user_branch {
+            db_resource.sangh_branch = Some(branch.clone());
             if let Some(serde_json::Value::Object(ref mut map)) = db_resource.inner_content {
                 map.insert(
                     "SanghBranch".to_string(),
@@ -1149,22 +1726,54 @@ async fn write_inner(
         }
     }
 
-    let id = match s_data
-        .db
-        .create_resource(resource_name, &db_resource)
-        .await
-    {
-        Ok(id) => id,
-        Err(err) => {
-            let msg = format!("Failed to write resource: {:?}", err);
+    let skip_tenant_stamp = resource_name == ResourceName::UserResource
+        && db_resource
+            .inner_content
+            .as_ref()
+            .is_some_and(user_payload_targets_super_admin);
+
+    let id = if skip_tenant_stamp {
+        match s_data.db.create_resource(resource_name, &db_resource).await {
+            Ok(id) => id,
+            Err(err) => {
+                let msg = format!("Failed to write resource: {:?}", err);
+                return (
+                    HttpResponse::InternalServerError().body(msg.clone()),
+                    None,
+                    Some(msg),
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+        }
+    } else {
+        if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut db_resource) {
             return (
-                HttpResponse::InternalServerError().body(msg.clone()),
+                HttpResponse::Forbidden().body(msg.clone()),
                 None,
                 Some(msg),
                 None,
                 false,
                 audit_required,
             );
+        }
+        match s_data
+            .db
+            .create_resource_scoped(resource_name, &db_resource, &tenant_ctx)
+            .await
+        {
+            Ok(id) => id,
+            Err(msg) => {
+                return (
+                    HttpResponse::InternalServerError().body(msg.clone()),
+                    None,
+                    Some(msg),
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
         }
     };
 
@@ -1236,10 +1845,29 @@ pub async fn read(
     s_data: web::Data<Arc<ServerData>>,
     req: actix_web::HttpRequest,
 ) -> HttpResponse {
-    let started_at = std::time::Instant::now();
     let (resource_name_raw, id_raw) = path.into_inner();
+    read_with_optional_batch_size(resource_name_raw, id_raw, None, s_data, req).await
+}
+
+pub async fn read_with_batch_size(
+    path: web::Path<(String, String, Option<String>)>,
+    s_data: web::Data<Arc<ServerData>>,
+    req: actix_web::HttpRequest,
+) -> HttpResponse {
+    let (resource_name_raw, id_raw, batch_size) = path.into_inner();
+    read_with_optional_batch_size(resource_name_raw, Some(id_raw), batch_size, s_data, req).await
+}
+
+async fn read_with_optional_batch_size(
+    resource_name_raw: String,
+    id_raw: Option<String>,
+    path_batch_size: Option<String>,
+    s_data: web::Data<Arc<ServerData>>,
+    req: actix_web::HttpRequest,
+) -> HttpResponse {
+    let started_at = std::time::Instant::now();
     let (response, resource_label, resource_id, details, policy_denied) =
-        read_inner(resource_name_raw, id_raw, s_data, &req).await;
+        read_inner(resource_name_raw, id_raw, path_batch_size, s_data, &req).await;
 
     crate::log::record_http_action_async(
         Some(&req),
@@ -1272,6 +1900,7 @@ pub async fn read(
 async fn read_inner(
     resource_name_raw: String,
     id: Option<String>,
+    path_batch_size: Option<String>,
     s_data: web::Data<Arc<ServerData>>,
     req: &actix_web::HttpRequest,
 ) -> (HttpResponse, String, Option<String>, Option<String>, bool) {
@@ -1314,6 +1943,27 @@ async fn read_inner(
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
     };
 
+    let is_read_all = id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    let read_all_batch_size = if is_read_all {
+        match parse_read_all_batch_size(path_batch_size.as_deref(), req) {
+            Ok(bs) => Some(bs),
+            Err(msg) => {
+                return (
+                    HttpResponse::BadRequest().body(msg),
+                    resource_label,
+                    resource_id_log,
+                    Some(msg.to_string()),
+                    false,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let tenant_ctx = resolve_request_tenant_context(req, &s_data).await;
+    let allow_sms_secrets = is_super_admin(req);
+
     if resource_name == ResourceName::UserResource {
         if is_legacy && !is_admin(req) {
             return (
@@ -1328,8 +1978,10 @@ async fn read_inner(
             ResourceName::UserResource,
             id,
             &s_data,
+            &tenant_ctx,
             &resource_label,
             resource_id_log,
+            read_all_batch_size,
         )
         .await;
         return (resp, lbl, rid, det, false);
@@ -1338,14 +1990,14 @@ async fn read_inner(
     if is_legacy
         && (resource_name == ResourceName::ActionLogsResource
             || resource_name == ResourceName::AuditTrailResource)
-        && !is_admin(req)
+        && !is_super_admin(req)
     {
         let label = resource_name.to_string();
         return (
             HttpResponse::Forbidden().body(format!("Access to {} is forbidden", label)),
             resource_label,
             resource_id_log,
-            Some(format!("Non-admin read {} rejected", label)),
+            Some(format!("Non-SuperAdmin read {} rejected", label)),
             false,
         );
     }
@@ -1364,22 +2016,33 @@ async fn read_inner(
             ResourceName::PermissionResource,
             id,
             &s_data,
+            &tenant_ctx,
             &resource_label,
             resource_id_log,
+            read_all_batch_size,
         )
         .await;
         return (resp, lbl, rid, det, false);
     }
 
-    if id.as_deref() == Some("all") {
+    if is_read_all {
+        let batch_size = read_all_batch_size.unwrap_or(DEFAULT_READ_ALL_BATCH_SIZE);
         {
             let cache = s_data.cache.read().await;
             if cache.is_fully_loaded(resource_name) {
-                if let Ok(cache_result) = cache.read_all(resource_name) {
+                if let Ok(cache_result) = cache.read_all_scoped(resource_name, &tenant_ctx) {
                     if !cache_result.is_empty() {
                         let count = cache_result.len();
+                        let mut items: Vec<DatabaseResource> =
+                            cache_result.into_iter().cloned().collect();
+                        if resource_name == ResourceName::SettingResource && !allow_sms_secrets {
+                            for r in &mut items {
+                                redact_sms_secrets_on_resource(r, false);
+                            }
+                        }
+                        let resp = build_read_all_sse_response(resource_name, items, batch_size);
                         return (
-                            HttpResponse::Ok().json(cache_result),
+                            resp,
                             resource_label,
                             resource_id_log,
                             Some(format!("Read {} row(s) from cache", count)),
@@ -1404,7 +2067,28 @@ async fn read_inner(
             }
         };
 
-        if db_resources.is_empty() {
+        let is_empty_all = db_resources.is_empty();
+        {
+            let mut cache = s_data.cache.write().await;
+            for resource in db_resources {
+                if let Some(rid) = resource.id {
+                    cache.write(resource_name, rid, resource);
+                }
+            }
+            cache.mark_fully_loaded(resource_name);
+        }
+
+        let mut scoped_rows: Vec<DatabaseResource> = {
+            let cache = s_data.cache.read().await;
+            cache
+                .read_all_scoped(resource_name, &tenant_ctx)
+                .unwrap_or_default()
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+
+        if is_empty_all || scoped_rows.is_empty() {
             return (
                 HttpResponse::NotFound().body(format!(
                     "No resources found for resource name: {:?} in database",
@@ -1417,17 +2101,11 @@ async fn read_inner(
             );
         }
 
-        let response = HttpResponse::Ok().json(&db_resources);
-        let count = db_resources.len();
-        {
-            let mut cache = s_data.cache.write().await;
-            for resource in db_resources {
-                if let Some(rid) = resource.id {
-                    cache.write(resource_name, rid, resource);
-                }
-            }
-            cache.mark_fully_loaded(resource_name);
+        for r in &mut scoped_rows {
+            redact_sms_secrets_on_resource(r, allow_sms_secrets);
         }
+        let count = scoped_rows.len();
+        let response = build_read_all_sse_response(resource_name, scoped_rows, batch_size);
 
         return (
             response,
@@ -1465,8 +2143,24 @@ async fn read_inner(
     {
         let cache = s_data.cache.read().await;
         if let Some(resource) = cache.read_ref(resource_name, parsed_id) {
+            if !tenant_ctx.allows_resource(resource) {
+                return (
+                    HttpResponse::NotFound().body(format!("Resource not found for id: {}", parsed_id)),
+                    resource_label,
+                    resource_id_log,
+                    Some(format!("Cross-tenant read denied for id {}", parsed_id)),
+                    false,
+                );
+            }
+            let resp = if resource_name == ResourceName::SettingResource && !allow_sms_secrets {
+                let mut cloned = resource.clone();
+                redact_sms_secrets_on_resource(&mut cloned, false);
+                HttpResponse::Ok().json(cloned)
+            } else {
+                HttpResponse::Ok().json(resource)
+            };
             return (
-                HttpResponse::Ok().json(resource),
+                resp,
                 resource_label,
                 resource_id_log,
                 Some(format!("Cache hit for id {}", parsed_id)),
@@ -1475,7 +2169,11 @@ async fn read_inner(
         }
     }
 
-    let db_resource = match s_data.db.read_resource(resource_name, parsed_id).await {
+    let mut db_resource = match s_data
+        .db
+        .read_resource_scoped(resource_name, parsed_id, &tenant_ctx)
+        .await
+    {
         Ok(resource) => resource,
         Err(err) => {
             let msg = format!("Failed to read resource: {:?}", err);
@@ -1499,6 +2197,7 @@ async fn read_inner(
         );
     }
 
+    redact_sms_secrets_on_resource(&mut db_resource, allow_sms_secrets);
     let response = HttpResponse::Ok().json(&db_resource);
     {
         let mut cache = s_data.cache.write().await;
@@ -1589,16 +2288,25 @@ async fn delete_inner(
         );
     }
 
-    let cached_before = if !is_uncached_resource(resource_name) {
-        s_data
-            .cache
-            .read()
-            .await
-            .read_ref(resource_name, id)
-            .and_then(|r| r.inner_content.clone())
+    let tenant_ctx = resolve_request_tenant_context(req, &s_data).await;
+
+    let cached_before_res = if !is_uncached_resource(resource_name) {
+        s_data.cache.read().await.read(resource_name, id)
     } else {
         None
     };
+    if let Some(ref existing) = cached_before_res {
+        if !tenant_ctx.allows_resource(existing) {
+            return (
+                HttpResponse::Forbidden().body("Forbidden: resource belongs to another sanghBranch tenant"),
+                Some("Cross-tenant delete rejected".to_string()),
+                None,
+                false,
+                false,
+            );
+        }
+    }
+    let cached_before = cached_before_res.and_then(|r| r.inner_content);
 
     let actor_email = req
         .extensions()
@@ -1634,10 +2342,10 @@ async fn delete_inner(
             audit_required
         }
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-            if !is_admin(req) {
+            if !is_super_admin(req) {
                 return (
-                    HttpResponse::Forbidden().body("Access to delete resources is forbidden"),
-                    Some("Non-admin delete rejected".to_string()),
+                    HttpResponse::Forbidden().body("SuperAdmin access required to delete resources"),
+                    Some("Non-SuperAdmin delete rejected".to_string()),
                     None,
                     false,
                     false,
@@ -1650,15 +2358,28 @@ async fn delete_inner(
     let before_state = if !is_uncached_resource(resource_name) {
         cached_before
     } else {
-        s_data
-            .db
-            .read_resource(resource_name, id)
-            .await
-            .ok()
-            .and_then(|r| r.inner_content)
+        match s_data.db.read_resource(resource_name, id).await {
+            Ok(r) if r.id.is_some() => {
+                if !tenant_ctx.allows_resource(&r) {
+                    return (
+                        HttpResponse::Forbidden().body("Forbidden: resource belongs to another sanghBranch tenant"),
+                        Some("Cross-tenant uncached delete rejected".to_string()),
+                        None,
+                        false,
+                        audit_required,
+                    );
+                }
+                r.inner_content
+            }
+            _ => None,
+        }
     };
 
-    if let Err(err) = s_data.db.delete_resource(resource_name, id).await {
+    if let Err(err) = s_data
+        .db
+        .delete_resource_scoped(resource_name, id, &tenant_ctx)
+        .await
+    {
         let msg = format!("Failed to delete resource: {:?}", err);
         return (
             HttpResponse::InternalServerError().body(msg.clone()),
@@ -1734,6 +2455,7 @@ mod tests {
             jti: None,
             role_name: None,
             tenant_id: None,
+            sangh_branch: None,
         });
 
         assert!(is_admin(&req));
@@ -1751,6 +2473,7 @@ mod tests {
             jti: None,
             role_name: None,
             tenant_id: None,
+            sangh_branch: None,
         });
 
         assert!(!is_admin(&req));
@@ -1768,6 +2491,7 @@ mod tests {
             jti: None,
             role_name: None,
             tenant_id: None,
+            sangh_branch: None,
         });
 
         assert!(!is_admin(&req));
@@ -1819,10 +2543,10 @@ mod tests {
                     }
                     b'D' => {
                         if body.first() == Some(&b'S') {
-                            // 3 params: JSONB (3802), JSONB (3802), INT4 (23) + NoData
+                            // 4 params: JSONB (3802), JSONB (3802), TEXT (25), INT4 (23) + NoData
                             resp_buf.extend_from_slice(&[
-                                b't', 0, 0, 0, 18, 0, 3, 0, 0, 0x0e, 0xda, 0, 0, 0x0e, 0xda, 0, 0,
-                                0, 23,
+                                b't', 0, 0, 0, 22, 0, 4, 0, 0, 0x0e, 0xda, 0, 0, 0x0e, 0xda, 0, 0,
+                                0, 25, 0, 0, 0, 23,
                             ]);
                             resp_buf.extend_from_slice(&[b'n', 0, 0, 0, 4]);
                         }
@@ -1870,6 +2594,7 @@ mod tests {
             resource_name: None,
             inner_content: Some(serde_json::json!({ "SanghBranch": "Loadboard sthaniya" })),
             external_content: None,
+            sangh_branch: None,
         };
         let req = actix_web::test::TestRequest::default().to_http_request();
 
@@ -1894,8 +2619,20 @@ mod tests {
     }
 
     fn make_req_with_role(role: Option<crate::roles::Roles>) -> actix_web::HttpRequest {
+        make_req_with_role_and_branch(role, Some("Loadboard sthaniya"))
+    }
+
+    fn make_req_with_role_and_branch(
+        role: Option<crate::roles::Roles>,
+        branch: Option<&str>,
+    ) -> actix_web::HttpRequest {
         let req = actix_web::test::TestRequest::default().to_http_request();
         if let Some(r) = role {
+            let sb = if r.is_super_admin() {
+                None
+            } else {
+                branch.map(str::to_string)
+            };
             req.extensions_mut().insert(crate::auth::Claims {
                 sub: "caller@test.com".to_string(),
                 exp: 9999999999,
@@ -1905,6 +2642,7 @@ mod tests {
                 jti: None,
                 role_name: None,
                 tenant_id: None,
+                sangh_branch: sb,
             });
         }
         req
@@ -1926,6 +2664,7 @@ mod tests {
             resource_name: Some(ResourceName::BillingRuleResource),
             inner_content: Some(inner),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -1940,6 +2679,7 @@ mod tests {
             None,
             Some(crate::roles::Roles::User),
             Some(crate::roles::Roles::Operator),
+            Some(crate::roles::Roles::Admin),
         ] {
             let resp = write(
                 web::Path::from(ResourceName::BillingRuleResource),
@@ -1951,14 +2691,14 @@ mod tests {
             assert_eq!(resp.status(), actix_web::http::StatusCode::FORBIDDEN);
         }
 
-        let admin_resp = write(
+        let super_resp = write(
             web::Path::from(ResourceName::BillingRuleResource),
             web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
-            make_req_with_role(Some(crate::roles::Roles::Admin)),
+            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
             s_data.clone(),
         )
         .await;
-        assert_eq!(admin_resp.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(super_resp.status(), actix_web::http::StatusCode::OK);
 
         let guard = db_state.lock().await;
         assert_eq!(
@@ -1982,6 +2722,7 @@ mod tests {
                     "resourceType": "BILLING_RULE"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let (s_data, db_state) =
@@ -1991,6 +2732,7 @@ mod tests {
             None,
             Some(crate::roles::Roles::User),
             Some(crate::roles::Roles::Operator),
+            Some(crate::roles::Roles::Admin),
         ] {
             let resp = update(
                 web::Path::from((ResourceName::BillingRuleResource, 12)),
@@ -2002,14 +2744,14 @@ mod tests {
             assert_eq!(resp.status(), actix_web::http::StatusCode::FORBIDDEN);
         }
 
-        let admin_resp = update(
+        let super_resp = update(
             web::Path::from((ResourceName::BillingRuleResource, 12)),
             web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
-            make_req_with_role(Some(crate::roles::Roles::Admin)),
+            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
             s_data.clone(),
         )
         .await;
-        assert_eq!(admin_resp.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(super_resp.status(), actix_web::http::StatusCode::OK);
 
         let guard = db_state.lock().await;
         let updated = &guard.tables.get("billingruleresource").unwrap()[0];
@@ -2033,6 +2775,7 @@ mod tests {
                 resource_name: Some(ResourceName::BillingRuleResource),
                 inner_content: Some(serde_json::json!({ "name": "Entry" })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let (s_data, db_state) =
@@ -2042,6 +2785,7 @@ mod tests {
             None,
             Some(crate::roles::Roles::User),
             Some(crate::roles::Roles::Operator),
+            Some(crate::roles::Roles::Admin),
         ] {
             let resp = delete(
                 web::Path::from((ResourceName::BillingRuleResource, 29)),
@@ -2052,13 +2796,13 @@ mod tests {
             assert_eq!(resp.status(), actix_web::http::StatusCode::FORBIDDEN);
         }
 
-        let admin_resp = delete(
+        let super_resp = delete(
             web::Path::from((ResourceName::BillingRuleResource, 29)),
             s_data.clone(),
-            make_req_with_role(Some(crate::roles::Roles::Admin)),
+            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
         )
         .await;
-        assert_eq!(admin_resp.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(super_resp.status(), actix_web::http::StatusCode::OK);
 
         let guard = db_state.lock().await;
         assert_eq!(
@@ -2080,6 +2824,7 @@ mod tests {
                     "sthaniyaBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let (s_data, _) =
@@ -2115,6 +2860,7 @@ mod tests {
                     "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let (s_data, _) =
@@ -2125,11 +2871,12 @@ mod tests {
             sub: actor_email.clone(),
             exp: 9999999999,
             iat: 1000000000,
-            role: crate::roles::Roles::Admin,
+            role: crate::roles::Roles::SuperAdmin,
             user_id: Some(901),
             jti: None,
-            role_name: None,
+            role_name: Some("SuperAdmin".to_string()),
             tenant_id: None,
+            sangh_branch: None,
         });
 
         let operator_req = actix_web::test::TestRequest::default().to_http_request();
@@ -2142,6 +2889,7 @@ mod tests {
             jti: None,
             role_name: None,
             tenant_id: None,
+            sangh_branch: None,
         });
 
         // 1. Write SettingResource
@@ -2153,6 +2901,7 @@ mod tests {
                 resource_name: None,
                 inner_content: Some(serde_json::json!({ "SanghBranch": unique_branch })),
                 external_content: None,
+                sangh_branch: None,
             }),
             admin_req.clone(),
             s_data.clone(),
@@ -2197,6 +2946,7 @@ mod tests {
                 resource_name: None,
                 inner_content: Some(serde_json::json!({ "SanghBranch": unique_branch })),
                 external_content: None,
+                sangh_branch: None,
             }),
             admin_req.clone(),
             s_data.clone(),
@@ -2227,6 +2977,7 @@ mod tests {
                     "role": "User"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             admin_req.clone(),
             s_data.clone(),
@@ -2309,11 +3060,13 @@ mod tests {
             resource_name: Some(ResourceName::SettingResource),
             inner_content: Some(serde_json::json!({
                 "schemaVersion": 1,
+                "SanghBranch": "Loadboard sthaniya",
                 "vehicleManagement": {
                     "displacedTagging": { "enabled": false }
                 }
             })),
             external_content: None,
+            sangh_branch: None,
         };
         state.seed(ResourceName::SettingResource, initial_setting.clone());
         state.seed(
@@ -2325,9 +3078,11 @@ mod tests {
                     "vehicleId": "7001",
                     "vehicleNumber": "NA-01-KA-7001",
                     "isDisplaced": false,
-                    "status": "ACTIVE"
+                    "status": "ACTIVE",
+                    "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let (s_data, _) =
@@ -2346,9 +3101,11 @@ mod tests {
                 "vehicleId": "7002",
                 "vehicleNumber": "NA-01-KA-7002",
                 "isDisplaced": true,
-                "status": "DISPLACED"
+                "status": "DISPLACED",
+                "SanghBranch": "Loadboard sthaniya"
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         // 1. Displaced MemberResource create is forbidden while disabled
@@ -2387,9 +3144,11 @@ mod tests {
                     "vehicleId": "7003",
                     "vehicleNumber": "NA-01-KA-7003",
                     "isDisplaced": false,
-                    "status": "ACTIVE"
+                    "status": "ACTIVE",
+                    "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             admin_req.clone(),
             s_data.clone(),
@@ -2405,11 +3164,13 @@ mod tests {
                 resource_name: Some(ResourceName::SettingResource),
                 inner_content: Some(serde_json::json!({
                     "schemaVersion": 1,
+                    "SanghBranch": "Loadboard sthaniya",
                     "vehicleManagement": {
                         "displacedTagging": { "enabled": true }
                     }
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             admin_req.clone(),
             s_data.clone(),
@@ -2454,6 +3215,7 @@ mod tests {
                     "success": true
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         // Intentionally keep cache empty at first to exercise cache-miss DB read path as well.
@@ -2472,6 +3234,7 @@ mod tests {
                 "success": true
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         // 1. Unauthenticated, User, and Operator roles must be forbidden on all actions
@@ -2536,29 +3299,38 @@ mod tests {
             assert_eq!(delete_resp.status(), actix_web::http::StatusCode::FORBIDDEN);
         }
 
-        // 2. Admin can read (cache-miss -> DB + populates cache without deadlocking),
-        // read all, create, search, update, and delete ActionLogsResource
-        let admin_read_miss = read(
+        // 2. SuperAdmin can read (cache-miss -> DB + populates cache without deadlocking),
+        // read all, create, search, update, and delete ActionLogsResource; tenant Admin is rejected (403)
+        let denied_admin_read = read(
             web::Path::from(("ActionLogsResource".to_string(), Some("101".to_string()))),
             s_data.clone(),
             make_req_with_role(Some(crate::roles::Roles::Admin)),
         )
         .await;
+        assert_eq!(denied_admin_read.status(), actix_web::http::StatusCode::FORBIDDEN);
+
+        let admin_read_miss = read(
+            web::Path::from(("ActionLogsResource".to_string(), Some("101".to_string()))),
+            s_data.clone(),
+            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
+        )
+        .await;
         assert_eq!(admin_read_miss.status(), actix_web::http::StatusCode::OK);
 
+        // ActionLogsResource is system-immutable over HTTP even for SuperAdmin
         let admin_create = write(
             web::Path::from(ResourceName::ActionLogsResource),
             web::Json(sample_log_payload.clone()),
-            make_req_with_role(Some(crate::roles::Roles::Admin)),
+            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
             s_data.clone(),
         )
         .await;
-        assert_eq!(admin_create.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(admin_create.status(), actix_web::http::StatusCode::FORBIDDEN);
 
         let admin_read_all = read(
             web::Path::from(("ActionLogsResource".to_string(), Some("all".to_string()))),
             s_data.clone(),
-            make_req_with_role(Some(crate::roles::Roles::Admin)),
+            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
         )
         .await;
         assert_eq!(admin_read_all.status(), actix_web::http::StatusCode::OK);
@@ -2570,7 +3342,7 @@ mod tests {
                 "Admin".to_string(),
                 "10".to_string(),
             )),
-            make_req_with_role(Some(crate::roles::Roles::Admin)),
+            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
             s_data.clone(),
         )
         .await;
@@ -2579,19 +3351,19 @@ mod tests {
         let admin_update = update(
             web::Path::from((ResourceName::ActionLogsResource, 101)),
             web::Json(sample_log_payload),
-            make_req_with_role(Some(crate::roles::Roles::Admin)),
+            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
             s_data.clone(),
         )
         .await;
-        assert_eq!(admin_update.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(admin_update.status(), actix_web::http::StatusCode::FORBIDDEN);
 
         let admin_delete = delete(
             web::Path::from((ResourceName::ActionLogsResource, 101)),
             s_data,
-            make_req_with_role(Some(crate::roles::Roles::Admin)),
+            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
         )
         .await;
-        assert_eq!(admin_delete.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(admin_delete.status(), actix_web::http::StatusCode::FORBIDDEN);
 
         let guard = db_state.lock().await;
         let table = ResourceName::ActionLogsResource.to_string().to_lowercase();
@@ -2604,6 +3376,72 @@ mod tests {
             .await
             .expect("read HttpResponse body");
         serde_json::from_slice(&bytes).expect("parse HttpResponse JSON")
+    }
+
+    async fn parse_read_all_sse(
+        resp: HttpResponse,
+    ) -> (
+        ReadAllMetadataEvent,
+        Vec<ReadAllDataEvent>,
+        Vec<DatabaseResource>,
+    ) {
+        assert_eq!(
+            resp.headers()
+                .get(actix_web::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream; charset=utf-8")
+        );
+        let bytes = actix_web::body::to_bytes(resp.into_body())
+            .await
+            .expect("read SSE HttpResponse body");
+        let text = String::from_utf8(bytes.to_vec()).expect("valid UTF-8 SSE stream");
+
+        let mut frames = Vec::new();
+        for raw_frame in text.split("\n\n") {
+            let trimmed = raw_frame.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut id_val = None;
+            let mut event_val = None;
+            let mut data_val = None;
+            for line in trimmed.lines() {
+                if let Some(rest) = line.strip_prefix("id:") {
+                    id_val = Some(rest.trim().to_string());
+                } else if let Some(rest) = line.strip_prefix("event:") {
+                    event_val = Some(rest.trim().to_string());
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data_val = Some(rest.trim().to_string());
+                }
+            }
+            frames.push((
+                id_val.expect("SSE id"),
+                event_val.expect("SSE event"),
+                data_val.expect("SSE data"),
+            ));
+        }
+
+        assert!(
+            !frames.is_empty(),
+            "expected at least metadata SSE event in stream"
+        );
+        assert_eq!(frames[0].0, "1");
+        assert_eq!(frames[0].1, "metadata");
+        let metadata: ReadAllMetadataEvent =
+            serde_json::from_str(&frames[0].2).expect("parse metadata SSE JSON");
+
+        let mut chunks = Vec::new();
+        let mut flat_items = Vec::new();
+        for (idx, (id_str, ev_name, data_str)) in frames.iter().skip(1).enumerate() {
+            assert_eq!(id_str, &(idx + 2).to_string());
+            assert_eq!(ev_name, "data");
+            let chunk: ReadAllDataEvent =
+                serde_json::from_str(data_str).expect("parse data SSE chunk JSON");
+            flat_items.extend(chunk.items.iter().cloned());
+            chunks.push(chunk);
+        }
+
+        (metadata, chunks, flat_items)
     }
 
     #[actix_web::test]
@@ -2621,6 +3459,7 @@ mod tests {
                     "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -2634,6 +3473,7 @@ mod tests {
                     "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -2645,6 +3485,7 @@ mod tests {
                     "integrations": { "tqms": { "SanghBranch": "Loadboard sthaniya" } }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -2656,7 +3497,7 @@ mod tests {
         }
         let admin_req = make_req_with_role(Some(crate::roles::Roles::Admin));
 
-        // 1. Before write: read("UserResource", "all") returns both seeded users
+        // 1. Before write: read("UserResource", "all") streams SSE metadata + both seeded users
         let r_all_1 = read(
             web::Path::from(("UserResource".to_string(), Some("all".to_string()))),
             s_data.clone(),
@@ -2664,7 +3505,9 @@ mod tests {
         )
         .await;
         assert_eq!(r_all_1.status(), actix_web::http::StatusCode::OK);
-        let users_1: Vec<DatabaseResource> = parse_http_json(r_all_1).await;
+        let (meta_1, _, users_1) = parse_read_all_sse(r_all_1).await;
+        assert_eq!(meta_1.total_items, 2);
+        assert_eq!(meta_1.batch_size, DEFAULT_READ_ALL_BATCH_SIZE);
         assert_eq!(users_1.len(), 2);
 
         // 2. Create 3rd UserResource -> must not pollute Cache or mask users 1 & 2
@@ -2679,6 +3522,7 @@ mod tests {
                     "role": "Operator"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             admin_req.clone(),
             s_data.clone(),
@@ -2699,7 +3543,8 @@ mod tests {
         )
         .await;
         assert_eq!(r_all_2.status(), actix_web::http::StatusCode::OK);
-        let users_2: Vec<DatabaseResource> = parse_http_json(r_all_2).await;
+        let (meta_2, _, users_2) = parse_read_all_sse(r_all_2).await;
+        assert_eq!(meta_2.total_items, 3);
         assert_eq!(users_2.len(), 3);
 
         let r_one = read(
@@ -2731,6 +3576,7 @@ mod tests {
                     "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             admin_req,
             s_data.clone(),
@@ -2756,6 +3602,7 @@ mod tests {
             jti: None,
             role_name: None,
             tenant_id: None,
+            sangh_branch: None,
         });
         let self_upd = update(
             web::Path::from((ResourceName::UserResource, 1)),
@@ -2767,6 +3614,7 @@ mod tests {
                     "role": "Admin"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             self_req,
             s_data,
@@ -2786,6 +3634,7 @@ mod tests {
                 resource_name: Some(ResourceName::BranchResource),
                 inner_content: Some(serde_json::json!({ "name": "Branch 1" })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -2795,6 +3644,7 @@ mod tests {
                 resource_name: Some(ResourceName::BranchResource),
                 inner_content: Some(serde_json::json!({ "name": "Branch 2" })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -2806,6 +3656,23 @@ mod tests {
             .await
             .is_fully_loaded(ResourceName::BranchResource));
         let admin_req = make_req_with_role(Some(crate::roles::Roles::Admin));
+        let super_req = make_req_with_role(Some(crate::roles::Roles::SuperAdmin));
+
+        // Tenant Admin cannot create BranchResource (403); SuperAdmin creates BranchResource id=3
+        let denied_b3 = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: None,
+                inner_content: Some(serde_json::json!({ "name": "Branch 3" })),
+                external_content: None,
+                sangh_branch: None,
+            }),
+            admin_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(denied_b3.status(), actix_web::http::StatusCode::FORBIDDEN);
 
         // Creating BranchResource id=3 before cache hydration writes id=3 into partial cache
         let w_b3 = write(
@@ -2815,8 +3682,9 @@ mod tests {
                 resource_name: None,
                 inner_content: Some(serde_json::json!({ "name": "Branch 3" })),
                 external_content: None,
+                sangh_branch: None,
             }),
-            admin_req.clone(),
+            super_req.clone(),
             s_data.clone(),
         )
         .await;
@@ -2827,15 +3695,16 @@ mod tests {
             .await
             .is_fully_loaded(ResourceName::BranchResource));
 
-        // read("BranchResource", "all") must still fetch DB and return all 3 branches (1, 2, 3)
+        // read("BranchResource", "all") must still fetch DB and return all 3 branches (1, 2, 3) via SSE
         let r_all_1 = read(
             web::Path::from(("BranchResource".to_string(), Some("all".to_string()))),
             s_data.clone(),
-            admin_req.clone(),
+            super_req.clone(),
         )
         .await;
         assert_eq!(r_all_1.status(), actix_web::http::StatusCode::OK);
-        let list_1: Vec<DatabaseResource> = parse_http_json(r_all_1).await;
+        let (meta_1, _, list_1) = parse_read_all_sse(r_all_1).await;
+        assert_eq!(meta_1.total_items, 3);
         assert_eq!(list_1.len(), 3);
         assert!(s_data
             .cache
@@ -2843,7 +3712,7 @@ mod tests {
             .await
             .is_fully_loaded(ResourceName::BranchResource));
 
-        // Subsequent create of BranchResource id=4 updates already-hydrated cache -> read("all") returns 4
+        // Subsequent create of BranchResource id=4 updates already-hydrated cache -> read("all") returns 4 via SSE
         let w_b4 = write(
             web::Path::from(ResourceName::BranchResource),
             web::Json(DatabaseResource {
@@ -2851,8 +3720,9 @@ mod tests {
                 resource_name: None,
                 inner_content: Some(serde_json::json!({ "name": "Branch 4" })),
                 external_content: None,
+                sangh_branch: None,
             }),
-            admin_req.clone(),
+            super_req.clone(),
             s_data.clone(),
         )
         .await;
@@ -2861,11 +3731,12 @@ mod tests {
         let r_all_2 = read(
             web::Path::from(("BranchResource".to_string(), Some("all".to_string()))),
             s_data,
-            admin_req,
+            super_req,
         )
         .await;
         assert_eq!(r_all_2.status(), actix_web::http::StatusCode::OK);
-        let list_2: Vec<DatabaseResource> = parse_http_json(r_all_2).await;
+        let (meta_2, _, list_2) = parse_read_all_sse(r_all_2).await;
+        assert_eq!(meta_2.total_items, 4);
         assert_eq!(list_2.len(), 4);
     }
 
@@ -2893,6 +3764,7 @@ mod tests {
                 resource_name: Some(ResourceName::AuditTrailResource),
                 inner_content: Some(initial_entry.clone()),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let (s_data, db_state) =
@@ -2914,6 +3786,7 @@ mod tests {
                 "summary": "Manual audit entry"
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         for role in [
@@ -2999,24 +3872,47 @@ mod tests {
             )
             .await
             .status(),
-            actix_web::http::StatusCode::OK
+            actix_web::http::StatusCode::FORBIDDEN
         );
         assert_eq!(
             write(
                 web::Path::from(ResourceName::AuditTrailResource),
                 web::Json(sample_payload.clone()),
-                admin_req.clone(),
+                admin_req,
                 s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+
+        let super_req = make_req_with_role(Some(crate::roles::Roles::SuperAdmin));
+        assert_eq!(
+            read(
+                web::Path::from(("AuditTrailResource".to_string(), Some("501".to_string()))),
+                s_data.clone(),
+                super_req.clone(),
             )
             .await
             .status(),
             actix_web::http::StatusCode::OK
         );
         assert_eq!(
+            write(
+                web::Path::from(ResourceName::AuditTrailResource),
+                web::Json(sample_payload.clone()),
+                super_req.clone(),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
             read(
                 web::Path::from(("AuditTrailResource".to_string(), Some("all".to_string()))),
                 s_data.clone(),
-                admin_req.clone(),
+                super_req.clone(),
             )
             .await
             .status(),
@@ -3030,7 +3926,7 @@ mod tests {
                     "BILLING".to_string(),
                     "10".to_string(),
                 )),
-                admin_req.clone(),
+                super_req.clone(),
                 s_data.clone(),
             )
             .await
@@ -3038,12 +3934,12 @@ mod tests {
             actix_web::http::StatusCode::OK
         );
 
-        // Even Admin cannot modify or delete persisted AuditTrailResource entries
+        // Even SuperAdmin cannot modify or delete persisted AuditTrailResource entries
         assert_eq!(
             update(
                 web::Path::from((ResourceName::AuditTrailResource, 501)),
                 web::Json(sample_payload),
-                admin_req.clone(),
+                super_req.clone(),
                 s_data.clone(),
             )
             .await
@@ -3054,7 +3950,7 @@ mod tests {
             delete(
                 web::Path::from((ResourceName::AuditTrailResource, 501)),
                 s_data,
-                admin_req,
+                super_req,
             )
             .await
             .status(),
@@ -3064,7 +3960,7 @@ mod tests {
         let guard = db_state.lock().await;
         let table = ResourceName::AuditTrailResource.to_string().to_lowercase();
         let rows = guard.tables.get(&table).unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].inner_content.as_ref(), Some(&initial_entry));
     }
 
@@ -3088,6 +3984,19 @@ mod tests {
             jti: None,
             role_name: None,
             tenant_id: None,
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        });
+        let super_req = actix_web::test::TestRequest::default().to_http_request();
+        super_req.extensions_mut().insert(crate::auth::Claims {
+            sub: actor_email.clone(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::SuperAdmin,
+            user_id: Some(951),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: None,
+            sangh_branch: None,
         });
 
         let secret_1 = "SecretPassInitial123!";
@@ -3105,6 +4014,7 @@ mod tests {
                     "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             admin_req.clone(),
             s_data.clone(),
@@ -3126,6 +4036,7 @@ mod tests {
                     "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             admin_req.clone(),
             s_data.clone(),
@@ -3140,8 +4051,9 @@ mod tests {
                 resource_name: None,
                 inner_content: Some(serde_json::json!({ "name": "Old Branch Name" })),
                 external_content: None,
+                sangh_branch: None,
             }),
-            admin_req.clone(),
+            super_req.clone(),
             s_data.clone(),
         )
         .await;
@@ -3157,8 +4069,9 @@ mod tests {
                     resource_name: Some(ResourceName::BranchResource),
                     inner_content: Some(serde_json::json!({ "name": "New Branch Name" })),
                     external_content: None,
+                    sangh_branch: None,
                 }),
-                admin_req.clone(),
+                super_req.clone(),
                 s_data.clone(),
             )
             .await
@@ -3170,7 +4083,7 @@ mod tests {
             delete(
                 web::Path::from((ResourceName::BranchResource, branch_id)),
                 s_data,
-                admin_req,
+                super_req,
             )
             .await
             .status(),
@@ -3251,6 +4164,7 @@ mod tests {
                     "integrations": { "tqms": { "SanghBranch": "Loadboard sthaniya" } }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         state.seed(
@@ -3261,9 +4175,11 @@ mod tests {
                 inner_content: Some(serde_json::json!({
                     "total": 500,
                     "branchId": 1,
-                    "status": "PAID"
+                    "status": "PAID",
+                    "SanghBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
             },
         );
         let (s_data, _) =
@@ -3284,6 +4200,7 @@ mod tests {
                 jti: None,
                 role_name: Some(role_name.to_string()),
                 tenant_id: Some("loadboard-sthaniya".to_string()),
+                sangh_branch: None,
             });
             req
         };
@@ -3292,9 +4209,9 @@ mod tests {
         let cashier_email = format!("cashier-{}@v1test.com", crate::audit::generate_audit_id());
         let cashier_req = mk_claims(&cashier_email, crate::roles::Roles::User, "Cashier");
         let viewer_req = mk_claims("viewer@v1test.com", crate::roles::Roles::User, "Viewer");
-        let super_req = mk_claims("root@platform.com", crate::roles::Roles::Admin, "SuperAdmin");
+        let super_req = mk_claims("root@platform.com", crate::roles::Roles::SuperAdmin, "SuperAdmin");
 
-        // Bootstrap Admin, Cashier ([1,2]), Viewer via generic /create/PermissionResource
+        // Bootstrap Admin, Cashier ([1,2]), Viewer via generic /create/PermissionResource (SuperAdmin required)
         let admin_doc = DatabaseResource {
             id: None,
             resource_name: Some(ResourceName::PermissionResource),
@@ -3303,12 +4220,24 @@ mod tests {
             )
             .ok(),
             external_content: Some(serde_json::json!({})),
+            sangh_branch: None,
         };
         assert_eq!(
             write(
                 web::Path::from(ResourceName::PermissionResource),
-                web::Json(admin_doc),
+                web::Json(admin_doc.clone()),
                 admin_req.clone(),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            write(
+                web::Path::from(ResourceName::PermissionResource),
+                web::Json(admin_doc),
+                super_req.clone(),
                 s_data.clone(),
             )
             .await
@@ -3326,12 +4255,13 @@ mod tests {
             ))
             .ok(),
             external_content: Some(serde_json::json!({})),
+            sangh_branch: None,
         };
         assert_eq!(
             write(
                 web::Path::from(ResourceName::PermissionResource),
                 web::Json(cashier_doc),
-                admin_req.clone(),
+                super_req.clone(),
                 s_data.clone(),
             )
             .await
@@ -3348,12 +4278,13 @@ mod tests {
             ))
             .ok(),
             external_content: Some(serde_json::json!({})),
+            sangh_branch: None,
         };
         assert_eq!(
             write(
                 web::Path::from(ResourceName::PermissionResource),
                 web::Json(viewer_doc),
-                admin_req.clone(),
+                super_req.clone(),
                 s_data.clone(),
             )
             .await
@@ -3370,6 +4301,7 @@ mod tests {
                     resource_name: None,
                     inner_content: Some(serde_json::json!({ "total": 100, "branchId": 1 })),
                     external_content: None,
+                    sangh_branch: None,
                 }),
                 cashier_req.clone(),
                 s_data.clone(),
@@ -3386,6 +4318,7 @@ mod tests {
                     resource_name: None,
                     inner_content: Some(serde_json::json!({ "total": 100, "branchId": 3 })),
                     external_content: None,
+                    sangh_branch: None,
                 }),
                 cashier_req.clone(),
                 s_data.clone(),
@@ -3429,19 +4362,32 @@ mod tests {
             actix_web::http::StatusCode::FORBIDDEN
         );
 
-        // Platform SuperAdmin works across tenants without a PermissionResource (and still cannot update AuditTrailResource)
-        let super_other_tenant = actix_web::test::TestRequest::default()
+        // Platform SuperAdmin works across tenants without a PermissionResource, and can filter with X-Tenant-Id
+        let super_filtered_other = actix_web::test::TestRequest::default()
             .insert_header(("X-Tenant-Id", "another-tenant"))
             .to_http_request();
-        super_other_tenant.extensions_mut().insert(crate::auth::Claims {
+        super_filtered_other.extensions_mut().insert(crate::auth::Claims {
             sub: "root@platform.com".to_string(),
             exp: 9999999999,
             iat: 1000000000,
-            role: crate::roles::Roles::Admin,
+            role: crate::roles::Roles::SuperAdmin,
             user_id: Some(99),
             jti: None,
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: Some("loadboard-sthaniya".to_string()),
+            sangh_branch: None,
+        });
+        let super_unfiltered_other = actix_web::test::TestRequest::default().to_http_request();
+        super_unfiltered_other.extensions_mut().insert(crate::auth::Claims {
+            sub: "root@platform.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::SuperAdmin,
+            user_id: Some(99),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: Some("another-tenant".to_string()),
+            sangh_branch: None,
         });
         assert_eq!(
             delete(
@@ -3456,8 +4402,18 @@ mod tests {
         assert_eq!(
             read(
                 web::Path::from(("SettingResource".to_string(), Some("1".to_string()))),
+                s_data.clone(),
+                super_filtered_other,
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            read(
+                web::Path::from(("SettingResource".to_string(), Some("1".to_string()))),
                 s_data,
-                super_other_tenant,
+                super_unfiltered_other,
             )
             .await
             .status(),
@@ -3473,5 +4429,311 @@ mod tests {
             })
             .unwrap();
         assert_eq!(denied.total, 1);
+    }
+
+    #[actix_web::test]
+    async fn test_multi_tenant_isolation_anti_spoofing_and_superadmin_scope() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(1001),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "vehicleNumber": "BA-01-PA-1001",
+                    "SanghBranch": "Branch Alpha"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Alpha".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(1002),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "vehicleNumber": "LU-02-KHA-2002",
+                    "SanghBranch": "Branch Beta"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Beta".to_string()),
+            },
+        );
+        let (s_data, _) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+        }
+
+        // Tenant Admin attempts to spoof Branch Beta via headers
+        let admin_alpha_spoof = actix_web::test::TestRequest::default()
+            .insert_header(("X-Sangh-Branch", "Branch Beta"))
+            .insert_header(("X-Tenant-Id", "branch-beta"))
+            .to_http_request();
+        admin_alpha_spoof.extensions_mut().insert(crate::auth::Claims {
+            sub: "admin-alpha@test.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::Admin,
+            user_id: Some(10),
+            jti: None,
+            role_name: Some("Admin".to_string()),
+            tenant_id: Some("branch-alpha".to_string()),
+            sangh_branch: Some("Branch Alpha".to_string()),
+        });
+
+        let alpha_all = read(
+            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            admin_alpha_spoof.clone(),
+        )
+        .await;
+        assert_eq!(alpha_all.status(), actix_web::http::StatusCode::OK);
+        let (_, _, alpha_items) = parse_read_all_sse(alpha_all).await;
+        assert_eq!(alpha_items.len(), 1);
+        assert_eq!(alpha_items[0].id, Some(1001));
+
+        let alpha_cross_read = read(
+            web::Path::from(("VehicleResource".to_string(), Some("1002".to_string()))),
+            s_data.clone(),
+            admin_alpha_spoof.clone(),
+        )
+        .await;
+        assert_eq!(alpha_cross_read.status(), actix_web::http::StatusCode::NOT_FOUND);
+
+        let alpha_cross_search = search(
+            web::Path::from((
+                "VehicleResource".to_string(),
+                "vehicleNumber".to_string(),
+                "LU-02-KHA-2002".to_string(),
+                "10".to_string(),
+            )),
+            admin_alpha_spoof.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(alpha_cross_search.status(), actix_web::http::StatusCode::NOT_FOUND);
+
+        let alpha_cross_write = write(
+            web::Path::from(ResourceName::VehicleResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: None,
+                inner_content: Some(serde_json::json!({
+                    "vehicleNumber": "LU-02-KHA-9999",
+                    "SanghBranch": "Branch Beta"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Beta".to_string()),
+            }),
+            admin_alpha_spoof,
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(alpha_cross_write.status(), actix_web::http::StatusCode::FORBIDDEN);
+
+        // SuperAdmin without filter header sees all tenants
+        let super_all_req = make_req_with_role(Some(crate::roles::Roles::SuperAdmin));
+        let super_all_resp = read(
+            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            super_all_req,
+        )
+        .await;
+        assert_eq!(super_all_resp.status(), actix_web::http::StatusCode::OK);
+        let (_, _, super_all_items) = parse_read_all_sse(super_all_resp).await;
+        assert_eq!(super_all_items.len(), 2);
+
+        // SuperAdmin with X-Sangh-Branch filters down to Branch Beta
+        let super_beta_req = actix_web::test::TestRequest::default()
+            .insert_header(("X-Sangh-Branch", "Branch Beta"))
+            .to_http_request();
+        super_beta_req.extensions_mut().insert(crate::auth::Claims {
+            sub: "root@platform.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::SuperAdmin,
+            user_id: Some(1),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: None,
+            sangh_branch: None,
+        });
+        let super_beta_resp = read(
+            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
+            s_data,
+            super_beta_req,
+        )
+        .await;
+        assert_eq!(super_beta_resp.status(), actix_web::http::StatusCode::OK);
+        let (_, _, super_beta_items) = parse_read_all_sse(super_beta_resp).await;
+        assert_eq!(super_beta_items.len(), 1);
+        assert_eq!(super_beta_items[0].id, Some(1002));
+    }
+
+    #[actix_web::test]
+    async fn test_read_all_sse_default_batch_25_custom_batch_metadata_and_single_id_json() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        for i in 1..=60_i32 {
+            let branch = if i <= 35 { "Branch Alpha" } else { "Branch Beta" };
+            let ext = if i % 2 == 0 {
+                Some(serde_json::json!({ "synced": true }))
+            } else {
+                None
+            };
+            state.seed(
+                ResourceName::VehicleResource,
+                DatabaseResource {
+                    id: Some(i),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "vehicleNumber": format!("BA-01-PA-{i:04}"),
+                        "ownerName": format!("Owner {i}"),
+                        "SanghBranch": branch
+                    })),
+                    external_content: ext,
+                    sangh_branch: Some(branch.to_string()),
+                },
+            );
+        }
+        let (s_data, _) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+
+        let make_super_uri = |uri: &str| {
+            let req = actix_web::test::TestRequest::get()
+                .uri(uri)
+                .to_http_request();
+            req.extensions_mut().insert(crate::auth::Claims {
+                sub: "root@platform.com".to_string(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role: crate::roles::Roles::SuperAdmin,
+                user_id: Some(1),
+                jti: None,
+                role_name: Some("SuperAdmin".to_string()),
+                tenant_id: None,
+                sangh_branch: None,
+            });
+            req
+        };
+
+        // 1. Default batch_size (omitted -> 25): 60 items = chunks [25, 25, 10]
+        let resp_default = read(
+            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            make_super_uri("/api/v1/read/VehicleResource/all"),
+        )
+        .await;
+        assert_eq!(resp_default.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(
+            resp_default
+                .headers()
+                .get("X-Batch-Size")
+                .and_then(|v| v.to_str().ok()),
+            Some("25")
+        );
+        assert_eq!(
+            resp_default
+                .headers()
+                .get("X-Total-Items")
+                .and_then(|v| v.to_str().ok()),
+            Some("60")
+        );
+        let (meta_def, chunks_def, items_def) = parse_read_all_sse(resp_default).await;
+        assert_eq!(meta_def.resource_name, "VehicleResource");
+        assert_eq!(meta_def.total_items, 60);
+        assert_eq!(meta_def.batch_size, 25);
+        assert_eq!(meta_def.total_batches, 3);
+        assert_eq!(meta_def.ids.len(), 60);
+        assert_eq!(meta_def.item_metadata.len(), 60);
+        assert_eq!(
+            meta_def.sangh_branches,
+            vec!["Branch Alpha".to_string(), "Branch Beta".to_string()]
+        );
+        assert!(meta_def.content_keys.contains(&"vehicleNumber".to_string()));
+        assert!(meta_def.content_keys.contains(&"ownerName".to_string()));
+        assert_eq!(meta_def.item_metadata[1].has_external_content, true);
+        assert_eq!(meta_def.item_metadata[0].has_external_content, false);
+        assert_eq!(chunks_def.len(), 3);
+        assert_eq!(chunks_def[0].count, 25);
+        assert!(chunks_def[0].has_more);
+        assert_eq!(chunks_def[1].count, 25);
+        assert!(chunks_def[1].has_more);
+        assert_eq!(chunks_def[2].count, 10);
+        assert!(!chunks_def[2].has_more);
+        assert_eq!(items_def.len(), 60);
+
+        // 2. Explicit batch_size=none -> falls back to default 25
+        let resp_none = read(
+            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            make_super_uri("/api/v1/read/VehicleResource/all?batch_size=none"),
+        )
+        .await;
+        assert_eq!(resp_none.status(), actix_web::http::StatusCode::OK);
+        let (meta_none, chunks_none, _) = parse_read_all_sse(resp_none).await;
+        assert_eq!(meta_none.batch_size, 25);
+        assert_eq!(chunks_none.len(), 3);
+
+        // 3. Query ?batch_size=10 -> 6 chunks of 10
+        let resp_q10 = read(
+            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            make_super_uri("/api/v1/read/VehicleResource/all?batch_size=10"),
+        )
+        .await;
+        assert_eq!(resp_q10.status(), actix_web::http::StatusCode::OK);
+        let (meta_q10, chunks_q10, items_q10) = parse_read_all_sse(resp_q10).await;
+        assert_eq!(meta_q10.batch_size, 10);
+        assert_eq!(meta_q10.total_batches, 6);
+        assert_eq!(chunks_q10.len(), 6);
+        assert_eq!(items_q10.len(), 60);
+
+        // 4. Optional path /{batch_size} = 15 -> 4 chunks of 15
+        let resp_p15 = read_with_batch_size(
+            web::Path::from((
+                "VehicleResource".to_string(),
+                "all".to_string(),
+                Some("15".to_string()),
+            )),
+            s_data.clone(),
+            make_super_uri("/api/v1/read/VehicleResource/all/15"),
+        )
+        .await;
+        assert_eq!(resp_p15.status(), actix_web::http::StatusCode::OK);
+        let (meta_p15, chunks_p15, items_p15) = parse_read_all_sse(resp_p15).await;
+        assert_eq!(meta_p15.batch_size, 15);
+        assert_eq!(meta_p15.total_batches, 4);
+        assert_eq!(chunks_p15.len(), 4);
+        assert_eq!(items_p15.len(), 60);
+
+        // 5. Invalid batch_size rejected cleanly
+        let resp_zero = read(
+            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            make_super_uri("/api/v1/read/VehicleResource/all?batch_size=0"),
+        )
+        .await;
+        assert_eq!(resp_zero.status(), actix_web::http::StatusCode::BAD_REQUEST);
+
+        // 6. Single numeric ID continues returning standard JSON (not SSE)
+        let resp_one = read(
+            web::Path::from(("VehicleResource".to_string(), Some("1".to_string()))),
+            s_data,
+            make_super_uri("/api/v1/read/VehicleResource/1"),
+        )
+        .await;
+        assert_eq!(resp_one.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(
+            resp_one
+                .headers()
+                .get(actix_web::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let single: DatabaseResource = parse_http_json(resp_one).await;
+        assert_eq!(single.id, Some(1));
     }
 }

@@ -4,6 +4,7 @@ pub enum Roles {
     User,
     Admin,
     Operator,
+    SuperAdmin,
 }
 
 impl From<std::string::String> for Roles {
@@ -12,6 +13,7 @@ impl From<std::string::String> for Roles {
             "User" => Roles::User,
             "Admin" => Roles::Admin,
             "Operator" => Roles::Operator,
+            "SuperAdmin" => Roles::SuperAdmin,
             _ => panic!("Unknown role: {}", s),
         }
     }
@@ -23,6 +25,7 @@ impl From<Roles> for std::string::String {
             Roles::User => "User".to_string(),
             Roles::Admin => "Admin".to_string(),
             Roles::Operator => "Operator".to_string(),
+            Roles::SuperAdmin => "SuperAdmin".to_string(),
         }
     }
 }
@@ -38,7 +41,17 @@ impl Roles {
             Roles::Operator => {
                 std::env::var("JWT_OPERATOR_SECRET").expect("JWT_OPERATOR_SECRET must be set")
             }
+            Roles::SuperAdmin => std::env::var("JWT_SUPER_ADMIN_SECRET")
+                .expect("JWT_SUPER_ADMIN_SECRET must be set"),
         }
+    }
+
+    pub fn is_super_admin(&self) -> bool {
+        matches!(self, Roles::SuperAdmin)
+    }
+
+    pub fn is_admin_or_above(&self) -> bool {
+        matches!(self, Roles::Admin | Roles::SuperAdmin)
     }
 }
 
@@ -58,6 +71,7 @@ mod tests {
         assert_eq!(Roles::from("User".to_string()), Roles::User);
         assert_eq!(Roles::from("Admin".to_string()), Roles::Admin);
         assert_eq!(Roles::from("Operator".to_string()), Roles::Operator);
+        assert_eq!(Roles::from("SuperAdmin".to_string()), Roles::SuperAdmin);
     }
 
     #[test]
@@ -88,6 +102,9 @@ mod tests {
 
         let s_operator: String = Roles::Operator.into();
         assert_eq!(s_operator, "Operator");
+
+        let s_super_admin: String = Roles::SuperAdmin.into();
+        assert_eq!(s_super_admin, "SuperAdmin");
     }
 
     #[test]
@@ -96,10 +113,12 @@ mod tests {
         std::env::set_var("JWT_USER_SECRET", "user_secret_123");
         std::env::set_var("JWT_ADMIN_SECRET", "admin_secret_456");
         std::env::set_var("JWT_OPERATOR_SECRET", "operator_secret_789");
+        std::env::set_var("JWT_SUPER_ADMIN_SECRET", "super_admin_secret_999");
 
         assert_eq!(Roles::User.jwt_secret(), "user_secret_123");
         assert_eq!(Roles::Admin.jwt_secret(), "admin_secret_456");
         assert_eq!(Roles::Operator.jwt_secret(), "operator_secret_789");
+        assert_eq!(Roles::SuperAdmin.jwt_secret(), "super_admin_secret_999");
     }
 
     #[test]
@@ -127,8 +146,16 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "JWT_SUPER_ADMIN_SECRET must be set")]
+    fn test_roles_jwt_secret_super_admin_missing_panics() {
+        let _lock = lock_env();
+        std::env::remove_var("JWT_SUPER_ADMIN_SECRET");
+        let _ = Roles::SuperAdmin.jwt_secret();
+    }
+
+    #[test]
     fn test_roles_serde_roundtrip() {
-        for role in [Roles::User, Roles::Admin, Roles::Operator] {
+        for role in [Roles::User, Roles::Admin, Roles::Operator, Roles::SuperAdmin] {
             let serialized = serde_json::to_string(&role).expect("serialization failed");
             let deserialized: Roles = serde_json::from_str(&serialized).expect("deserialization failed");
             assert_eq!(role, deserialized);
@@ -142,5 +169,11 @@ mod tests {
         assert_eq!(role, role_clone);
         assert_ne!(Roles::Admin, Roles::User);
         assert_ne!(Roles::Admin, Roles::Operator);
+        assert_ne!(Roles::SuperAdmin, Roles::Admin);
+        assert!(Roles::SuperAdmin.is_super_admin());
+        assert!(!Roles::Admin.is_super_admin());
+        assert!(Roles::SuperAdmin.is_admin_or_above());
+        assert!(Roles::Admin.is_admin_or_above());
+        assert!(!Roles::Operator.is_admin_or_above());
     }
 }

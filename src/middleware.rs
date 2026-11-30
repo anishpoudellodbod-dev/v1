@@ -136,7 +136,7 @@ where
         * If required_roles is Some(...), the user's role must match.
         */
         if let Some(required_roles) = &self.required_roles {
-            if !required_roles.contains(&claims.role) {
+            if !claims.is_super_admin() && !required_roles.contains(&claims.role) {
                 return Box::pin(async { Err(ErrorForbidden("Insufficient permissions")) });
             }
         }
@@ -326,5 +326,55 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = test::read_body(resp).await;
         assert_eq!(body, "Hello special_user@test.com");
+    }
+
+    #[actix_web::test]
+    async fn test_auth_middleware_super_admin_access_and_admin_rejected_on_super_admin_route() {
+        let app = test::init_service(
+            App::new()
+                .service(
+                    web::scope("/super")
+                        .wrap(AuthMiddleware::with_role(Roles::SuperAdmin))
+                        .route("/ping", web::get().to(test_handler)),
+                )
+                .service(
+                    web::scope("/admin")
+                        .wrap(AuthMiddleware::with_role(Roles::Admin))
+                        .route("/ping", web::get().to(test_handler)),
+                ),
+        )
+        .await;
+
+        let super_token =
+            auth::create_jwt_with_role("root@platform.com", &Roles::SuperAdmin).unwrap();
+        let admin_token =
+            auth::create_jwt_with_role("branch_admin@test.com", &Roles::Admin).unwrap();
+
+        // SuperAdmin can access /super/ping
+        let req_super = test::TestRequest::get()
+            .uri("/super/ping")
+            .insert_header((AUTHORIZATION, format!("Bearer {super_token}")))
+            .to_request();
+        let resp_super = test::call_service(&app, req_super).await;
+        assert_eq!(resp_super.status(), StatusCode::OK);
+
+        // SuperAdmin can also access /admin/ping
+        let req_super_admin = test::TestRequest::get()
+            .uri("/admin/ping")
+            .insert_header((AUTHORIZATION, format!("Bearer {super_token}")))
+            .to_request();
+        let resp_super_admin = test::call_service(&app, req_super_admin).await;
+        assert_eq!(resp_super_admin.status(), StatusCode::OK);
+
+        // Tenant Admin is rejected (403) on /super/ping
+        let req_admin_on_super = test::TestRequest::get()
+            .uri("/super/ping")
+            .insert_header((AUTHORIZATION, format!("Bearer {admin_token}")))
+            .to_request();
+        let err = test::try_call_service(&app, req_admin_on_super)
+            .await
+            .err()
+            .expect("Admin should get 403 on SuperAdmin route");
+        assert_eq!(err.as_response_error().status_code(), StatusCode::FORBIDDEN);
     }
 }

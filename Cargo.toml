@@ -13,6 +13,7 @@ members = [
     "crates/narayani-billing",
     "crates/narayani-analytics",
     "crates/narayani-file-upload",
+    "crates/narayani-pdf-pubsub",
 ]
 
 [workspace.package]
@@ -38,6 +39,7 @@ rustls-pemfile = "1"
 unicode-normalization = "0.1.26"
 rust_xlsxwriter = "0.104.0"
 csv = "1.4.0"
+flate2 = "1"
 narayani-core = { path = "crates/narayani-core" }
 narayani-plate = { path = "crates/narayani-plate" }
 narayani-date = { path = "crates/narayani-date" }
@@ -49,6 +51,7 @@ narayani-integrations = { path = "crates/narayani-integrations" }
 narayani-billing = { path = "crates/narayani-billing" }
 narayani-analytics = { path = "crates/narayani-analytics" }
 narayani-file-upload = { path = "crates/narayani-file-upload" }
+narayani-pdf-pubsub = { path = "crates/narayani-pdf-pubsub" }
 
 [package]
 name = "v1"
@@ -85,6 +88,7 @@ narayani-integrations.workspace = true
 narayani-billing.workspace = true
 narayani-analytics.workspace = true
 narayani-file-upload.workspace = true
+narayani-pdf-pubsub.workspace = true
 
 [profile.dev]
 debug = "line-tables-only"

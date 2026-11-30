@@ -26,7 +26,23 @@ pub fn compute_members_with_query(
     db_vehicles: &[DatabaseResource],
     current_date: Date,
 ) -> DashboardMembers {
-    let buckets = compute_member_buckets(query, cache, db_vehicles, current_date);
+    compute_members_with_query_and_tenant(
+        query,
+        cache,
+        db_vehicles,
+        current_date,
+        &TenantContext::SuperAdmin,
+    )
+}
+
+pub fn compute_members_with_query_and_tenant(
+    query: &DashboardQuery,
+    cache: &Cache,
+    db_vehicles: &[DatabaseResource],
+    current_date: Date,
+    tenant: &TenantContext,
+) -> DashboardMembers {
+    let buckets = compute_member_buckets_with_tenant(query, cache, db_vehicles, current_date, tenant);
     DashboardMembers {
         fiscal_year: buckets.fiscal_year,
         fiscal_year_range: buckets.fiscal_year_range,

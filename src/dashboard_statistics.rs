@@ -33,6 +33,7 @@ fn compact_db_vehicle(resource: DatabaseResource) -> Option<DatabaseResource> {
         resource_name: resource.resource_name,
         inner_content: Some(Value::Object(map)),
         external_content: None,
+        sangh_branch: None,
     })
 }
 
@@ -101,16 +102,24 @@ pub(crate) async fn get_cached_db_vehicles(s_data: &Arc<ServerData>) -> Arc<Vec<
 
 pub async fn get_dashboard_statistics(
     query: web::Query<DashboardQuery>,
+    req: actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
+    let q = query.into_inner();
     let db_vehicles = get_cached_db_vehicles(&s_data).await;
 
     let cache = s_data.cache.read().await;
-    let stats = compute_statistics_with_query(
-        &query.into_inner(),
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+        &req,
+        &cache,
+        q.requested_sangh_branch(),
+    );
+    let stats = compute_statistics_with_query_and_tenant(
+        &q,
         &cache,
         &db_vehicles,
         current_date(),
+        &tenant_ctx,
     );
     HttpResponse::Ok().json(stats)
 }
@@ -118,6 +127,7 @@ pub async fn get_dashboard_statistics(
 pub async fn get_dashboard_statistics_by_fy(
     path: web::Path<String>,
     query: web::Query<DashboardQuery>,
+    req: actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let fy = path.into_inner();
@@ -132,7 +142,18 @@ pub async fn get_dashboard_statistics_by_fy(
     let db_vehicles = get_cached_db_vehicles(&s_data).await;
 
     let cache = s_data.cache.read().await;
-    let stats = compute_statistics_with_query(&effective_query, &cache, &db_vehicles, current_date());
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+        &req,
+        &cache,
+        effective_query.requested_sangh_branch(),
+    );
+    let stats = compute_statistics_with_query_and_tenant(
+        &effective_query,
+        &cache,
+        &db_vehicles,
+        current_date(),
+        &tenant_ctx,
+    );
     HttpResponse::Ok().json(stats)
 }
 
@@ -165,6 +186,7 @@ mod tests {
                 "Owners": [{ "Name": "Test Owner", "Phone": "9800000000" }]
             })),
             external_content: created_time.map(|ct| json!({ "createdTime": ct })),
+            sangh_branch: None,
         }
     }
 
@@ -201,6 +223,7 @@ mod tests {
             resource_name: Some(ResourceName::BillResource),
             inner_content: Some(inner),
             external_content: None,
+            sangh_branch: None,
         }
     }
 
@@ -224,6 +247,7 @@ mod tests {
                 "createdForDisplacement": true
             })),
             external_content: created_time.map(|ct| json!({ "createdTime": ct })),
+            sangh_branch: None,
         }
     }
 
@@ -319,6 +343,7 @@ mod tests {
                     ]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -500,6 +525,7 @@ mod tests {
                 fiscal_year: Some("2083/84".to_string()),
                 ..Default::default()
             }),
+            actix_web::test::TestRequest::default().to_http_request(),
             s_data,
         )
         .await;
@@ -651,6 +677,7 @@ mod tests {
                     ]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -690,6 +717,7 @@ mod tests {
                     "items": [{ "title": "Fee", "amount": 500 }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -751,6 +779,7 @@ mod tests {
                     "status": "PAID"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         cache.write(
@@ -765,6 +794,7 @@ mod tests {
                     "status": "PAID"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -802,6 +832,7 @@ mod tests {
                     "taggedAt": "2026-11-01T10:00:00Z"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         cache.write(
@@ -817,6 +848,7 @@ mod tests {
                     "taggedAt": "2026-11-10T10:00:00Z"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -895,6 +927,7 @@ mod tests {
         let resp_explicit = get_dashboard_statistics_by_fy(
             web::Path::from("2083/84".to_string()),
             web::Query(DashboardQuery::default()),
+            actix_web::test::TestRequest::default().to_http_request(),
             s_data.clone(),
         )
         .await;
@@ -907,6 +940,7 @@ mod tests {
         let resp_blank = get_dashboard_statistics_by_fy(
             web::Path::from("   ".to_string()),
             web::Query(DashboardQuery::default()),
+            actix_web::test::TestRequest::default().to_http_request(),
             s_data,
         )
         .await;
@@ -939,6 +973,7 @@ mod tests {
                     }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(5),
@@ -966,6 +1001,7 @@ mod tests {
                     "enabled": true
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(2),
@@ -984,6 +1020,7 @@ mod tests {
                     ]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(7),
@@ -995,6 +1032,7 @@ mod tests {
                     "billingEntityIds": ["1"]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(4),
@@ -1007,6 +1045,7 @@ mod tests {
                 external_content: Some(json!({
                     "phoneChangeReason": "Number pariwartan bhayeko"
                 })),
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(3),
@@ -1018,6 +1057,7 @@ mod tests {
                     "archivedYears": []
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
             DatabaseResource {
                 id: Some(1),
@@ -1026,6 +1066,7 @@ mod tests {
                     "key": "tqms-sangh-branch-filter"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         ];
         for setting in real_settings {
@@ -1259,6 +1300,7 @@ mod tests {
                     ]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         for requested in [None, Some("2083"), Some("2083/84"), Some(uuid_fy)] {
@@ -1280,6 +1322,7 @@ mod tests {
                     "auditHistory": [{ "action": "CANCELLED", "reason": "mistake" }]
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
         let stats_audit = compute_statistics(Some("2083/84"), &cache, &[], test_date());
@@ -1314,6 +1357,7 @@ mod tests {
                     "vehicleCategoryId": null
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1358,6 +1402,7 @@ mod tests {
                     "insuranceEligibility": { "enabled": false, "ruleIds": [], "minPaidRules": 1 }
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1449,6 +1494,7 @@ mod tests {
                     "schemaVersion": 1
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1465,6 +1511,7 @@ mod tests {
                     "resourceType": "BILLING_RULE"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1511,6 +1558,7 @@ mod tests {
                     "schemaVersion": 1
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1586,6 +1634,7 @@ mod tests {
                 "schemaVersion": 1
             })),
             external_content: None,
+            sangh_branch: None,
         };
 
         cache.write(ResourceName::SettingResource, 1, make_nested_setting(true));
@@ -1663,6 +1712,7 @@ mod tests {
                     "billingType": "MEMBERSHIP"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1682,6 +1732,7 @@ mod tests {
                     "billingType": "MEMBERSHIP"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1701,6 +1752,7 @@ mod tests {
                     "billingType": "MEMBERSHIP"
                 })),
                 external_content: None,
+                sangh_branch: None,
             },
         );
 
@@ -1812,5 +1864,152 @@ mod tests {
                 "stats mismatch for {uri}"
             );
         }
+    }
+
+    #[actix_web::test]
+    async fn test_dashboard_statistics_enforces_tenant_isolation_and_superadmin_filter() {
+        use actix_web::HttpMessage;
+        let mut cache = Cache::new();
+
+        let with_branch = |mut res: DatabaseResource, branch: &str| {
+            if let Some(serde_json::Value::Object(ref mut map)) = res.inner_content {
+                map.insert("SanghBranch".to_string(), json!(branch));
+            }
+            res.sangh_branch = Some(branch.to_string());
+            res
+        };
+
+        cache.write(
+            ResourceName::VehicleResource,
+            1,
+            with_branch(
+                make_vehicle(1, 9101, "BA-01-PA-9101", Some("2026-11-05T11:09:07Z")),
+                "Branch Alpha",
+            ),
+        );
+        cache.write(
+            ResourceName::BillResource,
+            101,
+            with_branch(
+                make_bill(101, "9101", "BA-01-PA-9101", "2083/84", "Fee", "1", None),
+                "Branch Alpha",
+            ),
+        );
+
+        cache.write(
+            ResourceName::VehicleResource,
+            2,
+            with_branch(
+                make_vehicle(2, 9102, "LU-02-KHA-9102", Some("2026-11-05T11:09:07Z")),
+                "Branch Beta",
+            ),
+        );
+        cache.write(
+            ResourceName::BillResource,
+            102,
+            with_branch(
+                make_bill(102, "9102", "LU-02-KHA-9102", "2083/84", "Fee", "1", None),
+                "Branch Beta",
+            ),
+        );
+        cache.write(
+            ResourceName::VehicleResource,
+            3,
+            with_branch(
+                make_vehicle(3, 9103, "LU-02-KHA-9103", Some("2026-11-05T11:09:07Z")),
+                "Branch Beta",
+            ),
+        );
+        cache.write(
+            ResourceName::BillResource,
+            103,
+            with_branch(
+                make_bill(103, "9103", "LU-02-KHA-9103", "2083/84", "Fee", "1", None),
+                "Branch Beta",
+            ),
+        );
+
+        let s_data = create_mock_server_data_for_tests(cache).await;
+
+        let admin_alpha_req = actix_web::test::TestRequest::default().to_http_request();
+        admin_alpha_req.extensions_mut().insert(crate::auth::Claims {
+            sub: "alpha@test.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::Admin,
+            user_id: Some(10),
+            jti: None,
+            role_name: Some("Admin".to_string()),
+            tenant_id: Some("branch-alpha".to_string()),
+            sangh_branch: Some("Branch Alpha".to_string()),
+        });
+
+        let spoof_resp = get_dashboard_statistics(
+            web::Query(DashboardQuery {
+                fiscal_year: Some("2083/84".to_string()),
+                sangh_branch: Some("Branch Beta".to_string()),
+                ..Default::default()
+            }),
+            admin_alpha_req,
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(spoof_resp.status(), StatusCode::OK);
+        let spoof_stats: DashBoardStatistics =
+            serde_json::from_slice(&actix_web::body::to_bytes(spoof_resp.into_body()).await.unwrap())
+                .unwrap();
+        assert_eq!(spoof_stats.total_users_year, 1);
+        assert_eq!(spoof_stats.total_active_users_year, 1);
+
+        let make_super_req = || {
+            let req = actix_web::test::TestRequest::default().to_http_request();
+            req.extensions_mut().insert(crate::auth::Claims {
+                sub: "root@platform.com".to_string(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role: crate::roles::Roles::SuperAdmin,
+                user_id: Some(1),
+                jti: None,
+                role_name: Some("SuperAdmin".to_string()),
+                tenant_id: None,
+                sangh_branch: None,
+            });
+            req
+        };
+
+        let super_all_resp = get_dashboard_statistics(
+            web::Query(DashboardQuery {
+                fiscal_year: Some("2083/84".to_string()),
+                ..Default::default()
+            }),
+            make_super_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(super_all_resp.status(), StatusCode::OK);
+        let super_all_stats: DashBoardStatistics = serde_json::from_slice(
+            &actix_web::body::to_bytes(super_all_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(super_all_stats.total_users_year, 3);
+        assert_eq!(super_all_stats.total_active_users_year, 3);
+
+        let super_beta_resp = get_dashboard_statistics(
+            web::Query(DashboardQuery {
+                fiscal_year: Some("2083/84".to_string()),
+                sangh_branch: Some("Branch Beta".to_string()),
+                ..Default::default()
+            }),
+            make_super_req(),
+            s_data,
+        )
+        .await;
+        assert_eq!(super_beta_resp.status(), StatusCode::OK);
+        let super_beta_stats: DashBoardStatistics = serde_json::from_slice(
+            &actix_web::body::to_bytes(super_beta_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(super_beta_stats.total_users_year, 2);
+        assert_eq!(super_beta_stats.total_active_users_year, 2);
     }
 }

@@ -137,6 +137,7 @@ pub async fn record_vehicle_change(
             resource_name: Some(ResourceName::VehicleHistoryResource),
             inner_content: Some(chain.to_json_value()),
             external_content: existing_res.external_content,
+            sangh_branch: None,
         };
 
         s_data
@@ -192,11 +193,16 @@ pub async fn record_vehicle_change(
         effective_reason,
     );
 
+    let derived_sangh_branch = after_state
+        .and_then(narayani_core::extract_sangh_branch_from_value)
+        .or_else(|| before_state.and_then(narayani_core::extract_sangh_branch_from_value));
+
     let mut new_res = DatabaseResource {
         id: None,
         resource_name: Some(ResourceName::VehicleHistoryResource),
         inner_content: Some(chain.to_json_value()),
         external_content: None,
+        sangh_branch: derived_sangh_branch,
     };
 
     let created_id = s_data
@@ -247,7 +253,12 @@ pub async fn list_vehicle_histories(
         return HttpResponse::Forbidden().body(message);
     }
 
-    let histories = load_vehicle_histories(&s_data).await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let histories: Vec<DatabaseResource> = load_vehicle_histories(&s_data)
+        .await
+        .into_iter()
+        .filter(|h| tenant_ctx.allows_resource(h))
+        .collect();
     HttpResponse::Ok().json(histories)
 }
 
@@ -281,9 +292,13 @@ pub async fn get_vehicle_history_by_identifier(
 
     let parsed_db_id = trimmed.parse::<i32>().ok();
     let norm_num = normalize_vehicle_number(trimmed);
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
     let histories = load_vehicle_histories(&s_data).await;
 
-    let found = histories.into_iter().find(|res| {
+    let found = histories
+        .into_iter()
+        .filter(|h| tenant_ctx.allows_resource(h))
+        .find(|res| {
         res.inner_content
             .as_ref()
             .and_then(|inner| VehicleHistoryChain::from_json_value(inner).ok())
@@ -555,6 +570,7 @@ mod tests {
                 jti: None,
                 role_name: Some("Admin".to_string()),
                 tenant_id: Some("loadboard-sthaniya".to_string()),
+                sangh_branch: None,
             });
             req
         };
@@ -571,6 +587,7 @@ mod tests {
                     "VehicleType": "Truck"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             make_admin_req(),
             s_data.clone(),
@@ -597,6 +614,7 @@ mod tests {
                     "VehicleType": "Heavy Truck"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             make_admin_req(),
             s_data.clone(),
@@ -604,11 +622,35 @@ mod tests {
         .await;
         assert_eq!(update_resp.status(), StatusCode::OK);
 
-        // 3. Delete VehicleResource -> prepends node 3 (DELETE) to the SAME linked list
-        let delete_resp = crate::actions::delete(
+        let make_super_admin_req = || {
+            let req = actix_test::TestRequest::default().to_http_request();
+            req.extensions_mut().insert(Claims {
+                sub: "superadmin@narayani.com".to_string(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role: Roles::SuperAdmin,
+                user_id: Some(99),
+                jti: None,
+                role_name: Some("SuperAdmin".to_string()),
+                tenant_id: None,
+                sangh_branch: None,
+            });
+            req
+        };
+
+        // 3. Tenant Admin is denied DELETE VehicleResource -> SuperAdmin deletes -> prepends node 3 (DELETE)
+        let denied_delete = crate::actions::delete(
             web::Path::from((ResourceName::VehicleResource, v_db_id)),
             s_data.clone(),
             make_admin_req(),
+        )
+        .await;
+        assert_eq!(denied_delete.status(), StatusCode::FORBIDDEN);
+
+        let delete_resp = crate::actions::delete(
+            web::Path::from((ResourceName::VehicleResource, v_db_id)),
+            s_data.clone(),
+            make_super_admin_req(),
         )
         .await;
         assert_eq!(delete_resp.status(), StatusCode::OK);
@@ -768,6 +810,7 @@ mod tests {
                 jti: None,
                 role_name: Some("Admin".to_string()),
                 tenant_id: Some("loadboard-sthaniya".to_string()),
+                sangh_branch: None,
             });
             req
         };
@@ -784,6 +827,7 @@ mod tests {
                     "VehicleType": "Truck"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             make_admin_req(),
             s_data.clone(),
@@ -810,6 +854,7 @@ mod tests {
                     "VehicleType": "Truck"
                 })),
                 external_content: None,
+                sangh_branch: None,
             }),
             make_admin_req(),
             s_data.clone(),
