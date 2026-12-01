@@ -1059,6 +1059,7 @@ mod tests {
             role_name: None,
             tenant_id: None,
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            allowed_routes: None,
         });
         let admin_resp = web_test::call_service(&app, admin_req).await;
         let admin_json: Value = web_test::read_body_json(admin_resp).await;
@@ -1077,6 +1078,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
         let super_resp = web_test::call_service(&app, super_req).await;
         let super_json: Value = web_test::read_body_json(super_resp).await;

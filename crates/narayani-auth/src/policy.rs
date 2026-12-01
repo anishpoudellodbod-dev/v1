@@ -545,6 +545,91 @@ pub fn normalize_and_validate_policy(policy: &mut RolePermissionPolicy) -> Resul
     }
 }
 
+/// Structured reason a `RolePermissionPolicy` rejected an access check.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PolicyDenialCode {
+    PolicyInactive,
+    TenantMismatch,
+    BranchNotAllowed,
+    SystemImmutableResource,
+    ExplicitlyDenied,
+    PermissionNotGranted,
+}
+
+/// Exact details describing which permission or scope rule caused policy denial.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyDenialDetail {
+    pub code: PolicyDenialCode,
+    pub resource: String,
+    pub action: String,
+    pub required_permission: String,
+    pub tenant_id: String,
+    pub role: String,
+    pub branch_id: Option<i64>,
+    pub allowed_branch_ids: Vec<i64>,
+}
+
+fn action_map_matches(m: &BTreeMap<String, Vec<String>>, canon_res: &str, norm_act: &str) -> bool {
+    m.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(canon_res) || k.as_str() == action::WILDCARD)
+        .any(|(_, acts)| {
+            acts.iter().any(|x| {
+                let up = normalize_action_token(x);
+                up == norm_act || up == action::WILDCARD
+            })
+        })
+}
+
+/// Evaluates `RolePermissionPolicy` and returns `None` when allowed or the exact denial reason.
+pub fn evaluate_policy_denial(
+    p: &RolePermissionPolicy,
+    tenant: &str,
+    resource: &str,
+    action_name: &str,
+    branch: Option<i64>,
+) -> Option<PolicyDenialDetail> {
+    let canon_res = resolve_catalog_resource_name(resource)
+        .unwrap_or_else(|| resource.trim())
+        .to_string();
+    let norm_act = normalize_action_token(action_name);
+    let required_permission = format!("{}:{}", canon_res, norm_act);
+
+    let detail = |code: PolicyDenialCode| PolicyDenialDetail {
+        code,
+        resource: canon_res.clone(),
+        action: norm_act.clone(),
+        required_permission: required_permission.clone(),
+        tenant_id: normalize_tenant_id(tenant),
+        role: p.role.clone(),
+        branch_id: branch,
+        allowed_branch_ids: p.branch_ids.clone(),
+    };
+
+    if !p.status.eq_ignore_ascii_case("ACTIVE") {
+        return Some(detail(PolicyDenialCode::PolicyInactive));
+    }
+    if normalize_tenant_id(&p.tenant_id) != normalize_tenant_id(tenant) {
+        return Some(detail(PolicyDenialCode::TenantMismatch));
+    }
+    if let Some(b) = branch {
+        if !p.branch_ids.is_empty() && !p.branch_ids.contains(&b) {
+            return Some(detail(PolicyDenialCode::BranchNotAllowed));
+        }
+    }
+    if is_system_immutable_blocked(&canon_res, &norm_act) {
+        return Some(detail(PolicyDenialCode::SystemImmutableResource));
+    }
+    if action_map_matches(&p.deny, &canon_res, &norm_act) {
+        return Some(detail(PolicyDenialCode::ExplicitlyDenied));
+    }
+    if !action_map_matches(&p.allow, &canon_res, &norm_act) {
+        return Some(detail(PolicyDenialCode::PermissionNotGranted));
+    }
+    None
+}
+
 /// Core permission evaluator: deny-by-default, deny-always-wins, wildcard-aware, branch-scoped.
 pub fn is_allowed(
     p: &RolePermissionPolicy,
@@ -553,42 +638,7 @@ pub fn is_allowed(
     action_name: &str,
     branch: Option<i64>,
 ) -> bool {
-    if !p.status.eq_ignore_ascii_case("ACTIVE")
-        || normalize_tenant_id(&p.tenant_id) != normalize_tenant_id(tenant)
-    {
-        return false;
-    }
-    if let Some(b) = branch {
-        if !p.branch_ids.is_empty() && !p.branch_ids.contains(&b) {
-            return false;
-        }
-    }
-
-    let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
-    let norm_act = normalize_action_token(action_name);
-
-    // System audit/log resources are strictly append-only in code even if legacy DB docs differ.
-    if is_system_immutable_blocked(canon_res, &norm_act) {
-        return false;
-    }
-
-    let hit = |m: &BTreeMap<String, Vec<String>>| {
-        m.iter()
-            .filter(|(k, _)| {
-                k.eq_ignore_ascii_case(canon_res) || k.as_str() == action::WILDCARD
-            })
-            .any(|(_, acts)| {
-                acts.iter().any(|x| {
-                    let up = normalize_action_token(x);
-                    up == norm_act || up == action::WILDCARD
-                })
-            })
-    };
-
-    if hit(&p.deny) {
-        return false;
-    }
-    hit(&p.allow)
+    evaluate_policy_denial(p, tenant, resource, action_name, branch).is_none()
 }
 
 /// Returns true if `(resource, action)` is configured in `p.require_audit`.
@@ -858,4 +908,45 @@ pub fn extract_branch_id_from_value(val: &Value) -> Option<i64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_evaluate_policy_denial_reasons() {
+        let mut pol = default_cashier_policy("loadboard-sthaniya", vec![1], Some(1));
+        assert!(evaluate_policy_denial(&pol, "loadboard-sthaniya", "BillResource", "CREATE", Some(1)).is_none());
+
+        let denied_perm = evaluate_policy_denial(&pol, "loadboard-sthaniya", "BillResource", "DELETE", Some(1))
+            .expect("delete should be denied");
+        assert_eq!(denied_perm.code, PolicyDenialCode::PermissionNotGranted);
+        assert_eq!(denied_perm.required_permission, "BillResource:DELETE");
+
+        let denied_branch = evaluate_policy_denial(&pol, "loadboard-sthaniya", "BillResource", "CREATE", Some(5))
+            .expect("wrong branch should be denied");
+        assert_eq!(denied_branch.code, PolicyDenialCode::BranchNotAllowed);
+        assert_eq!(denied_branch.allowed_branch_ids, vec![1]);
+
+        let denied_tenant = evaluate_policy_denial(&pol, "other-tenant", "BillResource", "CREATE", Some(1))
+            .expect("wrong tenant should be denied");
+        assert_eq!(denied_tenant.code, PolicyDenialCode::TenantMismatch);
+
+        pol.deny.insert("BillResource".to_string(), svec(&["CREATE"]));
+        let denied_explicit = evaluate_policy_denial(&pol, "loadboard-sthaniya", "BillResource", "CREATE", Some(1))
+            .expect("explicit deny should win");
+        assert_eq!(denied_explicit.code, PolicyDenialCode::ExplicitlyDenied);
+
+        pol.deny.clear();
+        pol.allow.insert("AuditTrailResource".to_string(), svec(&["UPDATE"]));
+        let denied_immutable = evaluate_policy_denial(&pol, "loadboard-sthaniya", "AuditTrailResource", "UPDATE", None)
+            .expect("immutable log write should be denied");
+        assert_eq!(denied_immutable.code, PolicyDenialCode::SystemImmutableResource);
+
+        pol.status = "INACTIVE".to_string();
+        let denied_inactive = evaluate_policy_denial(&pol, "loadboard-sthaniya", "BillResource", "CREATE", Some(1))
+            .expect("inactive policy should be denied");
+        assert_eq!(denied_inactive.code, PolicyDenialCode::PolicyInactive);
+    }
 }

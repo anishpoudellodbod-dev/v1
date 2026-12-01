@@ -167,6 +167,45 @@ pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+#[inline]
+pub fn is_receipt_cancelled_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_uppercase().as_str(),
+        "CANCELLED" | "CANCELED" | "VOID" | "DELETED" | "AMENDED" | "ROLLED_BACK"
+    )
+}
+
+pub fn matches_payment_method_filter(r: &ProjectedReceipt, filter: Option<&str>) -> bool {
+    let Some(pm) = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+    else {
+        return true;
+    };
+    r.payment_method.trim().eq_ignore_ascii_case(pm)
+}
+
+pub fn matches_status_filter(
+    r: &ProjectedReceipt,
+    filter: Option<&str>,
+    exclude_cancelled_by_default: bool,
+) -> bool {
+    let trimmed = filter.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        None => !exclude_cancelled_by_default || !is_receipt_cancelled_status(&r.status),
+        Some(s) if s.eq_ignore_ascii_case("all") => true,
+        Some(s) => {
+            let wanted = s.to_ascii_uppercase();
+            let actual = r.status.trim().to_ascii_uppercase();
+            if wanted == "CANCELLED" || wanted == "CANCELED" {
+                actual == "CANCELLED" || actual == "CANCELED"
+            } else {
+                actual == wanted
+            }
+        }
+    }
+}
+
 pub fn format_owner_operator_lines(owner: &str, operator: &str) -> String {
     let o = owner.trim();
     let op = operator.trim();

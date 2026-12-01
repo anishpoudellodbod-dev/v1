@@ -1,4 +1,7 @@
-use super::common::{paginate, round2, DateBasis, DateRangeFilter, PaginationMeta};
+use super::common::{
+    matches_payment_method_filter, matches_status_filter, paginate, round2, DateBasis,
+    DateRangeFilter, PaginationMeta,
+};
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::income::receipt_matches_fee_head;
 use super::rbac::CallerBranchContext;
@@ -15,6 +18,10 @@ pub struct FeeHeadWiseQuery {
     pub branch: Option<String>,
     pub user: Option<String>,
     pub fee_head: Option<String>,
+    #[serde(default)]
+    pub payment_method: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub date_basis: Option<String>,
@@ -131,10 +138,10 @@ pub fn compute_fee_head_wise_report(
         .receipts
         .values()
         .filter(|r| {
-            if matches!(
-                r.status.as_str(),
-                "CANCELLED" | "CANCELED" | "VOID" | "DELETED" | "AMENDED" | "ROLLED_BACK"
-            ) {
+            if !matches_status_filter(r, query.status.as_deref(), true) {
+                return false;
+            }
+            if !matches_payment_method_filter(r, query.payment_method.as_deref()) {
                 return false;
             }
             if let Some(ref fy) = fy_canon {
@@ -320,10 +327,9 @@ pub fn compute_fee_head_wise_unpaginated(
                 .receipts
                 .values()
                 .filter(|r| {
-                    !matches!(
-                        r.status.as_str(),
-                        "CANCELLED" | "CANCELED" | "VOID" | "DELETED" | "AMENDED" | "ROLLED_BACK"
-                    ) && fy_canon
+                    matches_status_filter(r, query.status.as_deref(), true)
+                        && matches_payment_method_filter(r, query.payment_method.as_deref())
+                        && fy_canon
                         .as_ref()
                         .is_none_or(|fy| r.fiscal_year_canonical == *fy)
                         && caller.matches_receipt(r, eff_branch.as_deref())

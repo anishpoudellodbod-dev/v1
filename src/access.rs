@@ -593,10 +593,12 @@ async fn logout_inner(
 ) {
     let Some(token) = extract_bearer_token(req) else {
         return (
-            HttpResponse::Unauthorized().json(serde_json::json!({
-                "success": false,
-                "message": "Missing or invalid Authorization header"
-            })),
+            crate::permissions::unauthorized_response(crate::permissions::build_unauthorized_body(
+                "MISSING_AUTH_HEADER",
+                "Missing or invalid 'Authorization: Bearer <token>' header.",
+                Some(format!("{} {}", req.method(), req.path())),
+                "authenticated Bearer token to log out",
+            )),
             None,
             None,
             None,
@@ -606,10 +608,12 @@ async fn logout_inner(
 
     if is_token_revoked(&token) {
         return (
-            HttpResponse::Unauthorized().json(serde_json::json!({
-                "success": false,
-                "message": "Token has already been logged out"
-            })),
+            crate::permissions::unauthorized_response(crate::permissions::build_unauthorized_body(
+                "TOKEN_REVOKED",
+                "Token has already been logged out.",
+                Some(format!("{} {}", req.method(), req.path())),
+                "active authenticated session",
+            )),
             None,
             None,
             None,
@@ -622,10 +626,14 @@ async fn logout_inner(
         Err(error) => {
             eprintln!("Logout JWT verification failed: {error:?}");
             return (
-                HttpResponse::Unauthorized().json(serde_json::json!({
-                    "success": false,
-                    "message": "Invalid or expired token"
-                })),
+                crate::permissions::unauthorized_response(
+                    crate::permissions::build_unauthorized_body(
+                        "INVALID_OR_EXPIRED_TOKEN",
+                        "Invalid or expired authentication token.",
+                        Some(format!("{} {}", req.method(), req.path())),
+                        "valid non-expired Bearer token",
+                    ),
+                ),
                 None,
                 None,
                 None,
@@ -659,10 +667,14 @@ pub async fn get_my_permission(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let Some(claims) = req.extensions().get::<auth::Claims>().cloned() else {
-        return HttpResponse::Unauthorized().json(serde_json::json!({
-            "success": false,
-            "message": "Missing authenticated claims"
-        }));
+        return crate::permissions::unauthorized_response(
+            crate::permissions::build_unauthorized_body(
+                "MISSING_AUTH_CLAIMS",
+                "Missing authenticated claims for GET /api/v1/access/me.",
+                Some(format!("{} {}", req.method(), req.path())),
+                "valid Bearer JWT authentication",
+            ),
+        );
     };
 
     let Some(user_id) = resolve_user_id_from_claims(&s_data.db, &claims).await else {
@@ -675,10 +687,17 @@ pub async fn get_my_permission(
     let cache = s_data.cache.read().await;
     match get_active_permission_from_cache(&cache, user_id) {
         Some(perm) => HttpResponse::Ok().json(perm),
-        None => HttpResponse::Unauthorized().json(serde_json::json!({
-            "success": false,
-            "message": "No active PermissionResource loaded for this session; please log in"
-        })),
+        None => crate::permissions::unauthorized_response(
+            crate::permissions::build_unauthorized_body(
+                "NO_ACTIVE_PERMISSION_RESOURCE",
+                &format!(
+                    "No active PermissionResource is loaded for user '{}' (userId {}). Log in again or ask an Admin or SuperAdmin to assign a PermissionResource.",
+                    claims.sub, user_id
+                ),
+                Some(format!("{} {}", req.method(), req.path())),
+                &format!("active PermissionResource for userId {}", user_id),
+            ),
+        ),
     }
 }
 
@@ -689,10 +708,16 @@ pub async fn get_permission_by_user_id(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     if !is_admin(&req) {
-        return HttpResponse::Forbidden().json(serde_json::json!({
-            "success": false,
-            "message": "Admin access required"
-        }));
+        return crate::permissions::forbidden_response(
+            crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(&req).as_deref(),
+                &[crate::roles::Roles::Admin, crate::roles::Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("PermissionResource"),
+                Some(crate::permissions::action::READ),
+                Some("Viewing another user's PermissionResource requires Admin or SuperAdmin access."),
+            ),
+        );
     }
 
     let target_user_id = path.into_inner();
@@ -702,10 +727,20 @@ pub async fn get_permission_by_user_id(
             if !tenant_ctx.is_super_admin() {
                 let target_branch = perm.inner_content.sthaniya_branch.as_deref();
                 if !tenant_ctx.allows_branch(target_branch) {
-                    return HttpResponse::Forbidden().json(serde_json::json!({
-                        "success": false,
-                        "message": "Forbidden: cannot access user permission from another tenant"
-                    }));
+                    return crate::permissions::forbidden_response(
+                        crate::permissions::build_tenant_denied_body(
+                            &format!(
+                                "Forbidden: cannot access PermissionResource for userId {} from sanghBranch '{}'.",
+                                target_user_id,
+                                target_branch.unwrap_or("unassigned")
+                            ),
+                            Some("PermissionResource"),
+                            Some(crate::permissions::action::READ),
+                            target_branch.map(String::from),
+                            Vec::new(),
+                            true,
+                        ),
+                    );
                 }
             }
             HttpResponse::Ok().json(perm)
@@ -728,21 +763,19 @@ pub async fn create_permission(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let started_at = std::time::Instant::now();
-    let assign_audit_required = match crate::permissions::enforce_request_permission(
+    let perm_check = crate::permissions::enforce_request_permission(
         &req,
         &s_data,
         "PermissionResource",
         crate::permissions::action::ASSIGN,
         crate::permissions::extract_branch_id_from_req(&req),
     )
-    .await
-    {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": message
-            }));
-        }
+    .await;
+    if let Some(denied_body) = perm_check.denied_body() {
+        return crate::permissions::forbidden_response(denied_body);
+    }
+    let assign_audit_required = match perm_check {
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
@@ -758,10 +791,16 @@ pub async fn create_permission(
                     summary: "Non-SuperAdmin create_permission rejected".to_string(),
                     ..Default::default()
                 });
-                return HttpResponse::Forbidden().json(serde_json::json!({
-                    "success": false,
-                    "message": "SuperAdmin access required"
-                }));
+                return crate::permissions::forbidden_response(
+                    crate::permissions::build_role_denied_body(
+                        crate::permissions::caller_role_name(&req).as_deref(),
+                        &[crate::roles::Roles::SuperAdmin],
+                        Some(format!("{} {}", req.method(), req.path())),
+                        Some("PermissionResource"),
+                        Some(crate::permissions::action::ASSIGN),
+                        Some("Creating PermissionResource entries requires SuperAdmin access."),
+                    ),
+                );
             }
             true
         }
@@ -856,44 +895,44 @@ pub async fn update_permission_by_user_id(
 ) -> HttpResponse {
     let started_at = std::time::Instant::now();
     let target_user_id = path.into_inner();
-    match crate::permissions::enforce_request_permission(
+    let perm_check = crate::permissions::enforce_request_permission(
         &req,
         &s_data,
         "PermissionResource",
         crate::permissions::action::ASSIGN,
         crate::permissions::extract_branch_id_from_req(&req),
     )
-    .await
+    .await;
+    if let Some(denied_body) = perm_check.denied_body() {
+        return crate::permissions::forbidden_response(denied_body);
+    }
+    if matches!(perm_check, crate::permissions::PermissionCheckOutcome::FallbackLegacy)
+        && !crate::actions::is_super_admin(&req)
     {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": message
-            }));
-        }
-        crate::permissions::PermissionCheckOutcome::Allowed { .. } => {}
-        crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-            if !crate::actions::is_super_admin(&req) {
-                crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
-                    req: Some(&req),
-                    category: crate::audit::AuditCategory::AccessControl,
-                    action: crate::audit::AuditAction::AccessDenied,
-                    status_code: actix_web::http::StatusCode::FORBIDDEN.as_u16(),
-                    started_at: Some(started_at),
-                    resource_name: Some("PermissionResource".to_string()),
-                    summary: format!(
-                        "Non-SuperAdmin update_permission_by_user_id rejected for userId {}",
-                        target_user_id
-                    ),
-                    metadata: Some(serde_json::json!({ "targetUserId": target_user_id })),
-                    ..Default::default()
-                });
-                return HttpResponse::Forbidden().json(serde_json::json!({
-                    "success": false,
-                    "message": "SuperAdmin access required"
-                }));
-            }
-        }
+        crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+            req: Some(&req),
+            category: crate::audit::AuditCategory::AccessControl,
+            action: crate::audit::AuditAction::AccessDenied,
+            status_code: actix_web::http::StatusCode::FORBIDDEN.as_u16(),
+            started_at: Some(started_at),
+            resource_name: Some("PermissionResource".to_string()),
+            summary: format!(
+                "Non-SuperAdmin update_permission_by_user_id rejected for userId {}",
+                target_user_id
+            ),
+            metadata: Some(serde_json::json!({ "targetUserId": target_user_id })),
+            ..Default::default()
+        });
+        return crate::permissions::forbidden_response(
+            crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(&req).as_deref(),
+                &[crate::roles::Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("PermissionResource"),
+                Some(crate::permissions::action::ASSIGN),
+                Some("Updating PermissionResource entries by userId requires SuperAdmin access."),
+            ),
+        );
     }
 
     let body = payload.into_inner();
@@ -1272,44 +1311,46 @@ pub async fn assign_user_sthaniya_branches(
     let started_at = std::time::Instant::now();
     let target_user_id = path.into_inner();
 
-    match crate::permissions::enforce_request_permission(
+    let branch_assign_check = crate::permissions::enforce_request_permission(
         &req,
         &s_data,
         "PermissionResource",
         crate::permissions::action::ASSIGN,
         crate::permissions::extract_branch_id_from_req(&req),
     )
-    .await
+    .await;
+    if let Some(denied_body) = branch_assign_check.denied_body() {
+        return crate::permissions::forbidden_response(denied_body);
+    }
+    if matches!(
+        branch_assign_check,
+        crate::permissions::PermissionCheckOutcome::FallbackLegacy
+    ) && !is_admin(&req)
     {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": message
-            }));
-        }
-        crate::permissions::PermissionCheckOutcome::Allowed { .. } => {}
-        crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-            if !is_admin(&req) {
-                crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
-                    req: Some(&req),
-                    category: crate::audit::AuditCategory::AccessControl,
-                    action: crate::audit::AuditAction::AccessDenied,
-                    status_code: actix_web::http::StatusCode::FORBIDDEN.as_u16(),
-                    started_at: Some(started_at),
-                    resource_name: Some("UserResource".to_string()),
-                    resource_id: Some(target_user_id.to_string()),
-                    summary: format!(
-                        "Non-admin assign_user_sthaniya_branches rejected for userId {}",
-                        target_user_id
-                    ),
-                    ..Default::default()
-                });
-                return HttpResponse::Forbidden().json(serde_json::json!({
-                    "success": false,
-                    "message": "Admin or SuperAdmin access required"
-                }));
-            }
-        }
+        crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+            req: Some(&req),
+            category: crate::audit::AuditCategory::AccessControl,
+            action: crate::audit::AuditAction::AccessDenied,
+            status_code: actix_web::http::StatusCode::FORBIDDEN.as_u16(),
+            started_at: Some(started_at),
+            resource_name: Some("UserResource".to_string()),
+            resource_id: Some(target_user_id.to_string()),
+            summary: format!(
+                "Non-admin assign_user_sthaniya_branches rejected for userId {}",
+                target_user_id
+            ),
+            ..Default::default()
+        });
+        return crate::permissions::forbidden_response(
+            crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(&req).as_deref(),
+                &[crate::roles::Roles::Admin, crate::roles::Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("PermissionResource"),
+                Some(crate::permissions::action::ASSIGN),
+                Some("Assigning user sthaniyaBranches requires Admin or SuperAdmin access."),
+            ),
+        );
     }
 
     let body = payload.into_inner();
@@ -1362,10 +1403,16 @@ pub async fn assign_user_sthaniya_branches(
             ),
             ..Default::default()
         });
-        return HttpResponse::Forbidden().json(serde_json::json!({
-            "success": false,
-            "message": "Only SuperAdmin can select or assign allBranches"
-        }));
+        return crate::permissions::forbidden_response(
+            crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(&req).as_deref(),
+                &[crate::roles::Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("UserResource"),
+                Some(crate::permissions::action::UPDATE),
+                Some("Only SuperAdmin can select or assign allBranches."),
+            ),
+        );
     }
 
     let mut target_user = match find_user_by_id_in_db(&s_data.db, target_user_id).await {
@@ -1410,10 +1457,16 @@ pub async fn assign_user_sthaniya_branches(
 
     if !caller_is_super_admin {
         if target_is_super_admin || existing_all_branches {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": "Only SuperAdmin can modify a SuperAdmin or allBranches user"
-            }));
+            return crate::permissions::forbidden_response(
+                crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(&req).as_deref(),
+                    &[crate::roles::Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some("UserResource"),
+                    Some(crate::permissions::action::UPDATE),
+                    Some("Only SuperAdmin can modify branch assignments of a SuperAdmin or allBranches user."),
+                ),
+            );
         }
         let caller_tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
         if !existing_branches
@@ -1423,10 +1476,19 @@ pub async fn assign_user_sthaniya_branches(
                 .iter()
                 .all(|b| caller_tenant_ctx.allows_branch(Some(b)))
         {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": "Cannot assign sthaniyaBranch outside your tenant scope"
-            }));
+            return crate::permissions::forbidden_response(
+                crate::permissions::build_tenant_denied_body(
+                    &format!(
+                        "Forbidden: cannot assign sthaniyaBranches [{}] outside your tenant scope.",
+                        requested_explicit_branches.join(", ")
+                    ),
+                    Some("UserResource"),
+                    Some(crate::permissions::action::UPDATE),
+                    requested_explicit_branches.first().cloned(),
+                    Vec::new(),
+                    true,
+                ),
+            );
         }
     }
 
@@ -1641,30 +1703,32 @@ pub async fn get_user_sthaniya_branches(
         .is_some_and(|uid| uid == target_user_id);
 
     if !is_self {
-        match crate::permissions::enforce_request_permission(
+        let read_branch_check = crate::permissions::enforce_request_permission(
             &req,
             &s_data,
             "PermissionResource",
             crate::permissions::action::READ,
             crate::permissions::extract_branch_id_from_req(&req),
         )
-        .await
+        .await;
+        if let Some(denied_body) = read_branch_check.denied_body() {
+            return crate::permissions::forbidden_response(denied_body);
+        }
+        if matches!(
+            read_branch_check,
+            crate::permissions::PermissionCheckOutcome::FallbackLegacy
+        ) && !is_admin(&req)
         {
-            crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-                return HttpResponse::Forbidden().json(serde_json::json!({
-                    "success": false,
-                    "message": message
-                }));
-            }
-            crate::permissions::PermissionCheckOutcome::Allowed { .. } => {}
-            crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-                if !is_admin(&req) {
-                    return HttpResponse::Forbidden().json(serde_json::json!({
-                        "success": false,
-                        "message": "Admin or SuperAdmin access required"
-                    }));
-                }
-            }
+            return crate::permissions::forbidden_response(
+                crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(&req).as_deref(),
+                    &[crate::roles::Roles::Admin, crate::roles::Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some("PermissionResource"),
+                    Some(crate::permissions::action::READ),
+                    Some("Viewing another user's sthaniyaBranches requires Admin or SuperAdmin access."),
+                ),
+            );
         }
     }
 
@@ -1701,10 +1765,16 @@ pub async fn get_user_sthaniya_branches(
 
     if !crate::actions::is_super_admin(&req) && !is_self {
         if target_is_super || user_all {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": "Only SuperAdmin can inspect a SuperAdmin or allBranches user"
-            }));
+            return crate::permissions::forbidden_response(
+                crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(&req).as_deref(),
+                    &[crate::roles::Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some("UserResource"),
+                    Some(crate::permissions::action::READ),
+                    Some("Only SuperAdmin can inspect branches of a SuperAdmin or allBranches user."),
+                ),
+            );
         }
         let caller_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
         if !explicit_branches.is_empty()
@@ -1712,10 +1782,20 @@ pub async fn get_user_sthaniya_branches(
                 .iter()
                 .any(|b| caller_ctx.allows_branch(Some(b)))
         {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": "Target user does not belong to your tenant scope"
-            }));
+            return crate::permissions::forbidden_response(
+                crate::permissions::build_tenant_denied_body(
+                    &format!(
+                        "Forbidden: user {} belongs to branches [{}], outside your tenant scope.",
+                        target_user_id,
+                        explicit_branches.join(", ")
+                    ),
+                    Some("UserResource"),
+                    Some(crate::permissions::action::READ),
+                    explicit_branches.first().cloned(),
+                    Vec::new(),
+                    true,
+                ),
+            );
         }
     }
 
@@ -2871,6 +2951,7 @@ mod tests {
             role_name: None,
             tenant_id: None,
             sangh_branch: Some("Branch A".to_string()),
+            allowed_routes: None,
         });
 
         let super_req = web_test::TestRequest::default().to_http_request();
@@ -2884,6 +2965,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
 
         // Tenant Admin of Branch A cannot reassign user 402 to Branch B or delete users
@@ -3060,6 +3142,7 @@ mod tests {
             role_name: None,
             tenant_id: None,
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            allowed_routes: None,
         });
 
         let super_req = actix_web::test::TestRequest::default().to_http_request();
@@ -3073,6 +3156,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
 
         // Tenant Admin is rejected (403) on PermissionResource grant
@@ -3383,6 +3467,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: Some("platform".to_string()),
             sangh_branch: Some("all".to_string()),
+            allowed_routes: None,
         });
 
         // 1. Fails with 400 when Branch Gamma lacks an ACTIVE valid PermissionResource
@@ -3584,6 +3669,7 @@ mod tests {
             role_name: Some("Admin".to_string()),
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("Branch Alpha".to_string()),
+            allowed_routes: None,
         });
 
         let super_req = actix_web::test::TestRequest::default().to_http_request();
@@ -3597,6 +3683,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: Some("platform".to_string()),
             sangh_branch: Some("all".to_string()),
+            allowed_routes: None,
         });
 
         // 1. Non-SuperAdmin cannot select/assign allBranches (neither boolean nor "all"/"*" token)
@@ -3934,6 +4021,7 @@ mod tests {
             role_name: Some("Cashier".to_string()),
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("Branch Alpha, Branch Beta".to_string()),
+            allowed_routes: None,
         };
 
         let multi_req = actix_web::test::TestRequest::default().to_http_request();
@@ -4001,6 +4089,7 @@ mod tests {
             role_name: Some("Admin".to_string()),
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("all".to_string()),
+            allowed_routes: None,
         };
 
         let all_admin_req = actix_web::test::TestRequest::default().to_http_request();

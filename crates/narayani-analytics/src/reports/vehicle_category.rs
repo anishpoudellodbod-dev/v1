@@ -1,4 +1,8 @@
-use super::common::{paginate, round2, DateBasis, DateRangeFilter, PaginationMeta};
+use super::common::{
+    matches_payment_method_filter, matches_status_filter, paginate, round2, DateBasis,
+    DateRangeFilter, PaginationMeta,
+};
+use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::income::receipt_matches_fee_head;
 use super::rbac::CallerBranchContext;
 use narayani_core::normalize_key;
@@ -12,7 +16,13 @@ use serde::{Deserialize, Serialize};
 pub struct VehicleCategoryQuery {
     pub fiscal_year: Option<String>,
     pub branch: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
     pub fee_head: Option<String>,
+    #[serde(default)]
+    pub payment_method: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
     pub category: Option<String>,
     pub vehicle_type: Option<String>,
     pub date_from: Option<String>,
@@ -100,12 +110,15 @@ pub fn build_vehicle_category_rows(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(normalize_key);
 
+    let user_match: Option<UserFilterAliases> =
+        build_user_filter_aliases(query.user.as_deref(), index, &[]);
+
     let mut matched: Vec<(&ProjectedReceipt, String, String)> = Vec::new();
     for r in index.receipts.values() {
-        if matches!(
-            r.status.as_str(),
-            "CANCELLED" | "CANCELED" | "VOID" | "DELETED" | "AMENDED" | "ROLLED_BACK"
-        ) {
+        if !matches_status_filter(r, query.status.as_deref(), true) {
+            continue;
+        }
+        if !matches_payment_method_filter(r, query.payment_method.as_deref()) {
             continue;
         }
         if let Some(ref fy) = fy_canon {
@@ -115,6 +128,11 @@ pub fn build_vehicle_category_rows(
         }
         if !caller.matches_receipt(r, eff_branch.as_deref()) {
             continue;
+        }
+        if let Some(ref um) = user_match {
+            if !um.matches(r) {
+                continue;
+            }
         }
         if !receipt_matches_fee_head(r, query.fee_head.as_deref()) {
             continue;

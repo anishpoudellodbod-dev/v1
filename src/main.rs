@@ -31,6 +31,8 @@ pub mod permissions;
 pub mod reports;
 pub mod vehicle_history;
 pub mod file_upload;
+pub mod http_cache;
+pub mod views;
 pub use narayani_plate as vehicle_number;
 
 #[derive(Clone)]
@@ -910,6 +912,93 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         "Bearer JWT (SuperAdmin)",
         serde_json::json!({}),
         serde_json::json!({ "totalEntries": 0, "sampleEntries": sample_audit }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/bootstrap",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "query": { "tenantId": "<optional>" } }),
+        serde_json::json!({
+            "user": { "id": ctx.user_id, "role": "Admin", "tenantId": ctx.branch },
+            "permissions": sample_perm,
+            "access": { "sthaniyaBranches": [ctx.branch], "allBranches": false },
+            "branches": [],
+            "fiscalYears": { "current": ctx.fiscal_year, "selectable": [ctx.fiscal_year] },
+            "settingsResolved": sample_setting
+        }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/dashboard/overview",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "query": { "fiscalYear": ctx.fiscal_year, "branch": ctx.branch } }),
+        serde_json::json!({
+            "fiscalYear": ctx.fiscal_year,
+            "kpis": { "totalMembers": 0, "activeMembers": 0, "totalCollectionAmount": 0.0, "totalReceiptsCount": 0 },
+            "incomeTrend": [],
+            "paymentMethods": [],
+            "feeHeadSummary": [],
+            "vehicleBreakdown": [],
+            "recentBillings": []
+        }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/bills/list",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "query": { "page": 1, "pageSize": 10, "fiscalYear": ctx.fiscal_year } }),
+        serde_json::json!({ "total": 0, "page": 1, "pageSize": 10, "totalPages": 0, "filterOptions": {}, "rows": [] }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/members/counts",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "query": { "fiscalYear": ctx.fiscal_year } }),
+        serde_json::json!({ "fiscalYear": ctx.fiscal_year, "counts": { "total": 0, "active": 0, "new": 0, "inactive": 0, "displaced": 0, "blacklisted": 0, "nonMemberBlacklisted": 0 } }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/members/list",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "query": { "tab": "all", "fiscalYear": ctx.fiscal_year, "page": 1, "pageSize": 20 } }),
+        serde_json::json!({ "total": 0, "page": 1, "pageSize": 20, "totalPages": 0, "rows": [] }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/vehicles/list",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "query": { "page": 1, "pageSize": 25, "fields": "compact" } }),
+        serde_json::json!({ "total": 0, "page": 1, "pageSize": 25, "totalPages": 0, "rows": [] }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/vehicles/owners",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "query": { "page": 1, "pageSize": 25 } }),
+        serde_json::json!({ "totalOwners": 0, "totalVehicles": 0, "page": 1, "pageSize": 25, "totalPages": 0, "rows": [] }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/vehicles/compliance/arrears",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "query": { "view": "membership", "page": 1, "pageSize": 25 } }),
+        serde_json::json!({ "view": "membership", "total": 0, "page": 1, "pageSize": 25, "totalPages": 0, "rows": [] }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/platform/overview",
+        "Bearer JWT (SuperAdmin)",
+        serde_json::json!({}),
+        serde_json::json!({ "tenantBranches": { "totalTenants": 0, "tenants": [] }, "users": {}, "integrations": {}, "activity": {} }),
     );
     push_route(
         &mut routes,
@@ -2538,6 +2627,10 @@ async fn main() -> std::io::Result<()> {
         });
     billing_actions::init_pdf_pubsub_workers(pdf_workers);
     let app_port = env::var("APP_PORT").unwrap_or_else(|_| "5001".to_owned());
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "WARNING: running a debug build; deploy with `cargo build --release` (`target/release/v1`) for production throughput."
+    );
     println!("Starting server on port {}", app_port);
     // Create and start HTTPS server
     let server_result = HttpServer::new(move || {
@@ -2546,6 +2639,7 @@ async fn main() -> std::io::Result<()> {
             .allow_any_method()
             .allow_any_header()
             .expose_headers([
+                "ETag",
                 "X-Stream-Format",
                 "X-Batch-Size",
                 "X-Concurrency",
@@ -2558,6 +2652,7 @@ async fn main() -> std::io::Result<()> {
             ])
             .max_age(3600);
         App::new()
+            .wrap(actix_web::middleware::Compress::default())
             .wrap(cors)
             //.app_data(web::Data::new(server_data.clone()))
             .app_data(web::Data::new(Arc::new(server_data.clone())))
@@ -2625,6 +2720,16 @@ async fn main() -> std::io::Result<()> {
             //     .app_data(web::Data::new(Arc::new(vec![roles::Roles::Visitor])))//Store Role
             // )
             .service(
+                web::scope("/api/v1/bootstrap")
+                    .wrap(middleware::AuthMiddleware::with_roles(&[
+                        roles::Roles::User,
+                        roles::Roles::Admin,
+                        roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
+                    ]))
+                    .route("", web::get().to(views::bootstrap_handler)),
+            )
+            .service(
                 web::scope("/api/v1/dashboard")
                     .wrap(middleware::AuthMiddleware::with_roles(&[
                         roles::Roles::User,
@@ -2632,6 +2737,7 @@ async fn main() -> std::io::Result<()> {
                         roles::Roles::Operator,
                         roles::Roles::SuperAdmin,
                     ]))
+                    .route("/overview", web::get().to(views::dashboard_overview_handler))
                     .route(
                         "/statistics",
                         web::get().to(dashboard_statistics::get_dashboard_statistics),
@@ -2738,7 +2844,6 @@ async fn main() -> std::io::Result<()> {
                 .route("/read/{resource_name}/{batch_size}/{offset}", web::get().to(api_stream::read_all_sse_without_batch_count))
                 .route("/read/{resource_name}/{batch_size}", web::get().to(api_stream::read_all_sse_without_offset))
                 .route("/read/{resource_name}", web::get().to(api_stream::read_all_sse_default))
-                .wrap(actix_web::middleware::Compress::default())
                 .wrap(middleware::AuthMiddleware::with_roles(&[
                     roles::Roles::User,
                     roles::Roles::Admin,
@@ -2763,6 +2868,16 @@ async fn main() -> std::io::Result<()> {
             )
             .service(
                 web::scope("/api/v1/bills")
+                    .service(
+                        web::resource("/list")
+                            .route(web::get().to(views::bills_list_handler))
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
+                                roles::Roles::Admin,
+                                roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
+                            ])),
+                    )
                     .service(
                         web::resource("/create")
                             .route(web::post().to(billing_actions::create_bill))
@@ -2812,6 +2927,26 @@ async fn main() -> std::io::Result<()> {
                         roles::Roles::SuperAdmin,
                     ]))
                     .configure(vehicle_history::configure_routes),
+            )
+            .service(
+                web::scope("/api/v1/vehicles")
+                    .wrap(middleware::AuthMiddleware::with_roles(&[
+                        roles::Roles::User,
+                        roles::Roles::Admin,
+                        roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
+                    ]))
+                    .route("/list", web::get().to(views::vehicles_list_handler))
+                    .route("/owners", web::get().to(views::vehicles_owners_handler))
+                    .route(
+                        "/compliance/arrears",
+                        web::get().to(views::vehicles_compliance_arrears_handler),
+                    ),
+            )
+            .service(
+                web::scope("/api/v1/platform")
+                    .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin))
+                    .route("/overview", web::get().to(views::platform_overview_handler)),
             )
             .service(
                 web::scope("/api/v1/settings")

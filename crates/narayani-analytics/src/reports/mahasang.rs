@@ -1,4 +1,8 @@
-use super::common::{paginate, round2, DateBasis, DateRangeFilter, PaginationMeta};
+use super::common::{
+    matches_payment_method_filter, matches_status_filter, paginate, round2, DateBasis,
+    DateRangeFilter, PaginationMeta,
+};
+use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::income::receipt_matches_fee_head;
 use super::rbac::CallerBranchContext;
 use narayani_core::{normalize_key, normalize_vehicle_search};
@@ -14,7 +18,13 @@ use std::collections::HashSet;
 pub struct MahasangReportRequest {
     pub fiscal_year: Option<String>,
     pub branch: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
     pub fee_head: Option<String>,
+    #[serde(default)]
+    pub payment_method: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
     pub vehicle_types: Option<Vec<String>>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
@@ -117,8 +127,17 @@ pub fn build_mahasang_rows(
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
 
+    let user_match: Option<UserFilterAliases> =
+        build_user_filter_aliases(req.user.as_deref(), index, &[]);
+
     let mut matched: Vec<(&ProjectedReceipt, MahasangRow)> = Vec::new();
     for r in index.receipts.values() {
+        if !matches_status_filter(r, req.status.as_deref(), false) {
+            continue;
+        }
+        if !matches_payment_method_filter(r, req.payment_method.as_deref()) {
+            continue;
+        }
         if let Some(ref fy) = fy_canon {
             if r.fiscal_year_canonical != *fy {
                 continue;
@@ -126,6 +145,11 @@ pub fn build_mahasang_rows(
         }
         if !caller.matches_receipt(r, eff_branch.as_deref()) {
             continue;
+        }
+        if let Some(ref um) = user_match {
+            if !um.matches(r) {
+                continue;
+            }
         }
         if !receipt_matches_fee_head(r, req.fee_head.as_deref()) {
             continue;

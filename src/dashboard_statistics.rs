@@ -1942,6 +1942,7 @@ mod tests {
             role_name: Some("Admin".to_string()),
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("Branch Alpha".to_string()),
+            allowed_routes: None,
         });
 
         let spoof_resp = get_dashboard_statistics(
@@ -1973,6 +1974,7 @@ mod tests {
                 role_name: Some("SuperAdmin".to_string()),
                 tenant_id: None,
                 sangh_branch: None,
+                allowed_routes: None,
             });
             req
         };

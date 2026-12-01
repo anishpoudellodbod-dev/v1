@@ -160,7 +160,10 @@ pub fn authenticate_lodbod_request(req: &HttpRequest) -> Result<(), ApiErrorResp
                     error: ApiErrorDetails {
                         code: "UNAUTHORIZED".to_string(),
                         message: "Invalid Authorization header encoding".to_string(),
-                        details: vec![],
+                        details: vec![
+                            "Required access: valid UTF-8 'Authorization: Bearer <token>' header.".to_string(),
+                            "Ask an Admin or SuperAdmin for LODBOD integration token support.".to_string(),
+                        ],
                     },
                     request_id: extract_request_id(req),
                 });
@@ -172,7 +175,10 @@ pub fn authenticate_lodbod_request(req: &HttpRequest) -> Result<(), ApiErrorResp
                 error: ApiErrorDetails {
                     code: "UNAUTHORIZED".to_string(),
                     message: "Missing Authorization header".to_string(),
-                    details: vec![],
+                    details: vec![
+                        "Required access: 'Authorization: Bearer <token>' header.".to_string(),
+                        "Ask an Admin or SuperAdmin for LODBOD service token or user login credentials.".to_string(),
+                    ],
                 },
                 request_id: extract_request_id(req),
             });
@@ -187,7 +193,10 @@ pub fn authenticate_lodbod_request(req: &HttpRequest) -> Result<(), ApiErrorResp
                 error: ApiErrorDetails {
                     code: "UNAUTHORIZED".to_string(),
                     message: "Bearer token required".to_string(),
-                    details: vec![],
+                    details: vec![
+                        "Required access: non-empty Bearer token in Authorization header.".to_string(),
+                        "Ask an Admin or SuperAdmin for LODBOD service token or user login credentials.".to_string(),
+                    ],
                 },
                 request_id: extract_request_id(req),
             });
@@ -209,8 +218,31 @@ pub fn authenticate_lodbod_request(req: &HttpRequest) -> Result<(), ApiErrorResp
         Err(_) => return Ok(()),
     }
 
-    if crate::auth::verify_jwt(token).is_ok() {
-        return Ok(());
+    match crate::auth::verify_jwt(token) {
+        Ok(claims) => {
+            if claims.allows_route(req.path()) {
+                return Ok(());
+            }
+            let allowed = claims.allowed_routes.clone().unwrap_or_default();
+            let denied = crate::permissions::build_route_denied_body(
+                Some(&claims.effective_role_name()),
+                req.path(),
+                &allowed,
+            );
+            return Err(ApiErrorResponse {
+                success: false,
+                error: ApiErrorDetails {
+                    code: "FORBIDDEN".to_string(),
+                    message: denied.message,
+                    details: vec![
+                        format!("Allowed routes: {}", allowed.join(", ")),
+                        format!("Contact: {}", denied.support_contact),
+                    ],
+                },
+                request_id: extract_request_id(req),
+            });
+        }
+        Err(_) => {}
     }
 
     Err(ApiErrorResponse {
@@ -218,7 +250,10 @@ pub fn authenticate_lodbod_request(req: &HttpRequest) -> Result<(), ApiErrorResp
         error: ApiErrorDetails {
             code: "UNAUTHORIZED".to_string(),
             message: "Invalid or expired service credentials".to_string(),
-            details: vec![],
+            details: vec![
+                "Required access: valid LODBOD service token or non-expired JWT.".to_string(),
+                "Ask an Admin or SuperAdmin for updated LODBOD integration credentials.".to_string(),
+            ],
         },
         request_id: extract_request_id(req),
     })
@@ -228,6 +263,45 @@ pub fn authenticate_lodbod_request(req: &HttpRequest) -> Result<(), ApiErrorResp
 // 3. Helper Functions: Vehicle, Owner & Bill Resolution
 // =========================================================================
 
+
+fn api_forbidden_from_body(
+    code: &str,
+    denied: crate::permissions::AccessDeniedBody,
+    req: &HttpRequest,
+) -> HttpResponse {
+    let mut details = Vec::new();
+    if let Some(perm) = denied.missing_access.required_permission {
+        details.push(format!("Required access: {}", perm));
+    }
+    if !denied.missing_access.required_roles.is_empty() {
+        details.push(format!(
+            "Required role(s): {}",
+            denied.missing_access.required_roles.join(", ")
+        ));
+    }
+    if let Some(cur) = denied.missing_access.current_role {
+        details.push(format!("Current role: {}", cur));
+    }
+    if let Some(req_b) = denied.missing_access.requested_branch {
+        details.push(format!("Requested branch: {}", req_b));
+    }
+    if !denied.missing_access.allowed_branches.is_empty() {
+        details.push(format!(
+            "Allowed branches: {}",
+            denied.missing_access.allowed_branches.join(", ")
+        ));
+    }
+    details.push(format!("Contact: {}", denied.support_contact));
+    HttpResponse::Forbidden().json(ApiErrorResponse {
+        success: false,
+        error: ApiErrorDetails {
+            code: code.to_string(),
+            message: denied.message,
+            details,
+        },
+        request_id: extract_request_id(req),
+    })
+}
 
 fn branch_unavailable_response(request_id: String) -> HttpResponse {
     HttpResponse::BadRequest().json(ApiErrorResponse {
@@ -1532,6 +1606,7 @@ pub async fn submit_vehicle_payment(
     HttpResponse::Created()
         .insert_header((header::CONTENT_TYPE, "text/event-stream; charset=utf-8"))
         .insert_header((header::CACHE_CONTROL, "no-cache, no-store, no-transform"))
+        .insert_header((header::CONTENT_ENCODING, "identity"))
         .insert_header(("X-Accel-Buffering", "no"))
         .streaming(sse_stream)
 }
@@ -1773,43 +1848,37 @@ pub async fn create_bill(
         .as_ref()
         .and_then(crate::permissions::extract_branch_id_from_value)
         .or_else(|| crate::permissions::extract_branch_id_from_req(&req));
-    let create_audit_required = match crate::permissions::enforce_request_permission(
+    let perm_check = crate::permissions::enforce_request_permission(
         &req,
         &s_data,
         "BillResource",
         crate::permissions::action::CREATE,
         req_branch_id,
     )
-    .await
-    {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(ApiErrorResponse {
-                success: false,
-                error: ApiErrorDetails {
-                    code: "PERMISSION_DENIED".to_string(),
-                    message,
-                    details: vec![],
-                },
-                request_id: extract_request_id(&req),
-            });
-        }
+    .await;
+    if let Some(denied_body) = perm_check.denied_body() {
+        return api_forbidden_from_body("PERMISSION_DENIED", denied_body, &req);
+    }
+    let create_audit_required = match perm_check {
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
     };
 
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
     if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut resource) {
-        return HttpResponse::Forbidden().json(ApiErrorResponse {
-            success: false,
-            error: ApiErrorDetails {
-                code: "TENANT_FORBIDDEN".to_string(),
-                message: msg,
-                details: vec![],
-            },
-            request_id: extract_request_id(&req),
-        });
+        let req_b = narayani_core::extract_sangh_branch_from_resource(&resource);
+        let denied = crate::permissions::build_tenant_denied_body(
+            &msg,
+            Some("BillResource"),
+            Some(crate::permissions::action::CREATE),
+            req_b,
+            Vec::new(),
+            false,
+        );
+        return api_forbidden_from_body("TENANT_FORBIDDEN", denied, &req);
     }
 
     if let Some(ref mut candidate_inner) = resource.inner_content {
@@ -2144,43 +2213,37 @@ pub async fn modify_bill(
         .as_ref()
         .and_then(crate::permissions::extract_branch_id_from_value)
         .or_else(|| crate::permissions::extract_branch_id_from_req(&req));
-    let mod_audit_required = match crate::permissions::enforce_request_permission(
+    let perm_check = crate::permissions::enforce_request_permission(
         &req,
         &s_data,
         "BillResource",
         crate::permissions::action::CORRECT,
         mod_branch_id,
     )
-    .await
-    {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(ApiErrorResponse {
-                success: false,
-                error: ApiErrorDetails {
-                    code: "PERMISSION_DENIED".to_string(),
-                    message,
-                    details: vec![],
-                },
-                request_id: extract_request_id(&req),
-            });
-        }
+    .await;
+    if let Some(denied_body) = perm_check.denied_body() {
+        return api_forbidden_from_body("PERMISSION_DENIED", denied_body, &req);
+    }
+    let mod_audit_required = match perm_check {
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
     };
 
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
     if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut new_resource) {
-        return HttpResponse::Forbidden().json(ApiErrorResponse {
-            success: false,
-            error: ApiErrorDetails {
-                code: "TENANT_FORBIDDEN".to_string(),
-                message: msg,
-                details: vec![],
-            },
-            request_id: extract_request_id(&req),
-        });
+        let req_b = narayani_core::extract_sangh_branch_from_resource(&new_resource);
+        let denied = crate::permissions::build_tenant_denied_body(
+            &msg,
+            Some("BillResource"),
+            Some(crate::permissions::action::CORRECT),
+            req_b,
+            Vec::new(),
+            false,
+        );
+        return api_forbidden_from_body("TENANT_FORBIDDEN", denied, &req);
     }
 
     if let Some(ref mut new_inner) = new_resource.inner_content {
@@ -2267,15 +2330,20 @@ pub async fn modify_bill(
     };
 
     if !tenant_ctx.allows_resource(&original) {
-        return HttpResponse::Forbidden().json(ApiErrorResponse {
-            success: false,
-            error: ApiErrorDetails {
-                code: "TENANT_FORBIDDEN".to_string(),
-                message: "Forbidden: cannot modify bill from another sanghBranch tenant".to_string(),
-                details: vec![],
-            },
-            request_id: extract_request_id(&req),
-        });
+        let orig_b = narayani_core::extract_sangh_branch_from_resource(&original);
+        let denied = crate::permissions::build_tenant_denied_body(
+            &format!(
+                "Forbidden: cannot modify bill {} from another sanghBranch tenant ({}).",
+                old_id,
+                orig_b.as_deref().unwrap_or("unassigned")
+            ),
+            Some("BillResource"),
+            Some(crate::permissions::action::CORRECT),
+            orig_b,
+            Vec::new(),
+            false,
+        );
+        return api_forbidden_from_body("TENANT_FORBIDDEN", denied, &req);
     }
 
     let orig_inner = original.inner_content.clone();
@@ -2373,26 +2441,19 @@ pub async fn delete_bill(
             .and_then(|r| r.inner_content.as_ref())
             .and_then(crate::permissions::extract_branch_id_from_value)
     });
-    let del_audit_required = match crate::permissions::enforce_request_permission(
+    let perm_check = crate::permissions::enforce_request_permission(
         &req,
         &s_data,
         "BillResource",
         crate::permissions::action::DELETE,
         del_branch_id,
     )
-    .await
-    {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(ApiErrorResponse {
-                success: false,
-                error: ApiErrorDetails {
-                    code: "PERMISSION_DENIED".to_string(),
-                    message,
-                    details: vec![],
-                },
-                request_id: extract_request_id(&req),
-            });
-        }
+    .await;
+    if let Some(denied_body) = perm_check.denied_body() {
+        return api_forbidden_from_body("PERMISSION_DENIED", denied_body, &req);
+    }
+    let del_audit_required = match perm_check {
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
@@ -2400,15 +2461,15 @@ pub async fn delete_bill(
             if req.extensions().get::<crate::auth::Claims>().is_some()
                 && !crate::actions::is_super_admin(&req)
             {
-                return HttpResponse::Forbidden().json(ApiErrorResponse {
-                    success: false,
-                    error: ApiErrorDetails {
-                        code: "PERMISSION_DENIED".to_string(),
-                        message: "SuperAdmin access required to delete bill".to_string(),
-                        details: vec![],
-                    },
-                    request_id: extract_request_id(&req),
-                });
+                let denied = crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(&req).as_deref(),
+                    &[crate::roles::Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some("BillResource"),
+                    Some(crate::permissions::action::DELETE),
+                    Some("Deleting bills requires SuperAdmin access."),
+                );
+                return api_forbidden_from_body("PERMISSION_DENIED", denied, &req);
             }
             true
         }
@@ -2537,26 +2598,19 @@ pub async fn rollback_bill(
     let log_or_bill_id = path.into_inner();
 
     let rb_branch_id = crate::permissions::extract_branch_id_from_req(&req);
-    let rb_audit_required = match crate::permissions::enforce_request_permission(
+    let perm_check = crate::permissions::enforce_request_permission(
         &req,
         &s_data,
         "BillResource",
         crate::permissions::action::VOID,
         rb_branch_id,
     )
-    .await
-    {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(ApiErrorResponse {
-                success: false,
-                error: ApiErrorDetails {
-                    code: "PERMISSION_DENIED".to_string(),
-                    message,
-                    details: vec![],
-                },
-                request_id: extract_request_id(&req),
-            });
-        }
+    .await;
+    if let Some(denied_body) = perm_check.denied_body() {
+        return api_forbidden_from_body("PERMISSION_DENIED", denied_body, &req);
+    }
+    let rb_audit_required = match perm_check {
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
@@ -2564,15 +2618,15 @@ pub async fn rollback_bill(
             if req.extensions().get::<crate::auth::Claims>().is_some()
                 && !crate::actions::is_super_admin(&req)
             {
-                return HttpResponse::Forbidden().json(ApiErrorResponse {
-                    success: false,
-                    error: ApiErrorDetails {
-                        code: "PERMISSION_DENIED".to_string(),
-                        message: "SuperAdmin access required to rollback bill".to_string(),
-                        details: vec![],
-                    },
-                    request_id: extract_request_id(&req),
-                });
+                let denied = crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(&req).as_deref(),
+                    &[crate::roles::Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some("BillResource"),
+                    Some(crate::permissions::action::VOID),
+                    Some("Rolling back bills requires SuperAdmin access."),
+                );
+                return api_forbidden_from_body("PERMISSION_DENIED", denied, &req);
             }
             true
         }
@@ -2638,15 +2692,15 @@ pub async fn get_bill_logs(req: HttpRequest) -> HttpResponse {
     if req.extensions().get::<crate::auth::Claims>().is_some()
         && !crate::actions::is_super_admin(&req)
     {
-        return HttpResponse::Forbidden().json(ApiErrorResponse {
-            success: false,
-            error: ApiErrorDetails {
-                code: "PERMISSION_DENIED".to_string(),
-                message: "SuperAdmin access required for bill logs".to_string(),
-                details: vec![],
-            },
-            request_id: extract_request_id(&req),
-        });
+        let denied = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(&req).as_deref(),
+            &[crate::roles::Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some("BillResource"),
+            Some(crate::permissions::action::READ),
+            Some("Viewing bill audit logs requires SuperAdmin access."),
+        );
+        return api_forbidden_from_body("PERMISSION_DENIED", denied, &req);
     }
     let logs = crate::log::get_all_logs();
     HttpResponse::Ok().json(logs)
@@ -2661,15 +2715,15 @@ pub async fn get_bill_logs_by_bill_id(
     if req.extensions().get::<crate::auth::Claims>().is_some()
         && !crate::actions::is_super_admin(&req)
     {
-        return HttpResponse::Forbidden().json(ApiErrorResponse {
-            success: false,
-            error: ApiErrorDetails {
-                code: "PERMISSION_DENIED".to_string(),
-                message: "SuperAdmin access required for bill logs".to_string(),
-                details: vec![],
-            },
-            request_id: extract_request_id(&req),
-        });
+        let denied = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(&req).as_deref(),
+            &[crate::roles::Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some("BillResource"),
+            Some(crate::permissions::action::READ),
+            Some("Viewing bill audit logs requires SuperAdmin access."),
+        );
+        return api_forbidden_from_body("PERMISSION_DENIED", denied, &req);
     }
     let bill_id = path.into_inner();
     let logs = crate::log::get_logs_for_bill(bill_id);
@@ -7784,6 +7838,7 @@ mod tests {
                 role_name: None,
                 tenant_id: None,
                 sangh_branch: Some("Loadboard sthaniya".to_string()),
+                allowed_routes: None,
             });
             req
         };
@@ -7799,6 +7854,7 @@ mod tests {
                 role_name: Some("SuperAdmin".to_string()),
                 tenant_id: None,
                 sangh_branch: None,
+                allowed_routes: None,
             });
             req
         };
@@ -7969,6 +8025,7 @@ mod tests {
                 role_name: Some(role_name.to_string()),
                 tenant_id: Some("loadboard-sthaniya".to_string()),
                 sangh_branch: None,
+                allowed_routes: None,
             });
             req
         };

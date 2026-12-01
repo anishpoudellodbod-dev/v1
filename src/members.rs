@@ -152,6 +152,8 @@ pub async fn get_inactive_year_by_fy(
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
     cfg.route("", web::get().to(get_members))
+        .route("/counts", web::get().to(crate::views::members_counts_handler))
+        .route("/list", web::get().to(crate::views::members_list_handler))
         .route("/total_users", web::get().to(get_total_users))
         .route("/total_users/{fiscal_year:.*}", web::get().to(get_total_users_by_fy))
         .route("/total", web::get().to(get_total_users))

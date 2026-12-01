@@ -1,13 +1,35 @@
-use crate::{auth, roles::Roles};
+use crate::{auth, permissions, roles::Roles};
 
 use actix_web::{
     dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform},
-    error::{ErrorForbidden, ErrorUnauthorized},
-    http::header::AUTHORIZATION,
-    Error, HttpMessage,
+    http::{header::AUTHORIZATION, StatusCode},
+    Error, HttpMessage, HttpResponse, ResponseError,
 };
+use std::fmt;
 
 use futures_util::future::{ready, LocalBoxFuture, Ready};
+
+#[derive(Debug)]
+struct MiddlewareAuthError {
+    status: StatusCode,
+    body: permissions::AccessDeniedBody,
+}
+
+impl fmt::Display for MiddlewareAuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.body.message)
+    }
+}
+
+impl ResponseError for MiddlewareAuthError {
+    fn status_code(&self) -> StatusCode {
+        self.status
+    }
+
+    fn error_response(&self) -> HttpResponse {
+        HttpResponse::build(self.status).json(&self.body)
+    }
+}
 
 /// Authentication and role-authorization middleware.
 #[derive(Clone)]
@@ -90,6 +112,7 @@ where
         *
         * Authorization: Bearer <token>
         */
+        let endpoint = format!("{} {}", req.method(), req.path());
         let token = match req
             .headers()
             .get(AUTHORIZATION)
@@ -101,14 +124,30 @@ where
             Some(token) => token,
 
             None => {
-                return Box::pin(async {
-                    Err(ErrorUnauthorized("Missing or invalid Authorization header"))
-                });
+                let err = MiddlewareAuthError {
+                    status: StatusCode::UNAUTHORIZED,
+                    body: permissions::build_unauthorized_body(
+                        "MISSING_AUTH_HEADER",
+                        "Missing or invalid 'Authorization: Bearer <token>' header.",
+                        Some(endpoint),
+                        "authenticated Bearer token",
+                    ),
+                };
+                return Box::pin(async move { Err(Error::from(err)) });
             }
         };
 
         if crate::access::is_token_revoked(token) {
-            return Box::pin(async { Err(ErrorUnauthorized("Token has been logged out")) });
+            let err = MiddlewareAuthError {
+                status: StatusCode::UNAUTHORIZED,
+                body: permissions::build_unauthorized_body(
+                    "TOKEN_REVOKED",
+                    "Session token has been logged out or revoked.",
+                    Some(endpoint),
+                    "active authenticated session (please log in again)",
+                ),
+            };
+            return Box::pin(async move { Err(Error::from(err)) });
         }
 
         /*
@@ -125,9 +164,33 @@ where
                 // Log detailed errors only on the server.
                 eprintln!("JWT verification failed: {error:?}");
 
-                return Box::pin(async { Err(ErrorUnauthorized("Invalid or expired token")) });
+                let err = MiddlewareAuthError {
+                    status: StatusCode::UNAUTHORIZED,
+                    body: permissions::build_unauthorized_body(
+                        "INVALID_OR_EXPIRED_TOKEN",
+                        "Authentication token is invalid or has expired.",
+                        Some(endpoint),
+                        "valid non-expired Bearer token",
+                    ),
+                };
+                return Box::pin(async move { Err(Error::from(err)) });
             }
         };
+
+        if !claims.allows_route(req.path()) {
+            let current_role = claims.effective_role_name();
+            let allowed = claims.allowed_routes.clone().unwrap_or_default();
+            let body = permissions::build_route_denied_body(
+                Some(&current_role),
+                &endpoint,
+                &allowed,
+            );
+            let err = MiddlewareAuthError {
+                status: StatusCode::FORBIDDEN,
+                body,
+            };
+            return Box::pin(async move { Err(Error::from(err)) });
+        }
 
         /*
         * Check role authorization.
@@ -137,7 +200,20 @@ where
         */
         if let Some(required_roles) = &self.required_roles {
             if !claims.is_super_admin() && !required_roles.contains(&claims.role) {
-                return Box::pin(async { Err(ErrorForbidden("Insufficient permissions")) });
+                let current_role = claims.effective_role_name();
+                let body = permissions::build_role_denied_body(
+                    Some(&current_role),
+                    required_roles,
+                    Some(endpoint),
+                    None,
+                    None,
+                    None,
+                );
+                let err = MiddlewareAuthError {
+                    status: StatusCode::FORBIDDEN,
+                    body,
+                };
+                return Box::pin(async move { Err(Error::from(err)) });
             }
         }
 
@@ -376,5 +452,127 @@ mod tests {
             .err()
             .expect("Admin should get 403 on SuperAdmin route");
         assert_eq!(err.as_response_error().status_code(), StatusCode::FORBIDDEN);
+        let resp_body = actix_web::body::to_bytes(err.error_response().into_body())
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp_body).expect("json 403 body");
+        assert_eq!(json["success"], false);
+        assert_eq!(json["code"], "INSUFFICIENT_ROLE");
+        assert_eq!(json["missingAccess"]["currentRole"], "Admin");
+        assert_eq!(json["missingAccess"]["requiredRoles"], serde_json::json!(["SuperAdmin"]));
+        assert_eq!(json["missingAccess"]["endpoint"], "GET /super/ping");
+        assert_eq!(json["supportContact"], "SuperAdmin");
+    }
+
+    #[actix_web::test]
+    async fn test_auth_middleware_unauthorized_body_explains_missing_access_and_support() {
+        let app = test::init_service(
+            App::new()
+                .wrap(AuthMiddleware::with_roles(&[Roles::Admin, Roles::Operator]))
+                .route("/bills", web::post().to(test_handler)),
+        )
+        .await;
+
+        let unauth_req = test::TestRequest::post().uri("/bills").to_request();
+        let unauth_err = test::try_call_service(&app, unauth_req)
+            .await
+            .err()
+            .expect("expected 401");
+        assert_eq!(
+            unauth_err.as_response_error().status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+        let unauth_bytes = actix_web::body::to_bytes(unauth_err.error_response().into_body())
+            .await
+            .unwrap();
+        let unauth_json: serde_json::Value = serde_json::from_slice(&unauth_bytes).unwrap();
+        assert_eq!(unauth_json["code"], "MISSING_AUTH_HEADER");
+        assert_eq!(unauth_json["missingAccess"]["accessType"], "authentication");
+        assert_eq!(unauth_json["missingAccess"]["endpoint"], "POST /bills");
+        assert_eq!(unauth_json["supportContact"], "Admin or SuperAdmin");
+
+        let user_tok = auth::create_jwt_with_role("cashier@test.com", &Roles::User).unwrap();
+        let forb_req = test::TestRequest::post()
+            .uri("/bills")
+            .insert_header((AUTHORIZATION, format!("Bearer {user_tok}")))
+            .to_request();
+        let forb_err = test::try_call_service(&app, forb_req)
+            .await
+            .err()
+            .expect("expected 403");
+        assert_eq!(
+            forb_err.as_response_error().status_code(),
+            StatusCode::FORBIDDEN
+        );
+        let forb_bytes = actix_web::body::to_bytes(forb_err.error_response().into_body())
+            .await
+            .unwrap();
+        let forb_json: serde_json::Value = serde_json::from_slice(&forb_bytes).unwrap();
+        assert_eq!(forb_json["code"], "INSUFFICIENT_ROLE");
+        assert_eq!(forb_json["missingAccess"]["currentRole"], "User");
+        assert_eq!(
+            forb_json["missingAccess"]["requiredRoles"],
+            serde_json::json!(["Admin", "Operator"])
+        );
+        assert_eq!(forb_json["supportContact"], "Admin or SuperAdmin");
+    }
+
+    #[actix_web::test]
+    async fn test_auth_middleware_enforces_allowed_routes_restriction() {
+        let app = test::init_service(
+            App::new()
+                .service(
+                    web::scope("/api/integrations/lodbod/v1")
+                        .wrap(AuthMiddleware::with_roles(&[Roles::Admin, Roles::Operator]))
+                        .route("/ping", web::get().to(test_handler)),
+                )
+                .service(
+                    web::scope("/api/v1")
+                        .wrap(AuthMiddleware::with_roles(&[Roles::Admin, Roles::Operator]))
+                        .route("/dashboard/statistics", web::get().to(test_handler)),
+                ),
+        )
+        .await;
+
+        let lodbod_only_tok = auth::create_jwt_with_tenant_and_routes(
+            "admin@lodbodintegration.com",
+            &Roles::Operator,
+            Some(99),
+            Some("Operator".to_string()),
+            Some("platform".to_string()),
+            Some("all".to_string()),
+            Some(vec!["/api/integrations/lodbod/".to_string()]),
+        )
+        .unwrap();
+
+        let ok_req = test::TestRequest::get()
+            .uri("/api/integrations/lodbod/v1/ping")
+            .insert_header((AUTHORIZATION, format!("Bearer {lodbod_only_tok}")))
+            .to_request();
+        assert_eq!(test::call_service(&app, ok_req).await.status(), StatusCode::OK);
+
+        let denied_req = test::TestRequest::get()
+            .uri("/api/v1/dashboard/statistics")
+            .insert_header((AUTHORIZATION, format!("Bearer {lodbod_only_tok}")))
+            .to_request();
+        let err = test::try_call_service(&app, denied_req)
+            .await
+            .err()
+            .expect("expected 403 route restriction");
+        assert_eq!(err.as_response_error().status_code(), StatusCode::FORBIDDEN);
+        let bytes = actix_web::body::to_bytes(err.error_response().into_body())
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["code"], "ROUTE_ACCESS_RESTRICTED");
+        assert_eq!(json["supportContact"], "Admin or SuperAdmin");
+
+        let regular_op_tok =
+            auth::create_jwt_with_role("op@test.com", &Roles::Operator).unwrap();
+        let ok_dash = test::TestRequest::get()
+            .uri("/api/v1/dashboard/statistics")
+            .insert_header((AUTHORIZATION, format!("Bearer {regular_op_tok}")))
+            .to_request();
+        assert_eq!(test::call_service(&app, ok_dash).await.status(), StatusCode::OK);
     }
 }

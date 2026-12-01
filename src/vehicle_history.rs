@@ -240,17 +240,17 @@ pub async fn list_vehicle_histories(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    if let crate::permissions::PermissionCheckOutcome::Denied { message, .. } =
-        crate::permissions::enforce_request_permission(
-            &req,
-            &s_data,
-            "VehicleHistoryResource",
-            crate::permissions::action::READ,
-            crate::permissions::extract_branch_id_from_req(&req),
-        )
-        .await
+    if let Some(denied_body) = crate::permissions::enforce_request_permission(
+        &req,
+        &s_data,
+        "VehicleHistoryResource",
+        crate::permissions::action::READ,
+        crate::permissions::extract_branch_id_from_req(&req),
+    )
+    .await
+    .denied_body()
     {
-        return HttpResponse::Forbidden().body(message);
+        return crate::permissions::forbidden_response(denied_body);
     }
 
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
@@ -267,17 +267,17 @@ pub async fn get_vehicle_history_by_identifier(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    if let crate::permissions::PermissionCheckOutcome::Denied { message, .. } =
-        crate::permissions::enforce_request_permission(
-            &req,
-            &s_data,
-            "VehicleHistoryResource",
-            crate::permissions::action::READ,
-            crate::permissions::extract_branch_id_from_req(&req),
-        )
-        .await
+    if let Some(denied_body) = crate::permissions::enforce_request_permission(
+        &req,
+        &s_data,
+        "VehicleHistoryResource",
+        crate::permissions::action::READ,
+        crate::permissions::extract_branch_id_from_req(&req),
+    )
+    .await
+    .denied_body()
     {
-        return HttpResponse::Forbidden().body(message);
+        return crate::permissions::forbidden_response(denied_body);
     }
 
     let raw_identifier = path.into_inner();
@@ -328,17 +328,17 @@ pub async fn record_vehicle_history_endpoint(
 ) -> HttpResponse {
     let payload = body.into_inner();
 
-    if let crate::permissions::PermissionCheckOutcome::Denied { message, .. } =
-        crate::permissions::enforce_request_permission(
-            &req,
-            &s_data,
-            "VehicleHistoryResource",
-            crate::permissions::action::UPDATE,
-            crate::permissions::extract_branch_id_from_req(&req),
-        )
-        .await
+    if let Some(denied_body) = crate::permissions::enforce_request_permission(
+        &req,
+        &s_data,
+        "VehicleHistoryResource",
+        crate::permissions::action::UPDATE,
+        crate::permissions::extract_branch_id_from_req(&req),
+    )
+    .await
+    .denied_body()
     {
-        return HttpResponse::Forbidden().body(message);
+        return crate::permissions::forbidden_response(denied_body);
     }
 
     let actor = req
@@ -571,6 +571,7 @@ mod tests {
                 role_name: Some("Admin".to_string()),
                 tenant_id: Some("loadboard-sthaniya".to_string()),
                 sangh_branch: None,
+                allowed_routes: None,
             });
             req
         };
@@ -634,6 +635,7 @@ mod tests {
                 role_name: Some("SuperAdmin".to_string()),
                 tenant_id: None,
                 sangh_branch: None,
+                allowed_routes: None,
             });
             req
         };
@@ -811,6 +813,7 @@ mod tests {
                 role_name: Some("Admin".to_string()),
                 tenant_id: Some("loadboard-sthaniya".to_string()),
                 sangh_branch: None,
+                allowed_routes: None,
             });
             req
         };

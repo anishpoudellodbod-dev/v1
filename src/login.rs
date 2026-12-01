@@ -139,11 +139,15 @@ async fn login_inner(
     {
         Some(password) => password,
         None => {
+            let reason = "Account has no stored password or credentials could not be verified.";
+            let body = crate::permissions::build_unauthorized_body(
+                "INVALID_CREDENTIALS",
+                reason,
+                Some("POST /api/v1/auth/login".to_string()),
+                "valid email and password",
+            );
             return (
-                HttpResponse::Unauthorized().json(serde_json::json!({
-                    "success": false,
-                    "message": "Invalid credentials"
-                })),
+                crate::permissions::unauthorized_response(body),
                 found_user_id,
                 None,
                 Some("Invalid credentials (no stored password)".to_string()),
@@ -152,11 +156,15 @@ async fn login_inner(
     };
 
     if supplied_password != stored_password {
+        let reason = "Email or password is incorrect.";
+        let body = crate::permissions::build_unauthorized_body(
+            "INVALID_CREDENTIALS",
+            reason,
+            Some("POST /api/v1/auth/login".to_string()),
+            "valid account password",
+        );
         return (
-            HttpResponse::Unauthorized().json(serde_json::json!({
-                "success": false,
-                "message": "Invalid credentials mismatch"
-            })),
+            crate::permissions::unauthorized_response(body),
             found_user_id,
             None,
             Some("Invalid credentials mismatch".to_string()),
@@ -301,6 +309,8 @@ async fn login_inner(
         serde_json::json!(effective_branches),
     );
 
+    let mut loaded_perm_inner: Option<serde_json::Value> = None;
+
     if is_super_admin {
         response_data.insert("isSuperAdmin".to_owned(), serde_json::json!(true));
     } else {
@@ -346,6 +356,9 @@ async fn login_inner(
             if let Ok(pr_json) = serde_json::to_value(policy.to_database_resource()) {
                 response_data.insert("permissionResource".to_owned(), pr_json);
             }
+            if let Ok(Some(user_perm)) = crate::access::find_permission_by_user_id_in_db(&s_data.db, user_id).await {
+                loaded_perm_inner = serde_json::to_value(&user_perm.inner_content).ok();
+            }
         } else if is_builtin_legacy_role {
             let permission_resource =
                 match crate::access::load_permission_on_login(&s_data, user, &role).await {
@@ -363,19 +376,30 @@ async fn login_inner(
                         );
                     }
                 };
+            loaded_perm_inner = serde_json::to_value(&permission_resource.inner_content).ok();
             if let Ok(perm_json) = serde_json::to_value(&permission_resource) {
                 response_data.insert("permissionResource".to_owned(), perm_json);
             }
         }
     }
 
-    let token = match auth::create_jwt_with_tenant_context(
+    let allowed_routes = if is_super_admin {
+        None
+    } else {
+        extract_allowed_routes_from_user_and_perm(&user_resource, loaded_perm_inner.as_ref())
+    };
+    if let Some(ref routes) = allowed_routes {
+        response_data.insert("allowedRoutes".to_owned(), serde_json::json!(routes));
+    }
+
+    let token = match auth::create_jwt_with_tenant_and_routes(
         &credentials.email,
         &role,
         Some(user_id),
         Some(raw_role_name),
         Some(tenant_id.clone()),
         effective_sangh_branch.clone(),
+        allowed_routes,
     ) {
         Ok(token) => token,
         Err(error) => {
@@ -413,6 +437,43 @@ async fn login_inner(
         Some(role_str),
         Some("Login succeeded".to_string()),
     )
+}
+
+fn parse_allowed_routes_array(val: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    let arr = val?.as_array()?;
+    let routes: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!routes.is_empty()).then_some(routes)
+}
+
+fn extract_allowed_routes_from_user_and_perm(
+    user_inner: &serde_json::Value,
+    perm_inner: Option<&serde_json::Value>,
+) -> Option<Vec<String>> {
+    if let Some(perm) = perm_inner {
+        if let Some(routes) = perm
+            .get("userPermissions")
+            .or_else(|| perm.get("user_permissions"))
+            .and_then(|up| up.get("allowedRoutes").or_else(|| up.get("allowed_routes")))
+            .and_then(|v| parse_allowed_routes_array(Some(v)))
+        {
+            return Some(routes);
+        }
+    }
+    user_inner
+        .get("allowedRoutes")
+        .or_else(|| user_inner.get("allowed_routes"))
+        .or_else(|| {
+            user_inner
+                .get("userPermissions")
+                .or_else(|| user_inner.get("user_permissions"))
+                .and_then(|up| up.get("allowedRoutes").or_else(|| up.get("allowed_routes")))
+        })
+        .and_then(|v| parse_allowed_routes_array(Some(v)))
 }
 
 #[cfg(test)]
@@ -648,6 +709,71 @@ mod tests {
         assert_eq!(body_super["isSuperAdmin"], true);
         let claims_super = auth::verify_jwt(body_super["token"].as_str().unwrap()).unwrap();
         assert_eq!(claims_super.effective_role_name(), "SuperAdmin");
+    }
+
+    #[actix_web::test]
+    async fn test_login_embeds_all_branches_and_allowed_routes_from_permission_resource() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            crate::resource::ResourceName::UserResource,
+            crate::resource::DatabaseResource {
+                id: Some(903),
+                resource_name: Some(crate::resource::ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "name": "lodbod integrations",
+                    "email": "admin@lodbodintegration.com",
+                    "password": "lodbodtest@123",
+                    "role": "Operator",
+                    "allBranches": true,
+                    "sanghBranch": "all"
+                })),
+                external_content: None,
+                sangh_branch: Some("all".to_string()),
+            },
+        );
+        state.seed(
+            crate::resource::ResourceName::PermissionResource,
+            crate::resource::DatabaseResource {
+                id: Some(904),
+                resource_name: Some(crate::resource::ResourceName::PermissionResource),
+                inner_content: Some(serde_json::json!({
+                    "userId": 903,
+                    "userRole": "Operator",
+                    "sthaniyaBranch": "all",
+                    "Allowed": [],
+                    "userPermissions": {
+                        "allowedRoutes": ["/api/integrations/lodbod/"]
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("all".to_string()),
+            },
+        );
+        let (s_data, _) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+
+        let resp = login(
+            web::Json(LoginCredentials {
+                email: "admin@lodbodintegration.com".to_string(),
+                password: Some("lodbodtest@123".to_string()),
+            }),
+            s_data,
+        )
+        .await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["allBranches"], true);
+        assert_eq!(
+            body["allowedRoutes"],
+            serde_json::json!(["/api/integrations/lodbod/"])
+        );
+        let claims = auth::verify_jwt(body["token"].as_str().unwrap()).unwrap();
+        assert!(claims.has_all_branches());
+        assert!(claims.allows_route("/api/integrations/lodbod/v1/vehicles/billing-details"));
+        assert!(!claims.allows_route("/api/v1/dashboard/statistics"));
     }
 }
 

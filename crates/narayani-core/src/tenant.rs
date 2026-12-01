@@ -525,7 +525,7 @@ impl TenantContext {
             Self::SuperAdminScoped(scoped) | Self::AllBranchesScoped(scoped) => match req {
                 Some(r) if sangh_branch_list_matches(scoped, r) => Ok(Some(r.to_string())),
                 Some(r) => Err(format!(
-                    "Requested sanghBranch '{}' does not match scoped branch '{}'",
+                    "Forbidden: requested sanghBranch '{}' is outside your scoped branch '{}'. Contact an Admin or SuperAdmin for branch access support.",
                     r, scoped
                 )),
                 None => Ok(primary_sangh_branch(scoped)),
@@ -533,13 +533,13 @@ impl TenantContext {
             Self::Tenant(allowed) => {
                 if allowed.trim().is_empty() {
                     return Err(
-                        "Your account is not assigned to any sanghBranch tenant".to_string()
+                        "Forbidden: your account is not assigned to any sanghBranch tenant. Contact an Admin or SuperAdmin to assign your branch access.".to_string()
                     );
                 }
                 match req {
                     Some(r) if sangh_branch_list_matches(allowed, r) => Ok(Some(r.to_string())),
                     Some(r) => Err(format!(
-                        "Forbidden: cannot write resource for sanghBranch '{}' from tenant '{}'",
+                        "Forbidden: cannot write resource for sanghBranch '{}' from tenant '{}'. Switch branch or contact an Admin or SuperAdmin for multi-branch access support.",
                         r, allowed
                     )),
                     None => Ok(primary_sangh_branch(allowed)),

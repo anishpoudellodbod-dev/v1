@@ -129,6 +129,29 @@ fn export_result_to_response(res: Result<ExportOutput, ExportError>) -> HttpResp
     }
 }
 
+fn report_etag(
+    cache: &crate::cache::Cache,
+    caller: &narayani_analytics::reports::CallerBranchContext,
+    endpoint_tag: &str,
+    req: &HttpRequest,
+) -> String {
+    let ver = format!(
+        "v{}:{}:{}:{}",
+        cache.global_version(),
+        cache.resource_version(ResourceName::BillResource),
+        cache.resource_version(ResourceName::VehicleResource),
+        cache.resource_version(ResourceName::BillingRuleResource),
+    );
+    let caller_key = format!(
+        "{}:{}:{}",
+        caller.is_admin,
+        caller.is_super_admin,
+        caller.assigned_branch_name.as_deref().unwrap_or("")
+    );
+    let qfp = crate::http_cache::query_fingerprint(req);
+    crate::http_cache::make_etag(&[endpoint_tag, &ver, &caller_key, &qfp])
+}
+
 pub async fn get_filter_options_handler(
     req: HttpRequest,
     query: web::Query<FilterOptionsQuery>,
@@ -138,8 +161,12 @@ pub async fn get_filter_options_handler(
     let users = load_users_for_reports(&s_data).await;
     let mut cache = s_data.cache.write().await;
     cache.ensure_reports_fresh();
-    let settings = cache.cached_settings();
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
+    let etag = report_etag(&cache, &caller, "reports/filter-options", &req);
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
+    let settings = cache.cached_settings();
     let vehicles = cache
         .read_all(ResourceName::VehicleResource)
         .unwrap_or_default();
@@ -151,7 +178,7 @@ pub async fn get_filter_options_handler(
         &vehicles,
         &settings,
     );
-    HttpResponse::Ok().json(resp)
+    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
 
 pub async fn get_income_report_handler(
@@ -164,8 +191,12 @@ pub async fn get_income_report_handler(
     let mut cache = s_data.cache.write().await;
     cache.ensure_reports_fresh();
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
+    let etag = report_etag(&cache, &caller, "reports/income", &req);
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
     let resp = compute_income_report(&query.into_inner(), &caller, &cache.report_index, &users);
-    HttpResponse::Ok().json(resp)
+    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
 
 pub async fn export_income_report_handler(
@@ -198,9 +229,13 @@ pub async fn get_fee_head_wise_handler(
     let mut cache = s_data.cache.write().await;
     cache.ensure_reports_fresh();
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
+    let etag = report_etag(&cache, &caller, "reports/fee-head-wise", &req);
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
     let resp =
         compute_fee_head_wise_report(&query.into_inner(), &caller, &cache.report_index, &users);
-    HttpResponse::Ok().json(resp)
+    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
 
 pub async fn export_fee_head_wise_handler(
@@ -233,13 +268,17 @@ pub async fn get_vehicle_category_handler(
     let mut cache = s_data.cache.write().await;
     cache.ensure_reports_fresh();
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
+    let etag = report_etag(&cache, &caller, "reports/vehicle-category", &req);
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
     let resp = compute_vehicle_category_report(
         &query.into_inner(),
         &caller,
         &cache.report_index,
         &cache.vehicle_aliases,
     );
-    HttpResponse::Ok().json(resp)
+    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
 
 pub async fn export_vehicle_category_handler(
@@ -298,8 +337,12 @@ pub async fn get_mahasang_handler(
     let users = load_users_for_reports(&s_data).await;
     let mut cache = s_data.cache.write().await;
     cache.ensure_reports_fresh();
-    let settings = cache.cached_settings();
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
+    let etag = report_etag(&cache, &caller, "reports/mahasang", &req);
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
+    let settings = cache.cached_settings();
     let resp = compute_mahasang_report(
         &filter_req,
         &caller,
@@ -307,7 +350,7 @@ pub async fn get_mahasang_handler(
         &cache.vehicle_aliases,
         &settings,
     );
-    HttpResponse::Ok().json(resp)
+    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
 
 pub async fn post_mahasang_export_handler(
@@ -384,6 +427,11 @@ pub async fn get_member_transactions_handler(
     let mut cache = s_data.cache.write().await;
     cache.ensure_reports_fresh();
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
+    let ep_tag = format!("reports/member-transactions/{vehicle_key}");
+    let etag = report_etag(&cache, &caller, &ep_tag, &req);
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
     let members = cache
         .read_all(ResourceName::MemberResource)
         .unwrap_or_default();
@@ -399,7 +447,7 @@ pub async fn get_member_transactions_handler(
         &members,
         &vehicles,
     );
-    HttpResponse::Ok().json(resp)
+    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
 
 pub async fn export_member_transactions_handler(

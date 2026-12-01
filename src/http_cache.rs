@@ -1,0 +1,360 @@
+use crate::resource::DatabaseResource;
+use actix_web::{http::header, HttpRequest, HttpResponse};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+#[inline]
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Builds a deterministic weak ETag (`W/"<16-hex>"`) from string slices.
+pub fn make_etag(parts: &[&str]) -> String {
+    let mut h = FNV_OFFSET_BASIS;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            h = fnv1a_update(h, &[0x1f]);
+        }
+        h = fnv1a_update(h, part.as_bytes());
+    }
+    format!("W/\"{h:016x}\"")
+}
+
+/// Computes a deterministic weak ETag directly from a serialized JSON value.
+pub fn json_value_etag(prefix: &str, value: &Value) -> String {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    let mut h = FNV_OFFSET_BASIS;
+    h = fnv1a_update(h, prefix.as_bytes());
+    h = fnv1a_update(h, &[0x1f]);
+    h = fnv1a_update(h, &bytes);
+    format!("W/\"{h:016x}\"")
+}
+
+#[inline]
+fn strip_weak_prefix(tag: &str) -> &str {
+    let t = tag.trim();
+    t.strip_prefix("W/").or_else(|| t.strip_prefix("w/")).unwrap_or(t)
+}
+
+/// Returns true if the incoming `If-None-Match` header matches `etag`.
+pub fn if_none_match_matches(req: &HttpRequest, etag: &str) -> bool {
+    let Some(hdr_val) = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let target = strip_weak_prefix(etag);
+    hdr_val.split(',').any(|candidate| {
+        let trimmed = candidate.trim();
+        trimmed == "*" || strip_weak_prefix(trimmed) == target
+    })
+}
+
+/// Serializes `body` as JSON with `ETag` and `Cache-Control: private, no-cache`,
+/// or returns `304 Not Modified` when `If-None-Match` matches.
+pub fn json_response_with_etag<T: Serialize>(
+    req: &HttpRequest,
+    etag: &str,
+    body: &T,
+) -> HttpResponse {
+    if if_none_match_matches(req, etag) {
+        return HttpResponse::NotModified()
+            .insert_header((header::ETAG, etag))
+            .insert_header((header::CACHE_CONTROL, "private, no-cache"))
+            .finish();
+    }
+    HttpResponse::Ok()
+        .insert_header((header::ETAG, etag))
+        .insert_header((header::CACHE_CONTROL, "private, no-cache"))
+        .json(body)
+}
+
+/// Returns `false` for dead/tombstone rows whose `inner_content` is SQL `NULL` or JSON `null`.
+#[inline]
+pub fn is_non_null_tombstone(res: &DatabaseResource) -> bool {
+    res.inner_content.as_ref().is_some_and(|v| !v.is_null())
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct FieldsQuery {
+    #[serde(default)]
+    fields: Option<String>,
+}
+
+/// Parses an optional `?fields=a,b,inner_content.VehicleId,...` query parameter.
+pub fn parse_fields_param(req: &HttpRequest) -> Option<Vec<String>> {
+    let q = actix_web::web::Query::<FieldsQuery>::from_query(req.query_string()).ok()?;
+    let raw = q.fields.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+fn insert_nested_path(target: &mut Map<String, Value>, path: &[&str], val: Value) {
+    let Some((&head, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        target.insert(head.to_string(), val);
+        return;
+    }
+    let child = target
+        .entry(head.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !child.is_object() {
+        *child = Value::Object(Map::new());
+    }
+    if let Some(child_map) = child.as_object_mut() {
+        insert_nested_path(child_map, rest, val);
+    }
+}
+
+fn lookup_nested_path<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    let mut cur = root;
+    for seg in path {
+        match cur {
+            Value::Object(map) => {
+                cur = map.get(*seg)?;
+            }
+            Value::Array(arr) => {
+                let idx = seg.parse::<usize>().ok()?;
+                cur = arr.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// Projects a `DatabaseResource` down to only the requested fields.
+///
+/// Supported field selectors:
+/// - Top-level: `id`, `resource_name`, `sanghBranch`, `sangh_branch`, `inner_content`, `external_content`
+/// - Nested: `inner_content.<path...>` or `external_content.<path...>`
+/// - Shorthand: `<key>` or `<nested.key>` (resolved inside `inner_content` and stored under `inner_content`)
+pub fn project_resource_fields(res: &DatabaseResource, fields: &[String]) -> Value {
+    let mut top = Map::new();
+    let mut inner_out = Map::new();
+    let mut external_out = Map::new();
+    let mut include_full_inner = false;
+    let mut include_full_external = false;
+
+    for raw_field in fields {
+        let field = raw_field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        match field {
+            "id" => {
+                if let Some(id) = res.id {
+                    top.insert("id".to_string(), Value::from(id));
+                }
+            }
+            "resource_name" | "resourceName" => {
+                if let Some(rn) = res.resource_name {
+                    top.insert("resource_name".to_string(), serde_json::json!(rn));
+                }
+            }
+            "sanghBranch" | "sangh_branch" => {
+                top.insert(
+                    "sanghBranch".to_string(),
+                    res.sangh_branch
+                        .as_ref()
+                        .map(|b| Value::String(b.clone()))
+                        .unwrap_or(Value::Null),
+                );
+            }
+            "inner_content" | "innerContent" => {
+                include_full_inner = true;
+            }
+            "external_content" | "externalContent" => {
+                include_full_external = true;
+            }
+            _ if field.starts_with("inner_content.") || field.starts_with("innerContent.") => {
+                let sub = field
+                    .strip_prefix("inner_content.")
+                    .or_else(|| field.strip_prefix("innerContent."))
+                    .unwrap_or("");
+                let segs: Vec<&str> = sub.split('.').filter(|s| !s.is_empty()).collect();
+                if let (Some(inner), false) = (res.inner_content.as_ref(), segs.is_empty()) {
+                    if let Some(val) = lookup_nested_path(inner, &segs) {
+                        insert_nested_path(&mut inner_out, &segs, val.clone());
+                    }
+                }
+            }
+            _ if field.starts_with("external_content.") || field.starts_with("externalContent.") => {
+                let sub = field
+                    .strip_prefix("external_content.")
+                    .or_else(|| field.strip_prefix("externalContent."))
+                    .unwrap_or("");
+                let segs: Vec<&str> = sub.split('.').filter(|s| !s.is_empty()).collect();
+                if let (Some(ext), false) = (res.external_content.as_ref(), segs.is_empty()) {
+                    if let Some(val) = lookup_nested_path(ext, &segs) {
+                        insert_nested_path(&mut external_out, &segs, val.clone());
+                    }
+                }
+            }
+            _ => {
+                let segs: Vec<&str> = field.split('.').filter(|s| !s.is_empty()).collect();
+                if let (Some(inner), false) = (res.inner_content.as_ref(), segs.is_empty()) {
+                    if let Some(val) = lookup_nested_path(inner, &segs) {
+                        insert_nested_path(&mut inner_out, &segs, val.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if include_full_inner {
+        if let Some(ref inner) = res.inner_content {
+            top.insert("inner_content".to_string(), inner.clone());
+        }
+    } else if !inner_out.is_empty() {
+        top.insert("inner_content".to_string(), Value::Object(inner_out));
+    }
+
+    if include_full_external {
+        if let Some(ref ext) = res.external_content {
+            top.insert("external_content".to_string(), ext.clone());
+        }
+    } else if !external_out.is_empty() {
+        top.insert("external_content".to_string(), Value::Object(external_out));
+    }
+
+    Value::Object(top)
+}
+
+/// Builds a canonical key for ETag scoping from query string + tenant context.
+pub fn query_fingerprint(req: &HttpRequest) -> String {
+    let pairs: BTreeMap<String, String> = req
+        .query_string()
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            Some((k.to_string(), v.to_string()))
+        })
+        .collect();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::ResourceName;
+    use actix_web::{http::StatusCode, test as actix_test};
+
+    #[test]
+    fn etag_matching_handles_weak_and_multi_tags() {
+        let tag = make_etag(&["v1", "tenant=a", "page=1"]);
+        assert!(tag.starts_with("W/\""));
+
+        let req = actix_test::TestRequest::get()
+            .insert_header((header::IF_NONE_MATCH, tag.as_str()))
+            .to_http_request();
+        assert!(if_none_match_matches(&req, &tag));
+
+        let resp = json_response_with_etag(&req, &tag, &serde_json::json!({ "ok": true }));
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+        let req_other = actix_test::TestRequest::get()
+            .insert_header((header::IF_NONE_MATCH, "\"other\""))
+            .to_http_request();
+        let resp_ok = json_response_with_etag(&req_other, &tag, &serde_json::json!({ "ok": true }));
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ok.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(tag.as_str())
+        );
+    }
+
+    #[test]
+    fn project_resource_fields_supports_nested_and_shorthand_paths() {
+        let res = DatabaseResource {
+            id: Some(42),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(serde_json::json!({
+                "VehicleId": 9901,
+                "VehicleNumber": "NA-1-KA-1234",
+                "Registration": { "Status": "ACTIVE" },
+                "SecretNote": "ignore-me"
+            })),
+            external_content: Some(serde_json::json!({ "createdTime": "2026-11-01T00:00:00Z" })),
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+
+        let fields = vec![
+            "id".to_string(),
+            "sanghBranch".to_string(),
+            "inner_content.VehicleId".to_string(),
+            "inner_content.Registration.Status".to_string(),
+            "VehicleNumber".to_string(),
+            "external_content.createdTime".to_string(),
+        ];
+
+        let projected = project_resource_fields(&res, &fields);
+        assert_eq!(projected["id"], 42);
+        assert_eq!(projected["sanghBranch"], "Loadboard sthaniya");
+        assert_eq!(projected["inner_content"]["VehicleId"], 9901);
+        assert_eq!(projected["inner_content"]["VehicleNumber"], "NA-1-KA-1234");
+        assert_eq!(projected["inner_content"]["Registration"]["Status"], "ACTIVE");
+        assert!(projected["inner_content"].get("SecretNote").is_none());
+        assert_eq!(
+            projected["external_content"]["createdTime"],
+            "2026-11-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn is_non_null_tombstone_excludes_none_and_json_null() {
+        let empty = DatabaseResource {
+            id: Some(1),
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: None,
+            external_content: None,
+            sangh_branch: None,
+        };
+        let json_null = DatabaseResource {
+            inner_content: Some(Value::Null),
+            ..empty.clone()
+        };
+        let valid = DatabaseResource {
+            inner_content: Some(serde_json::json!({ "total": 100 })),
+            ..empty
+        };
+        assert!(!is_non_null_tombstone(&DatabaseResource {
+            id: Some(1),
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: None,
+            external_content: None,
+            sangh_branch: None,
+        }));
+        assert!(!is_non_null_tombstone(&json_null));
+        assert!(is_non_null_tombstone(&valid));
+    }
+}

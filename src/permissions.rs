@@ -2,10 +2,11 @@ use crate::access::{PermissionError, PermissionErrorHttpExt};
 use crate::audit::{self, AuditAction, AuditCategory, HttpAuditEvent};
 use crate::cache::Cache;
 use crate::resource::ResourceName;
+use crate::roles::Roles;
 use crate::ServerData;
 use actix_web::{http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse};
 pub use narayani_auth::policy::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -275,6 +276,325 @@ fn extract_caller_snapshot(req: &HttpRequest) -> Option<CallerSnapshot> {
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingAccessInfo {
+    pub access_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_permission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_roles: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_branches: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessDeniedBody {
+    pub success: bool,
+    pub code: String,
+    pub message: String,
+    pub missing_access: MissingAccessInfo,
+    pub support_contact: String,
+    pub support_guidance: String,
+}
+
+pub fn support_contact_for_roles(required_roles: &[Roles]) -> &'static str {
+    if !required_roles.is_empty() && required_roles.iter().all(|r| *r == Roles::SuperAdmin) {
+        "SuperAdmin"
+    } else {
+        "Admin or SuperAdmin"
+    }
+}
+
+pub fn support_contact_for_permission(
+    resource: &str,
+    action_name: &str,
+    denial_code: Option<&PolicyDenialCode>,
+) -> &'static str {
+    if matches!(
+        denial_code,
+        Some(PolicyDenialCode::SystemImmutableResource | PolicyDenialCode::TenantMismatch)
+    ) {
+        return "SuperAdmin";
+    }
+    let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
+    let norm_act = normalize_action_token(action_name);
+    if matches!(
+        canon_res,
+        "ActionLogsResource" | "AuditTrailResource" | "CacheResource"
+    ) {
+        return "SuperAdmin";
+    }
+    if canon_res == "PermissionResource"
+        && matches!(
+            norm_act.as_str(),
+            action::CREATE | action::UPDATE | action::DELETE | action::ASSIGN | action::REPAIR_ACCESS_CONTROL
+        )
+    {
+        return "SuperAdmin";
+    }
+    if matches!(canon_res, "BillingRuleResource" | "BranchResource")
+        && matches!(norm_act.as_str(), action::CREATE | action::UPDATE | action::DELETE)
+    {
+        return "SuperAdmin";
+    }
+    if norm_act == action::DELETE {
+        return "SuperAdmin";
+    }
+    "Admin or SuperAdmin"
+}
+
+fn support_guidance_for(contact: &str, requested: &str) -> String {
+    format!(
+        "Ask a {} for support to grant or verify {}.",
+        contact, requested
+    )
+}
+
+pub fn build_unauthorized_body(
+    code: &str,
+    reason: &str,
+    endpoint: Option<String>,
+    required_access: &str,
+) -> AccessDeniedBody {
+    let support_contact = "Admin or SuperAdmin".to_string();
+    let support_guidance = format!(
+        "Log in with an authorized account or contact an {} for access support ({}).",
+        support_contact, required_access
+    );
+    let message = format!("Unauthorized ({}): {} {}", required_access, reason, support_guidance);
+    AccessDeniedBody {
+        success: false,
+        code: code.to_string(),
+        message,
+        missing_access: MissingAccessInfo {
+            access_type: "authentication".to_string(),
+            required_permission: Some(required_access.to_string()),
+            resource: None,
+            action: None,
+            current_role: None,
+            required_roles: Vec::new(),
+            tenant_id: None,
+            requested_branch: None,
+            allowed_branches: Vec::new(),
+            endpoint,
+            reason: reason.to_string(),
+        },
+        support_contact,
+        support_guidance,
+    }
+}
+
+pub fn build_role_denied_body(
+    current_role: Option<&str>,
+    required_roles: &[Roles],
+    endpoint: Option<String>,
+    resource: Option<&str>,
+    action_name: Option<&str>,
+    custom_reason: Option<&str>,
+) -> AccessDeniedBody {
+    let contact = support_contact_for_roles(required_roles);
+    let role_names: Vec<String> = if required_roles.is_empty() {
+        vec!["SuperAdmin".to_string()]
+    } else {
+        required_roles.iter().map(|r| String::from(r.clone())).collect()
+    };
+    let req_roles_label = role_names.join(" or ");
+    let current_label = current_role
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let required_perm = match (resource, action_name) {
+        (Some(r), Some(a)) => Some(format!("{}:{}", r, normalize_action_token(a))),
+        _ => None,
+    };
+    let target_desc = match (&required_perm, &endpoint) {
+        (Some(p), _) => format!("{} access (required for {})", req_roles_label, p),
+        (None, Some(ep)) => format!("{} role access (required for {})", req_roles_label, ep),
+        (None, None) => format!("{} role access", req_roles_label),
+    };
+    let reason = custom_reason.map(String::from).unwrap_or_else(|| {
+        match &current_label {
+            Some(cur) => format!(
+                "Your current role '{}' does not have {}",
+                cur, target_desc
+            ),
+            None => format!("Missing {}", target_desc),
+        }
+    });
+    let support_guidance = support_guidance_for(contact, &target_desc);
+    let message = format!("Access denied: {}. {}", reason, support_guidance);
+    AccessDeniedBody {
+        success: false,
+        code: "INSUFFICIENT_ROLE".to_string(),
+        message,
+        missing_access: MissingAccessInfo {
+            access_type: "role".to_string(),
+            required_permission: required_perm,
+            resource: resource.map(String::from),
+            action: action_name.map(normalize_action_token),
+            current_role: current_label,
+            required_roles: role_names,
+            tenant_id: None,
+            requested_branch: None,
+            allowed_branches: Vec::new(),
+            endpoint,
+            reason,
+        },
+        support_contact: contact.to_string(),
+        support_guidance,
+    }
+}
+
+pub fn build_tenant_denied_body(
+    reason: &str,
+    resource: Option<&str>,
+    action_name: Option<&str>,
+    requested_branch: Option<String>,
+    allowed_branches: Vec<String>,
+    super_admin_only: bool,
+) -> AccessDeniedBody {
+    let contact = if super_admin_only {
+        "SuperAdmin"
+    } else {
+        "Admin or SuperAdmin"
+    };
+    let req_perm = match (resource, action_name) {
+        (Some(r), Some(a)) => Some(format!("{}:{}", r, normalize_action_token(a))),
+        _ => None,
+    };
+    let request_desc = match &requested_branch {
+        Some(b) => format!("access to sanghBranch/branch '{}'", b),
+        None => "tenant/branch scope permission".to_string(),
+    };
+    let support_guidance = support_guidance_for(contact, &request_desc);
+    let message = if reason.to_ascii_lowercase().contains("superadmin")
+        || reason.to_ascii_lowercase().contains("admin")
+    {
+        format!("{} {}", reason, support_guidance)
+    } else {
+        format!("{} {}", reason, support_guidance)
+    };
+    AccessDeniedBody {
+        success: false,
+        code: "TENANT_OR_BRANCH_FORBIDDEN".to_string(),
+        message,
+        missing_access: MissingAccessInfo {
+            access_type: "tenant_scope".to_string(),
+            required_permission: req_perm,
+            resource: resource.map(String::from),
+            action: action_name.map(normalize_action_token),
+            current_role: None,
+            required_roles: if super_admin_only {
+                vec!["SuperAdmin".to_string()]
+            } else {
+                Vec::new()
+            },
+            tenant_id: None,
+            requested_branch,
+            allowed_branches,
+            endpoint: None,
+            reason: reason.to_string(),
+        },
+        support_contact: contact.to_string(),
+        support_guidance,
+    }
+}
+
+pub fn build_feature_denied_body(
+    reason: &str,
+    resource: &str,
+    setting_hint: &str,
+) -> AccessDeniedBody {
+    let support_contact = "Admin or SuperAdmin".to_string();
+    let support_guidance = support_guidance_for(&support_contact, setting_hint);
+    let message = format!("Access denied: {}. {}", reason, support_guidance);
+    AccessDeniedBody {
+        success: false,
+        code: "FEATURE_DISABLED".to_string(),
+        message,
+        missing_access: MissingAccessInfo {
+            access_type: "setting_feature".to_string(),
+            required_permission: Some(setting_hint.to_string()),
+            resource: Some(resource.to_string()),
+            action: None,
+            current_role: None,
+            required_roles: Vec::new(),
+            tenant_id: None,
+            requested_branch: None,
+            allowed_branches: Vec::new(),
+            endpoint: None,
+            reason: reason.to_string(),
+        },
+        support_contact,
+        support_guidance,
+    }
+}
+
+pub fn build_route_denied_body(
+    current_role: Option<&str>,
+    endpoint: &str,
+    allowed_routes: &[String],
+) -> AccessDeniedBody {
+    let contact = "Admin or SuperAdmin".to_string();
+    let routes_label = if allowed_routes.is_empty() {
+        "none".to_string()
+    } else {
+        allowed_routes.join(", ")
+    };
+    let reason = format!(
+        "This account is restricted to route(s) [{}] and is not permitted to access '{}'.",
+        routes_label, endpoint
+    );
+    let guidance = support_guidance_for(&contact, &format!("access to route '{}'", endpoint));
+    let message = format!("Access denied: {} {}", reason, guidance);
+    AccessDeniedBody {
+        success: false,
+        code: "ROUTE_ACCESS_RESTRICTED".to_string(),
+        message,
+        missing_access: MissingAccessInfo {
+            access_type: "route_scope".to_string(),
+            required_permission: Some(format!("route access for {}", endpoint)),
+            resource: None,
+            action: None,
+            current_role: current_role
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            required_roles: Vec::new(),
+            tenant_id: None,
+            requested_branch: None,
+            allowed_branches: Vec::new(),
+            endpoint: Some(endpoint.to_string()),
+            reason,
+        },
+        support_contact: contact,
+        support_guidance: guidance,
+    }
+}
+
+pub fn unauthorized_response(body: AccessDeniedBody) -> HttpResponse {
+    HttpResponse::Unauthorized().json(body)
+}
+
+pub fn forbidden_response(body: AccessDeniedBody) -> HttpResponse {
+    HttpResponse::Forbidden().json(body)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionCheckOutcome {
     /// No v1.0 role policies are configured for the tenant yet; callers fall back to legacy RBAC.
@@ -286,10 +606,37 @@ pub enum PermissionCheckOutcome {
         super_admin: bool,
     },
     Denied {
+        code: String,
         message: String,
         tenant_id: String,
         role: String,
+        missing_access: MissingAccessInfo,
+        support_contact: String,
+        support_guidance: String,
     },
+}
+
+impl PermissionCheckOutcome {
+    pub fn denied_body(&self) -> Option<AccessDeniedBody> {
+        match self {
+            Self::Denied {
+                code,
+                message,
+                missing_access,
+                support_contact,
+                support_guidance,
+                ..
+            } => Some(AccessDeniedBody {
+                success: false,
+                code: code.clone(),
+                message: message.clone(),
+                missing_access: missing_access.clone(),
+                support_contact: support_contact.clone(),
+                support_guidance: support_guidance.clone(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 fn emit_access_denied_audit(
@@ -336,14 +683,20 @@ pub async fn enforce_request_permission(
 
     let tenant_id = resolve_request_tenant_id(Some(req), s_data).await;
 
+    let endpoint = Some(format!("{} {}", req.method(), req.path()));
+
     // Platform SuperAdmin works across tenants in code, still respecting system immutable logs/audit
     if let Some(ref snap) = caller {
         if snap.is_super_admin || is_super_admin_role(&snap.role_name) {
             if is_system_immutable_blocked(canon_res, &norm_act) {
-                let msg = format!(
-                    "System resource '{}' forbids '{}' even for Platform SuperAdmin",
+                let req_perm = format!("{}:{}", canon_res, norm_act);
+                let contact = "SuperAdmin".to_string();
+                let reason = format!(
+                    "System resource '{}' forbids '{}' even for Platform SuperAdmin because audit/log records are immutable",
                     canon_res, norm_act
                 );
+                let guidance = support_guidance_for(&contact, &format!("read/export access instead of '{}'", req_perm));
+                let msg = format!("Access denied: {}. {}", reason, guidance);
                 emit_access_denied_audit(
                     req,
                     &tenant_id,
@@ -354,9 +707,25 @@ pub async fn enforce_request_permission(
                     &msg,
                 );
                 return PermissionCheckOutcome::Denied {
+                    code: "SYSTEM_IMMUTABLE_RESOURCE".to_string(),
                     message: msg,
-                    tenant_id,
+                    tenant_id: tenant_id.clone(),
                     role: snap.role_name.clone(),
+                    missing_access: MissingAccessInfo {
+                        access_type: "system_restriction".to_string(),
+                        required_permission: Some(req_perm),
+                        resource: Some(canon_res.to_string()),
+                        action: Some(norm_act),
+                        current_role: Some(snap.role_name.clone()),
+                        required_roles: Vec::new(),
+                        tenant_id: Some(tenant_id),
+                        requested_branch: branch.map(|b| b.to_string()),
+                        allowed_branches: Vec::new(),
+                        endpoint,
+                        reason,
+                    },
+                    support_contact: contact,
+                    support_guidance: guidance,
                 };
             }
             return PermissionCheckOutcome::Allowed {
@@ -382,10 +751,14 @@ pub async fn enforce_request_permission(
     }
 
     let Some(snap) = caller else {
-        let msg = format!(
-            "Missing authenticated claims for {}:{} on tenant '{}'",
-            canon_res, norm_act, tenant_id
+        let req_perm = format!("{}:{}", canon_res, norm_act);
+        let contact = support_contact_for_permission(canon_res, &norm_act, None).to_string();
+        let reason = format!(
+            "Missing authenticated session/claims for '{}' on tenant '{}'",
+            req_perm, tenant_id
         );
+        let guidance = support_guidance_for(&contact, &format!("authenticated access with '{}'", req_perm));
+        let msg = format!("Access denied: {}. {}", reason, guidance);
         emit_access_denied_audit(
             req,
             &tenant_id,
@@ -396,17 +769,40 @@ pub async fn enforce_request_permission(
             &msg,
         );
         return PermissionCheckOutcome::Denied {
+            code: "MISSING_AUTH_CLAIMS".to_string(),
             message: msg,
-            tenant_id,
+            tenant_id: tenant_id.clone(),
             role: "Anonymous".to_string(),
+            missing_access: MissingAccessInfo {
+                access_type: "authentication".to_string(),
+                required_permission: Some(req_perm),
+                resource: Some(canon_res.to_string()),
+                action: Some(norm_act),
+                current_role: Some("Anonymous".to_string()),
+                required_roles: Vec::new(),
+                tenant_id: Some(tenant_id),
+                requested_branch: branch.map(|b| b.to_string()),
+                allowed_branches: Vec::new(),
+                endpoint,
+                reason,
+            },
+            support_contact: contact,
+            support_guidance: guidance,
         };
     };
 
     let Some(policy) = policy_opt else {
-        let msg = format!(
-            "No PermissionResource configured for role '{}' in tenant '{}' (denied by default)",
-            snap.role_name, tenant_id
+        let req_perm = format!("{}:{}", canon_res, norm_act);
+        let contact = support_contact_for_permission(canon_res, &norm_act, None).to_string();
+        let reason = format!(
+            "No PermissionResource policy is configured for role '{}' on tenant '{}' (required for '{}')",
+            snap.role_name, tenant_id, req_perm
         );
+        let guidance = support_guidance_for(
+            &contact,
+            &format!("a PermissionResource policy granting '{}' to role '{}'", req_perm, snap.role_name),
+        );
+        let msg = format!("Access denied: {}. {}", reason, guidance);
         emit_access_denied_audit(
             req,
             &tenant_id,
@@ -417,17 +813,95 @@ pub async fn enforce_request_permission(
             &msg,
         );
         return PermissionCheckOutcome::Denied {
+            code: "MISSING_ROLE_POLICY".to_string(),
             message: msg,
-            tenant_id,
-            role: snap.role_name,
+            tenant_id: tenant_id.clone(),
+            role: snap.role_name.clone(),
+            missing_access: MissingAccessInfo {
+                access_type: "permission".to_string(),
+                required_permission: Some(req_perm),
+                resource: Some(canon_res.to_string()),
+                action: Some(norm_act),
+                current_role: Some(snap.role_name),
+                required_roles: Vec::new(),
+                tenant_id: Some(tenant_id),
+                requested_branch: branch.map(|b| b.to_string()),
+                allowed_branches: Vec::new(),
+                endpoint,
+                reason,
+            },
+            support_contact: contact,
+            support_guidance: guidance,
         };
     };
 
-    if !is_allowed(&policy.inner_content, &tenant_id, canon_res, &norm_act, branch) {
-        let msg = format!(
-            "Role '{}' is not allowed to perform '{}' on '{}' (tenant '{}', branch {:?})",
-            snap.role_name, norm_act, canon_res, tenant_id, branch
-        );
+    if let Some(denial) = evaluate_policy_denial(&policy.inner_content, &tenant_id, canon_res, &norm_act, branch) {
+        let contact = support_contact_for_permission(canon_res, &norm_act, Some(&denial.code)).to_string();
+        let allowed_branch_strs: Vec<String> = denial
+            .allowed_branch_ids
+            .iter()
+            .map(|b| b.to_string())
+            .collect();
+        let (code_str, reason, requested_help) = match denial.code {
+            PolicyDenialCode::PolicyInactive => (
+                "POLICY_INACTIVE".to_string(),
+                format!(
+                    "PermissionResource policy for role '{}' on tenant '{}' is INACTIVE (required for '{}')",
+                    denial.role, denial.tenant_id, denial.required_permission
+                ),
+                format!("reactivation of the '{}' role policy for '{}'", denial.role, denial.required_permission),
+            ),
+            PolicyDenialCode::TenantMismatch => (
+                "TENANT_MISMATCH".to_string(),
+                format!(
+                    "PermissionResource policy for role '{}' belongs to another tenant and does not cover tenant '{}' (required for '{}')",
+                    denial.role, denial.tenant_id, denial.required_permission
+                ),
+                format!("tenant access for '{}' on '{}'", denial.tenant_id, denial.required_permission),
+            ),
+            PolicyDenialCode::BranchNotAllowed => (
+                "BRANCH_NOT_ALLOWED".to_string(),
+                format!(
+                    "Role '{}' is only allowed on branch IDs [{}], not branch {} (required for '{}' on tenant '{}')",
+                    denial.role,
+                    allowed_branch_strs.join(", "),
+                    denial.branch_id.map(|b| b.to_string()).unwrap_or_else(|| "unknown".to_string()),
+                    denial.required_permission,
+                    denial.tenant_id
+                ),
+                format!(
+                    "branch {} access for '{}'",
+                    denial.branch_id.map(|b| b.to_string()).unwrap_or_else(|| "requested".to_string()),
+                    denial.required_permission
+                ),
+            ),
+            PolicyDenialCode::SystemImmutableResource => (
+                "SYSTEM_IMMUTABLE_RESOURCE".to_string(),
+                format!(
+                    "System resource '{}' forbids '{}' because audit/log records are immutable",
+                    denial.resource, denial.action
+                ),
+                format!("read/export access instead of '{}'", denial.required_permission),
+            ),
+            PolicyDenialCode::ExplicitlyDenied => (
+                "PERMISSION_EXPLICITLY_DENIED".to_string(),
+                format!(
+                    "Permission '{}' is explicitly listed under 'deny' for role '{}' on tenant '{}'",
+                    denial.required_permission, denial.role, denial.tenant_id
+                ),
+                format!("removal of '{}' from role '{}''s deny rules", denial.required_permission, denial.role),
+            ),
+            PolicyDenialCode::PermissionNotGranted => (
+                "PERMISSION_NOT_GRANTED".to_string(),
+                format!(
+                    "Role '{}' is missing permission '{}' on tenant '{}'",
+                    denial.role, denial.required_permission, denial.tenant_id
+                ),
+                format!("permission '{}' for role '{}'", denial.required_permission, denial.role),
+            ),
+        };
+        let guidance = support_guidance_for(&contact, &requested_help);
+        let msg = format!("Access denied: {}. {}", reason, guidance);
         emit_access_denied_audit(
             req,
             &tenant_id,
@@ -438,9 +912,29 @@ pub async fn enforce_request_permission(
             &msg,
         );
         return PermissionCheckOutcome::Denied {
+            code: code_str,
             message: msg,
-            tenant_id,
+            tenant_id: tenant_id.clone(),
             role: snap.role_name,
+            missing_access: MissingAccessInfo {
+                access_type: if denial.code == PolicyDenialCode::BranchNotAllowed {
+                    "branch_scope".to_string()
+                } else {
+                    "permission".to_string()
+                },
+                required_permission: Some(denial.required_permission),
+                resource: Some(denial.resource),
+                action: Some(denial.action),
+                current_role: Some(denial.role),
+                required_roles: Vec::new(),
+                tenant_id: Some(tenant_id),
+                requested_branch: denial.branch_id.map(|b| b.to_string()),
+                allowed_branches: allowed_branch_strs,
+                endpoint,
+                reason,
+            },
+            support_contact: contact,
+            support_guidance: guidance,
         };
     }
 
@@ -451,6 +945,12 @@ pub async fn enforce_request_permission(
         role: snap.role_name,
         super_admin: false,
     }
+}
+
+pub fn caller_role_name(req: &HttpRequest) -> Option<String> {
+    req.extensions()
+        .get::<crate::auth::Claims>()
+        .map(|c| c.effective_role_name())
 }
 
 fn caller_is_legacy_admin(req: &HttpRequest) -> bool {
@@ -530,10 +1030,12 @@ pub async fn get_my_role_permission(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let Some(caller) = extract_caller_snapshot(&req) else {
-        return HttpResponse::Unauthorized().json(serde_json::json!({
-            "success": false,
-            "message": "Missing authenticated claims"
-        }));
+        return unauthorized_response(build_unauthorized_body(
+            "MISSING_AUTH_CLAIMS",
+            "No authenticated user claims found on this request.",
+            Some(format!("{} {}", req.method(), req.path())),
+            "valid Bearer JWT authentication",
+        ));
     };
 
     let tenant_id = resolve_request_tenant_id(Some(&req), &s_data).await;
@@ -581,28 +1083,27 @@ pub async fn list_role_policies(
     query: web::Query<ListPoliciesQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    match enforce_request_permission(
+    let perm_check = enforce_request_permission(
         &req,
         &s_data,
         "PermissionResource",
         action::READ,
         extract_branch_id_from_req(&req),
     )
-    .await
-    {
-        PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": message
-            }));
-        }
-        PermissionCheckOutcome::FallbackLegacy if !caller_is_legacy_admin(&req) => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": "Admin access required"
-            }));
-        }
-        _ => {}
+    .await;
+    if let Some(body) = perm_check.denied_body() {
+        return forbidden_response(body);
+    }
+    if matches!(perm_check, PermissionCheckOutcome::FallbackLegacy) && !caller_is_legacy_admin(&req) {
+        let cur_role = extract_caller_snapshot(&req).map(|c| c.role_name);
+        return forbidden_response(build_role_denied_body(
+            cur_role.as_deref(),
+            &[Roles::Admin, Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some("PermissionResource"),
+            Some(action::READ),
+            None,
+        ));
     }
 
     let caller_is_sa = caller_is_super_admin(&req);
@@ -638,28 +1139,27 @@ pub async fn get_role_policy_by_tenant_role(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    match enforce_request_permission(
+    let perm_check = enforce_request_permission(
         &req,
         &s_data,
         "PermissionResource",
         action::READ,
         extract_branch_id_from_req(&req),
     )
-    .await
-    {
-        PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": message
-            }));
-        }
-        PermissionCheckOutcome::FallbackLegacy if !caller_is_legacy_admin(&req) => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": "Admin access required"
-            }));
-        }
-        _ => {}
+    .await;
+    if let Some(body) = perm_check.denied_body() {
+        return forbidden_response(body);
+    }
+    if matches!(perm_check, PermissionCheckOutcome::FallbackLegacy) && !caller_is_legacy_admin(&req) {
+        let cur_role = extract_caller_snapshot(&req).map(|c| c.role_name);
+        return forbidden_response(build_role_denied_body(
+            cur_role.as_deref(),
+            &[Roles::Admin, Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some("PermissionResource"),
+            Some(action::READ),
+            None,
+        ));
     }
 
     let (raw_tenant, role) = path.into_inner();
@@ -667,10 +1167,17 @@ pub async fn get_role_policy_by_tenant_role(
     if !caller_is_super_admin(&req) {
         let caller_tenant = resolve_request_tenant_id(Some(&req), &s_data).await;
         if tenant != caller_tenant {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": "Forbidden: cannot read policies from another tenant"
-            }));
+            return forbidden_response(build_tenant_denied_body(
+                &format!(
+                    "Forbidden: cannot read PermissionResource policies for tenant '{}' from your tenant '{}'.",
+                    tenant, caller_tenant
+                ),
+                Some("PermissionResource"),
+                Some(action::READ),
+                Some(tenant),
+                vec![caller_tenant],
+                true,
+            ));
         }
     }
     if is_super_admin_role(&role) {
@@ -713,31 +1220,34 @@ pub async fn create_role_permission(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let started_at = std::time::Instant::now();
-    let audit_required = match enforce_request_permission(
+    let perm_check = enforce_request_permission(
         &req,
         &s_data,
         "PermissionResource",
         action::CREATE,
         extract_branch_id_from_req(&req),
     )
-    .await
-    {
-        PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": message
-            }));
-        }
+    .await;
+    if let Some(body) = perm_check.denied_body() {
+        return forbidden_response(body);
+    }
+    let audit_required = match perm_check {
         PermissionCheckOutcome::FallbackLegacy => {
             if !caller_is_super_admin(&req) {
-                return HttpResponse::Forbidden().json(serde_json::json!({
-                    "success": false,
-                    "message": "SuperAdmin access required"
-                }));
+                let cur_role = extract_caller_snapshot(&req).map(|c| c.role_name);
+                return forbidden_response(build_role_denied_body(
+                    cur_role.as_deref(),
+                    &[Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some("PermissionResource"),
+                    Some(action::CREATE),
+                    None,
+                ));
             }
             true
         }
         PermissionCheckOutcome::Allowed { audit_required, .. } => audit_required,
+        PermissionCheckOutcome::Denied { .. } => unreachable!(),
     };
 
     let (mut policy, external) = match extract_wrapped_or_flat_policy(payload.into_inner()) {
@@ -796,31 +1306,34 @@ pub async fn update_role_permission_by_id(
 ) -> HttpResponse {
     let started_at = std::time::Instant::now();
     let id = path.into_inner();
-    let audit_required = match enforce_request_permission(
+    let perm_check = enforce_request_permission(
         &req,
         &s_data,
         "PermissionResource",
         action::UPDATE,
         extract_branch_id_from_req(&req),
     )
-    .await
-    {
-        PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": message
-            }));
-        }
+    .await;
+    if let Some(body) = perm_check.denied_body() {
+        return forbidden_response(body);
+    }
+    let audit_required = match perm_check {
         PermissionCheckOutcome::FallbackLegacy => {
             if !caller_is_super_admin(&req) {
-                return HttpResponse::Forbidden().json(serde_json::json!({
-                    "success": false,
-                    "message": "SuperAdmin access required"
-                }));
+                let cur_role = extract_caller_snapshot(&req).map(|c| c.role_name);
+                return forbidden_response(build_role_denied_body(
+                    cur_role.as_deref(),
+                    &[Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some("PermissionResource"),
+                    Some(action::UPDATE),
+                    None,
+                ));
             }
             true
         }
         PermissionCheckOutcome::Allowed { audit_required, .. } => audit_required,
+        PermissionCheckOutcome::Denied { .. } => unreachable!(),
     };
 
     let (mut policy, external) = match extract_wrapped_or_flat_policy(payload.into_inner()) {
@@ -964,28 +1477,27 @@ pub async fn seed_default_role_policies(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let started_at = std::time::Instant::now();
-    match enforce_request_permission(
+    let perm_check = enforce_request_permission(
         &req,
         &s_data,
         "PermissionResource",
         action::REPAIR_ACCESS_CONTROL,
         extract_branch_id_from_req(&req),
     )
-    .await
-    {
-        PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": message
-            }));
-        }
-        PermissionCheckOutcome::FallbackLegacy if !caller_is_super_admin(&req) => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": "SuperAdmin access required"
-            }));
-        }
-        _ => {}
+    .await;
+    if let Some(body) = perm_check.denied_body() {
+        return forbidden_response(body);
+    }
+    if matches!(perm_check, PermissionCheckOutcome::FallbackLegacy) && !caller_is_super_admin(&req) {
+        let cur_role = extract_caller_snapshot(&req).map(|c| c.role_name);
+        return forbidden_response(build_role_denied_body(
+            cur_role.as_deref(),
+            &[Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some("PermissionResource"),
+            Some(action::REPAIR_ACCESS_CONTROL),
+            None,
+        ));
     }
 
     let body = payload.into_inner();
@@ -1056,28 +1568,27 @@ pub async fn repair_access_control(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let started_at = std::time::Instant::now();
-    match enforce_request_permission(
+    let perm_check = enforce_request_permission(
         &req,
         &s_data,
         "PermissionResource",
         action::REPAIR_ACCESS_CONTROL,
         extract_branch_id_from_req(&req),
     )
-    .await
-    {
-        PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": message
-            }));
-        }
-        PermissionCheckOutcome::FallbackLegacy if !caller_is_super_admin(&req) => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "success": false,
-                "message": "SuperAdmin access required"
-            }));
-        }
-        _ => {}
+    .await;
+    if let Some(body) = perm_check.denied_body() {
+        return forbidden_response(body);
+    }
+    if matches!(perm_check, PermissionCheckOutcome::FallbackLegacy) && !caller_is_super_admin(&req) {
+        let cur_role = extract_caller_snapshot(&req).map(|c| c.role_name);
+        return forbidden_response(build_role_denied_body(
+            cur_role.as_deref(),
+            &[Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some("PermissionResource"),
+            Some(action::REPAIR_ACCESS_CONTROL),
+            None,
+        ));
     }
 
     let rows = match s_data
@@ -1391,6 +1902,7 @@ mod tests {
             role_name: Some("Admin".to_string()),
             tenant_id: Some("loadboard-sthaniya".to_string()),
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            allowed_routes: None,
         });
 
         let super_req = actix_web::test::TestRequest::default().to_http_request();
@@ -1404,6 +1916,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
 
         let cashier_email = format!("cashier-{}@narayani.com", audit::generate_audit_id());
@@ -1418,6 +1931,7 @@ mod tests {
             role_name: Some("Cashier".to_string()),
             tenant_id: Some("loadboard-sthaniya".to_string()),
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            allowed_routes: None,
         });
 
         // 0. Catalog endpoint returns all 16 resources
@@ -1546,7 +2060,35 @@ mod tests {
             Some(1),
         )
         .await;
-        assert!(matches!(denied_outcome, PermissionCheckOutcome::Denied { .. }));
+        let denied_body = denied_outcome
+            .denied_body()
+            .expect("expected structured denied body");
+        assert_eq!(denied_body.code, "PERMISSION_NOT_GRANTED");
+        assert_eq!(
+            denied_body.missing_access.required_permission.as_deref(),
+            Some("PermissionResource:UPDATE")
+        );
+        assert_eq!(denied_body.support_contact, "SuperAdmin");
+
+        // Wrong branch returns BRANCH_NOT_ALLOWED with allowedBranches + Admin/SuperAdmin guidance
+        let branch_denied = enforce_request_permission(
+            &cashier_req,
+            &s_data,
+            "BillResource",
+            "CREATE",
+            Some(9),
+        )
+        .await
+        .denied_body()
+        .expect("expected branch denial");
+        assert_eq!(branch_denied.code, "BRANCH_NOT_ALLOWED");
+        assert_eq!(branch_denied.missing_access.requested_branch.as_deref(), Some("9"));
+        assert_eq!(
+            branch_denied.missing_access.allowed_branches,
+            vec!["1".to_string(), "2".to_string(), "4".to_string()]
+        );
+        assert_eq!(branch_denied.support_contact, "Admin or SuperAdmin");
+
         audit::flush_audit_trail().await;
 
         let denied_logs = audit::global_audit_logger()
@@ -1556,7 +2098,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(denied_logs.total, 1);
+        assert_eq!(denied_logs.total, 2);
 
         // 4. Dry-run check endpoint evaluates custom actions cleanly
         let chk_resp = check_permission_endpoint(
@@ -1582,6 +2124,18 @@ mod tests {
         // 5. Repair endpoint requires SuperAdmin and re-hydrates role_policies from DB
         let denied_repair = repair_access_control(admin_req, s_data.clone()).await;
         assert_eq!(denied_repair.status(), StatusCode::FORBIDDEN);
+        let denied_repair_body: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(denied_repair.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(denied_repair_body["code"], "PERMISSION_EXPLICITLY_DENIED");
+        assert_eq!(
+            denied_repair_body["missingAccess"]["requiredPermission"],
+            "PermissionResource:REPAIR_ACCESS_CONTROL"
+        );
+        assert_eq!(denied_repair_body["supportContact"], "SuperAdmin");
 
         let repair_resp = repair_access_control(super_req, s_data.clone()).await;
         assert_eq!(repair_resp.status(), StatusCode::OK);

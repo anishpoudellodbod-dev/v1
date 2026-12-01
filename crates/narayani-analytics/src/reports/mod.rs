@@ -214,6 +214,7 @@ mod tests {
             role_name: Some("Staff".into()),
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         };
         let caller = resolve_caller_branch_context(Some(&staff_claims), &users, &idx);
         assert!(!caller.is_admin);

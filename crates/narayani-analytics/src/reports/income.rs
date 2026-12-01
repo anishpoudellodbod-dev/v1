@@ -1,5 +1,6 @@
 use super::common::{
-    format_owner_operator_lines, paginate, round2, DateBasis, DateRangeFilter, PaginationMeta,
+    format_owner_operator_lines, matches_payment_method_filter, matches_status_filter, paginate,
+    round2, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
@@ -15,6 +16,10 @@ pub struct IncomeReportQuery {
     pub branch: Option<String>,
     pub user: Option<String>,
     pub fee_head: Option<String>,
+    #[serde(default)]
+    pub payment_method: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub date_basis: Option<String>,
@@ -123,11 +128,10 @@ pub(crate) fn filter_and_sort_income<'a>(
         .receipts
         .values()
         .filter(|r| {
-            // Cancelled / void / deleted receipts excluded from Income table & totals
-            if matches!(
-                r.status.as_str(),
-                "CANCELLED" | "CANCELED" | "VOID" | "DELETED" | "AMENDED" | "ROLLED_BACK"
-            ) {
+            if !matches_status_filter(r, query.status.as_deref(), true) {
+                return false;
+            }
+            if !matches_payment_method_filter(r, query.payment_method.as_deref()) {
                 return false;
             }
             if let Some(ref fy) = fy_canon {

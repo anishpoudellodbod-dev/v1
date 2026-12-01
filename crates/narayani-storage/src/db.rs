@@ -162,7 +162,8 @@ impl Database {
             let query = format!(
                 "CREATE TABLE IF NOT EXISTS {table} (id SERIAL PRIMARY KEY, inner_content JSONB, external_content JSONB, sangh_branch TEXT);\
                  ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sangh_branch TEXT;\
-                 CREATE INDEX IF NOT EXISTS idx_{table}_sangh_branch ON {table} (lower(btrim(sangh_branch)));",
+                 CREATE INDEX IF NOT EXISTS idx_{table}_sangh_branch ON {table} (lower(btrim(sangh_branch)));\
+                 CREATE INDEX IF NOT EXISTS idx_{table}_nonnull_inner ON {table} (id) WHERE inner_content IS NOT NULL;",
                 table = table
             );
             self.client.batch_execute(&query).await?;

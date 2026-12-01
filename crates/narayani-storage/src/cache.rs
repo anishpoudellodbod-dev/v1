@@ -22,6 +22,8 @@ pub struct Cache {
     settings_cache: Option<Arc<AppSettings>>,
     dimensions_dirty: bool,
     aliases_dirty: bool,
+    version: u64,
+    resource_versions: HashMap<ResourceName, u64>,
 }
 
 impl Default for &Cache {
@@ -35,11 +37,31 @@ impl Cache {
         Self::default()
     }
 
+    #[inline]
+    fn bump_version(&mut self, resource_name: Option<ResourceName>) {
+        self.version = self.version.wrapping_add(1);
+        if let Some(res) = resource_name {
+            let entry = self.resource_versions.entry(res).or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn global_version(&self) -> u64 {
+        self.version
+    }
+
+    #[inline]
+    pub fn resource_version(&self, resource_name: ResourceName) -> u64 {
+        self.resource_versions.get(&resource_name).copied().unwrap_or(0)
+    }
+
     pub fn upsert_role_policy(&mut self, mut policy: narayani_auth::RolePermissionResource) {
         let tenant_key = narayani_auth::normalize_tenant_id(&policy.inner_content.tenant_id);
         let role_key = policy.inner_content.role.trim().to_ascii_lowercase();
         policy.inner_content.tenant_id = tenant_key.clone();
         self.role_policies.insert((tenant_key, role_key), policy);
+        self.bump_version(Some(ResourceName::PermissionResource));
     }
 
     pub fn remove_role_policy_by_id(
@@ -51,7 +73,11 @@ impl Cache {
             .iter()
             .find(|(_, v)| v.id == Some(id))
             .map(|(k, _)| k.clone())?;
-        self.role_policies.remove(&target_key)
+        let removed = self.role_policies.remove(&target_key);
+        if removed.is_some() {
+            self.bump_version(Some(ResourceName::PermissionResource));
+        }
+        removed
     }
 
     pub fn get_role_policy(
@@ -425,6 +451,7 @@ impl Cache {
     }
 
     pub fn write(&mut self, resource_name: ResourceName, id: i32, mut resource: DatabaseResource) {
+        self.bump_version(Some(resource_name));
         if resource.id.is_none() {
             resource.id = Some(id);
         }
@@ -712,6 +739,7 @@ impl Cache {
     pub fn remove(&mut self, resource_name: ResourceName, id: i32) -> Option<DatabaseResource> {
         let removed = self.cache.get_mut(&resource_name).and_then(|m| m.remove(&id));
         if removed.is_some() {
+            self.bump_version(Some(resource_name));
             match resource_name {
                 ResourceName::BillResource => self.report_index.remove_bill(id),
                 ResourceName::SettingResource => {
@@ -768,6 +796,7 @@ impl Cache {
         );
         self.dimensions_dirty = false;
         self.aliases_dirty = false;
+        self.bump_version(None);
     }
 
     pub fn ensure_reports_fresh(&mut self) {

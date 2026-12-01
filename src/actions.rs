@@ -1,5 +1,6 @@
 use crate::access::PermissionErrorHttpExt;
 use crate::resource::{DatabaseResource, ResourceName};
+use crate::roles::Roles;
 use crate::ServerData;
 use actix_web::{web, HttpMessage, HttpResponse};
 use narayani_core::{
@@ -263,6 +264,7 @@ pub(crate) fn user_payload_targets_super_admin(inner: &serde_json::Value) -> boo
 async fn read_uncached_resource_from_db(
     resource_name: ResourceName,
     id: Option<String>,
+    req: &actix_web::HttpRequest,
     s_data: &ServerData,
     tenant_ctx: &TenantContext,
     resource_label: &str,
@@ -286,6 +288,7 @@ async fn read_uncached_resource_from_db(
             }
         };
 
+        db_resources.retain(crate::http_cache::is_non_null_tombstone);
         if !tenant_ctx.is_super_admin() && resource_name == ResourceName::UserResource {
             db_resources.retain(|u| {
                 !u.inner_content
@@ -306,8 +309,21 @@ async fn read_uncached_resource_from_db(
             );
         }
         let count = db_resources.len();
+        let fields = crate::http_cache::parse_fields_param(req);
+        let payload = if let Some(ref f) = fields {
+            serde_json::Value::Array(
+                db_resources
+                    .iter()
+                    .map(|r| crate::http_cache::project_resource_fields(r, f))
+                    .collect(),
+            )
+        } else {
+            serde_json::to_value(&db_resources).unwrap_or_else(|_| serde_json::json!([]))
+        };
+        let etag = crate::http_cache::json_value_etag(resource_label, &payload);
+        let resp = crate::http_cache::json_response_with_etag(req, &etag, &payload);
         return (
-            HttpResponse::Ok().json(db_resources),
+            resp,
             resource_label.to_string(),
             resource_id_log,
             Some(format!("Read {} {} row(s)", count, resource_label)),
@@ -461,26 +477,39 @@ async fn search_inner(
     )
     .await;
 
+    if let Some(denied_body) = policy_outcome.denied_body() {
+        let msg = denied_body.message.clone();
+        return (
+            crate::permissions::forbidden_response(denied_body),
+            resource_name.to_string(),
+            Some(msg),
+            None,
+            true,
+        );
+    }
+
     match policy_outcome {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return (
-                HttpResponse::Forbidden().body(message.clone()),
-                resource_name.to_string(),
-                Some(message),
-                None,
-                true,
-            );
-        }
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
         crate::permissions::PermissionCheckOutcome::Allowed { .. } => {}
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
             if resource_name == ResourceName::UserResource
                 || resource_name == ResourceName::PermissionResource
             {
+                let label = resource_name.to_string();
+                let reason = format!(
+                    "Direct search on {} is restricted when legacy RBAC fallback is active.",
+                    label
+                );
+                let body = crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(req).as_deref(),
+                    &[Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some(crate::permissions::canonical_resource_name(resource_name)),
+                    Some(crate::permissions::action::READ),
+                    Some(&reason),
+                );
                 return (
-                    HttpResponse::Forbidden().body(format!(
-                        "Search forbidden in {:?} is forbidden",
-                        resource_name
-                    )),
+                    crate::permissions::forbidden_response(body),
                     resource_name.to_string(),
                     Some(format!("Search forbidden in {:?}", resource_name)),
                     None,
@@ -491,8 +520,16 @@ async fn search_inner(
                 && !is_super_admin_caller
             {
                 let label = resource_name.to_string();
+                let body = crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(req).as_deref(),
+                    &[Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some(crate::permissions::canonical_resource_name(resource_name)),
+                    Some(crate::permissions::action::READ),
+                    Some(&format!("Reading/searching {} requires SuperAdmin access.", label)),
+                );
                 return (
-                    HttpResponse::Forbidden().body(format!("Access to {} is forbidden", label)),
+                    crate::permissions::forbidden_response(body),
                     label.clone(),
                     Some(format!("Non-SuperAdmin search {} rejected", label)),
                     None,
@@ -671,12 +708,20 @@ async fn update_inner(
 ) {
     if resource_name == ResourceName::AuditTrailResource {
         let msg = if is_super_admin(req) {
-            "AuditTrailResource is immutable and cannot be modified"
+            "AuditTrailResource is immutable and cannot be modified."
         } else {
-            "Access to AuditTrailResource is forbidden"
+            "Access to modify AuditTrailResource is forbidden (requires SuperAdmin read-only log access; audit trails cannot be edited)."
         };
+        let body = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(req).as_deref(),
+            &[Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some("AuditTrailResource"),
+            Some(crate::permissions::action::UPDATE),
+            Some(msg),
+        );
         return (
-            HttpResponse::Forbidden().body(msg),
+            crate::permissions::forbidden_response(body),
             Some(msg.to_string()),
             None,
             None,
@@ -705,17 +750,20 @@ async fn update_inner(
     )
     .await;
 
+    if let Some(denied_body) = policy_outcome.denied_body() {
+        let msg = denied_body.message.clone();
+        return (
+            crate::permissions::forbidden_response(denied_body),
+            Some(msg),
+            None,
+            None,
+            true,
+            false,
+        );
+    }
+
     let audit_required = match policy_outcome {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return (
-                HttpResponse::Forbidden().body(message.clone()),
-                Some(message),
-                None,
-                None,
-                true,
-                false,
-            );
-        }
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
@@ -730,8 +778,16 @@ async fn update_inner(
 
     if resource_name == ResourceName::PermissionResource {
         if is_legacy && !is_super_admin(req) {
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("PermissionResource"),
+                Some(crate::permissions::action::UPDATE),
+                Some("Updating PermissionResource requires SuperAdmin access."),
+            );
             return (
-                HttpResponse::Forbidden().body("SuperAdmin access required to update PermissionResource"),
+                crate::permissions::forbidden_response(body),
                 Some("Non-SuperAdmin update PermissionResource rejected".to_string()),
                 None,
                 None,
@@ -931,8 +987,16 @@ async fn update_inner(
         && !is_super_admin(req)
     {
         let label = resource_name.to_string();
+        let body = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(req).as_deref(),
+            &[Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some(crate::permissions::canonical_resource_name(resource_name)),
+            Some(crate::permissions::action::UPDATE),
+            Some(&format!("Modifying {} requires SuperAdmin access.", label)),
+        );
         return (
-            HttpResponse::Forbidden().body(format!("Only SuperAdmin can modify {}", label)),
+            crate::permissions::forbidden_response(body),
             Some(format!("Non-SuperAdmin update {} rejected", label)),
             None,
             None,
@@ -942,8 +1006,16 @@ async fn update_inner(
     }
 
     if is_legacy && resource_name == ResourceName::ActionLogsResource && !is_super_admin(req) {
+        let body = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(req).as_deref(),
+            &[Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some("ActionLogsResource"),
+            Some(crate::permissions::action::UPDATE),
+            Some("Modifying ActionLogsResource requires SuperAdmin access (logs are immutable)."),
+        );
         return (
-            HttpResponse::Forbidden().body("Access to ActionLogsResource is forbidden"),
+            crate::permissions::forbidden_response(body),
             Some("Non-SuperAdmin update ActionLogsResource rejected".to_string()),
             None,
             None,
@@ -963,8 +1035,13 @@ async fn update_inner(
             crate::settings::is_displaced_tagging_enabled_in_cache(&cache)
         };
         if !displaced_enabled {
+            let body = crate::permissions::build_feature_denied_body(
+                "Displaced member tagging is disabled in SettingResource.",
+                "MemberResource",
+                "enabling displaced tagging in SettingResource",
+            );
             return (
-                HttpResponse::Forbidden().body("Displaced tagging is disabled in SettingResource"),
+                crate::permissions::forbidden_response(body),
                 Some("Displaced MemberResource update rejected".to_string()),
                 None,
                 None,
@@ -982,8 +1059,22 @@ async fn update_inner(
             .read(resource_name, id);
         if let Some(ref existing) = cached {
             if !tenant_ctx.allows_resource(existing) {
+                let target_b = narayani_core::extract_sangh_branch_from_resource(existing);
+                let body = crate::permissions::build_tenant_denied_body(
+                    &format!(
+                        "Forbidden: cannot update {} (id {}) because it belongs to another sanghBranch tenant ({}).",
+                        crate::permissions::canonical_resource_name(resource_name),
+                        id,
+                        target_b.as_deref().unwrap_or("unassigned")
+                    ),
+                    Some(crate::permissions::canonical_resource_name(resource_name)),
+                    Some(crate::permissions::action::UPDATE),
+                    target_b,
+                    Vec::new(),
+                    false,
+                );
                 return (
-                    HttpResponse::Forbidden().body("Forbidden: resource belongs to another sanghBranch tenant"),
+                    crate::permissions::forbidden_response(body),
                     Some("Cross-tenant update rejected".to_string()),
                     None,
                     None,
@@ -999,8 +1090,16 @@ async fn update_inner(
 
     if resource_name == ResourceName::UserResource {
         if is_legacy && !is_admin(req) {
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[Roles::Admin, Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("UserResource"),
+                Some(crate::permissions::action::UPDATE),
+                Some("Updating UserResource requires Admin or SuperAdmin access."),
+            );
             return (
-                HttpResponse::Forbidden().body("Access to UserResource is forbidden"),
+                crate::permissions::forbidden_response(body),
                 Some("Non-admin update UserResource rejected".to_string()),
                 None,
                 None,
@@ -1014,8 +1113,16 @@ async fn update_inner(
                 .as_ref()
                 .is_some_and(user_payload_targets_super_admin)
         {
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("UserResource"),
+                Some(crate::permissions::action::UPDATE),
+                Some("Only SuperAdmin can assign the SuperAdmin role."),
+            );
             return (
-                HttpResponse::Forbidden().body("Only SuperAdmin can assign SuperAdmin role"),
+                crate::permissions::forbidden_response(body),
                 Some("Tenant admin SuperAdmin promotion rejected".to_string()),
                 None,
                 None,
@@ -1025,8 +1132,21 @@ async fn update_inner(
         }
         if let Ok(resource) = s_data.db.read_resource(ResourceName::UserResource, id).await {
             if resource.id.is_some() && !tenant_ctx.allows_resource(&resource) {
+                let target_b = narayani_core::extract_sangh_branch_from_resource(&resource);
+                let body = crate::permissions::build_tenant_denied_body(
+                    &format!(
+                        "Forbidden: cannot update user {} in another sanghBranch ({}).",
+                        id,
+                        target_b.as_deref().unwrap_or("unassigned")
+                    ),
+                    Some("UserResource"),
+                    Some(crate::permissions::action::UPDATE),
+                    target_b,
+                    Vec::new(),
+                    false,
+                );
                 return (
-                    HttpResponse::Forbidden().body("Forbidden: cannot update user in another sanghBranch"),
+                    crate::permissions::forbidden_response(body),
                     Some("Cross-tenant user update rejected".to_string()),
                     None,
                     None,
@@ -1040,8 +1160,16 @@ async fn update_inner(
                     .as_ref()
                     .is_some_and(user_payload_targets_super_admin)
             {
+                let body = crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(req).as_deref(),
+                    &[Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some("UserResource"),
+                    Some(crate::permissions::action::UPDATE),
+                    Some("Only SuperAdmin can modify a SuperAdmin account."),
+                );
                 return (
-                    HttpResponse::Forbidden().body("Only SuperAdmin can modify a SuperAdmin account"),
+                    crate::permissions::forbidden_response(body),
                     Some("Tenant admin modifying SuperAdmin rejected".to_string()),
                     None,
                     None,
@@ -1059,8 +1187,16 @@ async fn update_inner(
                 if let Some(inner_content) = &resource.inner_content {
                     if let Some(email) = inner_content.get("email") {
                         if email == &caller_email {
+                            let body = crate::permissions::build_role_denied_body(
+                                crate::permissions::caller_role_name(req).as_deref(),
+                                &[Roles::SuperAdmin],
+                                Some(format!("{} {}", req.method(), req.path())),
+                                Some("UserResource"),
+                                Some(crate::permissions::action::UPDATE),
+                                Some("Admins cannot modify their own user account."),
+                            );
                             return (
-                                HttpResponse::Forbidden().body("Admin cannot update oneself"),
+                                crate::permissions::forbidden_response(body),
                                 Some("Admin self-update rejected".to_string()),
                                 None,
                                 None,
@@ -1076,8 +1212,17 @@ async fn update_inner(
     }
 
     if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut db_resource) {
+        let req_b = narayani_core::extract_sangh_branch_from_resource(&db_resource);
+        let body = crate::permissions::build_tenant_denied_body(
+            &msg,
+            Some(crate::permissions::canonical_resource_name(resource_name)),
+            Some(crate::permissions::action::UPDATE),
+            req_b,
+            Vec::new(),
+            false,
+        );
         return (
-            HttpResponse::Forbidden().body(msg.clone()),
+            crate::permissions::forbidden_response(body),
             Some(msg),
             before_state,
             None,
@@ -1248,17 +1393,20 @@ async fn write_inner(
     )
     .await;
 
+    if let Some(denied_body) = policy_outcome.denied_body() {
+        let msg = denied_body.message.clone();
+        return (
+            crate::permissions::forbidden_response(denied_body),
+            None,
+            Some(msg),
+            None,
+            true,
+            false,
+        );
+    }
+
     let audit_required = match policy_outcome {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return (
-                HttpResponse::Forbidden().body(message.clone()),
-                None,
-                Some(message),
-                None,
-                true,
-                false,
-            );
-        }
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
@@ -1273,8 +1421,16 @@ async fn write_inner(
 
     if resource_name == ResourceName::PermissionResource {
         if is_legacy && !is_super_admin(req) {
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("PermissionResource"),
+                Some(crate::permissions::action::CREATE),
+                Some("Creating PermissionResource requires SuperAdmin access."),
+            );
             return (
-                HttpResponse::Forbidden().body("SuperAdmin access required to create PermissionResource"),
+                crate::permissions::forbidden_response(body),
                 None,
                 Some("Non-SuperAdmin create PermissionResource rejected".to_string()),
                 None,
@@ -1424,8 +1580,16 @@ async fn write_inner(
         && !is_super_admin(req)
     {
         let label = resource_name.to_string();
+        let body = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(req).as_deref(),
+            &[Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some(crate::permissions::canonical_resource_name(resource_name)),
+            Some(crate::permissions::action::CREATE),
+            Some(&format!("Creating {} requires SuperAdmin access.", label)),
+        );
         return (
-            HttpResponse::Forbidden().body(format!("Only SuperAdmin can create {}", label)),
+            crate::permissions::forbidden_response(body),
             None,
             Some(format!("Non-SuperAdmin create {} rejected", label)),
             None,
@@ -1440,8 +1604,16 @@ async fn write_inner(
         && !is_super_admin(req)
     {
         let label = resource_name.to_string();
+        let body = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(req).as_deref(),
+            &[Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some(crate::permissions::canonical_resource_name(resource_name)),
+            Some(crate::permissions::action::CREATE),
+            Some(&format!("Creating {} requires SuperAdmin access.", label)),
+        );
         return (
-            HttpResponse::Forbidden().body(format!("Access to {} is forbidden", label)),
+            crate::permissions::forbidden_response(body),
             None,
             Some(format!("Non-SuperAdmin create {} rejected", label)),
             None,
@@ -1461,8 +1633,13 @@ async fn write_inner(
             crate::settings::is_displaced_tagging_enabled_in_cache(&cache)
         };
         if !displaced_enabled {
+            let body = crate::permissions::build_feature_denied_body(
+                "Displaced member tagging is disabled in SettingResource.",
+                "MemberResource",
+                "enabling displaced tagging in SettingResource",
+            );
             return (
-                HttpResponse::Forbidden().body("Displaced tagging is disabled in SettingResource"),
+                crate::permissions::forbidden_response(body),
                 None,
                 Some("Displaced MemberResource create rejected".to_string()),
                 None,
@@ -1476,8 +1653,16 @@ async fn write_inner(
 
     if resource_name == ResourceName::UserResource {
         if is_legacy && !is_admin(req) {
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[Roles::Admin, Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("UserResource"),
+                Some(crate::permissions::action::CREATE),
+                Some("Creating UserResource accounts requires Admin or SuperAdmin access."),
+            );
             return (
-                HttpResponse::Forbidden().body("Access to UserResource is forbidden"),
+                crate::permissions::forbidden_response(body),
                 None,
                 Some("Non-admin create UserResource rejected".to_string()),
                 None,
@@ -1491,8 +1676,16 @@ async fn write_inner(
                 .as_ref()
                 .is_some_and(user_payload_targets_super_admin)
         {
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("UserResource"),
+                Some(crate::permissions::action::CREATE),
+                Some("Only SuperAdmin can create a SuperAdmin account."),
+            );
             return (
-                HttpResponse::Forbidden().body("Only SuperAdmin can create a SuperAdmin account"),
+                crate::permissions::forbidden_response(body),
                 None,
                 Some("Tenant admin creating SuperAdmin rejected".to_string()),
                 None,
@@ -1508,8 +1701,16 @@ async fn write_inner(
             match tenant_ctx.resolve_write_branch(payload_branch.as_deref()) {
                 Ok(b) => b,
                 Err(msg) => {
+                    let body = crate::permissions::build_tenant_denied_body(
+                        &msg,
+                        Some("UserResource"),
+                        Some(crate::permissions::action::CREATE),
+                        payload_branch,
+                        Vec::new(),
+                        false,
+                    );
                     return (
-                        HttpResponse::Forbidden().body(msg.clone()),
+                        crate::permissions::forbidden_response(body),
                         None,
                         Some(msg),
                         None,
@@ -1584,8 +1785,17 @@ async fn write_inner(
                     narayani_core::set_single_sangh_branch_on_vehicle_value(inner, &branch);
                 }
                 if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut copy) {
+                    let req_b = narayani_core::extract_sangh_branch_from_resource(&copy);
+                    let body = crate::permissions::build_tenant_denied_body(
+                        &msg,
+                        Some(crate::permissions::canonical_resource_name(resource_name)),
+                        Some(crate::permissions::action::CREATE),
+                        req_b,
+                        Vec::new(),
+                        false,
+                    );
                     return (
-                        HttpResponse::Forbidden().body(msg.clone()),
+                        crate::permissions::forbidden_response(body),
                         None,
                         Some(msg),
                         None,
@@ -1652,8 +1862,17 @@ async fn write_inner(
                 }
             }
             if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut db_resource) {
+                let req_b = narayani_core::extract_sangh_branch_from_resource(&db_resource);
+                let body = crate::permissions::build_tenant_denied_body(
+                    &msg,
+                    Some(crate::permissions::canonical_resource_name(resource_name)),
+                    Some(crate::permissions::action::CREATE),
+                    req_b,
+                    Vec::new(),
+                    false,
+                );
                 return (
-                    HttpResponse::Forbidden().body(msg.clone()),
+                    crate::permissions::forbidden_response(body),
                     None,
                     Some(msg),
                     None,
@@ -1681,8 +1900,17 @@ async fn write_inner(
         }
     } else {
         if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut db_resource) {
+            let req_b = narayani_core::extract_sangh_branch_from_resource(&db_resource);
+            let body = crate::permissions::build_tenant_denied_body(
+                &msg,
+                Some(crate::permissions::canonical_resource_name(resource_name)),
+                Some(crate::permissions::action::CREATE),
+                req_b,
+                Vec::new(),
+                false,
+            );
             return (
-                HttpResponse::Forbidden().body(msg.clone()),
+                crate::permissions::forbidden_response(body),
                 None,
                 Some(msg),
                 None,
@@ -1841,16 +2069,19 @@ async fn read_inner(
     )
     .await;
 
+    if let Some(denied_body) = policy_outcome.denied_body() {
+        let msg = denied_body.message.clone();
+        return (
+            crate::permissions::forbidden_response(denied_body),
+            resource_label,
+            resource_id_log,
+            Some(msg),
+            true,
+        );
+    }
+
     let is_legacy = match policy_outcome {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return (
-                HttpResponse::Forbidden().body(message.clone()),
-                resource_label,
-                resource_id_log,
-                Some(message),
-                true,
-            );
-        }
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
         crate::permissions::PermissionCheckOutcome::Allowed { .. } => false,
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
     };
@@ -1860,8 +2091,16 @@ async fn read_inner(
 
     if resource_name == ResourceName::UserResource {
         if is_legacy && !is_admin(req) {
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[Roles::Admin, Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("UserResource"),
+                Some(crate::permissions::action::READ),
+                Some("Reading UserResource requires Admin or SuperAdmin access."),
+            );
             return (
-                HttpResponse::Forbidden().body("Access to UserResource is forbidden"),
+                crate::permissions::forbidden_response(body),
                 resource_label,
                 resource_id_log,
                 Some("Non-admin read UserResource rejected".to_string()),
@@ -1871,6 +2110,7 @@ async fn read_inner(
         let (resp, lbl, rid, det) = read_uncached_resource_from_db(
             ResourceName::UserResource,
             id,
+            req,
             &s_data,
             &tenant_ctx,
             &resource_label,
@@ -1886,8 +2126,16 @@ async fn read_inner(
         && !is_super_admin(req)
     {
         let label = resource_name.to_string();
+        let body = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(req).as_deref(),
+            &[Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some(crate::permissions::canonical_resource_name(resource_name)),
+            Some(crate::permissions::action::READ),
+            Some(&format!("Reading {} requires SuperAdmin access.", label)),
+        );
         return (
-            HttpResponse::Forbidden().body(format!("Access to {} is forbidden", label)),
+            crate::permissions::forbidden_response(body),
             resource_label,
             resource_id_log,
             Some(format!("Non-SuperAdmin read {} rejected", label)),
@@ -1897,8 +2145,16 @@ async fn read_inner(
 
     if resource_name == ResourceName::PermissionResource {
         if is_legacy && !is_admin(req) {
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[Roles::Admin, Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("PermissionResource"),
+                Some(crate::permissions::action::READ),
+                Some("Reading PermissionResource requires Admin or SuperAdmin access."),
+            );
             return (
-                HttpResponse::Forbidden().body("Access to PermissionResource is forbidden"),
+                crate::permissions::forbidden_response(body),
                 resource_label,
                 resource_id_log,
                 Some("Non-admin read PermissionResource rejected".to_string()),
@@ -1908,6 +2164,7 @@ async fn read_inner(
         let (resp, lbl, rid, det) = read_uncached_resource_from_db(
             ResourceName::PermissionResource,
             id,
+            req,
             &s_data,
             &tenant_ctx,
             &resource_label,
@@ -1918,13 +2175,62 @@ async fn read_inner(
     }
 
     if id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
+        let fields = crate::http_cache::parse_fields_param(req);
+        let qfp = crate::http_cache::query_fingerprint(req);
+        let scope_key = format!(
+            "{:?}:{}:{}",
+            tenant_ctx,
+            allow_sms_secrets,
+            fields.as_ref().map(|f| f.join(",")).unwrap_or_default()
+        );
         {
             let cache = s_data.cache.read().await;
             if cache.is_fully_loaded(resource_name) {
-                if let Ok(cache_result) = cache.read_all_scoped(resource_name, &tenant_ctx) {
+                if let Ok(mut cache_result) = cache.read_all_scoped(resource_name, &tenant_ctx) {
+                    cache_result.retain(|r| crate::http_cache::is_non_null_tombstone(r));
                     if !cache_result.is_empty() {
                         let count = cache_result.len();
-                        let resp = if resource_name == ResourceName::SettingResource
+                        let res_ver = cache.resource_version(resource_name).to_string();
+                        let etag = crate::http_cache::make_etag(&[
+                            &resource_label,
+                            &res_ver,
+                            &scope_key,
+                            &qfp,
+                        ]);
+                        if crate::http_cache::if_none_match_matches(req, &etag) {
+                            return (
+                                crate::http_cache::json_response_with_etag(
+                                    req,
+                                    &etag,
+                                    &serde_json::Value::Null,
+                                ),
+                                resource_label,
+                                resource_id_log,
+                                Some(format!("Read {} row(s) from cache (304 Not Modified)", count)),
+                                false,
+                            );
+                        }
+                        let resp = if let Some(ref f) = fields {
+                            let projected: Vec<serde_json::Value> = if resource_name
+                                == ResourceName::SettingResource
+                                && !allow_sms_secrets
+                            {
+                                cache_result
+                                    .into_iter()
+                                    .map(|orig| {
+                                        let mut r = orig.clone();
+                                        redact_sms_secrets_on_resource(&mut r, false);
+                                        crate::http_cache::project_resource_fields(&r, f)
+                                    })
+                                    .collect()
+                            } else {
+                                cache_result
+                                    .into_iter()
+                                    .map(|r| crate::http_cache::project_resource_fields(r, f))
+                                    .collect()
+                            };
+                            crate::http_cache::json_response_with_etag(req, &etag, &projected)
+                        } else if resource_name == ResourceName::SettingResource
                             && !allow_sms_secrets
                         {
                             let mut sanitized: Vec<DatabaseResource> =
@@ -1932,9 +2238,9 @@ async fn read_inner(
                             for r in &mut sanitized {
                                 redact_sms_secrets_on_resource(r, false);
                             }
-                            HttpResponse::Ok().json(sanitized)
+                            crate::http_cache::json_response_with_etag(req, &etag, &sanitized)
                         } else {
-                            HttpResponse::Ok().json(cache_result)
+                            crate::http_cache::json_response_with_etag(req, &etag, &cache_result)
                         };
                         return (
                             resp,
@@ -1973,14 +2279,16 @@ async fn read_inner(
             cache.mark_fully_loaded(resource_name);
         }
 
-        let mut scoped_rows: Vec<DatabaseResource> = {
+        let (mut scoped_rows, res_ver): (Vec<DatabaseResource>, u64) = {
             let cache = s_data.cache.read().await;
-            cache
+            let rows = cache
                 .read_all_scoped(resource_name, &tenant_ctx)
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|r| crate::http_cache::is_non_null_tombstone(r))
                 .cloned()
-                .collect()
+                .collect();
+            (rows, cache.resource_version(resource_name))
         };
 
         if is_empty_all || scoped_rows.is_empty() {
@@ -2000,7 +2308,17 @@ async fn read_inner(
             redact_sms_secrets_on_resource(r, allow_sms_secrets);
         }
         let count = scoped_rows.len();
-        let response = HttpResponse::Ok().json(&scoped_rows);
+        let ver_str = res_ver.to_string();
+        let etag = crate::http_cache::make_etag(&[&resource_label, &ver_str, &scope_key, &qfp]);
+        let response = if let Some(ref f) = fields {
+            let projected: Vec<serde_json::Value> = scoped_rows
+                .iter()
+                .map(|r| crate::http_cache::project_resource_fields(r, f))
+                .collect();
+            crate::http_cache::json_response_with_etag(req, &etag, &projected)
+        } else {
+            crate::http_cache::json_response_with_etag(req, &etag, &scoped_rows)
+        };
 
         return (
             response,
@@ -2173,9 +2491,17 @@ async fn delete_inner(
     bool,
 ) {
     if resource_name == ResourceName::AuditTrailResource {
-        let msg = "AuditTrailResource is immutable and cannot be deleted";
+        let msg = "AuditTrailResource is immutable and cannot be deleted (read/export requires SuperAdmin access).";
+        let body = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(req).as_deref(),
+            &[Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some("AuditTrailResource"),
+            Some(crate::permissions::action::DELETE),
+            Some(msg),
+        );
         return (
-            HttpResponse::Forbidden().body(msg),
+            crate::permissions::forbidden_response(body),
             Some(msg.to_string()),
             None,
             false,
@@ -2192,8 +2518,22 @@ async fn delete_inner(
     };
     if let Some(ref existing) = cached_before_res {
         if !tenant_ctx.allows_resource(existing) {
+            let target_b = narayani_core::extract_sangh_branch_from_resource(existing);
+            let body = crate::permissions::build_tenant_denied_body(
+                &format!(
+                    "Forbidden: cannot delete {} (id {}) because it belongs to another sanghBranch tenant ({}).",
+                    crate::permissions::canonical_resource_name(resource_name),
+                    id,
+                    target_b.as_deref().unwrap_or("unassigned")
+                ),
+                Some(crate::permissions::canonical_resource_name(resource_name)),
+                Some(crate::permissions::action::DELETE),
+                target_b,
+                Vec::new(),
+                true,
+            );
             return (
-                HttpResponse::Forbidden().body("Forbidden: resource belongs to another sanghBranch tenant"),
+                crate::permissions::forbidden_response(body),
                 Some("Cross-tenant delete rejected".to_string()),
                 None,
                 false,
@@ -2223,23 +2563,37 @@ async fn delete_inner(
     )
     .await;
 
+    if let Some(denied_body) = policy_outcome.denied_body() {
+        let msg = denied_body.message.clone();
+        return (
+            crate::permissions::forbidden_response(denied_body),
+            Some(msg),
+            None,
+            true,
+            false,
+        );
+    }
+
     let audit_required = match policy_outcome {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return (
-                HttpResponse::Forbidden().body(message.clone()),
-                Some(message),
-                None,
-                true,
-                false,
-            );
-        }
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
         crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
             audit_required
         }
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
             if !is_super_admin(req) {
+                let body = crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(req).as_deref(),
+                    &[Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some(crate::permissions::canonical_resource_name(resource_name)),
+                    Some(crate::permissions::action::DELETE),
+                    Some(&format!(
+                        "Deleting {} requires SuperAdmin access.",
+                        crate::permissions::canonical_resource_name(resource_name)
+                    )),
+                );
                 return (
-                    HttpResponse::Forbidden().body("SuperAdmin access required to delete resources"),
+                    crate::permissions::forbidden_response(body),
                     Some("Non-SuperAdmin delete rejected".to_string()),
                     None,
                     false,
@@ -2256,8 +2610,22 @@ async fn delete_inner(
         match s_data.db.read_resource(resource_name, id).await {
             Ok(r) if r.id.is_some() => {
                 if !tenant_ctx.allows_resource(&r) {
+                    let target_b = narayani_core::extract_sangh_branch_from_resource(&r);
+                    let body = crate::permissions::build_tenant_denied_body(
+                        &format!(
+                            "Forbidden: cannot delete {} (id {}) because it belongs to another sanghBranch tenant ({}).",
+                            crate::permissions::canonical_resource_name(resource_name),
+                            id,
+                            target_b.as_deref().unwrap_or("unassigned")
+                        ),
+                        Some(crate::permissions::canonical_resource_name(resource_name)),
+                        Some(crate::permissions::action::DELETE),
+                        target_b,
+                        Vec::new(),
+                        true,
+                    );
                     return (
-                        HttpResponse::Forbidden().body("Forbidden: resource belongs to another sanghBranch tenant"),
+                        crate::permissions::forbidden_response(body),
                         Some("Cross-tenant uncached delete rejected".to_string()),
                         None,
                         false,
@@ -2351,6 +2719,7 @@ mod tests {
             role_name: None,
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
 
         assert!(is_admin(&req));
@@ -2369,6 +2738,7 @@ mod tests {
             role_name: None,
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
 
         assert!(!is_admin(&req));
@@ -2387,6 +2757,7 @@ mod tests {
             role_name: None,
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
 
         assert!(!is_admin(&req));
@@ -2538,6 +2909,7 @@ mod tests {
                 role_name: None,
                 tenant_id: None,
                 sangh_branch: sb,
+                allowed_routes: None,
             });
         }
         req
@@ -2772,6 +3144,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
 
         let operator_req = actix_web::test::TestRequest::default().to_http_request();
@@ -2785,6 +3158,7 @@ mod tests {
             role_name: None,
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
 
         // 1. Write SettingResource
@@ -3436,6 +3810,7 @@ mod tests {
             role_name: None,
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
         let self_upd = update(
             web::Path::from((ResourceName::UserResource, 1)),
@@ -3823,6 +4198,7 @@ mod tests {
             role_name: None,
             tenant_id: None,
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            allowed_routes: None,
         });
         let super_req = actix_web::test::TestRequest::default().to_http_request();
         super_req.extensions_mut().insert(crate::auth::Claims {
@@ -3835,6 +4211,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
 
         let secret_1 = "SecretPassInitial123!";
@@ -4039,6 +4416,7 @@ mod tests {
                 role_name: Some(role_name.to_string()),
                 tenant_id: Some("loadboard-sthaniya".to_string()),
                 sangh_branch: None,
+                allowed_routes: None,
             });
             req
         };
@@ -4214,6 +4592,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: Some("loadboard-sthaniya".to_string()),
             sangh_branch: None,
+            allowed_routes: None,
         });
         let super_unfiltered_other = actix_web::test::TestRequest::default().to_http_request();
         super_unfiltered_other.extensions_mut().insert(crate::auth::Claims {
@@ -4226,6 +4605,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: Some("another-tenant".to_string()),
             sangh_branch: None,
+            allowed_routes: None,
         });
         assert_eq!(
             delete(
@@ -4320,6 +4700,7 @@ mod tests {
             role_name: Some("Admin".to_string()),
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("Branch Alpha".to_string()),
+            allowed_routes: None,
         });
 
         let alpha_all = read(
@@ -4398,6 +4779,7 @@ mod tests {
             role_name: Some("SuperAdmin".to_string()),
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         });
         let super_beta_resp = read(
             web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),

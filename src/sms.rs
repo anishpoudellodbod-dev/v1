@@ -232,17 +232,25 @@ pub async fn send_template_sms(
 ) -> HttpResponse {
     let started_at = Instant::now();
     if http_req.extensions().get::<crate::auth::Claims>().is_some() {
-        if let crate::permissions::PermissionCheckOutcome::Denied { message, .. } =
-            crate::permissions::enforce_request_permission(
-                &http_req,
-                &s_data,
-                "SettingResource",
-                crate::permissions::action::MANAGE_SMS,
-                crate::permissions::extract_branch_id_from_req(&http_req),
-            )
-            .await
+        if let Some(denied_body) = crate::permissions::enforce_request_permission(
+            &http_req,
+            &s_data,
+            "SettingResource",
+            crate::permissions::action::MANAGE_SMS,
+            crate::permissions::extract_branch_id_from_req(&http_req),
+        )
+        .await
+        .denied_body()
         {
-            return HttpResponse::Forbidden().json(serde_json::json!({ "error": message }));
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "success": false,
+                "error": denied_body.message,
+                "code": denied_body.code,
+                "message": denied_body.message,
+                "missingAccess": denied_body.missing_access,
+                "supportContact": denied_body.support_contact,
+                "supportGuidance": denied_body.support_guidance
+            }));
         }
     }
     let tpl = template.into_inner();
@@ -267,7 +275,20 @@ pub async fn send_template_sms(
         Err(e) => {
             let msg = e.to_string();
             let resp = if msg.contains("disabled") || msg.contains("inactive") {
-                HttpResponse::Forbidden().json(serde_json::json!({ "error": msg }))
+                let body = crate::permissions::build_feature_denied_body(
+                    &msg,
+                    "SettingResource",
+                    "enabling SMS settings/template in SettingResource",
+                );
+                HttpResponse::Forbidden().json(serde_json::json!({
+                    "success": false,
+                    "error": msg,
+                    "code": body.code,
+                    "message": body.message,
+                    "missingAccess": body.missing_access,
+                    "supportContact": body.support_contact,
+                    "supportGuidance": body.support_guidance
+                }))
             } else if msg.contains("not found in SettingResource") {
                 HttpResponse::NotFound().json(serde_json::json!({ "error": msg }))
             } else if msg.contains("is required")
@@ -314,17 +335,25 @@ pub async fn send_raw_sms(
 ) -> HttpResponse {
     let started_at = Instant::now();
     if http_req.extensions().get::<crate::auth::Claims>().is_some() {
-        if let crate::permissions::PermissionCheckOutcome::Denied { message, .. } =
-            crate::permissions::enforce_request_permission(
-                &http_req,
-                &s_data,
-                "SettingResource",
-                crate::permissions::action::MANAGE_SMS,
-                crate::permissions::extract_branch_id_from_req(&http_req),
-            )
-            .await
+        if let Some(denied_body) = crate::permissions::enforce_request_permission(
+            &http_req,
+            &s_data,
+            "SettingResource",
+            crate::permissions::action::MANAGE_SMS,
+            crate::permissions::extract_branch_id_from_req(&http_req),
+        )
+        .await
+        .denied_body()
         {
-            return HttpResponse::Forbidden().json(serde_json::json!({ "error": message }));
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "success": false,
+                "error": denied_body.message,
+                "code": denied_body.code,
+                "message": denied_body.message,
+                "missingAccess": denied_body.missing_access,
+                "supportContact": denied_body.support_contact,
+                "supportGuidance": denied_body.support_guidance
+            }));
         }
     }
     let body = req.into_inner();
@@ -350,7 +379,20 @@ pub async fn send_raw_sms(
         Err(e) => {
             let msg = e.to_string();
             let resp = if msg.contains("disabled") {
-                HttpResponse::Forbidden().json(serde_json::json!({ "error": msg }))
+                let body = crate::permissions::build_feature_denied_body(
+                    &msg,
+                    "SettingResource",
+                    "enabling raw SMS notifications in SettingResource",
+                );
+                HttpResponse::Forbidden().json(serde_json::json!({
+                    "success": false,
+                    "error": msg,
+                    "code": body.code,
+                    "message": body.message,
+                    "missingAccess": body.missing_access,
+                    "supportContact": body.support_contact,
+                    "supportGuidance": body.support_guidance
+                }))
             } else if msg.contains("is required")
                 || msg.contains("exceeds maximum length")
                 || msg.contains("empty")

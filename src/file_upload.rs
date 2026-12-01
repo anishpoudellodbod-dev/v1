@@ -95,10 +95,16 @@ pub async fn upload_file(
     let mut resource = metadata.to_file_resource();
     if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut resource) {
         let _ = tokio::fs::remove_file(&metadata.disk_path).await;
-        return HttpResponse::Forbidden().json(serde_json::json!({
-            "success": false,
-            "message": msg
-        }));
+        let req_b = narayani_core::extract_sangh_branch_from_resource(&resource);
+        let body = crate::permissions::build_tenant_denied_body(
+            &msg,
+            Some("FileResource"),
+            Some(crate::permissions::action::CREATE),
+            req_b,
+            Vec::new(),
+            false,
+        );
+        return crate::permissions::forbidden_response(body);
     }
     let created_id = match s_data
         .db

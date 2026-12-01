@@ -45,34 +45,65 @@ pub async fn search(
         }
     };
 
-    match crate::permissions::enforce_request_permission(
+    let policy_outcome = crate::permissions::enforce_request_permission(
         &req,
         &s_data,
         crate::permissions::canonical_resource_name(resource_name),
         crate::permissions::action::READ,
         crate::permissions::extract_branch_id_from_req(&req),
     )
-    .await
-    {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return HttpResponse::Forbidden().body(message);
-        }
+    .await;
+
+    if let Some(denied_body) = policy_outcome.denied_body() {
+        return crate::permissions::forbidden_response(denied_body);
+    }
+
+    match policy_outcome {
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
         crate::permissions::PermissionCheckOutcome::Allowed { .. } => {}
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
             if resource_name == ResourceName::UserResource
                 || resource_name == ResourceName::PermissionResource
             {
-                return HttpResponse::Forbidden()
-                    .body(format!("Search in {:?} is forbidden", resource_name));
+                let label = resource_name.to_string();
+                let body = crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(&req).as_deref(),
+                    &[crate::roles::Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some(crate::permissions::canonical_resource_name(resource_name)),
+                    Some(crate::permissions::action::READ),
+                    Some(&format!(
+                        "Stream search on {} is restricted when legacy RBAC fallback is active.",
+                        label
+                    )),
+                );
+                return crate::permissions::forbidden_response(body);
             }
             if (resource_name == ResourceName::ActionLogsResource
                 || resource_name == ResourceName::AuditTrailResource)
                 && !crate::actions::is_super_admin(&req)
             {
-                return HttpResponse::Forbidden().body("SuperAdmin access required");
+                let label = resource_name.to_string();
+                let body = crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(&req).as_deref(),
+                    &[crate::roles::Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some(crate::permissions::canonical_resource_name(resource_name)),
+                    Some(crate::permissions::action::READ),
+                    Some(&format!("Streaming/searching {} requires SuperAdmin access.", label)),
+                );
+                return crate::permissions::forbidden_response(body);
             }
             if !crate::actions::is_admin(&req) {
-                return HttpResponse::Forbidden().body("Admin access required");
+                let body = crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(&req).as_deref(),
+                    &[crate::roles::Roles::Admin, crate::roles::Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some(crate::permissions::canonical_resource_name(resource_name)),
+                    Some(crate::permissions::action::READ),
+                    None,
+                );
+                return crate::permissions::forbidden_response(body);
             }
         }
     }
@@ -329,7 +360,7 @@ struct ReadAllSseState {
     ids: Vec<i32>,
     sangh_branches: Vec<String>,
     content_keys: Vec<String>,
-    batches: VecDeque<Vec<DatabaseResource>>,
+    batches: VecDeque<Vec<serde_json::Value>>,
 }
 
 /// Streams all authorized, tenant-scoped rows for a generic resource over Server-Sent Events (SSE).
@@ -516,16 +547,19 @@ async fn read_all_sse_inner(
     )
     .await;
 
+    if let Some(denied_body) = policy_outcome.denied_body() {
+        let msg = denied_body.message.clone();
+        return (
+            crate::permissions::forbidden_response(denied_body),
+            resource_label,
+            resource_id_log,
+            Some(msg),
+            true,
+        );
+    }
+
     let is_legacy = match policy_outcome {
-        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
-            return (
-                HttpResponse::Forbidden().body(message.clone()),
-                resource_label,
-                resource_id_log,
-                Some(message),
-                true,
-            );
-        }
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
         crate::permissions::PermissionCheckOutcome::Allowed { .. } => false,
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
     };
@@ -538,8 +572,16 @@ async fn read_all_sse_inner(
             || resource_name == ResourceName::AuditTrailResource)
         && !crate::actions::is_super_admin(req)
     {
+        let body = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(req).as_deref(),
+            &[crate::roles::Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some(crate::permissions::canonical_resource_name(resource_name)),
+            Some(crate::permissions::action::READ),
+            Some(&format!("Streaming {} requires SuperAdmin access.", resource_label)),
+        );
         return (
-            HttpResponse::Forbidden().body(format!("Access to {} is forbidden", resource_label)),
+            crate::permissions::forbidden_response(body),
             resource_label.clone(),
             resource_id_log,
             Some(format!("Non-SuperAdmin SSE read {} rejected", resource_label)),
@@ -551,8 +593,16 @@ async fn read_all_sse_inner(
         || resource_name == ResourceName::PermissionResource
     {
         if is_legacy && !crate::actions::is_admin(req) {
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[crate::roles::Roles::Admin, crate::roles::Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some(crate::permissions::canonical_resource_name(resource_name)),
+                Some(crate::permissions::action::READ),
+                Some(&format!("Streaming {} requires Admin or SuperAdmin access.", resource_label)),
+            );
             return (
-                HttpResponse::Forbidden().body(format!("Access to {} is forbidden", resource_label)),
+                crate::permissions::forbidden_response(body),
                 resource_label.clone(),
                 resource_id_log,
                 Some(format!("Non-admin SSE read {} rejected", resource_label)),
@@ -655,6 +705,7 @@ async fn read_all_sse_inner(
         loaded
     };
 
+    rows.retain(crate::http_cache::is_non_null_tombstone);
     rows.sort_by(|a, b| {
         a.id.unwrap_or(i32::MAX)
             .cmp(&b.id.unwrap_or(i32::MAX))
@@ -707,6 +758,7 @@ async fn read_all_sse_inner(
         .collect();
     let returned_items = selected_rows.len();
     let total_batches = returned_items.div_ceil(batch_size);
+    let fields = crate::http_cache::parse_fields_param(req);
 
     let mut ids = Vec::with_capacity(returned_items);
     let mut sangh_set = BTreeSet::new();
@@ -727,10 +779,20 @@ async fn read_all_sse_inner(
         }
     }
 
-    let mut batches: VecDeque<Vec<DatabaseResource>> = VecDeque::with_capacity(total_batches);
+    let mut batches: VecDeque<Vec<serde_json::Value>> = VecDeque::with_capacity(total_batches);
     let mut iter = selected_rows.into_iter();
     loop {
-        let chunk: Vec<DatabaseResource> = iter.by_ref().take(batch_size).collect();
+        let chunk: Vec<serde_json::Value> = iter
+            .by_ref()
+            .take(batch_size)
+            .map(|r| {
+                if let Some(ref f) = fields {
+                    crate::http_cache::project_resource_fields(&r, f)
+                } else {
+                    serde_json::to_value(&r).unwrap_or(serde_json::Value::Null)
+                }
+            })
+            .collect();
         if chunk.is_empty() {
             break;
         }
@@ -904,6 +966,7 @@ mod tests {
             role_name: Some(role_name.to_string()),
             tenant_id: sangh_branch.map(|b| b.to_ascii_lowercase().replace(' ', "-")),
             sangh_branch: sangh_branch.map(str::to_string),
+            allowed_routes: None,
         }
     }
 

@@ -76,6 +76,7 @@ pub fn build_user_filter_aliases(
     let needle = normalize_key(raw);
     let mut out = UserFilterAliases::default();
     out.tokens.insert(needle.clone());
+    out.ids.insert(raw.to_string());
 
     for u in &index.users {
         let name_k = normalize_key(&u.name);

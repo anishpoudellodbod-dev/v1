@@ -33,6 +33,14 @@ pub struct Claims {
         skip_serializing_if = "Option::is_none"
     )]
     pub sangh_branch: Option<String>,
+    /// Optional list of allowed URL path prefixes/patterns restricting this token (e.g. `["/api/integrations/lodbod/"]`).
+    #[serde(
+        rename = "allowedRoutes",
+        alias = "allowed_routes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_routes: Option<Vec<String>>,
 }
 
 impl Claims {
@@ -76,6 +84,34 @@ impl Claims {
                 .map(narayani_core::split_sangh_branches)
                 .unwrap_or_default()
         }
+    }
+
+    pub fn allows_route(&self, path: &str) -> bool {
+        if self.is_super_admin() {
+            return true;
+        }
+        let Some(ref routes) = self.allowed_routes else {
+            return true;
+        };
+        let norm_path = path.trim();
+        routes.iter().any(|raw| {
+            let pat = raw.trim();
+            if pat.is_empty() {
+                return false;
+            }
+            if pat == "*" || pat == "/*" {
+                return true;
+            }
+            if let Some(prefix) = pat.strip_suffix('*') {
+                return norm_path.starts_with(prefix);
+            }
+            let pat_clean = pat.trim_end_matches('/');
+            if norm_path == pat_clean || norm_path == pat {
+                return true;
+            }
+            let prefix_with_slash = format!("{}/", pat_clean);
+            norm_path.starts_with(&prefix_with_slash)
+        })
     }
 }
 
@@ -228,6 +264,26 @@ pub fn create_jwt_with_tenant_context(
     tenant_id: Option<String>,
     sangh_branch: Option<String>,
 ) -> Result<String, JwtError> {
+    create_jwt_with_tenant_and_routes(
+        user_email,
+        role,
+        user_id,
+        role_name,
+        tenant_id,
+        sangh_branch,
+        None,
+    )
+}
+
+pub fn create_jwt_with_tenant_and_routes(
+    user_email: &str,
+    role: &Roles,
+    user_id: Option<i32>,
+    role_name: Option<String>,
+    tenant_id: Option<String>,
+    sangh_branch: Option<String>,
+    allowed_routes: Option<Vec<String>>,
+) -> Result<String, JwtError> {
     let now = Utc::now();
     let expiration = now
         .checked_add_signed(Duration::hours(24))
@@ -235,6 +291,15 @@ pub fn create_jwt_with_tenant_context(
         .timestamp();
     let jti_seq = JTI_COUNTER.fetch_add(1, Ordering::Relaxed);
     let jti = format!("{}-{}", now.timestamp_nanos_opt().unwrap_or(0), jti_seq);
+
+    let normalized_routes = allowed_routes.and_then(|list| {
+        let cleaned: Vec<String> = list
+            .into_iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+        (!cleaned.is_empty()).then_some(cleaned)
+    });
 
     let claims = Claims {
         sub: user_email.to_owned(),
@@ -248,6 +313,7 @@ pub fn create_jwt_with_tenant_context(
         sangh_branch: sangh_branch
             .map(|b| b.trim().to_string())
             .filter(|b| !b.is_empty()),
+        allowed_routes: normalized_routes,
     };
 
     encode(&Header::new(Algorithm::RS512), &claims, get_encoding_key())
@@ -370,6 +436,7 @@ mod tests {
             role_name: None,
             tenant_id: None,
             sangh_branch: None,
+            allowed_routes: None,
         };
 
         let token = encode(&Header::new(Algorithm::RS512), &expired_claims, get_encoding_key())
@@ -428,5 +495,27 @@ mod tests {
         store.revoke_with_exp("fresh-tok", Some(future));
         assert!(store.is_revoked("fresh-tok"));
         assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn test_allowed_routes_prefix_matching_and_roundtrip() {
+        let token = create_jwt_with_tenant_and_routes(
+            "admin@lodbodintegration.com",
+            &Roles::Operator,
+            Some(99),
+            Some("Operator".to_string()),
+            Some("platform".to_string()),
+            Some("all".to_string()),
+            Some(vec!["/api/integrations/lodbod/".to_string()]),
+        )
+        .expect("token creation failed");
+
+        let claims = verify_jwt(&token).expect("token verification failed");
+        assert!(claims.has_all_branches());
+        assert!(claims.allows_route("/api/integrations/lodbod/v1/vehicles/billing-details"));
+        assert!(claims.allows_route("/api/integrations/lodbod/v1/payments/all/vehicle-receipts"));
+        assert!(!claims.allows_route("/api/integrations/lodbod-other/test"));
+        assert!(!claims.allows_route("/api/v1/read/BillResource/all"));
+        assert!(!claims.allows_route("/api/v1/dashboard/statistics"));
     }
 }
