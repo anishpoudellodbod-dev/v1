@@ -285,6 +285,7 @@ async fn resolve_single_vehicle_billing_details(
         let vehicles_map = cache.cache.get(&ResourceName::VehicleResource);
 
         let mut matched_cached: Option<&DatabaseResource> = None;
+        let mut matched_branch_ok = false;
         let mut cached_is_blacklisted = false;
         let mut partial_by_id: Option<&Value> = None;
         let mut partial_by_num: Option<&Value> = None;
@@ -297,8 +298,12 @@ async fn resolve_single_vehicle_billing_details(
                 let id_ok = vehicle_inner_matches_id(inner, q_id, q_id_i64, q_id_u64);
                 let num_ok = vehicle_inner_matches_number(inner, q_norm, true);
                 if id_ok && num_ok {
-                    if matched_cached.is_none() {
+                    let this_branch_ok = res.sangh_branch.as_deref().is_some_and(|b| {
+                        narayani_core::sangh_branch_list_matches(b, requested_branch)
+                    }) || vehicle_has_sangh_branch(inner, requested_branch);
+                    if matched_cached.is_none() || (!matched_branch_ok && this_branch_ok) {
                         matched_cached = Some(res);
+                        matched_branch_ok = this_branch_ok;
                     }
                     if !cached_is_blacklisted && is_vehicle_blacklisted(inner) {
                         cached_is_blacklisted = true;
@@ -336,8 +341,34 @@ async fn resolve_single_vehicle_billing_details(
                     }
                 }
 
+                let fresh_branches = narayani_core::extract_sangh_branches_from_value(&fresh_inner);
+                let resolved_branch = if fresh_branches.len() > 1 {
+                    let chosen = fresh_branches
+                        .iter()
+                        .find(|b| narayani_core::sangh_branch_token_matches(b, requested_branch))
+                        .cloned()
+                        .or_else(|| {
+                            cached
+                                .sangh_branch
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|b| !b.is_empty() && narayani_core::split_sangh_branches(b).len() == 1)
+                                .map(String::from)
+                        })
+                        .unwrap_or_else(|| fresh_branches[0].clone());
+                    narayani_core::set_single_sangh_branch_on_vehicle_value(&mut fresh_inner, &chosen);
+                    Some(chosen)
+                } else if fresh_branches.len() == 1 {
+                    let chosen = fresh_branches[0].clone();
+                    narayani_core::set_single_sangh_branch_on_vehicle_value(&mut fresh_inner, &chosen);
+                    Some(chosen)
+                } else {
+                    cached.sangh_branch.clone()
+                };
                 let update = cached.id.and_then(|cache_id| {
-                    if cached.inner_content.as_ref() == Some(&fresh_inner) {
+                    if cached.inner_content.as_ref() == Some(&fresh_inner)
+                        && cached.sangh_branch == resolved_branch
+                    {
                         None
                     } else {
                         Some((
@@ -347,7 +378,7 @@ async fn resolve_single_vehicle_billing_details(
                                 resource_name: cached.resource_name,
                                 inner_content: Some(fresh_inner.clone()),
                                 external_content: cached.external_content.clone(),
-                                sangh_branch: None,
+                                sangh_branch: resolved_branch,
                             },
                         ))
                     }
@@ -636,7 +667,27 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
         cache
             .cache
             .get(&ResourceName::VehicleResource)
-            .and_then(|m| find_matching_vehicle(m.values(), v_id, v_norm, true))
+            .and_then(|m| {
+                if let Some(expected) = req_branch.map(str::trim).filter(|s| !s.is_empty()) {
+                    let branch_specific = find_matching_vehicle(
+                        m.values().filter(|res| {
+                            res.sangh_branch.as_deref().is_some_and(|b| {
+                                narayani_core::sangh_branch_list_matches(b, expected)
+                            }) || res
+                                .inner_content
+                                .as_ref()
+                                .is_some_and(|inner| vehicle_has_sangh_branch(inner, expected))
+                        }),
+                        v_id,
+                        v_norm,
+                        true,
+                    );
+                    if branch_specific.is_some() {
+                        return branch_specific;
+                    }
+                }
+                find_matching_vehicle(m.values(), v_id, v_norm, true)
+            })
     } else {
         None
     };
@@ -654,6 +705,154 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
             }
         }
     }
+}
+
+fn resolve_esewa_branch_json(
+    cache: &crate::cache::Cache,
+    resolved_sangh_branch: Option<&str>,
+) -> Value {
+    let mut best: Option<(u8, u8, i32, &DatabaseResource)> = None;
+
+    if let Some(branches) = cache.cache.get(&ResourceName::BranchResource) {
+        for res in branches.values() {
+            let Some(inner) = res.inner_content.as_ref() else {
+                continue;
+            };
+            let Some(name) = inner.get("name").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case("esewa") {
+                continue;
+            }
+
+            let row_branch = res
+                .sangh_branch
+                .as_deref()
+                .or_else(|| {
+                    inner
+                        .get("sanghBranch")
+                        .or_else(|| inner.get("SanghBranch"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let branch_rank: u8 = match resolved_sangh_branch.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(target) => {
+                    if row_branch.is_some_and(|b| narayani_core::sangh_branch_list_matches(b, target)) {
+                        0
+                    } else if row_branch.is_none() {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                None => 0,
+            };
+
+            let status_rank: u8 = if inner
+                .get("status")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().eq_ignore_ascii_case("ACTIVE"))
+            {
+                0
+            } else {
+                1
+            };
+            let id_rank = res.id.unwrap_or(i32::MAX);
+
+            let candidate_key = (branch_rank, status_rank, id_rank);
+            let is_better = match best {
+                None => true,
+                Some((b0, s0, i0, _)) => candidate_key < (b0, s0, i0),
+            };
+            if is_better {
+                best = Some((branch_rank, status_rank, id_rank, res));
+            }
+        }
+    }
+
+    if let Some((_, _, _, res)) = best {
+        let inner = res.inner_content.as_ref();
+        let id = res.id.map(|id| id.to_string()).unwrap_or_else(|| "5".to_string());
+        let name = inner
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Esewa");
+        let phone = inner
+            .and_then(|c| c.get("phone"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let address = inner
+            .and_then(|c| c.get("address"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let code = inner
+            .and_then(|c| {
+                c.get("code")
+                    .or_else(|| c.get("BranchCode"))
+                    .or_else(|| c.get("branchCode"))
+            })
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .map(String::from)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "8".to_string());
+
+        let mut obj = serde_json::json!({
+            "id": id,
+            "name": name,
+            "phone": phone,
+            "address": address,
+            "BranchCode": code,
+            "code": code,
+        });
+        if let Some(cp) = inner
+            .and_then(|c| c.get("contactPerson"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj["contactPerson"] = Value::String(cp.to_string());
+        }
+        if let Some(sb) = res
+            .sangh_branch
+            .as_deref()
+            .or_else(|| {
+                inner.and_then(|c| {
+                    c.get("sanghBranch")
+                        .or_else(|| c.get("SanghBranch"))
+                        .and_then(Value::as_str)
+                })
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj["sanghBranch"] = Value::String(sb.to_string());
+        }
+        return obj;
+    }
+
+    let mut fallback = serde_json::json!({
+        "id": "5",
+        "name": "Esewa",
+        "phone": "9808572753",
+        "address": "kathmandu-6",
+        "BranchCode": "8",
+        "code": "8",
+        "contactPerson": "DevTestDeveloper",
+    });
+    if let Some(sb) = resolved_sangh_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        fallback["sanghBranch"] = Value::String(sb.to_string());
+    }
+    fallback
 }
 
 /// API 2: Submit verified vehicle payment
@@ -838,10 +1037,36 @@ pub async fn submit_vehicle_payment(
         operator_name: Option<String>,
     }
 
-    let (branch_unavailable, resolved_branch, resolved_vehicle_meta, duplicate_bill_id) = {
+    let needs_branch_load = {
+        let cache = s_data.cache.read().await;
+        !cache.is_fully_loaded(ResourceName::BranchResource)
+            && cache
+                .cache
+                .get(&ResourceName::BranchResource)
+                .is_none_or(|m| m.is_empty())
+    };
+    if needs_branch_load {
+        if let Ok(branches) = s_data.db.read_all_resource(ResourceName::BranchResource).await {
+            let mut cache = s_data.cache.write().await;
+            for branch in branches {
+                if let Some(bid) = branch.id {
+                    cache.write(ResourceName::BranchResource, bid, branch);
+                }
+            }
+            cache.mark_fully_loaded(ResourceName::BranchResource);
+        }
+    }
+
+    let (
+        branch_unavailable,
+        resolved_branch,
+        resolved_vehicle_meta,
+        duplicate_bill_id,
+        esewa_branch_json,
+    ) = {
         let cache = s_data.cache.read().await;
         match resolve_and_validate_cached_vehicle_branch(&cache, q_id, &q_norm, req_branch) {
-            Err(_) => (true, None, None, None),
+            Err(_) => (true, None, None, None, Value::Null),
             Ok((matched_vehicle, resolved_branch)) => {
                 let resolved_meta = matched_vehicle
                     .and_then(|v_res| v_res.inner_content.as_ref())
@@ -919,7 +1144,12 @@ pub async fn submit_vehicle_payment(
                     .and_then(|bm| find_duplicate_bill(&probe_bill, bm.values()))
                     .map(|b| b.id.unwrap_or(0));
 
-                (false, resolved_branch, resolved_meta, dup_id)
+                let esewa_branch_json = resolve_esewa_branch_json(
+                    &cache,
+                    resolved_branch.as_deref().or(req_branch),
+                );
+
+                (false, resolved_branch, resolved_meta, dup_id, esewa_branch_json)
             }
         }
     };
@@ -982,13 +1212,7 @@ pub async fn submit_vehicle_payment(
         "total": total_amount,
         "subtotal": total_amount,
         "discount": 0.0,
-        "branch": {
-            "id": "1",
-            "name": "Main Branch",
-            "phone": "057-522338",
-            "address": "Hetauda-4, Parijatpath",
-            "BranchCode": "MAIN"
-        },
+        "branch": esewa_branch_json,
         "billingDate": billing_date,
         "paymentVerifiedAt": payload.payment_verified_at,
         "paidAt": processed_at,
@@ -8191,5 +8415,223 @@ mod tests {
         )
         .await;
         assert_eq!(resp_dup.status(), StatusCode::CONFLICT);
+    }
+
+    #[actix_web::test]
+    async fn test_submit_vehicle_payment_uses_esewa_branch_from_branch_resource_and_fallback() {
+        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+
+        // Case 1: BranchResource contains Main Branch (1), Loadboard sthaniya Esewa (5), and Other Sangh Esewa (12)
+        let s_data_with_branches = create_mock_server_data().await;
+        {
+            let mut cache = s_data_with_branches.cache.write().await;
+            cache.write(
+                ResourceName::VehicleResource,
+                9101,
+                DatabaseResource {
+                    id: Some(9101),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 9101,
+                        "VehicleNumber": "NA-9-KHA-9101",
+                        "VehicleType": "5 pangree",
+                        "Owners": [{ "Name": "Esewa Branch Owner", "SanghBranch": "Loadboard sthaniya" }],
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BranchResource,
+                1,
+                DatabaseResource {
+                    id: Some(1),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(serde_json::json!({
+                        "code": "MAIN",
+                        "name": "Main Branch",
+                        "phone": "057-522338",
+                        "status": "ACTIVE",
+                        "address": "Hetauda-4,Parijatpath",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BranchResource,
+                5,
+                DatabaseResource {
+                    id: Some(5),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(serde_json::json!({
+                        "code": "8",
+                        "name": "Esewa",
+                        "phone": "9808572753",
+                        "status": "ACTIVE",
+                        "address": "kathmandu-6",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "contactPerson": "DevTestDeveloper",
+                        "billingEntityIds": [1],
+                        "allowManualReceiptAmountOverride": true
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BranchResource,
+                12,
+                DatabaseResource {
+                    id: Some(12),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(serde_json::json!({
+                        "code": "99",
+                        "name": "Esewa",
+                        "phone": "9800000000",
+                        "status": "ACTIVE",
+                        "address": "other-city",
+                        "sanghBranch": "Other Sangh"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Other Sangh".to_string()),
+                },
+            );
+        }
+
+        let pay_req_1 = SubmitVehiclePaymentRequest {
+            lodbod_payment_reference_id: format!("LB-ESEWA-1-{uniq}"),
+            esewa_transaction_id: format!("ESEWA-1-{uniq}"),
+            payment_verified_by: "LODBOD".to_string(),
+            payment_verified_at: "2026-12-01T11:30:00+05:45".to_string(),
+            vehicle_id: "9101".to_string(),
+            vehicle_number: "NA-9-KHA-9101".to_string(),
+            paid_amount: "500.00".to_string(),
+            currency: "NPR".to_string(),
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+            selected_fees: vec![SelectedFee {
+                fee_id: "FEE-01".to_string(),
+                fee_title: "Entry".to_string(),
+                fiscal_year: "2082/2083".to_string(),
+                billing_period_type: "ONE_TIME".to_string(),
+                amount: Some("500.00".to_string()),
+                periods: vec![],
+            }],
+        };
+
+        let resp_1 = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(pay_req_1),
+            s_data_with_branches.clone(),
+        )
+        .await;
+        assert_eq!(resp_1.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(resp_1.into_body()).await.unwrap();
+
+        {
+            let cache = s_data_with_branches.cache.read().await;
+            let bill = cache
+                .cache
+                .get(&ResourceName::BillResource)
+                .expect("BillResource cache")
+                .values()
+                .find(|b| {
+                    b.inner_content
+                        .as_ref()
+                        .and_then(|c| c.get("lodbodPaymentReferenceId"))
+                        .and_then(Value::as_str)
+                        == Some(&format!("LB-ESEWA-1-{uniq}"))
+                })
+                .expect("created LODBOD bill");
+            let branch = &bill.inner_content.as_ref().unwrap()["branch"];
+            assert_eq!(branch["id"], "5");
+            assert_eq!(branch["name"], "Esewa");
+            assert_eq!(branch["BranchCode"], "8");
+            assert_eq!(branch["code"], "8");
+            assert_eq!(branch["phone"], "9808572753");
+            assert_eq!(branch["address"], "kathmandu-6");
+            assert_eq!(branch["contactPerson"], "DevTestDeveloper");
+        }
+
+        // Case 2: Without any BranchResource in cache, still falls back to Esewa branch
+        let s_data_fallback = create_mock_server_data().await;
+        {
+            let mut cache = s_data_fallback.cache.write().await;
+            cache.write(
+                ResourceName::VehicleResource,
+                9102,
+                DatabaseResource {
+                    id: Some(9102),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 9102,
+                        "VehicleNumber": "NA-9-KHA-9102",
+                        "VehicleType": "5 pangree",
+                        "Owners": [{ "Name": "Fallback Owner", "SanghBranch": "Loadboard sthaniya" }],
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+        }
+
+        let pay_req_2 = SubmitVehiclePaymentRequest {
+            lodbod_payment_reference_id: format!("LB-ESEWA-2-{uniq}"),
+            esewa_transaction_id: format!("ESEWA-2-{uniq}"),
+            payment_verified_by: "LODBOD".to_string(),
+            payment_verified_at: "2026-12-01T11:35:00+05:45".to_string(),
+            vehicle_id: "9102".to_string(),
+            vehicle_number: "NA-9-KHA-9102".to_string(),
+            paid_amount: "500.00".to_string(),
+            currency: "NPR".to_string(),
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+            selected_fees: vec![SelectedFee {
+                fee_id: "FEE-01".to_string(),
+                fee_title: "Entry".to_string(),
+                fiscal_year: "2082/2083".to_string(),
+                billing_period_type: "ONE_TIME".to_string(),
+                amount: Some("500.00".to_string()),
+                periods: vec![],
+            }],
+        };
+
+        let resp_2 = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(pay_req_2),
+            s_data_fallback.clone(),
+        )
+        .await;
+        assert_eq!(resp_2.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(resp_2.into_body()).await.unwrap();
+
+        {
+            let cache = s_data_fallback.cache.read().await;
+            let bill = cache
+                .cache
+                .get(&ResourceName::BillResource)
+                .expect("BillResource cache")
+                .values()
+                .find(|b| {
+                    b.inner_content
+                        .as_ref()
+                        .and_then(|c| c.get("lodbodPaymentReferenceId"))
+                        .and_then(Value::as_str)
+                        == Some(&format!("LB-ESEWA-2-{uniq}"))
+                })
+                .expect("created fallback LODBOD bill");
+            let branch = &bill.inner_content.as_ref().unwrap()["branch"];
+            assert_eq!(branch["id"], "5");
+            assert_eq!(branch["name"], "Esewa");
+            assert_eq!(branch["BranchCode"], "8");
+        }
     }
 }

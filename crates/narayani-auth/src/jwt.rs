@@ -60,6 +60,23 @@ impl Claims {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
+
+    pub fn has_all_branches(&self) -> bool {
+        self.is_super_admin()
+            || self
+                .effective_sangh_branch()
+                .is_some_and(narayani_core::is_all_branches_token)
+    }
+
+    pub fn assigned_sangh_branches(&self) -> Vec<String> {
+        if self.has_all_branches() {
+            Vec::new()
+        } else {
+            self.effective_sangh_branch()
+                .map(narayani_core::split_sangh_branches)
+                .unwrap_or_default()
+        }
+    }
 }
 
 /// TTL-pruned revoked token store mapping revoked JWT strings (or `jti`s) to their unix `exp`.

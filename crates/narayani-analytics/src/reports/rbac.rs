@@ -10,6 +10,7 @@ use serde_json::Value;
 pub struct CallerBranchContext {
     pub is_admin: bool,
     pub is_super_admin: bool,
+    pub all_branches: bool,
     pub tenant_sangh_branch: Option<String>,
     pub assigned_branch_id: Option<String>,
     pub assigned_branch_name: Option<String>,
@@ -30,6 +31,7 @@ pub fn resolve_caller_branch_context(
         return CallerBranchContext {
             is_admin: true,
             is_super_admin: true,
+            all_branches: true,
             ..Default::default()
         };
     }
@@ -49,16 +51,32 @@ pub fn resolve_caller_branch_context(
         })
     });
 
-    let tenant_sangh_branch = claims
-        .effective_sangh_branch()
-        .map(String::from)
-        .or_else(|| matched_user.and_then(extract_sangh_branch_from_resource));
+    let all_branches = claims.has_all_branches()
+        || matched_user.is_some_and(|u| narayani_core::extract_user_sthaniya_branches(u).1);
+
+    let tenant_sangh_branch = if all_branches {
+        None
+    } else {
+        claims.effective_sangh_branch().map(String::from).or_else(|| {
+            matched_user.and_then(|u| {
+                let (branches, _) = narayani_core::extract_user_sthaniya_branches(u);
+                (!branches.is_empty())
+                    .then(|| branches.join(", "))
+                    .or_else(|| extract_sangh_branch_from_resource(u))
+            })
+        })
+    };
 
     if claims.role == Roles::Admin {
         return CallerBranchContext {
             is_admin: true,
             is_super_admin: false,
-            tenant_sangh_branch: Some(tenant_sangh_branch.unwrap_or_default()),
+            all_branches,
+            tenant_sangh_branch: if all_branches {
+                None
+            } else {
+                Some(tenant_sangh_branch.unwrap_or_default())
+            },
             ..Default::default()
         };
     }
@@ -96,6 +114,7 @@ pub fn resolve_caller_branch_context(
     CallerBranchContext {
         is_admin: false,
         is_super_admin: false,
+        all_branches,
         tenant_sangh_branch,
         assigned_branch_id: branch_id,
         assigned_branch_name: branch_name,
@@ -133,7 +152,7 @@ impl CallerBranchContext {
     }
 
     pub fn matches_receipt(&self, r: &ProjectedReceipt, effective_lower: Option<&str>) -> bool {
-        if !self.is_super_admin {
+        if !self.is_super_admin && !self.all_branches {
             if let Some(allowed_tenant) = self.tenant_sangh_branch.as_deref() {
                 let receipt_tenant = if !r.sangh_branch.trim().is_empty() {
                     r.sangh_branch.as_str()

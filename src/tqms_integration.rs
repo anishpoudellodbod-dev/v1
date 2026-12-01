@@ -369,7 +369,29 @@ fn clean_tqms_vehicle_value(item: &Value) -> Value {
             map.remove(key);
         }
     }
+    let _ = narayani_core::sync_vehicle_sangh_branch_from_owners(&mut cleaned);
     cleaned
+}
+
+fn expand_tqms_vehicle_by_sangh_branches(item: &Value) -> Vec<(Value, Option<String>)> {
+    let mut cleaned = item.clone();
+    if let Some(map) = cleaned.as_object_mut() {
+        for key in ["source", "is_in_billing", "is_in_tqms", "cache_id"] {
+            map.remove(key);
+        }
+    }
+    let branches = narayani_core::extract_sangh_branches_from_value(&cleaned);
+    if branches.is_empty() {
+        return vec![(cleaned, None)];
+    }
+    branches
+        .into_iter()
+        .map(|branch| {
+            let mut copy = cleaned.clone();
+            narayani_core::set_single_sangh_branch_on_vehicle_value(&mut copy, &branch);
+            (copy, Some(branch))
+        })
+        .collect()
 }
 
 fn is_vehicle_object(val: &Value) -> bool {
@@ -527,50 +549,82 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
             continue;
         }
 
-        let now_str = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let sangh_branch = narayani_core::extract_sangh_branch_from_value(&clean_item);
-        let mut new_res = DatabaseResource {
-            id: None,
-            resource_name: Some(VehicleResource),
-            inner_content: Some(clean_item),
-            external_content: Some(json!({ "createdTime": now_str })),
-            sangh_branch,
-        };
-
-        match s_data
-            .db
-            .create_resource(VehicleResource, &new_res)
-            .await
-        {
-            Ok(created_id) => {
-                new_res.id = Some(created_id);
-                s_data
-                    .cache
-                    .write()
-                    .await
-                    .write(VehicleResource, created_id, new_res.clone());
-                if let Err(err) = crate::vehicle_history::record_vehicle_change(
-                    s_data,
-                    crate::vehicle_history::VehicleChangeType::Sync,
-                    Some(created_id),
-                    None,
-                    new_res.inner_content.as_ref(),
-                    Some("tqms_sync".to_string()),
-                    Some("Created from TQMS sync".to_string()),
-                    None,
-                )
-                .await
-                {
-                    eprintln!(
-                        "Failed to record VehicleHistoryResource on TQMS sync for VehicleResource {}: {}",
-                        created_id, err
-                    );
+        let variants = expand_tqms_vehicle_by_sangh_branches(&clean_item);
+        for (branch_inner, branch_opt) in variants {
+            let target_slug = branch_opt
+                .as_deref()
+                .map(narayani_core::normalize_tenant_slug)
+                .unwrap_or_default();
+            let already_exists = known_db_vehicles.iter().any(|existing_db_res| {
+                let Some(inner) = existing_db_res.inner_content.as_ref() else {
+                    return false;
+                };
+                let vid_match = vid
+                    .as_deref()
+                    .is_some_and(|v| extract_vehicle_id_str(inner).as_deref() == Some(v));
+                let num_match =
+                    !norm_num.is_empty() && extract_vehicle_norm_num(inner) == norm_num;
+                let canon_match = canonical_key
+                    .as_deref()
+                    .is_some_and(|ck| extract_canonical_norm_num(inner).as_deref() == Some(ck));
+                if !(vid_match || num_match || canon_match) {
+                    return false;
                 }
-                known_db_vehicles.push(new_res.clone());
-                created_resources.push(new_res);
+                if target_slug.is_empty() {
+                    return true;
+                }
+                narayani_core::extract_sangh_branch_from_resource(existing_db_res)
+                    .map(|b| narayani_core::normalize_tenant_slug(&b))
+                    .is_some_and(|slug| slug == target_slug)
+            });
+            if already_exists {
+                continue;
             }
-            Err(err) => {
-                eprintln!("Failed to create TQMS vehicle resource in DB: {err:?}");
+
+            let now_str = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let mut new_res = DatabaseResource {
+                id: None,
+                resource_name: Some(VehicleResource),
+                inner_content: Some(branch_inner),
+                external_content: Some(json!({ "createdTime": now_str })),
+                sangh_branch: branch_opt,
+            };
+
+            match s_data
+                .db
+                .create_resource(VehicleResource, &new_res)
+                .await
+            {
+                Ok(created_id) => {
+                    new_res.id = Some(created_id);
+                    s_data
+                        .cache
+                        .write()
+                        .await
+                        .write(VehicleResource, created_id, new_res.clone());
+                    if let Err(err) = crate::vehicle_history::record_vehicle_change(
+                        s_data,
+                        crate::vehicle_history::VehicleChangeType::Sync,
+                        Some(created_id),
+                        None,
+                        new_res.inner_content.as_ref(),
+                        Some("tqms_sync".to_string()),
+                        Some("Created from TQMS sync".to_string()),
+                        None,
+                    )
+                    .await
+                    {
+                        eprintln!(
+                            "Failed to record VehicleHistoryResource on TQMS sync for VehicleResource {}: {}",
+                            created_id, err
+                        );
+                    }
+                    known_db_vehicles.push(new_res.clone());
+                    created_resources.push(new_res);
+                }
+                Err(err) => {
+                    eprintln!("Failed to create TQMS vehicle resource in DB: {err:?}");
+                }
             }
         }
     }
@@ -609,7 +663,7 @@ fn merge_and_annotate_vehicle_results_scoped(
     }
 
     if let Some(ctx) = tenant {
-        if !ctx.is_unrestricted_super_admin() {
+        if !ctx.is_unrestricted_all_branches() {
             tqms_items.retain(|item| ctx.allows_value(item));
         }
     }
@@ -1091,11 +1145,11 @@ fn take_vehicles(response: &mut Value) -> Result<Vec<Value>> {
     }
 }
 
-/// Shared helper to fetch from TQMS, diff against existing DB records in O(N + M) time,
-/// and return only new `DatabaseResource` items ready for insertion.
+/// Shared helper to fetch from TQMS, expand per sanghBranch, diff against existing DB records,
+/// and return `(new_vehicles, vehicles_to_update)`.
 async fn prepare_new_vehicles_for_sync(
     db: &crate::db::Database,
-) -> Result<Vec<DatabaseResource>, HttpResponse> {
+) -> Result<(Vec<DatabaseResource>, Vec<(i32, DatabaseResource)>), HttpResponse> {
     let vehicles = get_all_vehicles_tqms().await.map_err(|e| {
         HttpResponse::InternalServerError()
             .body(format!("Failed to get vehicles from TQMS: {e:?}"))
@@ -1110,43 +1164,116 @@ async fn prepare_new_vehicles_for_sync(
 
     println!("Fetched {} vehicles from database", previous_vehicles.len());
 
-    // Index existing DB vehicles by VehicleId for O(1) lookup instead of O(N * M) full-JSON scans.
-    let mut existing_by_id: HashMap<u64, Vec<&Value>> =
-        HashMap::with_capacity(previous_vehicles.len());
-    let mut existing_without_id: Vec<&Value> = Vec::new();
+    let existing_index = ExistingVehicleIndex::from_resources(previous_vehicles);
+    let mut claimed_db_ids: HashSet<i32> = HashSet::new();
+    let mut new_vehicles = Vec::new();
+    let mut vehicles_to_update = Vec::new();
 
-    for db_v in &previous_vehicles {
-        if let Some(inner) = &db_v.inner_content {
-            if let Some(id) = inner.get("VehicleId").and_then(Value::as_u64) {
-                existing_by_id.entry(id).or_default().push(inner);
-            } else {
-                existing_without_id.push(inner);
+    for vehicle in vehicles {
+        let variants = expand_tqms_vehicle_by_sangh_branches(&vehicle);
+        let all_target_slugs: HashSet<String> = variants
+            .iter()
+            .filter_map(|(_, b)| b.as_deref())
+            .map(narayani_core::normalize_tenant_slug)
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        for (mut cleaned, target_branch) in variants {
+            let vid = extract_vehicle_id_str(&cleaned);
+            let norm_num = extract_vehicle_norm_num(&cleaned);
+            let target_slug = target_branch
+                .as_deref()
+                .map(narayani_core::normalize_tenant_slug)
+                .unwrap_or_default();
+
+            let existing_match = existing_index
+                .find_for_branch(
+                    vid.as_deref(),
+                    &norm_num,
+                    &target_slug,
+                    &all_target_slugs,
+                    &claimed_db_ids,
+                )
+                .cloned();
+
+            if let Some(existing_res) = existing_match {
+                if let (Some(existing_id), Some(existing_inner)) =
+                    (existing_res.id, existing_res.inner_content.as_ref())
+                {
+                    claimed_db_ids.insert(existing_id);
+                    merge_local_metadata(&mut cleaned, existing_inner);
+                    if target_branch.is_none()
+                        && narayani_core::extract_direct_sangh_branch_from_value(&cleaned).is_none()
+                    {
+                        if let Some(existing_branch) =
+                            narayani_core::extract_direct_sangh_branch_from_value(existing_inner)
+                        {
+                            narayani_core::set_sangh_branch_on_value(&mut cleaned, &existing_branch);
+                        }
+                    }
+                    let resolved_branch = target_branch
+                        .or_else(|| narayani_core::extract_sangh_branch_from_value(&cleaned))
+                        .or_else(|| existing_res.sangh_branch.clone());
+                    if existing_inner != &cleaned || existing_res.sangh_branch != resolved_branch {
+                        vehicles_to_update.push((
+                            existing_id,
+                            DatabaseResource {
+                                id: Some(existing_id),
+                                inner_content: Some(cleaned),
+                                external_content: existing_res.external_content.clone(),
+                                resource_name: Some(VehicleResource),
+                                sangh_branch: resolved_branch,
+                            },
+                        ));
+                    }
+                    continue;
+                }
             }
+
+            let resolved_branch = target_branch
+                .or_else(|| narayani_core::extract_sangh_branch_from_value(&cleaned));
+            new_vehicles.push(DatabaseResource {
+                id: None,
+                inner_content: Some(cleaned),
+                external_content: None,
+                resource_name: Some(VehicleResource),
+                sangh_branch: resolved_branch,
+            });
         }
     }
 
-    let db_vehicles: Vec<DatabaseResource> = vehicles
-        .into_iter()
-        .filter(|vehicle| {
-            if let Some(id) = vehicle.get("VehicleId").and_then(Value::as_u64) {
-                !existing_by_id
-                    .get(&id)
-                    .is_some_and(|list| list.iter().any(|&db_inner| db_inner == vehicle))
-            } else {
-                !existing_without_id.iter().any(|&db_inner| db_inner == vehicle)
-            }
-        })
-        .map(|vehicle| DatabaseResource {
-            id: None,
-            inner_content: Some(vehicle),
-            external_content: None,
-            resource_name: Some(VehicleResource),
-            sangh_branch: None,
-        })
-        .collect();
+    println!(
+        "Syncing {} new vehicles and {} updated vehicles to database",
+        new_vehicles.len(),
+        vehicles_to_update.len()
+    );
+    Ok((new_vehicles, vehicles_to_update))
+}
 
-    println!("Syncing {} new vehicles to database", db_vehicles.len());
-    Ok(db_vehicles)
+async fn apply_vehicle_updates_to_db_and_cache(
+    s_data: &ServerData,
+    vehicles_to_update: &[(i32, DatabaseResource)],
+) -> Result<usize, String> {
+    if vehicles_to_update.is_empty() {
+        return Ok(0);
+    }
+    match s_data
+        .db
+        .update_resources_batch(VehicleResource, vehicles_to_update)
+        .await
+    {
+        Ok((updated_count, errors)) => {
+            if !errors.is_empty() {
+                return Err(format!("Failed updating vehicles: {:?}", errors));
+            }
+            let mut cache = s_data.cache.write().await;
+            for (id, res) in vehicles_to_update {
+                cache.write(VehicleResource, *id, res.clone());
+            }
+            Ok(updated_count)
+        }
+        Err(e) => Err(format!("Failed to batch update vehicles: {e:?}")),
+    }
 }
 
 /// Inserts only newly created vehicle resources directly into the in-memory cache
@@ -1174,14 +1301,27 @@ pub async fn get_vehicle_from_tqms() -> HttpResponse {
 
 pub async fn sync_vehicles_tqms(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
     let db = &s_data.db;
-    let db_vehicles = match prepare_new_vehicles_for_sync(db).await {
+    let (db_vehicles, vehicles_to_update) = match prepare_new_vehicles_for_sync(db).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
 
+    let updated_count = match apply_vehicle_updates_to_db_and_cache(&s_data, &vehicles_to_update).await {
+        Ok(n) => n,
+        Err(msg) => return HttpResponse::InternalServerError().body(msg),
+    };
+
     if db_vehicles.is_empty() {
-        return HttpResponse::Ok()
-            .json(json!({"success": "true", "message": "No new vehicles to sync"}));
+        let msg = if updated_count > 0 {
+            format!("Updated {updated_count} existing vehicle(s); no new vehicles to create")
+        } else {
+            "No new vehicles to sync".to_string()
+        };
+        return HttpResponse::Ok().json(json!({
+            "success": "true",
+            "message": msg,
+            "updated": updated_count
+        }));
     }
 
     // Clone only the new delta so we can populate the cache directly with the returned IDs
@@ -1190,8 +1330,11 @@ pub async fn sync_vehicles_tqms(s_data: web::Data<Arc<ServerData>>) -> HttpRespo
     match db.batch_create_resources(VehicleResource, db_vehicles).await {
         Ok(ids) => {
             update_vehicle_cache(&s_data, ids, cache_vehicles).await;
-            HttpResponse::Ok()
-                .json(json!({"success": "true", "message": "Vehicles synced successfully"}))
+            HttpResponse::Ok().json(json!({
+                "success": "true",
+                "message": "Vehicles synced successfully",
+                "updated": updated_count
+            }))
         }
         Err(e) => HttpResponse::InternalServerError()
             .body(format!("Failed to sync vehicles: {e:?}")),
@@ -1211,14 +1354,27 @@ pub async fn sync_vehicle_tqms_concurrency_limited(
     let db = &s_data.db;
     let concurrency = concurrency.into_inner().max(1);
 
-    let db_vehicles = match prepare_new_vehicles_for_sync(db).await {
+    let (db_vehicles, vehicles_to_update) = match prepare_new_vehicles_for_sync(db).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
 
+    let updated_count = match apply_vehicle_updates_to_db_and_cache(&s_data, &vehicles_to_update).await {
+        Ok(n) => n,
+        Err(msg) => return HttpResponse::InternalServerError().body(msg),
+    };
+
     if db_vehicles.is_empty() {
-        return HttpResponse::Ok()
-            .json(json!({"success": "true", "message": "No new vehicles to sync"}));
+        let msg = if updated_count > 0 {
+            format!("Updated {updated_count} existing vehicle(s); no new vehicles to create")
+        } else {
+            "No new vehicles to sync".to_string()
+        };
+        return HttpResponse::Ok().json(json!({
+            "success": "true",
+            "message": msg,
+            "updated": updated_count
+        }));
     }
 
     let successful = Arc::new(AtomicUsize::new(0));
@@ -1444,9 +1600,17 @@ fn stream_event_chunk(
     }
 }
 
+fn resource_branch_slug(res: &DatabaseResource) -> String {
+    narayani_core::extract_sangh_branch_from_resource(res)
+        .map(|b| narayani_core::normalize_tenant_slug(&b))
+        .unwrap_or_default()
+}
+
 struct ExistingVehicleIndex {
-    by_vehicle_id: HashMap<String, DatabaseResource>,
-    by_norm_number: HashMap<String, DatabaseResource>,
+    by_vehicle_id: HashMap<(String, String), DatabaseResource>,
+    by_norm_number: HashMap<(String, String), DatabaseResource>,
+    by_vehicle_id_any: HashMap<String, Vec<DatabaseResource>>,
+    by_norm_number_any: HashMap<String, Vec<DatabaseResource>>,
 }
 
 impl ExistingVehicleIndex {
@@ -1454,6 +1618,8 @@ impl ExistingVehicleIndex {
         let mut index = Self {
             by_vehicle_id: HashMap::with_capacity(resources.len()),
             by_norm_number: HashMap::with_capacity(resources.len()),
+            by_vehicle_id_any: HashMap::with_capacity(resources.len()),
+            by_norm_number_any: HashMap::with_capacity(resources.len()),
         };
         for res in resources {
             index.upsert(res);
@@ -1461,28 +1627,95 @@ impl ExistingVehicleIndex {
         index
     }
 
-    fn find(&self, vid: Option<&str>, norm_num: &str) -> Option<&DatabaseResource> {
+    fn find_for_branch(
+        &self,
+        vid: Option<&str>,
+        norm_num: &str,
+        target_branch_slug: &str,
+        all_target_branch_slugs: &HashSet<String>,
+        claimed_db_ids: &HashSet<i32>,
+    ) -> Option<&DatabaseResource> {
+        let is_unclaimed = |res: &DatabaseResource| {
+            res.id.is_none_or(|id| !claimed_db_ids.contains(&id))
+        };
+
+        if !target_branch_slug.is_empty() {
+            if let Some(id) = vid {
+                if let Some(found) = self
+                    .by_vehicle_id
+                    .get(&(id.to_string(), target_branch_slug.to_string()))
+                    .filter(|r| is_unclaimed(r))
+                {
+                    return Some(found);
+                }
+            }
+            if !norm_num.is_empty() {
+                if let Some(found) = self
+                    .by_norm_number
+                    .get(&(norm_num.to_string(), target_branch_slug.to_string()))
+                    .filter(|r| is_unclaimed(r))
+                {
+                    return Some(found);
+                }
+            }
+        }
+
+        let is_reusable_fallback = |res: &DatabaseResource| {
+            if !is_unclaimed(res) {
+                return false;
+            }
+            let r_slug = resource_branch_slug(res);
+            r_slug.is_empty() || !all_target_branch_slugs.contains(&r_slug)
+        };
+
         if let Some(id) = vid {
-            if let Some(found) = self.by_vehicle_id.get(id) {
-                return Some(found);
+            if let Some(list) = self.by_vehicle_id_any.get(id) {
+                if let Some(found) = list.iter().find(|r| is_reusable_fallback(r)) {
+                    return Some(found);
+                }
             }
         }
         if !norm_num.is_empty() {
-            if let Some(found) = self.by_norm_number.get(norm_num) {
-                return Some(found);
+            if let Some(list) = self.by_norm_number_any.get(norm_num) {
+                if let Some(found) = list.iter().find(|r| is_reusable_fallback(r)) {
+                    return Some(found);
+                }
             }
         }
         None
     }
 
     fn upsert(&mut self, res: DatabaseResource) {
+        let branch_slug = resource_branch_slug(&res);
         if let Some(ref inner) = res.inner_content {
             if let Some(vid) = extract_vehicle_id_str(inner) {
-                self.by_vehicle_id.insert(vid, res.clone());
+                self.by_vehicle_id
+                    .insert((vid.clone(), branch_slug.clone()), res.clone());
+                let list = self.by_vehicle_id_any.entry(vid).or_default();
+                if let Some(rid) = res.id {
+                    if let Some(existing) = list.iter_mut().find(|r| r.id == Some(rid)) {
+                        *existing = res.clone();
+                    } else {
+                        list.push(res.clone());
+                    }
+                } else {
+                    list.push(res.clone());
+                }
             }
             let norm = extract_vehicle_norm_num(inner);
             if !norm.is_empty() {
-                self.by_norm_number.insert(norm, res);
+                self.by_norm_number
+                    .insert((norm.clone(), branch_slug), res.clone());
+                let list = self.by_norm_number_any.entry(norm).or_default();
+                if let Some(rid) = res.id {
+                    if let Some(existing) = list.iter_mut().find(|r| r.id == Some(rid)) {
+                        *existing = res;
+                    } else {
+                        list.push(res);
+                    }
+                } else {
+                    list.push(res);
+                }
             }
         }
     }
@@ -1537,12 +1770,13 @@ async fn sync_stream_batch(
     let mut ops: Vec<PendingVehicleDbOp> = Vec::with_capacity(batch.len());
     let mut ordered_slots: Vec<Option<StreamedVehicleItem>> = Vec::with_capacity(batch.len());
     let mut unchanged_for_cache: Vec<(i32, DatabaseResource)> = Vec::new();
+    let mut claimed_db_ids: HashSet<i32> = HashSet::new();
     let now_str = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     for raw_vehicle in batch {
-        let mut clean_vehicle = clean_tqms_vehicle_value(&raw_vehicle);
-        let vid = extract_vehicle_id_str(&clean_vehicle);
-        let norm_num = extract_vehicle_norm_num(&clean_vehicle);
+        let clean_probe = clean_tqms_vehicle_value(&raw_vehicle);
+        let vid = extract_vehicle_id_str(&clean_probe);
+        let norm_num = extract_vehicle_norm_num(&clean_probe);
 
         let dup_by_id = vid.as_ref().is_some_and(|id| seen_ids.contains(id));
         let dup_by_num = !norm_num.is_empty() && seen_nums.contains(&norm_num);
@@ -1557,50 +1791,95 @@ async fn sync_stream_batch(
             seen_nums.insert(norm_num.clone());
         }
 
-        let slot_idx = ordered_slots.len();
-        ordered_slots.push(None);
+        let variants = expand_tqms_vehicle_by_sangh_branches(&raw_vehicle);
+        let all_target_slugs: HashSet<String> = variants
+            .iter()
+            .filter_map(|(_, b)| b.as_deref())
+            .map(narayani_core::normalize_tenant_slug)
+            .filter(|s| !s.is_empty())
+            .collect();
 
-        if let Some(existing_res) = existing_index.find(vid.as_deref(), &norm_num).cloned() {
-            if let (Some(existing_id), Some(existing_inner)) =
-                (existing_res.id, existing_res.inner_content.as_ref())
+        for (mut clean_vehicle, target_branch) in variants {
+            let slot_idx = ordered_slots.len();
+            ordered_slots.push(None);
+
+            let target_slug = target_branch
+                .as_deref()
+                .map(narayani_core::normalize_tenant_slug)
+                .unwrap_or_default();
+
+            if let Some(existing_res) = existing_index
+                .find_for_branch(
+                    vid.as_deref(),
+                    &norm_num,
+                    &target_slug,
+                    &all_target_slugs,
+                    &claimed_db_ids,
+                )
+                .cloned()
             {
-                merge_local_metadata(&mut clean_vehicle, existing_inner);
-                if &clean_vehicle == existing_inner {
-                    skipped += 1;
-                    unchanged_for_cache.push((existing_id, existing_res.clone()));
-                    ordered_slots[slot_idx] = Some(StreamedVehicleItem {
-                        id: Some(existing_id),
-                        sync_status: "skipped".to_string(),
-                        vehicle: clean_vehicle,
-                        error: None,
-                    });
-                } else {
-                    ops.push(PendingVehicleDbOp::Update {
-                        idx: slot_idx,
-                        id: existing_id,
-                        resource: DatabaseResource {
+                if let (Some(existing_id), Some(existing_inner)) =
+                    (existing_res.id, existing_res.inner_content.as_ref())
+                {
+                    claimed_db_ids.insert(existing_id);
+                    merge_local_metadata(&mut clean_vehicle, existing_inner);
+                    if target_branch.is_none()
+                        && narayani_core::extract_direct_sangh_branch_from_value(&clean_vehicle)
+                            .is_none()
+                    {
+                        if let Some(existing_branch) =
+                            narayani_core::extract_direct_sangh_branch_from_value(existing_inner)
+                        {
+                            narayani_core::set_sangh_branch_on_value(
+                                &mut clean_vehicle,
+                                &existing_branch,
+                            );
+                        }
+                    }
+                    let resolved_branch = target_branch
+                        .or_else(|| narayani_core::extract_sangh_branch_from_value(&clean_vehicle))
+                        .or_else(|| existing_res.sangh_branch.clone());
+                    if &clean_vehicle == existing_inner
+                        && existing_res.sangh_branch == resolved_branch
+                    {
+                        skipped += 1;
+                        unchanged_for_cache.push((existing_id, existing_res.clone()));
+                        ordered_slots[slot_idx] = Some(StreamedVehicleItem {
                             id: Some(existing_id),
-                            resource_name: Some(VehicleResource),
-                            inner_content: Some(clean_vehicle),
-                            external_content: existing_res.external_content.clone(),
-                            sangh_branch: None,
-                        },
-                    });
+                            sync_status: "skipped".to_string(),
+                            vehicle: clean_vehicle,
+                            error: None,
+                        });
+                    } else {
+                        ops.push(PendingVehicleDbOp::Update {
+                            idx: slot_idx,
+                            id: existing_id,
+                            resource: DatabaseResource {
+                                id: Some(existing_id),
+                                resource_name: Some(VehicleResource),
+                                inner_content: Some(clean_vehicle),
+                                external_content: existing_res.external_content.clone(),
+                                sangh_branch: resolved_branch,
+                            },
+                        });
+                    }
+                    continue;
                 }
-                continue;
             }
-        }
 
-        ops.push(PendingVehicleDbOp::Create {
-            idx: slot_idx,
-            resource: DatabaseResource {
-                id: None,
-                resource_name: Some(VehicleResource),
-                inner_content: Some(clean_vehicle),
-                external_content: Some(json!({ "createdTime": now_str })),
-                sangh_branch: None,
-            },
-        });
+            let resolved_branch = target_branch
+                .or_else(|| narayani_core::extract_sangh_branch_from_value(&clean_vehicle));
+            ops.push(PendingVehicleDbOp::Create {
+                idx: slot_idx,
+                resource: DatabaseResource {
+                    id: None,
+                    resource_name: Some(VehicleResource),
+                    inner_content: Some(clean_vehicle),
+                    external_content: Some(json!({ "createdTime": now_str })),
+                    sangh_branch: resolved_branch,
+                },
+            });
+        }
     }
 
     let op_results: Vec<(
@@ -3855,6 +4134,245 @@ mod tests {
             lines[3].starts_with("GET /api/v1/cts/vehicle/NA-5-KHA-1234/documents "),
             "unexpected documents request line: {}",
             lines[3]
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_stream_sync_sets_and_repairs_vehicle_sangh_branch_from_owners() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        // Existing misconfigured vehicle (id=2029): top-level sanghBranch != Owners[0].SanghBranch
+        state.seed(
+            VehicleResource,
+            DatabaseResource {
+                id: Some(2029),
+                resource_name: Some(VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": 29024,
+                    "VehicleNumber": "RA-15-GHA-1899",
+                    "NormalizedVehicleNumber": "RA-15-GHA-1899",
+                    "VehicleType": "5 pangree",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Owners": [{
+                        "Name": "Rose  ggggg",
+                        "OwnerId": 13004,
+                        "SanghBranch": " One Truck Sthaniya"
+                    }]
+                })),
+                external_content: Some(json!({ "createdTime": "2026-01-01T00:00:00Z" })),
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+
+        let mut pages = HashMap::new();
+        pages.insert(
+            1,
+            (
+                200,
+                json!({
+                    "Code": 200,
+                    "Message": "Success",
+                    "Data": {
+                        "Data": [
+                            {
+                                "VehicleId": 29024,
+                                "VehicleNumber": "RA-15-GHA-1899",
+                                "NormalizedVehicleNumber": "RA-15-GHA-1899",
+                                "VehicleType": "5 pangree",
+                                "Owners": [{
+                                    "Name": "Rose  ggggg",
+                                    "OwnerId": 13004,
+                                    "SanghBranch": " One Truck Sthaniya"
+                                }]
+                            },
+                            {
+                                "VehicleId": 29025,
+                                "VehicleNumber": "RA-15-GHA-1900",
+                                "NormalizedVehicleNumber": "RA-15-GHA-1900",
+                                "VehicleType": "Truck",
+                                "sanghBranch": "Wrong Branch",
+                                "Owners": [{
+                                    "Name": "Owner Two",
+                                    "OwnerId": 13005,
+                                    "SanghBranch": "  Lumbini Branch "
+                                }]
+                            }
+                        ],
+                        "Paging": { "Page": 1, "PageSize": 100, "TotalItems": 2, "TotalPages": 1 }
+                    }
+                }),
+            ),
+        );
+        let (tqms_url, server_handle) = spawn_mock_tqms_server(pages).await;
+        let (s_data, db_state) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+        let custom_s_data = web::Data::new(Arc::new(ServerData {
+            db: s_data.db.clone(),
+            tqms_client: Arc::new(TQMSClient::with_base_url_and_token(
+                tqms_url,
+                "test-tqms-token".to_string(),
+            )),
+            cache: s_data.cache.clone(),
+        }));
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(custom_s_data)
+                .route(
+                    "/api/v1/tqms/stream_sync/{batch_size}/{concurrency}",
+                    web::get().to(stream_sync_vehicles_tqms),
+                ),
+        )
+        .await;
+
+        let req = actix_web::test::TestRequest::get()
+            .uri("/api/v1/tqms/stream_sync/10/2?format=ndjson")
+            .to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let _ = actix_web::test::read_body(resp).await;
+        server_handle.abort();
+
+        let guard = db_state.lock().await;
+        let table = guard.tables.get("vehicleresource").unwrap();
+        let existing = table.iter().find(|r| r.id == Some(2029)).unwrap();
+        assert_eq!(existing.sangh_branch.as_deref(), Some("One Truck Sthaniya"));
+        assert_eq!(
+            existing.inner_content.as_ref().unwrap()["sanghBranch"],
+            json!("One Truck Sthaniya")
+        );
+
+        let created = table
+            .iter()
+            .find(|r| {
+                r.inner_content
+                    .as_ref()
+                    .and_then(|v| v.get("VehicleId"))
+                    .and_then(Value::as_i64)
+                    == Some(29025)
+            })
+            .unwrap();
+        assert_eq!(created.sangh_branch.as_deref(), Some("Lumbini Branch"));
+        assert_eq!(
+            created.inner_content.as_ref().unwrap()["sanghBranch"],
+            json!("Lumbini Branch")
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_stream_sync_splits_multi_sangh_vehicle_into_copy_per_branch() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        // Existing single multi-branch vehicle row that should be updated for 1st branch and cloned for 2nd branch
+        state.seed(
+            VehicleResource,
+            DatabaseResource {
+                id: Some(3001),
+                resource_name: Some(VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": 39001,
+                    "VehicleNumber": "NA-02-KHA-4455",
+                    "NormalizedVehicleNumber": "NA02KHA4455",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya, One Truck Sthaniya",
+                    "Owners": [{
+                        "Name": "Multi Branch Owner",
+                        "OwnerId": 555,
+                        "SanghBranch": "Loadboard sthaniya,  One Truck Sthaniya "
+                    }]
+                })),
+                external_content: Some(json!({ "createdTime": "2026-01-01T00:00:00Z" })),
+                sangh_branch: Some("Loadboard sthaniya, One Truck Sthaniya".to_string()),
+            },
+        );
+
+        let mut pages = HashMap::new();
+        pages.insert(
+            1,
+            (
+                200,
+                json!({
+                    "Code": 200,
+                    "Message": "Success",
+                    "Data": {
+                        "Data": [{
+                            "VehicleId": 39001,
+                            "VehicleNumber": "NA-02-KHA-4455",
+                            "NormalizedVehicleNumber": "NA02KHA4455",
+                            "VehicleType": "Truck",
+                            "Owners": [{
+                                "Name": "Multi Branch Owner",
+                                "OwnerId": 555,
+                                "SanghBranch": "Loadboard sthaniya,  One Truck Sthaniya "
+                            }]
+                        }],
+                        "Paging": { "Page": 1, "PageSize": 100, "TotalItems": 1, "TotalPages": 1 }
+                    }
+                }),
+            ),
+        );
+        let (tqms_url, server_handle) = spawn_mock_tqms_server(pages).await;
+        let (s_data, db_state) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+        let custom_s_data = web::Data::new(Arc::new(ServerData {
+            db: s_data.db.clone(),
+            tqms_client: Arc::new(TQMSClient::with_base_url_and_token(
+                tqms_url,
+                "test-tqms-token".to_string(),
+            )),
+            cache: s_data.cache.clone(),
+        }));
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(custom_s_data)
+                .route(
+                    "/api/v1/tqms/stream_sync/{batch_size}/{concurrency}",
+                    web::get().to(stream_sync_vehicles_tqms),
+                ),
+        )
+        .await;
+
+        let req = actix_web::test::TestRequest::get()
+            .uri("/api/v1/tqms/stream_sync/10/2?format=ndjson")
+            .to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let _ = actix_web::test::read_body(resp).await;
+
+        {
+            let guard = db_state.lock().await;
+            let table = guard.tables.get("vehicleresource").unwrap();
+            assert_eq!(table.len(), 2, "expected 1 copy per sanghBranch in DB");
+            let branches: Vec<&str> = table
+                .iter()
+                .filter_map(|r| r.sangh_branch.as_deref())
+                .collect();
+            assert!(branches.contains(&"Loadboard sthaniya"));
+            assert!(branches.contains(&"One Truck Sthaniya"));
+            for r in table {
+                assert_eq!(
+                    r.inner_content.as_ref().unwrap()["sanghBranch"].as_str(),
+                    r.sangh_branch.as_deref()
+                );
+            }
+        }
+        assert_eq!(
+            s_data.cache.read().await.read_all(VehicleResource).unwrap().len(),
+            2,
+            "expected both copies preserved in cache"
+        );
+
+        // Second sync is idempotent (no duplicate copies created)
+        let req2 = actix_web::test::TestRequest::get()
+            .uri("/api/v1/tqms/stream_sync/10/2?format=ndjson")
+            .to_request();
+        let resp2 = actix_web::test::call_service(&app, req2).await;
+        assert_eq!(resp2.status(), actix_web::http::StatusCode::OK);
+        let _ = actix_web::test::read_body(resp2).await;
+        server_handle.abort();
+
+        assert_eq!(
+            db_state.lock().await.tables.get("vehicleresource").unwrap().len(),
+            2
         );
     }
 }

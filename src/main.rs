@@ -489,7 +489,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/tqms/sync",
-        "Public",
+        "Bearer JWT (Admin|SuperAdmin)",
         serde_json::json!({}),
         serde_json::json!({ "stream": "SSE / NDJSON sync summary", "sampleVehicles": sample_vehicle }),
     );
@@ -497,7 +497,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/tqms/sync/{concurency}",
-        "Public",
+        "Bearer JWT (Admin|SuperAdmin)",
         serde_json::json!({ "pathParams": { "concurency": 8 } }),
         serde_json::json!({ "stream": "SSE / NDJSON sync summary", "sampleVehicles": sample_vehicle }),
     );
@@ -505,7 +505,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/tqms/stream_sync/{batch_size}/{concurrency}",
-        "Public",
+        "Bearer JWT (Admin|SuperAdmin)",
         serde_json::json!({ "pathParams": { "batch_size": 100, "concurrency": 8 } }),
         serde_json::json!({ "stream": "SSE / NDJSON batch progress", "sampleVehicles": sample_vehicle }),
     );
@@ -534,9 +534,11 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         "Bearer LODBOD_SERVICE_TOKEN or Admin/Operator JWT",
         serde_json::json!({
             "body": {
-                "vehicleId": ctx.vehicle_id,
-                "vehicleNumber": ctx.vehicle_number,
-                "sthaniyaBranch": ctx.branch
+                "vehicles": [{
+                    "vehicleId": ctx.vehicle_id,
+                    "vehicleNumber": ctx.vehicle_number,
+                    "sthaniyaBranch": ctx.branch
+                }]
             }
         }),
         serde_json::json!({
@@ -693,17 +695,88 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/access/me",
-        "Bearer JWT (User|Admin|Operator)",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
         serde_json::json!({}),
         serde_json::json!({ "permissions": sample_perm }),
     );
     push_route(
         &mut routes,
         "GET",
+        "/api/v1/access/branches",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({}),
+        serde_json::json!({
+            "success": true,
+            "isSuperAdmin": false,
+            "allBranches": false,
+            "canSelectAllBranches": false,
+            "sthaniyaBranches": [ctx.branch],
+            "activeFilterBranch": null
+        }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
         "/api/v1/access/user/{user_id}",
-        "Bearer JWT (User|Admin|Operator)",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
         serde_json::json!({ "pathParams": { "user_id": ctx.user_id } }),
         serde_json::json!({ "userId": ctx.user_id, "permissions": sample_perm }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/access/user/{user_id}/branches",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "pathParams": { "user_id": ctx.user_id } }),
+        serde_json::json!({
+            "success": true,
+            "userId": ctx.user_id,
+            "allBranches": false,
+            "sthaniyaBranches": [ctx.branch],
+            "sanghBranch": ctx.branch
+        }),
+    );
+    push_route(
+        &mut routes,
+        "POST",
+        "/api/v1/access/user/{user_id}/branches",
+        "Bearer JWT (Admin|SuperAdmin; allBranches SuperAdmin-only)",
+        serde_json::json!({
+            "pathParams": { "user_id": ctx.user_id },
+            "body": {
+                "sthaniyaBranches": [ctx.branch, "One Truck Sthaniya"],
+                "allBranches": false,
+                "mode": "add"
+            }
+        }),
+        serde_json::json!({
+            "success": true,
+            "userId": ctx.user_id,
+            "allBranches": false,
+            "sthaniyaBranches": [ctx.branch, "One Truck Sthaniya"],
+            "validPermissionResources": [sample_perm]
+        }),
+    );
+    push_route(
+        &mut routes,
+        "PUT",
+        "/api/v1/access/user/{user_id}/branches",
+        "Bearer JWT (Admin|SuperAdmin; allBranches SuperAdmin-only)",
+        serde_json::json!({
+            "pathParams": { "user_id": ctx.user_id },
+            "body": {
+                "sthaniyaBranches": [ctx.branch, "One Truck Sthaniya"],
+                "allBranches": false,
+                "mode": "replace"
+            }
+        }),
+        serde_json::json!({
+            "success": true,
+            "userId": ctx.user_id,
+            "allBranches": false,
+            "sthaniyaBranches": [ctx.branch, "One Truck Sthaniya"],
+            "validPermissionResources": [sample_perm]
+        }),
     );
     push_route(
         &mut routes,
@@ -1125,6 +1198,20 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
             serde_json::json!({ "pathParams": { "search_query": "all", "search_item": "all", "limit": 50, "offset": 0 } }),
             serde_json::json!({ "format": "NDJSON", "sampleRows": r_samples }),
         );
+        push_route(
+            &mut routes,
+            "GET",
+            format!("/api/v1/streams/read/{r_str}/{{batch_size}}/{{offset}}/{{batch_count}}"),
+            "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+            serde_json::json!({
+                "pathParams": {
+                    "batch_size": "25 | none (defaults to 25)",
+                    "offset": "0 | all (last - batch_size) | none (defaults to 0)",
+                    "batch_count": "all | number | none (optional, defaults to all)"
+                }
+            }),
+            serde_json::json!({ "format": "SSE", "sampleRows": r_samples }),
+        );
     }
 
     HttpResponse::Ok().json(serde_json::json!({
@@ -1253,6 +1340,7 @@ pub async fn create_super_admin_user_if_not_exists(db: &Database) {
         "email": email,
         "password": password,
         "role": "SuperAdmin",
+        "allBranches": true,
     });
 
     let resource = DatabaseResource {
@@ -1271,17 +1359,298 @@ pub async fn create_super_admin_user_if_not_exists(db: &Database) {
     }
 }
 
-pub async fn backfill_sangh_branch_for_all_resources(db: &Database) -> ResourceMigrationStats {
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationLogEntry {
+    pub timestamp: String,
+    pub level: &'static str,
+    pub event: &'static str,
+    pub migration: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn push_and_emit_migration_log(logs: &mut Vec<MigrationLogEntry>, entry: MigrationLogEntry) {
+    if let Ok(json) = serde_json::to_string(&entry) {
+        println!("{json}");
+    }
+    logs.push(entry);
+}
+
+async fn apply_migration_batch(
+    db: &Database,
+    resource_name: resource::ResourceName,
+    pending_updates: &[(i32, DatabaseResource)],
+    migration_name: &'static str,
+    logs: &mut Vec<MigrationLogEntry>,
+) -> (usize, usize) {
+    if pending_updates.is_empty() {
+        return (0, 0);
+    }
+    let res_label = resource_name.to_string();
+    match db.update_resources_batch(resource_name, pending_updates).await {
+        Ok((updated_count, errors)) => {
+            let failed_count = errors.len();
+            for (id, err_str) in errors {
+                push_and_emit_migration_log(
+                    logs,
+                    MigrationLogEntry {
+                        timestamp: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        level: "error",
+                        event: "migration_error",
+                        migration: migration_name,
+                        resource: Some(res_label.clone()),
+                        failed: Some(1),
+                        message: Some(format!("Failed to update {res_label} row {id}")),
+                        error: Some(err_str),
+                        ..Default::default()
+                    },
+                );
+            }
+            (updated_count, failed_count)
+        }
+        Err(err) => {
+            let count = pending_updates.len();
+            push_and_emit_migration_log(
+                logs,
+                MigrationLogEntry {
+                    timestamp: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    level: "error",
+                    event: "migration_error",
+                    migration: migration_name,
+                    resource: Some(res_label.clone()),
+                    failed: Some(count),
+                    message: Some(format!(
+                        "Failed batch update on {res_label} ({count} row(s))"
+                    )),
+                    error: Some(format!("{err:?}")),
+                    ..Default::default()
+                },
+            );
+            (0, count)
+        }
+    }
+}
+
+async fn apply_migration_creates(
+    db: &Database,
+    resource_name: resource::ResourceName,
+    pending_creates: &[DatabaseResource],
+    migration_name: &'static str,
+    logs: &mut Vec<MigrationLogEntry>,
+) -> (usize, usize) {
+    if pending_creates.is_empty() {
+        return (0, 0);
+    }
+    let res_label = resource_name.to_string();
+    match db.create_resources_batch(resource_name, pending_creates).await {
+        Ok((created_ids, errors)) => {
+            let created_count = created_ids.len();
+            let failed_count = if errors.is_empty() {
+                0
+            } else {
+                pending_creates.len().saturating_sub(created_count).max(errors.len())
+            };
+            for err_str in errors {
+                push_and_emit_migration_log(
+                    logs,
+                    MigrationLogEntry {
+                        timestamp: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        level: "error",
+                        event: "migration_error",
+                        migration: migration_name,
+                        resource: Some(res_label.clone()),
+                        failed: Some(1),
+                        message: Some(format!("Failed to create split copy in {res_label}")),
+                        error: Some(err_str),
+                        ..Default::default()
+                    },
+                );
+            }
+            (created_count, failed_count)
+        }
+        Err(err) => {
+            let count = pending_creates.len();
+            push_and_emit_migration_log(
+                logs,
+                MigrationLogEntry {
+                    timestamp: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    level: "error",
+                    event: "migration_error",
+                    migration: migration_name,
+                    resource: Some(res_label.clone()),
+                    failed: Some(count),
+                    message: Some(format!(
+                        "Failed batch create on {res_label} ({count} row(s))"
+                    )),
+                    error: Some(format!("{err:?}")),
+                    ..Default::default()
+                },
+            );
+            (0, count)
+        }
+    }
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceMigrationStats {
+    pub updated: usize,
+    #[serde(default)]
+    pub created: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FiscalYearMigrationStats {
+    pub billing_rules: ResourceMigrationStats,
+    pub bills: ResourceMigrationStats,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationExecutionReport {
+    pub sthaniya_stats: ResourceMigrationStats,
+    pub fy_stats: FiscalYearMigrationStats,
+    pub sangh_branch_stats: ResourceMigrationStats,
+    pub sangh_branch_by_resource: serde_json::Map<String, serde_json::Value>,
+    pub duration_ms: u128,
+    pub logs: Vec<MigrationLogEntry>,
+}
+
+async fn backfill_sangh_branch_for_all_resources_with_logs(
+    db: &Database,
+    logs: &mut Vec<MigrationLogEntry>,
+) -> (ResourceMigrationStats, serde_json::Map<String, serde_json::Value>) {
+    let step_start = std::time::Instant::now();
+    push_and_emit_migration_log(
+        logs,
+        MigrationLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            level: "info",
+            event: "migration_step_started",
+            migration: "sanghBranchBackfill",
+            message: Some("Starting sanghBranch backfill across all resource tables".to_string()),
+            ..Default::default()
+        },
+    );
+
     let mut stats = ResourceMigrationStats::default();
+    let mut by_resource = serde_json::Map::new();
     let default_branch = access::get_setting_sangh_branch_from_db(db)
         .await
         .unwrap_or_else(|| "Loadboard sthaniya".to_string());
 
     for &resource_name in &db.resource_name {
+        let res_start = std::time::Instant::now();
+        let res_label = resource_name.to_string();
+        let mut res_stats = ResourceMigrationStats::default();
+
         let items = match db.read_all_resource(resource_name).await {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(err) => {
+                let err_str = format!("{err:?}");
+                res_stats.failed += 1;
+                stats.failed += 1;
+                push_and_emit_migration_log(
+                    logs,
+                    MigrationLogEntry {
+                        timestamp: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        level: "error",
+                        event: "migration_error",
+                        migration: "sanghBranchBackfill",
+                        resource: Some(res_label.clone()),
+                        failed: Some(1),
+                        duration_ms: Some(res_start.elapsed().as_millis()),
+                        message: Some("Failed to read rows for sanghBranch backfill".to_string()),
+                        error: Some(err_str),
+                        ..Default::default()
+                    },
+                );
+                if let Ok(val) = serde_json::to_value(&res_stats) {
+                    by_resource.insert(res_label, val);
+                }
+                continue;
+            }
         };
+
+        let mut pending_updates: Vec<(i32, DatabaseResource)> = Vec::new();
+        let mut pending_creates: Vec<DatabaseResource> = Vec::new();
+
+        fn vehicle_identity_key(res: &DatabaseResource) -> Option<String> {
+            let inner = res.inner_content.as_ref()?;
+            for key in ["VehicleId", "vehicleId"] {
+                if let Some(v) = inner.get(key) {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(format!("id:{}", s));
+                    }
+                    if let Some(n) = v.as_i64() {
+                        return Some(format!("id:{n}"));
+                    }
+                    if let Some(n) = v.as_u64() {
+                        return Some(format!("id:{n}"));
+                    }
+                }
+            }
+            for key in ["VehicleNumber", "vehicleNumber", "NormalizedVehicleNumber"] {
+                if let Some(s) = inner.get(key).and_then(|v| v.as_str()) {
+                    if let Some(norm) = narayani_core::normalize_vehicle_number(s) {
+                        if !norm.is_empty() {
+                            return Some(format!("num:{norm}"));
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        let mut existing_vehicle_branch_keys: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        if resource_name == resource::ResourceName::VehicleResource {
+            for item in &items {
+                let Some(veh_key) = vehicle_identity_key(item)
+                    .or_else(|| item.id.map(|id| format!("rowid:{id}")))
+                else {
+                    continue;
+                };
+                if let Some(col) = item
+                    .sangh_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let split = narayani_core::split_sangh_branches(col);
+                    if split.len() == 1 {
+                        let slug = narayani_core::normalize_tenant_slug(&split[0]);
+                        if !slug.is_empty() {
+                            existing_vehicle_branch_keys.insert((veh_key, slug));
+                        }
+                    }
+                }
+            }
+        }
+
         for mut item in items {
             let Some(id) = item.id else {
                 continue;
@@ -1294,23 +1663,161 @@ pub async fn backfill_sangh_branch_for_all_resources(db: &Database) -> ResourceM
                     .and_then(|r| r.as_str())
                     .is_some_and(crate::permissions::is_super_admin_role);
             if is_super_admin_user {
+                res_stats.skipped += 1;
                 stats.skipped += 1;
                 continue;
             }
+
+            if resource_name == resource::ResourceName::VehicleResource {
+                let mut branches = item
+                    .inner_content
+                    .as_ref()
+                    .map(narayani_core::extract_sangh_branches_from_value)
+                    .unwrap_or_default();
+                if branches.is_empty() {
+                    if let Some(col) = item.sangh_branch.as_deref() {
+                        branches = narayani_core::split_sangh_branches(col);
+                    }
+                }
+                if branches.len() > 1 {
+                    let veh_key =
+                        vehicle_identity_key(&item).unwrap_or_else(|| format!("rowid:{id}"));
+                    let existing_single = item
+                        .sangh_branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|col| {
+                            let s = narayani_core::split_sangh_branches(col);
+                            (s.len() == 1).then(|| s.into_iter().next().unwrap())
+                        })
+                        .filter(|single| {
+                            branches
+                                .iter()
+                                .any(|b| narayani_core::sangh_branch_token_matches(b, single))
+                        });
+                    let primary_branch = existing_single
+                        .or_else(|| {
+                            branches
+                                .iter()
+                                .find(|b| {
+                                    let slug = narayani_core::normalize_tenant_slug(b);
+                                    !existing_vehicle_branch_keys
+                                        .contains(&(veh_key.clone(), slug))
+                                })
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| branches[0].clone());
+
+                    let primary_slug = narayani_core::normalize_tenant_slug(&primary_branch);
+                    existing_vehicle_branch_keys.insert((veh_key.clone(), primary_slug));
+
+                    let col_matches = item.sangh_branch.as_deref() == Some(primary_branch.as_str());
+                    let inner_matches = item
+                        .inner_content
+                        .as_ref()
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|obj| {
+                            obj.get("sanghBranch").and_then(|s| s.as_str())
+                                == Some(primary_branch.as_str())
+                                && !obj.keys().any(|k| {
+                                    k != "sanghBranch"
+                                        && (k.eq_ignore_ascii_case("sanghbranch")
+                                            || k.eq_ignore_ascii_case("sangh_branch"))
+                                })
+                        });
+                    if col_matches && inner_matches {
+                        res_stats.skipped += 1;
+                        stats.skipped += 1;
+                    } else {
+                        let mut primary_item = item.clone();
+                        primary_item.sangh_branch = Some(primary_branch.clone());
+                        if let Some(ref mut inner) = primary_item.inner_content {
+                            narayani_core::set_single_sangh_branch_on_vehicle_value(
+                                inner,
+                                &primary_branch,
+                            );
+                        }
+                        pending_updates.push((id, primary_item));
+                    }
+
+                    for b in branches {
+                        let slug = narayani_core::normalize_tenant_slug(&b);
+                        if slug.is_empty()
+                            || !existing_vehicle_branch_keys.insert((veh_key.clone(), slug))
+                        {
+                            continue;
+                        }
+                        let mut copy = item.clone();
+                        copy.id = None;
+                        copy.sangh_branch = Some(b.clone());
+                        if let Some(ref mut inner) = copy.inner_content {
+                            narayani_core::set_single_sangh_branch_on_vehicle_value(inner, &b);
+                        }
+                        pending_creates.push(copy);
+                    }
+                    continue;
+                }
+            }
+
+            let owner_branch = item
+                .inner_content
+                .as_ref()
+                .and_then(narayani_core::extract_owner_sangh_branch_from_value);
+            if let Some(owner_branch) = owner_branch {
+                let col_matches = item.sangh_branch.as_deref() == Some(owner_branch.as_str());
+                let inner_matches = item
+                    .inner_content
+                    .as_ref()
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|obj| {
+                        obj.get("sanghBranch").and_then(|s| s.as_str())
+                            == Some(owner_branch.as_str())
+                            && !obj.keys().any(|k| {
+                                k != "sanghBranch"
+                                    && (k.eq_ignore_ascii_case("sanghbranch")
+                                        || k.eq_ignore_ascii_case("sangh_branch"))
+                            })
+                    });
+                if col_matches && inner_matches {
+                    res_stats.skipped += 1;
+                    stats.skipped += 1;
+                    continue;
+                }
+                item.sangh_branch = Some(owner_branch);
+                if let Some(ref mut inner) = item.inner_content {
+                    narayani_core::sync_vehicle_sangh_branch_from_owners(inner);
+                }
+                pending_updates.push((id, item));
+                continue;
+            }
+
             let existing_col = item
                 .sangh_branch
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
-            let derived = narayani_core::extract_sangh_branch_from_resource(&item)
+            let derived = existing_col
+                .clone()
+                .or_else(|| {
+                    item.inner_content
+                        .as_ref()
+                        .and_then(narayani_core::extract_direct_sangh_branch_from_value)
+                })
+                .or_else(|| {
+                    item.external_content
+                        .as_ref()
+                        .and_then(narayani_core::extract_direct_sangh_branch_from_value)
+                })
                 .unwrap_or_else(|| default_branch.clone());
             let needs_inner_update = item
                 .inner_content
                 .as_ref()
-                .and_then(narayani_core::extract_sangh_branch_from_value)
+                .and_then(narayani_core::extract_direct_sangh_branch_from_value)
                 .is_none();
             if existing_col.is_some() && !needs_inner_update {
+                res_stats.skipped += 1;
                 stats.skipped += 1;
                 continue;
             }
@@ -1320,36 +1827,123 @@ pub async fn backfill_sangh_branch_for_all_resources(db: &Database) -> ResourceM
                     narayani_core::set_sangh_branch_on_value(inner, &derived);
                 }
             }
-            match db.update_resource(resource_name, id, &item).await {
-                Ok(()) => stats.updated += 1,
-                Err(_) => stats.failed += 1,
+            pending_updates.push((id, item));
+        }
+
+        let (updated_count, failed_count) = apply_migration_batch(
+            db,
+            resource_name,
+            &pending_updates,
+            "sanghBranchBackfill",
+            logs,
+        )
+        .await;
+        res_stats.updated += updated_count;
+        stats.updated += updated_count;
+        res_stats.failed += failed_count;
+        stats.failed += failed_count;
+
+        let (created_count, create_failed_count) = apply_migration_creates(
+            db,
+            resource_name,
+            &pending_creates,
+            "sanghBranchBackfill",
+            logs,
+        )
+        .await;
+        res_stats.created += created_count;
+        stats.created += created_count;
+        res_stats.failed += create_failed_count;
+        stats.failed += create_failed_count;
+
+        let res_duration = res_start.elapsed().as_millis();
+        push_and_emit_migration_log(
+            logs,
+            MigrationLogEntry {
+                timestamp: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                level: if res_stats.failed > 0 { "warn" } else { "info" },
+                event: "migration_resource_completed",
+                migration: "sanghBranchBackfill",
+                resource: Some(res_label.clone()),
+                updated: Some(res_stats.updated),
+                created: (res_stats.created > 0).then_some(res_stats.created),
+                skipped: Some(res_stats.skipped),
+                failed: Some(res_stats.failed),
+                duration_ms: Some(res_duration),
+                ..Default::default()
+            },
+        );
+        if let Ok(mut val) = serde_json::to_value(&res_stats) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("durationMs".to_string(), serde_json::json!(res_duration));
             }
+            by_resource.insert(res_label, val);
         }
     }
 
     if let Err(err) = db.ensure_row_level_security().await {
-        eprintln!("Failed to enforce PostgreSQL RLS during backfill: {:?}", err);
+        push_and_emit_migration_log(
+            logs,
+            MigrationLogEntry {
+                timestamp: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                level: "error",
+                event: "migration_error",
+                migration: "sanghBranchBackfill",
+                failed: Some(1),
+                message: Some("Failed to enforce PostgreSQL RLS during backfill".to_string()),
+                error: Some(format!("{err:?}")),
+                ..Default::default()
+            },
+        );
     }
 
-    stats
+    push_and_emit_migration_log(
+        logs,
+        MigrationLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            level: if stats.failed > 0 { "warn" } else { "info" },
+            event: "migration_step_completed",
+            migration: "sanghBranchBackfill",
+            updated: Some(stats.updated),
+            created: (stats.created > 0).then_some(stats.created),
+            skipped: Some(stats.skipped),
+            failed: Some(stats.failed),
+            duration_ms: Some(step_start.elapsed().as_millis()),
+            message: Some("Completed sanghBranch backfill across all resources".to_string()),
+            ..Default::default()
+        },
+    );
+
+    (stats, by_resource)
 }
 
-#[derive(Debug, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResourceMigrationStats {
-    pub updated: usize,
-    pub skipped: usize,
-    pub failed: usize,
+pub async fn backfill_sangh_branch_for_all_resources(db: &Database) -> ResourceMigrationStats {
+    let mut logs = Vec::new();
+    backfill_sangh_branch_for_all_resources_with_logs(db, &mut logs)
+        .await
+        .0
 }
 
-#[derive(Debug, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FiscalYearMigrationStats {
-    pub billing_rules: ResourceMigrationStats,
-    pub bills: ResourceMigrationStats,
-}
+async fn run_sthaniya_branch_migration_with_logs(
+    db: &Database,
+    logs: &mut Vec<MigrationLogEntry>,
+) -> ResourceMigrationStats {
+    let step_start = std::time::Instant::now();
+    push_and_emit_migration_log(
+        logs,
+        MigrationLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            level: "info",
+            event: "migration_step_started",
+            migration: "sthaniyaBranch",
+            resource: Some("BillingRuleResource".to_string()),
+            message: Some("Starting sthaniyaBranch migration on BillingRuleResource".to_string()),
+            ..Default::default()
+        },
+    );
 
-pub async fn run_sthaniya_branch_migration(db: &Database) -> ResourceMigrationStats {
     let mut stats = ResourceMigrationStats::default();
     let items = match db
         .read_all_resource(resource::ResourceName::BillingRuleResource)
@@ -1357,14 +1951,31 @@ pub async fn run_sthaniya_branch_migration(db: &Database) -> ResourceMigrationSt
     {
         Ok(items) => items,
         Err(err) => {
-            eprintln!(
-                "Failed to read BillingRuleResource for sthaniyaBranch migration: {:?}",
-                err
+            stats.failed += 1;
+            push_and_emit_migration_log(
+                logs,
+                MigrationLogEntry {
+                    timestamp: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    level: "error",
+                    event: "migration_error",
+                    migration: "sthaniyaBranch",
+                    resource: Some("BillingRuleResource".to_string()),
+                    failed: Some(1),
+                    duration_ms: Some(step_start.elapsed().as_millis()),
+                    message: Some(
+                        "Failed to read BillingRuleResource for sthaniyaBranch migration"
+                            .to_string(),
+                    ),
+                    error: Some(format!("{err:?}")),
+                    ..Default::default()
+                },
             );
             return stats;
         }
     };
 
+    let mut pending_updates: Vec<(i32, DatabaseResource)> = Vec::new();
     for mut item in items {
         let Some(id) = item.id else {
             continue;
@@ -1383,40 +1994,76 @@ pub async fn run_sthaniya_branch_migration(db: &Database) -> ResourceMigrationSt
             "sthaniyaBranch".to_string(),
             serde_json::Value::String("Loadboard sthaniya".to_string()),
         );
-
-        match db
-            .update_resource(resource::ResourceName::BillingRuleResource, id, &item)
-            .await
-        {
-            Ok(()) => stats.updated += 1,
-            Err(err) => {
-                stats.failed += 1;
-                eprintln!(
-                    "Failed to update BillingRuleResource {} with sthaniyaBranch: {:?}",
-                    id, err
-                );
-            }
-        }
+        pending_updates.push((id, item));
     }
 
-    println!(
-        "BillingRuleResource sthaniyaBranch migration complete: {} updated, {} already up-to-date",
-        stats.updated, stats.skipped
+    let (updated_count, failed_count) = apply_migration_batch(
+        db,
+        resource::ResourceName::BillingRuleResource,
+        &pending_updates,
+        "sthaniyaBranch",
+        logs,
+    )
+    .await;
+    stats.updated += updated_count;
+    stats.failed += failed_count;
+
+    push_and_emit_migration_log(
+        logs,
+        MigrationLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            level: if stats.failed > 0 { "warn" } else { "info" },
+            event: "migration_step_completed",
+            migration: "sthaniyaBranch",
+            resource: Some("BillingRuleResource".to_string()),
+            updated: Some(stats.updated),
+            skipped: Some(stats.skipped),
+            failed: Some(stats.failed),
+            duration_ms: Some(step_start.elapsed().as_millis()),
+            message: Some("Completed BillingRuleResource sthaniyaBranch migration".to_string()),
+            ..Default::default()
+        },
     );
     stats
+}
+
+pub async fn run_sthaniya_branch_migration(db: &Database) -> ResourceMigrationStats {
+    let mut logs = Vec::new();
+    run_sthaniya_branch_migration_with_logs(db, &mut logs).await
 }
 
 pub async fn add_sthaniya_branch_to_billing_rule_resources(db: &Database) {
     let _ = run_sthaniya_branch_migration(db).await;
 }
 
-pub async fn run_fiscal_year_migration(db: &Database) -> FiscalYearMigrationStats {
+async fn run_fiscal_year_migration_with_logs(
+    db: &Database,
+    logs: &mut Vec<MigrationLogEntry>,
+) -> FiscalYearMigrationStats {
+    let step_start = std::time::Instant::now();
+    push_and_emit_migration_log(
+        logs,
+        MigrationLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            level: "info",
+            event: "migration_step_started",
+            migration: "fiscalYearIdToFiscalYear",
+            message: Some(
+                "Starting fiscalYearId -> fiscalYear key migration on BillingRuleResource and BillResource"
+                    .to_string(),
+            ),
+            ..Default::default()
+        },
+    );
+
     let mut all_stats = FiscalYearMigrationStats::default();
 
     for resource_name in [
         resource::ResourceName::BillingRuleResource,
         resource::ResourceName::BillResource,
     ] {
+        let res_start = std::time::Instant::now();
+        let res_label = resource_name.to_string();
         let stats = match resource_name {
             resource::ResourceName::BillingRuleResource => &mut all_stats.billing_rules,
             _ => &mut all_stats.bills,
@@ -1425,14 +2072,28 @@ pub async fn run_fiscal_year_migration(db: &Database) -> FiscalYearMigrationStat
         let items = match db.read_all_resource(resource_name).await {
             Ok(items) => items,
             Err(err) => {
-                eprintln!(
-                    "Failed to read {:?} for fiscalYearId migration: {:?}",
-                    resource_name, err
+                stats.failed += 1;
+                push_and_emit_migration_log(
+                    logs,
+                    MigrationLogEntry {
+                        timestamp: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        level: "error",
+                        event: "migration_error",
+                        migration: "fiscalYearIdToFiscalYear",
+                        resource: Some(res_label),
+                        failed: Some(1),
+                        duration_ms: Some(res_start.elapsed().as_millis()),
+                        message: Some("Failed to read resource for fiscalYearId migration".to_string()),
+                        error: Some(format!("{err:?}")),
+                        ..Default::default()
+                    },
                 );
                 continue;
             }
         };
 
+        let mut pending_updates: Vec<(i32, DatabaseResource)> = Vec::new();
         for mut item in items {
             let Some(id) = item.id else {
                 continue;
@@ -1474,42 +2135,177 @@ pub async fn run_fiscal_year_migration(db: &Database) -> FiscalYearMigrationStat
             }
 
             item.inner_content = Some(serde_json::Value::Object(new_map));
-
-            match db.update_resource(resource_name, id, &item).await {
-                Ok(()) => stats.updated += 1,
-                Err(err) => {
-                    stats.failed += 1;
-                    eprintln!(
-                        "Failed to migrate fiscalYearId on {:?} {}: {:?}",
-                        resource_name, id, err
-                    );
-                }
-            }
+            pending_updates.push((id, item));
         }
 
-        println!(
-            "{:?} fiscalYearId -> fiscalYear migration complete: {} updated, {} skipped",
-            resource_name, stats.updated, stats.skipped
+        let (updated_count, failed_count) = apply_migration_batch(
+            db,
+            resource_name,
+            &pending_updates,
+            "fiscalYearIdToFiscalYear",
+            logs,
+        )
+        .await;
+        stats.updated += updated_count;
+        stats.failed += failed_count;
+
+        push_and_emit_migration_log(
+            logs,
+            MigrationLogEntry {
+                timestamp: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                level: if stats.failed > 0 { "warn" } else { "info" },
+                event: "migration_resource_completed",
+                migration: "fiscalYearIdToFiscalYear",
+                resource: Some(res_label),
+                updated: Some(stats.updated),
+                skipped: Some(stats.skipped),
+                failed: Some(stats.failed),
+                duration_ms: Some(res_start.elapsed().as_millis()),
+                ..Default::default()
+            },
         );
     }
 
+    let total_updated = all_stats.billing_rules.updated + all_stats.bills.updated;
+    let total_skipped = all_stats.billing_rules.skipped + all_stats.bills.skipped;
+    let total_failed = all_stats.billing_rules.failed + all_stats.bills.failed;
+    push_and_emit_migration_log(
+        logs,
+        MigrationLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            level: if total_failed > 0 { "warn" } else { "info" },
+            event: "migration_step_completed",
+            migration: "fiscalYearIdToFiscalYear",
+            updated: Some(total_updated),
+            skipped: Some(total_skipped),
+            failed: Some(total_failed),
+            duration_ms: Some(step_start.elapsed().as_millis()),
+            message: Some("Completed fiscalYearId -> fiscalYear migration".to_string()),
+            ..Default::default()
+        },
+    );
+
     all_stats
+}
+
+pub async fn run_fiscal_year_migration(db: &Database) -> FiscalYearMigrationStats {
+    let mut logs = Vec::new();
+    run_fiscal_year_migration_with_logs(db, &mut logs).await
 }
 
 pub async fn migrate_fiscal_year_id_to_fiscal_year(db: &Database) {
     let _ = run_fiscal_year_migration(db).await;
 }
 
-pub async fn run_migrations_handler(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
-    let sthaniya_stats = run_sthaniya_branch_migration(&s_data.db).await;
-    let fy_stats = run_fiscal_year_migration(&s_data.db).await;
-    let sangh_branch_stats = backfill_sangh_branch_for_all_resources(&s_data.db).await;
+pub async fn execute_all_migrations(db: &Database) -> MigrationExecutionReport {
+    let run_start = std::time::Instant::now();
+    let mut logs = Vec::new();
+    push_and_emit_migration_log(
+        &mut logs,
+        MigrationLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            level: "info",
+            event: "migration_run_started",
+            migration: "all",
+            message: Some("Starting database migrations".to_string()),
+            ..Default::default()
+        },
+    );
 
-    let rules_changed = sthaniya_stats.updated > 0 || fy_stats.billing_rules.updated > 0;
-    let bills_changed = fy_stats.bills.updated > 0 || sangh_branch_stats.updated > 0;
+    let sthaniya_stats = run_sthaniya_branch_migration_with_logs(db, &mut logs).await;
+    let fy_stats = run_fiscal_year_migration_with_logs(db, &mut logs).await;
+    let (sangh_branch_stats, sangh_branch_by_resource) =
+        backfill_sangh_branch_for_all_resources_with_logs(db, &mut logs).await;
+
+    let total_updated = sthaniya_stats.updated
+        + fy_stats.billing_rules.updated
+        + fy_stats.bills.updated
+        + sangh_branch_stats.updated;
+    let total_created = sangh_branch_stats.created;
+    let total_skipped = sthaniya_stats.skipped
+        + fy_stats.billing_rules.skipped
+        + fy_stats.bills.skipped
+        + sangh_branch_stats.skipped;
+    let total_failed = sthaniya_stats.failed
+        + fy_stats.billing_rules.failed
+        + fy_stats.bills.failed
+        + sangh_branch_stats.failed;
+    let duration_ms = run_start.elapsed().as_millis();
+
+    push_and_emit_migration_log(
+        &mut logs,
+        MigrationLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            level: if total_failed > 0 { "warn" } else { "info" },
+            event: "migration_run_completed",
+            migration: "all",
+            updated: Some(total_updated),
+            created: (total_created > 0).then_some(total_created),
+            skipped: Some(total_skipped),
+            failed: Some(total_failed),
+            duration_ms: Some(duration_ms),
+            message: Some("All database migrations finished".to_string()),
+            ..Default::default()
+        },
+    );
+
+    MigrationExecutionReport {
+        sthaniya_stats,
+        fy_stats,
+        sangh_branch_stats,
+        sangh_branch_by_resource,
+        duration_ms,
+        logs,
+    }
+}
+
+pub async fn run_migrations_handler(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
+    let report = execute_all_migrations(&s_data.db).await;
+
+    let rules_changed =
+        report.sthaniya_stats.updated > 0 || report.fy_stats.billing_rules.updated > 0;
+    let bills_changed = report.fy_stats.bills.updated > 0;
+    let sangh_changed =
+        report.sangh_branch_stats.updated > 0 || report.sangh_branch_stats.created > 0;
     let mut cache_refreshed = false;
 
-    if rules_changed || bills_changed {
+    if sangh_changed {
+        let resources_to_reload: Vec<resource::ResourceName> = s_data
+            .db
+            .resource_name
+            .iter()
+            .copied()
+            .filter(|r| {
+                !matches!(
+                    r,
+                    resource::ResourceName::UserResource
+                        | resource::ResourceName::PermissionResource
+                )
+            })
+            .collect();
+        let mut reloaded_all = Vec::with_capacity(resources_to_reload.len());
+        for res_name in resources_to_reload {
+            if let Ok(items) = s_data.db.read_all_resource(res_name).await {
+                reloaded_all.push((res_name, items));
+            }
+        }
+        let mut cache = s_data.cache.write().await;
+        for (res_name, items) in reloaded_all {
+            let items = if res_name == resource::ResourceName::VehicleResource {
+                cache::Cache::deduplicate_vehicle_resources(items)
+            } else {
+                items
+            };
+            for item in items {
+                if let Some(id) = item.id {
+                    cache.write(res_name, id, item);
+                }
+            }
+        }
+        cache.rebuild_derived_indexes();
+        cache_refreshed = true;
+    } else if rules_changed || bills_changed {
         let reloaded_rules = if rules_changed {
             s_data
                 .db
@@ -1550,17 +2346,25 @@ pub async fn run_migrations_handler(s_data: web::Data<Arc<ServerData>>) -> HttpR
 
     HttpResponse::Ok().json(serde_json::json!({
         "success": true,
+        "durationMs": report.duration_ms,
         "migrations": {
             "sthaniyaBranch": {
                 "resource": "BillingRuleResource",
-                "updated": sthaniya_stats.updated,
-                "skipped": sthaniya_stats.skipped,
-                "failed": sthaniya_stats.failed,
+                "updated": report.sthaniya_stats.updated,
+                "skipped": report.sthaniya_stats.skipped,
+                "failed": report.sthaniya_stats.failed,
             },
-            "fiscalYearIdToFiscalYear": fy_stats,
-            "sanghBranchBackfill": sangh_branch_stats,
+            "fiscalYearIdToFiscalYear": report.fy_stats,
+            "sanghBranchBackfill": {
+                "updated": report.sangh_branch_stats.updated,
+                "created": report.sangh_branch_stats.created,
+                "skipped": report.sangh_branch_stats.skipped,
+                "failed": report.sangh_branch_stats.failed,
+                "byResource": report.sangh_branch_by_resource,
+            },
         },
         "cacheRefreshed": cache_refreshed,
+        "logs": report.logs,
     }))
 }
 
@@ -1614,10 +2418,67 @@ async fn main() -> std::io::Result<()> {
     let mut db = Database::new(client.clone());
 
     if env::args().any(|arg| arg == "--run-migrations") {
-        add_sthaniya_branch_to_billing_rule_resources(&db).await;
-        migrate_fiscal_year_id_to_fiscal_year(&db).await;
-        let _ = backfill_sangh_branch_for_all_resources(&db).await;
-        println!("One-off migrations finished; exiting (--run-migrations).");
+        let mut setup_logs = Vec::new();
+        if let Err(e) = db.create_tables().await {
+            push_and_emit_migration_log(
+                &mut setup_logs,
+                MigrationLogEntry {
+                    timestamp: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    level: "error",
+                    event: "migration_error",
+                    migration: "setup",
+                    failed: Some(1),
+                    message: Some("Failed to ensure resource tables before migration".to_string()),
+                    error: Some(format!("{e:?}")),
+                    ..Default::default()
+                },
+            );
+        }
+        if let Err(e) = db.ensure_row_level_security().await {
+            push_and_emit_migration_log(
+                &mut setup_logs,
+                MigrationLogEntry {
+                    timestamp: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    level: "error",
+                    event: "migration_error",
+                    migration: "setup",
+                    failed: Some(1),
+                    message: Some("Failed to ensure PostgreSQL RLS before migration".to_string()),
+                    error: Some(format!("{e:?}")),
+                    ..Default::default()
+                },
+            );
+        } else {
+            db.enable_rls_session();
+        }
+        let report = execute_all_migrations(&db).await;
+        if let Ok(summary_json) = serde_json::to_string_pretty(&serde_json::json!({
+            "success": true,
+            "mode": "cli",
+            "durationMs": report.duration_ms,
+            "migrations": {
+                "sthaniyaBranch": {
+                    "resource": "BillingRuleResource",
+                    "updated": report.sthaniya_stats.updated,
+                    "skipped": report.sthaniya_stats.skipped,
+                    "failed": report.sthaniya_stats.failed,
+                },
+                "fiscalYearIdToFiscalYear": report.fy_stats,
+                "sanghBranchBackfill": {
+                    "updated": report.sangh_branch_stats.updated,
+                    "created": report.sangh_branch_stats.created,
+                    "skipped": report.sangh_branch_stats.skipped,
+                    "failed": report.sangh_branch_stats.failed,
+                    "byResource": report.sangh_branch_by_resource,
+                },
+            },
+            "setupLogs": setup_logs,
+            "logs": report.logs,
+        })) {
+            println!("{summary_json}");
+        }
         return Ok(());
     }
     
@@ -1691,6 +2552,9 @@ async fn main() -> std::io::Result<()> {
                 "X-Total-Items",
                 "X-Total-Pages",
                 "X-Starting-Offset",
+                "X-Returned-Items",
+                "X-Total-Batches",
+                "X-Batch-Count",
             ])
             .max_age(3600);
         App::new()
@@ -1843,24 +2707,37 @@ async fn main() -> std::io::Result<()> {
                     .service(
                         web::resource("/sync")
                             .route(web::get().to(tqms_integration::sync_vehicles_tqms))
-                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::Admin,
+                                roles::Roles::SuperAdmin,
+                            ])),
                     )
                     .service(
                         web::resource("/sync/{concurency}")
                             .route(
                                 web::get().to(tqms_integration::sync_vehicle_tqms_concurrency_limited),
                             )
-                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::Admin,
+                                roles::Roles::SuperAdmin,
+                            ])),
                     )
                     .service(
                         web::resource("/stream_sync/{batch_size}/{concurrency}")
                             .route(web::get().to(tqms_integration::stream_sync_vehicles_tqms))
-                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::Admin,
+                                roles::Roles::SuperAdmin,
+                            ])),
                     ),
             )
             .service(
                 web::scope("/api/v1/streams")
                 .route("/search/{resource_name}/{search_query}/{search_item}/{limit}/{offset}", web::get().to(api_stream::search))
+                .route("/read/{resource_name}/{batch_size}/{offset}/{batch_count}", web::get().to(api_stream::read_all_sse))
+                .route("/read/{resource_name}/{batch_size}/{offset}", web::get().to(api_stream::read_all_sse_without_batch_count))
+                .route("/read/{resource_name}/{batch_size}", web::get().to(api_stream::read_all_sse_without_offset))
+                .route("/read/{resource_name}", web::get().to(api_stream::read_all_sse_default))
                 .wrap(actix_web::middleware::Compress::default())
                 .wrap(middleware::AuthMiddleware::with_roles(&[
                     roles::Roles::User,
@@ -2529,6 +3406,7 @@ mod tests {
         let body: serde_json::Value = test::read_body_json(resp).await;
         assert_eq!(body["success"], true);
         assert_eq!(body["cacheRefreshed"], true);
+        assert!(body["durationMs"].as_u64().is_some());
         assert_eq!(body["migrations"]["sthaniyaBranch"]["updated"], 1);
         assert_eq!(
             body["migrations"]["fiscalYearIdToFiscalYear"]["billingRules"]["updated"],
@@ -2538,6 +3416,11 @@ mod tests {
             body["migrations"]["fiscalYearIdToFiscalYear"]["bills"]["updated"],
             1
         );
+        assert!(body["migrations"]["sanghBranchBackfill"]["byResource"].is_object());
+        let logs = body["logs"].as_array().expect("logs should be JSON array");
+        assert!(logs.iter().any(|e| e["event"] == "migration_run_started"));
+        assert!(logs.iter().any(|e| e["event"] == "migration_step_completed"));
+        assert!(logs.iter().any(|e| e["event"] == "migration_run_completed"));
 
         // Check DB state updated
         {
@@ -2715,6 +3598,150 @@ mod tests {
 
         let stats2 = backfill_sangh_branch_for_all_resources(&s_data.db).await;
         assert_eq!(stats2.updated, 0);
+        assert_eq!(stats2.failed, 0);
+    }
+
+    #[actix_web::test]
+    async fn test_backfill_repairs_vehicle_sangh_branch_from_owner_sangh_branch() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "integrations": { "tqms": { "SanghBranch": "Loadboard sthaniya" } }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(2029),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "Owners": [{
+                        "Name": "Rose  ggggg",
+                        "Type": "Main Owner",
+                        "Phone": "9845055552",
+                        "Address": "Bagmati Province (P3), Kathmandu, nakkhu, nakkhu",
+                        "OwnerId": 13004,
+                        "SanghBranch": " One Truck Sthaniya",
+                        "IsIndividual": false,
+                        "IsDummyPhoneUsed": false,
+                        "CitizenshipNumber": null,
+                        "VerificationStatus": false,
+                        "LinkedVehicleOwnerId": 0
+                    }],
+                    "VehicleId": 29024,
+                    "VehicleType": "5 pangree",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Registration": { "Status": "ACTIVE" },
+                    "VehicleNumber": "RA-15-GHA-1899",
+                    "NormalizedVehicleNumber": "RA-15-GHA-1899"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+
+        let (s_data, db_state) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+
+        let stats = backfill_sangh_branch_for_all_resources(&s_data.db).await;
+        assert_eq!(stats.updated, 1);
+        assert_eq!(stats.failed, 0);
+
+        {
+            let guard = db_state.lock().await;
+            let vehicles = guard.tables.get("vehicleresource").unwrap();
+            let v2029 = vehicles.iter().find(|v| v.id == Some(2029)).unwrap();
+            assert_eq!(v2029.sangh_branch.as_deref(), Some("One Truck Sthaniya"));
+            assert_eq!(
+                v2029.inner_content.as_ref().unwrap()["sanghBranch"],
+                serde_json::json!("One Truck Sthaniya")
+            );
+        }
+
+        // Second run is idempotent
+        let stats2 = backfill_sangh_branch_for_all_resources(&s_data.db).await;
+        assert_eq!(stats2.updated, 0);
+        assert_eq!(stats2.failed, 0);
+    }
+
+    #[actix_web::test]
+    async fn test_backfill_splits_multi_sangh_vehicle_into_copy_per_branch() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "integrations": { "tqms": { "SanghBranch": "Loadboard sthaniya" } }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(501),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "Owners": [{
+                        "Name": "Multi Sangh Owner",
+                        "OwnerId": 4401,
+                        "SanghBranch": "Loadboard sthaniya, One Truck Sthaniya"
+                    }],
+                    "VehicleId": 99051,
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya, One Truck Sthaniya",
+                    "VehicleNumber": "NA-02-KHA-5555",
+                    "NormalizedVehicleNumber": "NA02KHA5555"
+                })),
+                external_content: Some(serde_json::json!({ "createdTime": "2026-01-01T00:00:00Z" })),
+                sangh_branch: Some("Loadboard sthaniya, One Truck Sthaniya".to_string()),
+            },
+        );
+
+        let (s_data, db_state) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+
+        let stats1 = backfill_sangh_branch_for_all_resources(&s_data.db).await;
+        assert_eq!(stats1.updated, 1);
+        assert_eq!(stats1.created, 1);
+        assert_eq!(stats1.failed, 0);
+
+        let vehicles = {
+            let guard = db_state.lock().await;
+            guard.tables.get("vehicleresource").cloned().unwrap()
+        };
+        assert_eq!(vehicles.len(), 2);
+        let branches: Vec<&str> = vehicles
+            .iter()
+            .filter_map(|v| v.sangh_branch.as_deref())
+            .collect();
+        assert!(branches.contains(&"Loadboard sthaniya"));
+        assert!(branches.contains(&"One Truck Sthaniya"));
+        for v in &vehicles {
+            assert_eq!(
+                v.inner_content.as_ref().unwrap()["sanghBranch"].as_str(),
+                v.sangh_branch.as_deref()
+            );
+        }
+
+        // Both split copies survive Cache::deduplicate_vehicle_resources
+        let deduped = cache::Cache::deduplicate_vehicle_resources(vehicles);
+        assert_eq!(deduped.len(), 2);
+
+        // Second run is idempotent
+        let stats2 = backfill_sangh_branch_for_all_resources(&s_data.db).await;
+        assert_eq!(stats2.updated, 0);
+        assert_eq!(stats2.created, 0);
         assert_eq!(stats2.failed, 0);
     }
 }

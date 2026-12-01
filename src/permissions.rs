@@ -185,21 +185,25 @@ fn resolve_tenant_from_cache(cache: &Cache) -> Option<String> {
 
 /// Resolves the tenant slug for a request.
 /// Header overrides (`X-Tenant-Id` / `X-Sangh-Branch`) are accepted only for unauthenticated
-/// unit-test requests or authenticated `SuperAdmin` callers; non-SuperAdmin callers cannot spoof tenant headers.
+/// unit-test requests, authenticated `SuperAdmin` callers, `allBranches` callers, or when matching
+/// one of a multi-branch caller's assigned branches.
 pub async fn resolve_request_tenant_id(req: Option<&HttpRequest>, s_data: &ServerData) -> String {
     if let Some(r) = req {
         let claims_opt = r.extensions().get::<crate::auth::Claims>().cloned();
+        let hdr_raw = r
+            .headers()
+            .get("X-Tenant-Id")
+            .or_else(|| r.headers().get("X-Sangh-Branch"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !narayani_core::is_all_branches_token(s));
+
         let allow_header_override = claims_opt
             .as_ref()
-            .is_none_or(|c| c.is_super_admin());
+            .is_none_or(|c| c.has_all_branches());
 
         if allow_header_override {
-            if let Some(raw_hdr) = r
-                .headers()
-                .get("X-Tenant-Id")
-                .or_else(|| r.headers().get("X-Sangh-Branch"))
-                .and_then(|v| v.to_str().ok())
-            {
+            if let Some(raw_hdr) = hdr_raw {
                 let slug = normalize_tenant_id(raw_hdr);
                 if !slug.is_empty() {
                     return slug;
@@ -208,13 +212,35 @@ pub async fn resolve_request_tenant_id(req: Option<&HttpRequest>, s_data: &Serve
         }
 
         if let Some(claims) = claims_opt {
-            if let Some(sb) = claims.effective_sangh_branch() {
-                let slug = normalize_tenant_id(sb);
-                if !slug.is_empty() {
-                    return slug;
+            if !claims.has_all_branches() {
+                if let Some(sb) = claims.effective_sangh_branch() {
+                    if let Some(raw_hdr) = hdr_raw {
+                        if narayani_core::sangh_branch_list_matches(sb, raw_hdr) {
+                            let slug = normalize_tenant_id(raw_hdr);
+                            if !slug.is_empty() {
+                                return slug;
+                            }
+                        }
+                    }
+                    if let Some(primary) = narayani_core::primary_sangh_branch(sb) {
+                        let slug = normalize_tenant_id(&primary);
+                        if !slug.is_empty() {
+                            return slug;
+                        }
+                    }
                 }
             }
-            if let Some(t) = claims.tenant_id.as_deref() {
+            if let Some(t) = claims
+                .tenant_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| {
+                    !t.is_empty()
+                        && !t.eq_ignore_ascii_case("default")
+                        && !t.eq_ignore_ascii_case("platform")
+                        && !narayani_core::is_all_branches_token(t)
+                })
+            {
                 let slug = normalize_tenant_id(t);
                 if !slug.is_empty() {
                     return slug;
@@ -237,8 +263,6 @@ pub async fn resolve_request_tenant_id(req: Option<&HttpRequest>, s_data: &Serve
 struct CallerSnapshot {
     user_id: Option<i32>,
     role_name: String,
-    tenant_id: Option<String>,
-    sangh_branch: Option<String>,
     is_super_admin: bool,
 }
 
@@ -247,8 +271,6 @@ fn extract_caller_snapshot(req: &HttpRequest) -> Option<CallerSnapshot> {
     ext.get::<crate::auth::Claims>().map(|c| CallerSnapshot {
         user_id: c.user_id,
         role_name: c.effective_role_name(),
-        tenant_id: c.tenant_id.clone(),
-        sangh_branch: c.effective_sangh_branch().map(String::from),
         is_super_admin: c.is_super_admin(),
     })
 }
@@ -312,44 +334,7 @@ pub async fn enforce_request_permission(
     let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
     let norm_act = normalize_action_token(action_name);
 
-    let allow_header_override = caller.as_ref().is_none_or(|s| s.is_super_admin);
-    let tenant_id = if allow_header_override {
-        if let Some(raw_hdr) = req
-            .headers()
-            .get("X-Tenant-Id")
-            .or_else(|| req.headers().get("X-Sangh-Branch"))
-            .and_then(|v| v.to_str().ok())
-        {
-            let slug = normalize_tenant_id(raw_hdr);
-            if slug.is_empty() {
-                resolve_request_tenant_id(Some(req), s_data).await
-            } else {
-                slug
-            }
-        } else {
-            resolve_request_tenant_id(Some(req), s_data).await
-        }
-    } else if let Some(ref snap) = caller {
-        if let Some(ref sb) = snap.sangh_branch {
-            let slug = normalize_tenant_id(sb);
-            if !slug.is_empty() {
-                slug
-            } else {
-                resolve_request_tenant_id(Some(req), s_data).await
-            }
-        } else if let Some(ref t) = snap.tenant_id {
-            let slug = normalize_tenant_id(t);
-            if !slug.is_empty() {
-                slug
-            } else {
-                resolve_request_tenant_id(Some(req), s_data).await
-            }
-        } else {
-            resolve_request_tenant_id(Some(req), s_data).await
-        }
-    } else {
-        resolve_request_tenant_id(Some(req), s_data).await
-    };
+    let tenant_id = resolve_request_tenant_id(Some(req), s_data).await;
 
     // Platform SuperAdmin works across tenants in code, still respecting system immutable logs/audit
     if let Some(ref snap) = caller {

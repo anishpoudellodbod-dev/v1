@@ -466,6 +466,7 @@ impl Cache {
             }
         }
 
+        let incoming_branch_key = Self::vehicle_branch_dedup_key(&resource);
         let incoming_vid = resource
             .inner_content
             .as_ref()
@@ -482,6 +483,9 @@ impl Cache {
             .filter_map(|(&existing_key, existing_res)| {
                 if existing_key == id {
                     return Some(existing_key);
+                }
+                if Self::vehicle_branch_dedup_key(existing_res) != incoming_branch_key {
+                    return None;
                 }
                 let inner = existing_res.inner_content.as_ref()?;
                 let same_id = incoming_vid
@@ -530,6 +534,12 @@ impl Cache {
             }
             entry.insert(winner_key, winner_res);
         }
+    }
+
+    fn vehicle_branch_dedup_key(resource: &DatabaseResource) -> String {
+        extract_sangh_branch_from_resource(resource)
+            .map(|b| narayani_core::normalize_tenant_slug(&b))
+            .unwrap_or_default()
     }
 
     fn extract_vehicle_id(inner: &Value) -> Option<String> {
@@ -589,9 +599,10 @@ impl Cache {
     }
 
     /// Deduplicates `VehicleResource` entries assuming records sharing either `VehicleId` or
-    /// normalized `VehicleNumber` represent the same vehicle, keeping the latest record by
-    /// `external_content.createdTime` (missing `createdTime` is treated as oldest) and copying a
-    /// non-null `metadata` field from any matching duplicate.
+    /// normalized `VehicleNumber` within the same `sanghBranch` represent the same vehicle copy,
+    /// keeping the latest record by `external_content.createdTime` (missing `createdTime` is
+    /// treated as oldest) and copying a non-null `metadata` field from any matching duplicate.
+    /// Copies for distinct `sanghBranch` values are preserved separately.
     pub fn deduplicate_vehicle_resources(
         resources: Vec<DatabaseResource>,
     ) -> Vec<DatabaseResource> {
@@ -605,11 +616,12 @@ impl Cache {
         ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
         let cap = ranked.len();
-        let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(cap);
-        let mut number_to_idx: HashMap<String, usize> = HashMap::with_capacity(cap);
+        let mut id_to_idx: HashMap<(String, String), usize> = HashMap::with_capacity(cap);
+        let mut number_to_idx: HashMap<(String, String), usize> = HashMap::with_capacity(cap);
         let mut unique_resources: Vec<DatabaseResource> = Vec::with_capacity(cap);
 
         for (_, resource) in ranked {
+            let branch_key = Self::vehicle_branch_dedup_key(&resource);
             let (v_id, v_num) = match &resource.inner_content {
                 Some(inner) => (
                     Self::extract_vehicle_id(inner),
@@ -620,15 +632,19 @@ impl Cache {
 
             let existing_idx = v_id
                 .as_ref()
-                .and_then(|id| id_to_idx.get(id).copied())
-                .or_else(|| v_num.as_ref().and_then(|num| number_to_idx.get(num).copied()));
+                .and_then(|id| id_to_idx.get(&(branch_key.clone(), id.clone())).copied())
+                .or_else(|| {
+                    v_num
+                        .as_ref()
+                        .and_then(|num| number_to_idx.get(&(branch_key.clone(), num.clone())).copied())
+                });
 
             if let Some(idx) = existing_idx {
                 if let Some(id) = v_id {
-                    id_to_idx.entry(id).or_insert(idx);
+                    id_to_idx.entry((branch_key.clone(), id)).or_insert(idx);
                 }
                 if let Some(num) = v_num {
-                    number_to_idx.entry(num).or_insert(idx);
+                    number_to_idx.entry((branch_key, num)).or_insert(idx);
                 }
                 Self::copy_metadata_if_missing(&mut unique_resources[idx], &resource);
                 continue;
@@ -636,10 +652,10 @@ impl Cache {
 
             let idx = unique_resources.len();
             if let Some(id) = v_id {
-                id_to_idx.insert(id, idx);
+                id_to_idx.insert((branch_key.clone(), id), idx);
             }
             if let Some(num) = v_num {
-                number_to_idx.insert(num, idx);
+                number_to_idx.insert((branch_key, num), idx);
             }
             unique_resources.push(resource);
         }
@@ -1339,5 +1355,62 @@ mod tests {
             10,
         );
         assert_eq!(bill_count, 0);
+    }
+
+    #[test]
+    fn test_vehicle_cache_preserves_distinct_sangh_branch_copies() {
+        let copy_a = DatabaseResource {
+            id: Some(101),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(serde_json::json!({
+                "VehicleId": 9901,
+                "VehicleNumber": "RA-15-GHA-1899",
+                "sanghBranch": "Loadboard sthaniya"
+            })),
+            external_content: Some(serde_json::json!({ "createdTime": "2026-01-01T00:00:00Z" })),
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+        let copy_b = DatabaseResource {
+            id: Some(102),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(serde_json::json!({
+                "VehicleId": 9901,
+                "VehicleNumber": "RA-15-GHA-1899",
+                "sanghBranch": "One Truck Sthaniya"
+            })),
+            external_content: Some(serde_json::json!({ "createdTime": "2026-01-01T00:00:00Z" })),
+            sangh_branch: Some("One Truck Sthaniya".to_string()),
+        };
+        let dup_a = DatabaseResource {
+            id: Some(103),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(serde_json::json!({
+                "VehicleId": 9901,
+                "VehicleNumber": "RA-15-GHA-1899",
+                "sanghBranch": "Loadboard sthaniya"
+            })),
+            external_content: Some(serde_json::json!({ "createdTime": "2026-02-01T00:00:00Z" })),
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+
+        let deduped = Cache::deduplicate_vehicle_resources(vec![
+            copy_a.clone(),
+            copy_b.clone(),
+            dup_a.clone(),
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert!(deduped.iter().any(|r| r.id == Some(102)));
+        assert!(deduped.iter().any(|r| r.id == Some(103)));
+
+        let mut cache = Cache::new();
+        cache.write(ResourceName::VehicleResource, 101, copy_a);
+        cache.write(ResourceName::VehicleResource, 102, copy_b);
+        cache.write(ResourceName::VehicleResource, 103, dup_a);
+
+        let all = cache.read_all(ResourceName::VehicleResource).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(cache.read(ResourceName::VehicleResource, 102).is_some());
+        assert!(cache.read(ResourceName::VehicleResource, 103).is_some());
+        assert!(cache.read(ResourceName::VehicleResource, 101).is_none());
     }
 }

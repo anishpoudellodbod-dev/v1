@@ -2,7 +2,10 @@ use crate::access::PermissionErrorHttpExt;
 use crate::resource::{DatabaseResource, ResourceName};
 use crate::ServerData;
 use actix_web::{web, HttpMessage, HttpResponse};
-use narayani_core::{extract_sangh_branch_from_resource, TenantContext};
+use narayani_core::{
+    extract_user_sthaniya_branches, is_all_branches_token, sangh_branch_list_matches,
+    TenantContext,
+};
 
 use std::sync::Arc;
 
@@ -33,6 +36,7 @@ fn non_default_tenant_claim(claims: &crate::auth::Claims) -> Option<String> {
     if t.is_empty()
         || t.eq_ignore_ascii_case("default")
         || t.eq_ignore_ascii_case("platform")
+        || is_all_branches_token(t)
     {
         None
     } else {
@@ -40,12 +44,30 @@ fn non_default_tenant_claim(claims: &crate::auth::Claims) -> Option<String> {
     }
 }
 
-fn find_user_branch_in_cache(
+fn resolve_tenant_context_for_non_super_user(
+    assigned_branch: &str,
+    all_branches: bool,
+    requested_filter: Option<&str>,
+) -> TenantContext {
+    if all_branches || is_all_branches_token(assigned_branch) {
+        return TenantContext::all_branches(requested_filter);
+    }
+    if let Some(req_b) = requested_filter {
+        if sangh_branch_list_matches(assigned_branch, req_b) {
+            return TenantContext::tenant(req_b);
+        }
+    }
+    TenantContext::tenant(assigned_branch)
+}
+
+fn find_user_branch_state_in_cache(
     claims: &crate::auth::Claims,
     cache: &crate::cache::Cache,
-) -> Option<String> {
-    let users = cache.read_all(ResourceName::UserResource).ok()?;
-    let matched = users.into_iter().find(|u| {
+) -> (Option<String>, bool) {
+    let Ok(users) = cache.read_all(ResourceName::UserResource) else {
+        return (None, false);
+    };
+    let Some(matched) = users.into_iter().find(|u| {
         if let Some(uid) = claims.user_id {
             if u.id == Some(uid) {
                 return true;
@@ -58,8 +80,12 @@ fn find_user_branch_in_cache(
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|e| e.trim().eq_ignore_ascii_case(claims.sub.trim()))
         })
-    })?;
-    extract_sangh_branch_from_resource(matched)
+    }) else {
+        return (None, false);
+    };
+    let (branches, is_all) = extract_user_sthaniya_branches(matched);
+    let joined = (!branches.is_empty()).then(|| branches.join(", "));
+    (joined, is_all)
 }
 
 fn requested_branch_filter(req: &actix_web::HttpRequest, query_branch: Option<&str>) -> Option<String> {
@@ -70,13 +96,13 @@ fn requested_branch_filter(req: &actix_web::HttpRequest, query_branch: Option<&s
         .and_then(|v| v.to_str().ok())
     {
         let trimmed = hdr.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("all") {
+        if !trimmed.is_empty() && !is_all_branches_token(trimmed) {
             return Some(trimmed.to_string());
         }
     }
     query_branch
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .filter(|s| !s.is_empty() && !is_all_branches_token(s))
         .map(String::from)
 }
 
@@ -86,32 +112,28 @@ pub fn resolve_request_tenant_context_from_cache(
     query_branch: Option<&str>,
 ) -> TenantContext {
     let claims_opt = req.extensions().get::<crate::auth::Claims>().cloned();
+    let filter = requested_branch_filter(req, query_branch);
     match claims_opt {
-        None => {
-            if let Some(hdr) = req
-                .headers()
-                .get("X-Sangh-Branch")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-            {
-                TenantContext::tenant(hdr)
-            } else {
-                TenantContext::SuperAdmin
-            }
-        }
-        Some(claims) if claims.is_super_admin() => {
-            let filter = requested_branch_filter(req, query_branch);
-            TenantContext::super_admin(filter.as_deref())
-        }
+        None => match filter {
+            Some(hdr) => TenantContext::tenant(hdr),
+            None => TenantContext::SuperAdmin,
+        },
+        Some(claims) if claims.is_super_admin() => TenantContext::super_admin(filter.as_deref()),
         Some(claims) => {
-            let branch = claims
-                .effective_sangh_branch()
-                .map(String::from)
-                .or_else(|| find_user_branch_in_cache(&claims, cache))
+            if claims.has_all_branches() {
+                return TenantContext::all_branches(filter.as_deref());
+            }
+            if let Some(sb) = claims.effective_sangh_branch() {
+                return resolve_tenant_context_for_non_super_user(sb, false, filter.as_deref());
+            }
+            let (cached_branch, cached_all) = find_user_branch_state_in_cache(&claims, cache);
+            if cached_all {
+                return TenantContext::all_branches(filter.as_deref());
+            }
+            let branch = cached_branch
                 .or_else(|| non_default_tenant_claim(&claims))
                 .unwrap_or_default();
-            TenantContext::tenant(branch)
+            resolve_tenant_context_for_non_super_user(&branch, false, filter.as_deref())
         }
     }
 }
@@ -121,38 +143,46 @@ pub async fn resolve_request_tenant_context(
     s_data: &ServerData,
 ) -> TenantContext {
     let claims_opt = req.extensions().get::<crate::auth::Claims>().cloned();
+    let filter = requested_branch_filter(req, None);
     match claims_opt {
-        None => {
-            if let Some(hdr) = req
-                .headers()
-                .get("X-Sangh-Branch")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-            {
-                TenantContext::tenant(hdr)
-            } else {
-                TenantContext::SuperAdmin
-            }
-        }
-        Some(claims) if claims.is_super_admin() => {
-            let filter = requested_branch_filter(req, None);
-            TenantContext::super_admin(filter.as_deref())
-        }
+        None => match filter {
+            Some(hdr) => TenantContext::tenant(hdr),
+            None => TenantContext::SuperAdmin,
+        },
+        Some(claims) if claims.is_super_admin() => TenantContext::super_admin(filter.as_deref()),
         Some(claims) => {
+            if claims.has_all_branches() {
+                return TenantContext::all_branches(filter.as_deref());
+            }
             if let Some(sb) = claims.effective_sangh_branch() {
-                return TenantContext::tenant(sb);
+                return resolve_tenant_context_for_non_super_user(sb, false, filter.as_deref());
             }
             {
                 let cache = s_data.cache.read().await;
-                if let Some(b) = find_user_branch_in_cache(&claims, &cache) {
-                    return TenantContext::tenant(b);
+                let (cached_branch, cached_all) = find_user_branch_state_in_cache(&claims, &cache);
+                if cached_all {
+                    return TenantContext::all_branches(filter.as_deref());
+                }
+                if let Some(b) = cached_branch {
+                    return resolve_tenant_context_for_non_super_user(
+                        &b,
+                        false,
+                        filter.as_deref(),
+                    );
                 }
             }
             if let Some(uid) = claims.user_id {
                 if let Ok(u) = s_data.db.read_resource(ResourceName::UserResource, uid).await {
-                    if let Some(b) = extract_sangh_branch_from_resource(&u) {
-                        return TenantContext::tenant(b);
+                    let (branches, is_all) = extract_user_sthaniya_branches(&u);
+                    if is_all {
+                        return TenantContext::all_branches(filter.as_deref());
+                    }
+                    if !branches.is_empty() {
+                        return resolve_tenant_context_for_non_super_user(
+                            &branches.join(", "),
+                            false,
+                            filter.as_deref(),
+                        );
                     }
                 }
             }
@@ -166,17 +196,26 @@ pub async fn resolve_request_tenant_context(
                             .is_some_and(|e| e.trim().eq_ignore_ascii_case(claims.sub.trim()))
                     })
                 }) {
-                    if let Some(b) = extract_sangh_branch_from_resource(matched) {
-                        return TenantContext::tenant(b);
+                    let (branches, is_all) = extract_user_sthaniya_branches(matched);
+                    if is_all {
+                        return TenantContext::all_branches(filter.as_deref());
+                    }
+                    if !branches.is_empty() {
+                        return resolve_tenant_context_for_non_super_user(
+                            &branches.join(", "),
+                            false,
+                            filter.as_deref(),
+                        );
                     }
                 }
             }
-            TenantContext::tenant(non_default_tenant_claim(&claims).unwrap_or_default())
+            let fallback = non_default_tenant_claim(&claims).unwrap_or_default();
+            resolve_tenant_context_for_non_super_user(&fallback, false, filter.as_deref())
         }
     }
 }
 
-fn redact_sms_secrets_on_resource(res: &mut DatabaseResource, allow_secrets: bool) {
+pub(crate) fn redact_sms_secrets_on_resource(res: &mut DatabaseResource, allow_secrets: bool) {
     if allow_secrets || res.resource_name != Some(ResourceName::SettingResource) {
         return;
     }
@@ -211,7 +250,7 @@ fn redact_sms_secrets_on_resource(res: &mut DatabaseResource, allow_secrets: boo
     }
 }
 
-fn user_payload_targets_super_admin(inner: &serde_json::Value) -> bool {
+pub(crate) fn user_payload_targets_super_admin(inner: &serde_json::Value) -> bool {
     inner
         .get("role")
         .or_else(|| inner.get("userRole"))
@@ -1513,6 +1552,131 @@ async fn write_inner(
                     false,
                     audit_required,
                 );
+            }
+        }
+    } else if resource_name == ResourceName::VehicleResource {
+        let mut candidate_branches = db_resource
+            .inner_content
+            .as_ref()
+            .map(narayani_core::extract_sangh_branches_from_value)
+            .unwrap_or_default();
+        if candidate_branches.is_empty() {
+            if let Some(sb) = db_resource.sangh_branch.as_deref() {
+                candidate_branches = narayani_core::split_sangh_branches(sb);
+            }
+        }
+        let allowed_multi: Vec<String> = if candidate_branches.len() > 1 {
+            candidate_branches
+                .into_iter()
+                .filter(|b| tenant_ctx.allows_branch(Some(b)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if allowed_multi.len() > 1 {
+            let mut first_id: Option<i32> = None;
+            let mut created_extra: Vec<(i32, DatabaseResource)> = Vec::new();
+            for (idx, branch) in allowed_multi.into_iter().enumerate() {
+                let mut copy = db_resource.clone();
+                copy.sangh_branch = Some(branch.clone());
+                if let Some(ref mut inner) = copy.inner_content {
+                    narayani_core::set_single_sangh_branch_on_vehicle_value(inner, &branch);
+                }
+                if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut copy) {
+                    return (
+                        HttpResponse::Forbidden().body(msg.clone()),
+                        None,
+                        Some(msg),
+                        None,
+                        false,
+                        audit_required,
+                    );
+                }
+                match s_data
+                    .db
+                    .create_resource_scoped(resource_name, &copy, &tenant_ctx)
+                    .await
+                {
+                    Ok(new_id) => {
+                        if idx == 0 {
+                            first_id = Some(new_id);
+                            db_resource = copy;
+                        } else {
+                            let stored = DatabaseResource {
+                                id: Some(new_id),
+                                resource_name: Some(resource_name),
+                                ..copy
+                            };
+                            created_extra.push((new_id, stored));
+                        }
+                    }
+                    Err(msg) => {
+                        return (
+                            HttpResponse::InternalServerError().body(msg.clone()),
+                            None,
+                            Some(msg),
+                            None,
+                            false,
+                            audit_required,
+                        );
+                    }
+                }
+            }
+            for (extra_id, extra_res) in created_extra {
+                let _ = crate::vehicle_history::record_vehicle_change(
+                    &s_data,
+                    crate::vehicle_history::VehicleChangeType::Create,
+                    Some(extra_id),
+                    None,
+                    extra_res.inner_content.as_ref(),
+                    actor_email.clone(),
+                    None,
+                    None,
+                )
+                .await;
+                s_data
+                    .cache
+                    .write()
+                    .await
+                    .write(resource_name, extra_id, extra_res);
+                crate::reports::sync_report_projection(&s_data, resource_name, extra_id, false)
+                    .await;
+            }
+            first_id.unwrap_or_default()
+        } else {
+            if let Some(single_branch) = allowed_multi.into_iter().next() {
+                db_resource.sangh_branch = Some(single_branch.clone());
+                if let Some(ref mut inner) = db_resource.inner_content {
+                    narayani_core::set_single_sangh_branch_on_vehicle_value(inner, &single_branch);
+                }
+            }
+            if let Err(msg) = tenant_ctx.enforce_write_on_resource(&mut db_resource) {
+                return (
+                    HttpResponse::Forbidden().body(msg.clone()),
+                    None,
+                    Some(msg),
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+            match s_data
+                .db
+                .create_resource_scoped(resource_name, &db_resource, &tenant_ctx)
+                .await
+            {
+                Ok(id) => id,
+                Err(msg) => {
+                    return (
+                        HttpResponse::InternalServerError().body(msg.clone()),
+                        None,
+                        Some(msg),
+                        None,
+                        false,
+                        audit_required,
+                    );
+                }
             }
         }
     } else {

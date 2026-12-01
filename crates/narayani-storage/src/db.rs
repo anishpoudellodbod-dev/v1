@@ -1,4 +1,4 @@
-use futures_util::future::try_join_all;
+use futures_util::future::{join_all, try_join_all};
 use narayani_core::resource::{DatabaseResource, ResourceName};
 use narayani_core::{extract_sangh_branch_from_resource, TenantContext};
 use std::sync::Arc;
@@ -353,6 +353,67 @@ impl Database {
         Ok(ids)
     }
 
+    pub async fn create_resources_batch(
+        &self,
+        resource_name: ResourceName,
+        resources: &[DatabaseResource],
+    ) -> Result<(Vec<i32>, Vec<String>), tokio_postgres::Error> {
+        if resources.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let query = format!(
+            "INSERT INTO {} (inner_content, external_content, sangh_branch) VALUES ($1, $2, $3) RETURNING id;",
+            resource_name.table_name()
+        );
+        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
+        let mut created_ids = Vec::with_capacity(resources.len());
+        let mut errors = Vec::new();
+
+        for chunk in resources.chunks(100) {
+            let ext_and_branches: Vec<(Option<serde_json::Value>, Option<String>)> = chunk
+                .iter()
+                .map(|res| {
+                    (
+                        Self::prepare_external_content_for_create(&res.external_content),
+                        extract_sangh_branch_from_resource(res),
+                    )
+                })
+                .collect();
+            let futures = chunk.iter().zip(ext_and_branches.iter()).map(|(res, (ext, sb))| {
+                let q = &query[..];
+                async move {
+                    self.client
+                        .query(q, &[&res.inner_content, ext, sb])
+                        .await
+                        .map(|rows| rows[0].get::<usize, i32>(0))
+                }
+            });
+
+            let results = join_all(futures).await;
+            for res in results {
+                match res {
+                    Ok(id) => created_ids.push(id),
+                    Err(err) => errors.push(format!("{err:?}")),
+                }
+            }
+            if !errors.is_empty() {
+                break;
+            }
+        }
+
+        if !errors.is_empty() {
+            if guard.is_some() {
+                let _ = self.client.batch_execute("ROLLBACK").await;
+            }
+            drop(guard);
+            return Ok((Vec::new(), errors));
+        }
+
+        self.finish_rls_tx(guard, Ok(())).await?;
+        Ok((created_ids, errors))
+    }
+
     pub async fn update_resource(
         &self,
         resource_name: ResourceName,
@@ -366,6 +427,66 @@ impl Database {
             &TenantContext::SuperAdmin,
         )
         .await
+    }
+
+    pub async fn update_resources_batch(
+        &self,
+        resource_name: ResourceName,
+        updates: &[(i32, DatabaseResource)],
+    ) -> Result<(usize, Vec<(i32, String)>), tokio_postgres::Error> {
+        if updates.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+
+        let query = format!(
+            "UPDATE {} SET inner_content = $1, external_content = $2, sangh_branch = $3 WHERE id = $4;",
+            resource_name.table_name()
+        );
+        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
+        let mut updated = 0usize;
+        let mut errors = Vec::new();
+
+        for chunk in updates.chunks(100) {
+            let sangh_branches: Vec<Option<String>> = chunk
+                .iter()
+                .map(|(_, res)| extract_sangh_branch_from_resource(res))
+                .collect();
+            let futures = chunk.iter().zip(sangh_branches.iter()).map(|((id, res), sb)| {
+                let q = &query[..];
+                async move {
+                    let exec = self
+                        .client
+                        .execute(
+                            q,
+                            &[&res.inner_content, &res.external_content, sb, id],
+                        )
+                        .await;
+                    (*id, exec)
+                }
+            });
+
+            let results = join_all(futures).await;
+            for (id, res) in results {
+                match res {
+                    Ok(_) => updated += 1,
+                    Err(err) => errors.push((id, format!("{err:?}"))),
+                }
+            }
+            if !errors.is_empty() {
+                break;
+            }
+        }
+
+        if !errors.is_empty() {
+            if guard.is_some() {
+                let _ = self.client.batch_execute("ROLLBACK").await;
+            }
+            drop(guard);
+            return Ok((0, errors));
+        }
+
+        self.finish_rls_tx(guard, Ok(())).await?;
+        Ok((updated, errors))
     }
 
     async fn update_resource_with_ctx(

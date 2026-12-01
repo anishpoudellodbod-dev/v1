@@ -229,55 +229,114 @@ async fn login_inner(
     };
 
     let is_super_admin = role.is_super_admin() || crate::permissions::is_super_admin_role(&raw_role_name);
-    let explicit_sangh_branch = crate::access::extract_sangh_branch(user_resource);
-    let raw_tenant = user_resource
+    let (assigned_branches, user_has_all_branches) =
+        narayani_core::extract_user_sthaniya_branches(user);
+    let effective_all_branches = is_super_admin || user_has_all_branches;
+
+    let explicit_raw_tenant = user_resource
         .get("tenantId")
         .or_else(|| user_resource.get("tenant_id"))
         .and_then(serde_json::Value::as_str)
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| explicit_sangh_branch.clone());
-    let setting_branch = if raw_tenant.is_none() || (explicit_sangh_branch.is_none() && !is_super_admin) {
+        .filter(|s| !s.is_empty() && !narayani_core::is_all_branches_token(s));
+
+    let setting_branch = if explicit_raw_tenant.is_none()
+        || (!effective_all_branches && assigned_branches.is_empty())
+    {
         crate::access::get_setting_sangh_branch(&s_data).await
     } else {
         None
     };
-    let effective_sangh_branch = explicit_sangh_branch.or_else(|| {
-        if is_super_admin {
-            None
-        } else {
-            setting_branch.clone()
+
+    let (effective_branches, effective_sangh_branch, tenant_id) = if effective_all_branches {
+        let known_branches = crate::access::collect_all_known_sthaniya_branches(&s_data).await;
+        let tid = explicit_raw_tenant
+            .or_else(|| {
+                if is_super_admin {
+                    Some("platform".to_string())
+                } else {
+                    setting_branch.clone()
+                }
+            })
+            .map(|t| crate::permissions::normalize_tenant_id(&t))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        (
+            known_branches,
+            Some(narayani_core::ALL_BRANCHES_SENTINEL.to_string()),
+            tid,
+        )
+    } else {
+        let mut branches = assigned_branches;
+        if branches.is_empty() {
+            if let Some(sb) = setting_branch.clone() {
+                for tok in narayani_core::split_sangh_branches(&sb) {
+                    if !narayani_core::is_all_branches_token(&tok)
+                        && !branches
+                            .iter()
+                            .any(|e| narayani_core::sangh_branch_token_matches(e, &tok))
+                    {
+                        branches.push(tok);
+                    }
+                }
+            }
         }
-    });
-    let tenant_id = raw_tenant
-        .or(setting_branch)
-        .map(|t| crate::permissions::normalize_tenant_id(&t))
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "default".to_string());
+        let primary_branch = branches.first().cloned();
+        let joined = (!branches.is_empty()).then(|| branches.join(", "));
+        let tid = explicit_raw_tenant
+            .or(primary_branch)
+            .or(setting_branch)
+            .map(|t| crate::permissions::normalize_tenant_id(&t))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        (branches, joined, tid)
+    };
+
+    response_data.insert(
+        "allBranches".to_owned(),
+        serde_json::json!(effective_all_branches),
+    );
+    response_data.insert(
+        "sthaniyaBranches".to_owned(),
+        serde_json::json!(effective_branches),
+    );
+
     if is_super_admin {
         response_data.insert("isSuperAdmin".to_owned(), serde_json::json!(true));
     } else {
+        let mut candidate_tenants = vec![tenant_id.clone()];
+        for br in &effective_branches {
+            let slug = crate::permissions::normalize_tenant_id(br);
+            if !slug.is_empty() && !candidate_tenants.contains(&slug) {
+                candidate_tenants.push(slug);
+            }
+        }
+
         let cached_policy = {
             let cache = s_data.cache.read().await;
-            cache
-                .get_role_policy(&tenant_id, &raw_role_name)
-                .cloned()
+            candidate_tenants
+                .iter()
+                .find_map(|tid| cache.get_role_policy(tid, &raw_role_name).cloned())
         };
         let role_policy = match cached_policy {
             Some(p) => Some(p),
-            None => match crate::permissions::find_role_policy_in_db(
-                &s_data.db,
-                &tenant_id,
-                &raw_role_name,
-            )
-            .await
-            {
-                Ok(Some(p)) => {
-                    s_data.cache.write().await.upsert_role_policy(p.clone());
-                    Some(p)
+            None => {
+                let mut found = None;
+                for tid in &candidate_tenants {
+                    if let Ok(Some(p)) = crate::permissions::find_role_policy_in_db(
+                        &s_data.db,
+                        tid,
+                        &raw_role_name,
+                    )
+                    .await
+                    {
+                        s_data.cache.write().await.upsert_role_policy(p.clone());
+                        found = Some(p);
+                        break;
+                    }
                 }
-                _ => None,
-            },
+                found
+            }
         };
 
         if let Some(policy) = role_policy {
@@ -341,9 +400,7 @@ async fn login_inner(
         .entry("tenantId".to_owned())
         .or_insert_with(|| serde_json::json!(tenant_id));
     if let Some(sb) = effective_sangh_branch {
-        response_data
-            .entry("sanghBranch".to_owned())
-            .or_insert_with(|| serde_json::json!(sb));
+        response_data.insert("sanghBranch".to_owned(), serde_json::json!(sb));
     }
     response_data.insert(
         "token".to_owned(),

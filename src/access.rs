@@ -988,13 +988,812 @@ pub async fn update_permission_by_user_id(
     HttpResponse::Ok().json(existing)
 }
 
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct AssignUserBranchesRequest {
+    #[serde(
+        rename = "sthaniyaBranches",
+        alias = "sthaniya_branches",
+        alias = "sanghBranches",
+        alias = "sangh_branches",
+        alias = "branches",
+        alias = "sthaniyaBranch",
+        alias = "sanghBranch",
+        default
+    )]
+    pub sthaniya_branches: Option<Vec<String>>,
+    #[serde(rename = "allBranches", alias = "all_branches", default)]
+    pub all_branches: Option<bool>,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+fn push_unique_branch_token(out: &mut Vec<String>, raw: &str) {
+    for tok in narayani_core::split_sangh_branches(raw) {
+        if !narayani_core::is_all_branches_token(&tok)
+            && !out
+                .iter()
+                .any(|existing| narayani_core::sangh_branch_token_matches(existing, &tok))
+        {
+            out.push(tok);
+        }
+    }
+}
+
+/// Collects all distinct non-empty `sthaniyaBranch` / `SanghBranch` names across cached and DB resources.
+pub async fn collect_all_known_sthaniya_branches(s_data: &ServerData) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let scan_resources = [
+        ResourceName::BranchResource,
+        ResourceName::SettingResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::VehicleResource,
+        ResourceName::UserResource,
+        ResourceName::MemberResource,
+        ResourceName::BillResource,
+    ];
+
+    let mut cold_tables: Vec<ResourceName> = Vec::new();
+    {
+        let cache = s_data.cache.read().await;
+        for res_name in scan_resources {
+            if let Some(bucket) = cache.cache.get(&res_name) {
+                for row in bucket.values() {
+                    if let Some(sb) = narayani_core::extract_sangh_branch_from_resource(row) {
+                        push_unique_branch_token(&mut out, &sb);
+                    }
+                    if let Some(col_sb) = row.sangh_branch.as_deref() {
+                        push_unique_branch_token(&mut out, col_sb);
+                    }
+                }
+                if bucket.is_empty() && !cache.is_fully_loaded(res_name) {
+                    cold_tables.push(res_name);
+                }
+            } else {
+                cold_tables.push(res_name);
+            }
+        }
+        for pol in cache.role_policies.values() {
+            let tid = pol.inner_content.tenant_id.trim();
+            if !tid.is_empty()
+                && !tid.eq_ignore_ascii_case("default")
+                && !tid.eq_ignore_ascii_case("platform")
+            {
+                push_unique_branch_token(&mut out, tid);
+            }
+        }
+    }
+
+    // Always inspect core config/access tables in DB, plus any scan table whose cache bucket is cold.
+    let mut db_scan = vec![
+        ResourceName::BranchResource,
+        ResourceName::SettingResource,
+        ResourceName::UserResource,
+        ResourceName::PermissionResource,
+    ];
+    for t in cold_tables {
+        if !db_scan.contains(&t) {
+            db_scan.push(t);
+        }
+    }
+
+    for db_res in db_scan {
+        if let Ok(rows) = s_data.db.read_all_resource(db_res).await {
+            for row in rows {
+                if let Some(sb) = narayani_core::extract_sangh_branch_from_resource(&row) {
+                    push_unique_branch_token(&mut out, &sb);
+                }
+                if let Some(col_sb) = row.sangh_branch.as_deref() {
+                    push_unique_branch_token(&mut out, col_sb);
+                }
+                if db_res == ResourceName::PermissionResource {
+                    if let Some(tid) = row
+                        .inner_content
+                        .as_ref()
+                        .and_then(|c| c.get("tenantId").or_else(|| c.get("tenant_id")))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                    {
+                        if !tid.is_empty()
+                            && !tid.eq_ignore_ascii_case("default")
+                            && !tid.eq_ignore_ascii_case("platform")
+                        {
+                            push_unique_branch_token(&mut out, tid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    out
+}
+
+fn summarize_valid_v1_policy(p: &crate::permissions::RolePermissionResource) -> Value {
+    serde_json::json!({
+        "kind": "RolePermissionPolicy",
+        "id": p.id,
+        "tenantId": p.inner_content.tenant_id,
+        "role": p.inner_content.role,
+        "status": p.inner_content.status,
+    })
+}
+
+fn summarize_valid_legacy_perm(p: &PermissionResource) -> Value {
+    serde_json::json!({
+        "kind": "LegacyUserPermission",
+        "id": p.id,
+        "userId": p.inner_content.user_id,
+        "userRole": p.inner_content.user_role,
+        "sthaniyaBranch": p.inner_content.sthaniya_branch,
+    })
+}
+
+/// Validates that `raw_role_name` (and `target_user_id` for legacy fallback) has valid `PermissionResource`(s)
+/// covering every branch in `final_branches` (or at least one valid policy when `all_branches` is true).
+async fn validate_user_branch_permissions(
+    db: &Database,
+    target_user_id: i32,
+    raw_role_name: &str,
+    target_is_super_admin: bool,
+    final_all_branches: bool,
+    final_branches: &[String],
+) -> Result<(Option<PermissionResource>, Vec<Value>), (u16, String, Vec<String>)> {
+    if target_is_super_admin {
+        return Ok((
+            None,
+            vec![serde_json::json!({
+                "kind": "SuperAdmin",
+                "tenantScope": "ALL_STHANIYA_BRANCHES",
+            })],
+        ));
+    }
+
+    let all_perm_rows = db.read_all_resource(ResourceName::PermissionResource).await.map_err(|e| {
+        (
+            500,
+            format!("Database error reading PermissionResource table: {e:?}"),
+            vec![],
+        )
+    })?;
+
+    let mut active_v1_policies: Vec<crate::permissions::RolePermissionResource> = Vec::new();
+    let mut tenants_with_v1_policies: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut legacy_perm: Option<PermissionResource> = None;
+
+    for row in all_perm_rows {
+        let Some(ref inner) = row.inner_content else {
+            continue;
+        };
+        if crate::permissions::is_role_permission_payload(inner) {
+            if let Ok(mut parsed) = crate::permissions::RolePermissionResource::from_database_resource(&row) {
+                if crate::permissions::normalize_and_validate_policy(&mut parsed.inner_content).is_ok() {
+                    let slug = crate::permissions::normalize_tenant_id(&parsed.inner_content.tenant_id);
+                    if parsed.inner_content.status.eq_ignore_ascii_case("ACTIVE") && !slug.is_empty() {
+                        tenants_with_v1_policies.insert(slug);
+                        active_v1_policies.push(parsed);
+                    }
+                }
+            }
+        } else if extract_permission_user_id(inner) == Some(target_user_id) {
+            if let Ok(parsed) = PermissionResource::from_database_resource(&row) {
+                legacy_perm = Some(parsed);
+            }
+        }
+    }
+
+    let is_builtin_legacy_role = matches!(raw_role_name.trim(), "Admin" | "Operator" | "User");
+    let mut valid_summaries: Vec<Value> = Vec::new();
+
+    if final_all_branches {
+        let matching_v1: Vec<&crate::permissions::RolePermissionResource> = active_v1_policies
+            .iter()
+            .filter(|p| p.inner_content.role.eq_ignore_ascii_case(raw_role_name.trim()))
+            .collect();
+
+        for pol in &matching_v1 {
+            valid_summaries.push(summarize_valid_v1_policy(pol));
+        }
+        if let Some(ref lp) = legacy_perm {
+            valid_summaries.push(summarize_valid_legacy_perm(lp));
+        }
+
+        if valid_summaries.is_empty() {
+            return Err((
+                400,
+                format!(
+                    "Target user {} (role '{}') must have at least one valid PermissionResource before assigning allBranches",
+                    target_user_id, raw_role_name
+                ),
+                vec!["allBranches".to_string()],
+            ));
+        }
+        return Ok((legacy_perm, valid_summaries));
+    }
+
+    let mut missing: Vec<String> = Vec::new();
+    let mut used_legacy = false;
+
+    for branch in final_branches {
+        let slug = crate::permissions::normalize_tenant_id(branch);
+        if let Some(pol) = active_v1_policies.iter().find(|p| {
+            crate::permissions::normalize_tenant_id(&p.inner_content.tenant_id) == slug
+                && p.inner_content.role.eq_ignore_ascii_case(raw_role_name.trim())
+        }) {
+            valid_summaries.push(summarize_valid_v1_policy(pol));
+        } else if tenants_with_v1_policies.contains(&slug) || !is_builtin_legacy_role {
+            missing.push(format!(
+                "Missing valid ACTIVE PermissionResource policy for role '{}' on sthaniyaBranch '{}'",
+                raw_role_name, branch
+            ));
+        } else if legacy_perm.is_some() {
+            used_legacy = true;
+        } else {
+            missing.push(format!(
+                "Missing valid PermissionResource (v1.0 policy or user 1:1 PermissionResource) for userId {} on sthaniyaBranch '{}'",
+                target_user_id, branch
+            ));
+        }
+    }
+
+    if used_legacy {
+        if let Some(ref lp) = legacy_perm {
+            valid_summaries.push(summarize_valid_legacy_perm(lp));
+        }
+    }
+
+    if !missing.is_empty() {
+        return Err((
+            400,
+            format!(
+                "User {} (role '{}') does not have valid PermissionResource(s) for all requested sthaniyaBranches",
+                target_user_id, raw_role_name
+            ),
+            missing,
+        ));
+    }
+
+    Ok((legacy_perm, valid_summaries))
+}
+
+/// `POST / PUT /api/v1/access/user/{user_id}/branches` — Assign a user to multiple `sthaniyaBranch`es
+/// (requiring valid `PermissionResource`s) or grant/toggle `allBranches` (SuperAdmin-only).
+pub async fn assign_user_sthaniya_branches(
+    path: web::Path<i32>,
+    payload: web::Json<AssignUserBranchesRequest>,
+    req: HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let started_at = std::time::Instant::now();
+    let target_user_id = path.into_inner();
+
+    match crate::permissions::enforce_request_permission(
+        &req,
+        &s_data,
+        "PermissionResource",
+        crate::permissions::action::ASSIGN,
+        crate::permissions::extract_branch_id_from_req(&req),
+    )
+    .await
+    {
+        crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "success": false,
+                "message": message
+            }));
+        }
+        crate::permissions::PermissionCheckOutcome::Allowed { .. } => {}
+        crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
+            if !is_admin(&req) {
+                crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+                    req: Some(&req),
+                    category: crate::audit::AuditCategory::AccessControl,
+                    action: crate::audit::AuditAction::AccessDenied,
+                    status_code: actix_web::http::StatusCode::FORBIDDEN.as_u16(),
+                    started_at: Some(started_at),
+                    resource_name: Some("UserResource".to_string()),
+                    resource_id: Some(target_user_id.to_string()),
+                    summary: format!(
+                        "Non-admin assign_user_sthaniya_branches rejected for userId {}",
+                        target_user_id
+                    ),
+                    ..Default::default()
+                });
+                return HttpResponse::Forbidden().json(serde_json::json!({
+                    "success": false,
+                    "message": "Admin or SuperAdmin access required"
+                }));
+            }
+        }
+    }
+
+    let body = payload.into_inner();
+    let mode = body
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("add")
+        .to_ascii_lowercase();
+    if mode != "add" && mode != "replace" {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "success": false,
+            "message": "Invalid mode: expected 'add' or 'replace'"
+        }));
+    }
+
+    let mut token_requests_all = false;
+    let mut requested_explicit_branches: Vec<String> = Vec::new();
+    if let Some(ref raw_list) = body.sthaniya_branches {
+        for raw_entry in raw_list {
+            for tok in narayani_core::split_sangh_branches(raw_entry) {
+                if narayani_core::is_all_branches_token(&tok) {
+                    token_requests_all = true;
+                } else if !requested_explicit_branches
+                    .iter()
+                    .any(|e| narayani_core::sangh_branch_token_matches(e, &tok))
+                {
+                    requested_explicit_branches.push(tok);
+                }
+            }
+        }
+    }
+
+    let requested_all_branches = body.all_branches.unwrap_or(false) || token_requests_all;
+    let caller_is_super_admin = crate::actions::is_super_admin(&req);
+
+    if requested_all_branches && !caller_is_super_admin {
+        crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+            req: Some(&req),
+            category: crate::audit::AuditCategory::AccessControl,
+            action: crate::audit::AuditAction::AccessDenied,
+            status_code: actix_web::http::StatusCode::FORBIDDEN.as_u16(),
+            started_at: Some(started_at),
+            resource_name: Some("UserResource".to_string()),
+            resource_id: Some(target_user_id.to_string()),
+            summary: format!(
+                "Non-SuperAdmin caller attempted to select allBranches for userId {}",
+                target_user_id
+            ),
+            ..Default::default()
+        });
+        return HttpResponse::Forbidden().json(serde_json::json!({
+            "success": false,
+            "message": "Only SuperAdmin can select or assign allBranches"
+        }));
+    }
+
+    let mut target_user = match find_user_by_id_in_db(&s_data.db, target_user_id).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return HttpResponse::NotFound().json(serde_json::json!({
+                "success": false,
+                "message": format!("UserResource with id {} not found", target_user_id)
+            }));
+        }
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "success": false,
+                "message": format!("Database error reading UserResource: {e:?}")
+            }));
+        }
+    };
+
+    let raw_role_name = target_user
+        .inner_content
+        .as_ref()
+        .and_then(|c| {
+            c.get("role")
+                .or_else(|| c.get("userRole"))
+                .or_else(|| c.get("user_role"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let Some(raw_role_name) = raw_role_name else {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "success": false,
+            "message": format!("UserResource {} is missing role", target_user_id)
+        }));
+    };
+
+    let target_is_super_admin = crate::permissions::is_super_admin_role(&raw_role_name);
+    let (existing_branches, existing_all_branches) =
+        narayani_core::extract_user_sthaniya_branches(&target_user);
+
+    if !caller_is_super_admin {
+        if target_is_super_admin || existing_all_branches {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "success": false,
+                "message": "Only SuperAdmin can modify a SuperAdmin or allBranches user"
+            }));
+        }
+        let caller_tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+        if !existing_branches
+            .iter()
+            .all(|b| caller_tenant_ctx.allows_branch(Some(b)))
+            || !requested_explicit_branches
+                .iter()
+                .all(|b| caller_tenant_ctx.allows_branch(Some(b)))
+        {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "success": false,
+                "message": "Cannot assign sthaniyaBranch outside your tenant scope"
+            }));
+        }
+    }
+
+    if target_is_super_admin && mode == "replace" && body.all_branches == Some(false) && !requested_all_branches {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "success": false,
+            "message": "SuperAdmin is always a tenant of all sthaniyaBranches"
+        }));
+    }
+
+    let (final_all_branches, final_branches): (bool, Vec<String>) = if target_is_super_admin {
+        (true, collect_all_known_sthaniya_branches(&s_data).await)
+    } else if requested_all_branches {
+        (true, requested_explicit_branches)
+    } else if mode == "replace" {
+        (false, requested_explicit_branches)
+    } else {
+        let keep_all = existing_all_branches && body.all_branches != Some(false);
+        let mut merged = existing_branches.clone();
+        for b in requested_explicit_branches {
+            if !merged
+                .iter()
+                .any(|e| narayani_core::sangh_branch_token_matches(e, &b))
+            {
+                merged.push(b);
+            }
+        }
+        (keep_all, merged)
+    };
+
+    if !final_all_branches && final_branches.is_empty() {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "success": false,
+            "message": "At least one sthaniyaBranch is required when allBranches is false"
+        }));
+    }
+
+    let (legacy_perm_opt, valid_perm_summaries) = match validate_user_branch_permissions(
+        &s_data.db,
+        target_user_id,
+        &raw_role_name,
+        target_is_super_admin,
+        final_all_branches,
+        &final_branches,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err((400, message, missing)) => {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "success": false,
+                "message": message,
+                "missingPermissions": missing,
+            }));
+        }
+        Err((_, message, _)) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "success": false,
+                "message": message,
+            }));
+        }
+    };
+
+    let before_state = target_user.inner_content.clone();
+    let response_branches = if final_all_branches {
+        let mut known = collect_all_known_sthaniya_branches(&s_data).await;
+        for b in &final_branches {
+            push_unique_branch_token(&mut known, b);
+        }
+        known
+    } else {
+        final_branches.clone()
+    };
+
+    let joined_branch_str = if final_all_branches {
+        narayani_core::ALL_BRANCHES_SENTINEL.to_string()
+    } else {
+        final_branches.join(", ")
+    };
+
+    {
+        let inner_obj = target_user
+            .inner_content
+            .get_or_insert_with(|| serde_json::json!({}))
+            .as_object_mut();
+        if let Some(map) = inner_obj {
+            map.insert(
+                "allBranches".to_string(),
+                serde_json::json!(final_all_branches),
+            );
+            map.insert(
+                "sthaniyaBranches".to_string(),
+                serde_json::json!(final_branches),
+            );
+            map.insert(
+                "sanghBranch".to_string(),
+                serde_json::json!(joined_branch_str),
+            );
+            if map.contains_key("SanghBranch") {
+                map.insert(
+                    "SanghBranch".to_string(),
+                    serde_json::json!(joined_branch_str),
+                );
+            }
+            if map.contains_key("sthaniyaBranch") {
+                map.insert(
+                    "sthaniyaBranch".to_string(),
+                    serde_json::json!(joined_branch_str),
+                );
+            }
+        }
+    }
+    target_user.sangh_branch = if target_is_super_admin {
+        None
+    } else {
+        Some(joined_branch_str.clone())
+    };
+
+    if let Err(err) = s_data
+        .db
+        .update_resource(ResourceName::UserResource, target_user_id, target_user.clone())
+        .await
+    {
+        return HttpResponse::InternalServerError().json(serde_json::json!({
+            "success": false,
+            "message": format!("Failed to update UserResource {}: {err:?}", target_user_id)
+        }));
+    }
+
+    {
+        let mut cache = s_data.cache.write().await;
+        cache.write(ResourceName::UserResource, target_user_id, target_user.clone());
+    }
+
+    if let Some(mut legacy_perm) = legacy_perm_opt {
+        if let Some(perm_id) = legacy_perm.id {
+            legacy_perm.inner_content.sthaniya_branch = Some(joined_branch_str.clone());
+            if let Err(err) = s_data
+                .db
+                .update_resource(
+                    ResourceName::PermissionResource,
+                    perm_id,
+                    legacy_perm.to_database_resource(),
+                )
+                .await
+            {
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "success": false,
+                    "message": format!("Failed to update PermissionResource {}: {err:?}", perm_id)
+                }));
+            }
+            let mut cache = s_data.cache.write().await;
+            if is_user_logged_in_cache(&cache, target_user_id) {
+                remove_user_permissions_from_cache(&mut cache, target_user_id);
+                cache.write(
+                    ResourceName::PermissionResource,
+                    perm_id,
+                    legacy_perm.to_database_resource(),
+                );
+            }
+        }
+    }
+
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: Some(&req),
+        category: crate::audit::AuditCategory::AccessControl,
+        action: crate::audit::AuditAction::PermissionUpdate,
+        status_code: actix_web::http::StatusCode::OK.as_u16(),
+        started_at: Some(started_at),
+        resource_name: Some("UserResource".to_string()),
+        resource_id: Some(target_user_id.to_string()),
+        summary: format!(
+            "Assigned userId {} to sthaniyaBranches {:?} (allBranches={})",
+            target_user_id, response_branches, final_all_branches
+        ),
+        before_state,
+        after_state: target_user.inner_content.clone(),
+        branch_override: Some(joined_branch_str.clone()),
+        metadata: Some(serde_json::json!({
+            "targetUserId": target_user_id,
+            "allBranches": final_all_branches,
+            "sthaniyaBranches": response_branches,
+        })),
+        ..Default::default()
+    });
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "userId": target_user_id,
+        "role": raw_role_name,
+        "allBranches": final_all_branches,
+        "sthaniyaBranches": response_branches,
+        "sanghBranch": joined_branch_str,
+        "validPermissionResources": valid_perm_summaries,
+    }))
+}
+
+/// `GET /api/v1/access/user/{user_id}/branches` — Inspect assigned `sthaniyaBranch`es and `allBranches` status for a user.
+pub async fn get_user_sthaniya_branches(
+    path: web::Path<i32>,
+    req: HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let target_user_id = path.into_inner();
+    let claims = {
+        let ext = req.extensions();
+        ext.get::<auth::Claims>().cloned()
+    };
+    let is_self = claims
+        .as_ref()
+        .and_then(|c| c.user_id)
+        .is_some_and(|uid| uid == target_user_id);
+
+    if !is_self {
+        match crate::permissions::enforce_request_permission(
+            &req,
+            &s_data,
+            "PermissionResource",
+            crate::permissions::action::READ,
+            crate::permissions::extract_branch_id_from_req(&req),
+        )
+        .await
+        {
+            crate::permissions::PermissionCheckOutcome::Denied { message, .. } => {
+                return HttpResponse::Forbidden().json(serde_json::json!({
+                    "success": false,
+                    "message": message
+                }));
+            }
+            crate::permissions::PermissionCheckOutcome::Allowed { .. } => {}
+            crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
+                if !is_admin(&req) {
+                    return HttpResponse::Forbidden().json(serde_json::json!({
+                        "success": false,
+                        "message": "Admin or SuperAdmin access required"
+                    }));
+                }
+            }
+        }
+    }
+
+    let target_user = match find_user_by_id_in_db(&s_data.db, target_user_id).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return HttpResponse::NotFound().json(serde_json::json!({
+                "success": false,
+                "message": format!("UserResource with id {} not found", target_user_id)
+            }));
+        }
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "success": false,
+                "message": format!("Database error reading UserResource: {e:?}")
+            }));
+        }
+    };
+
+    let raw_role = target_user
+        .inner_content
+        .as_ref()
+        .and_then(|c| {
+            c.get("role")
+                .or_else(|| c.get("userRole"))
+                .or_else(|| c.get("user_role"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("User")
+        .to_string();
+    let target_is_super = crate::permissions::is_super_admin_role(&raw_role);
+    let (explicit_branches, user_all) = narayani_core::extract_user_sthaniya_branches(&target_user);
+
+    if !crate::actions::is_super_admin(&req) && !is_self {
+        if target_is_super || user_all {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "success": false,
+                "message": "Only SuperAdmin can inspect a SuperAdmin or allBranches user"
+            }));
+        }
+        let caller_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+        if !explicit_branches.is_empty()
+            && !explicit_branches
+                .iter()
+                .any(|b| caller_ctx.allows_branch(Some(b)))
+        {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "success": false,
+                "message": "Target user does not belong to your tenant scope"
+            }));
+        }
+    }
+
+    let all_branches = target_is_super || user_all;
+    let branches = if all_branches {
+        collect_all_known_sthaniya_branches(&s_data).await
+    } else {
+        explicit_branches
+    };
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "userId": target_user_id,
+        "role": raw_role,
+        "isSuperAdmin": target_is_super,
+        "allBranches": all_branches,
+        "sthaniyaBranches": branches,
+        "sanghBranch": if all_branches { narayani_core::ALL_BRANCHES_SENTINEL.to_string() } else { branches.join(", ") },
+    }))
+}
+
+/// `GET /api/v1/access/branches` — Returns the caller's selectable `sthaniyaBranch`es and whether `allBranches` is allowed.
+pub async fn get_my_selectable_branches(
+    req: HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let claims = {
+        let ext = req.extensions();
+        ext.get::<auth::Claims>().cloned()
+    };
+    let caller_is_super_admin = crate::actions::is_super_admin(&req);
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let has_all_branches = caller_is_super_admin || tenant_ctx.has_all_branches();
+
+    let branches = if has_all_branches {
+        collect_all_known_sthaniya_branches(&s_data).await
+    } else if let Some(assigned) = claims.as_ref().map(|c| c.assigned_sangh_branches()).filter(|b| !b.is_empty()) {
+        assigned
+    } else if let Some(sb) = tenant_ctx.sangh_branch() {
+        narayani_core::split_sangh_branches(sb)
+    } else {
+        Vec::new()
+    };
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "isSuperAdmin": caller_is_super_admin,
+        "allBranches": has_all_branches,
+        "canSelectAllBranches": caller_is_super_admin,
+        "sthaniyaBranches": branches,
+        "activeFilterBranch": if tenant_ctx.is_unrestricted_all_branches() {
+            Value::Null
+        } else {
+            tenant_ctx.sangh_branch().map(|b| Value::String(b.to_string())).unwrap_or(Value::Null)
+        },
+    }))
+}
+
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
     cfg.route("/me", web::get().to(get_my_permission))
+        .route("/branches", web::get().to(get_my_selectable_branches))
         .route("/user/{user_id}", web::get().to(get_permission_by_user_id))
         .route("/permission", web::post().to(create_permission))
         .route(
             "/user/{user_id}",
             web::put().to(update_permission_by_user_id),
+        )
+        .route(
+            "/user/{user_id}/branches",
+            web::get().to(get_user_sthaniya_branches),
+        )
+        .route(
+            "/user/{user_id}/branches",
+            web::post().to(assign_user_sthaniya_branches),
+        )
+        .route(
+            "/user/{user_id}/branches",
+            web::put().to(assign_user_sthaniya_branches),
         );
 }
 
@@ -2445,6 +3244,807 @@ mod tests {
                 ("true".to_string(), "".to_string()),
                 ("false".to_string(), "Branch Beta".to_string()),
             ]
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_assign_user_multiple_sthaniya_branches_validates_permission_resources() {
+        use actix_web::http::StatusCode;
+
+        let mut state = test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "cashier@alpha.com",
+                    "password": "Pass@123",
+                    "role": "Cashier",
+                    "sanghBranch": "Branch Alpha"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Alpha".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(20),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "legacy@alpha.com",
+                    "password": "Pass@123",
+                    "role": "Operator",
+                    "sanghBranch": "Legacy Alpha"
+                })),
+                external_content: None,
+                sangh_branch: Some("Legacy Alpha".to_string()),
+            },
+        );
+        // Seed v1.0 ACTIVE policy for Cashier on Branch Alpha and Branch Beta (NOT Branch Gamma)
+        for (pid, tid, br) in [
+            (101, "branch-alpha", "Branch Alpha"),
+            (102, "branch-beta", "Branch Beta"),
+        ] {
+            let mut pol = crate::permissions::RolePermissionPolicy {
+                schema_version: "1.0".to_string(),
+                tenant_id: tid.to_string(),
+                role: "Cashier".to_string(),
+                status: "ACTIVE".to_string(),
+                branch_ids: vec![],
+                allow: std::collections::BTreeMap::from([(
+                    "VehicleResource".to_string(),
+                    vec!["READ".to_string()],
+                )]),
+                deny: std::collections::BTreeMap::new(),
+                require_audit: vec![],
+                created_by: Some(1),
+                updated_by: Some(1),
+            };
+            crate::permissions::normalize_and_validate_policy(&mut pol).unwrap();
+            let mut db_pol = crate::permissions::RolePermissionResource {
+                id: Some(pid),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: pol,
+                external_content: None,
+            }
+            .to_database_resource();
+            db_pol.sangh_branch = Some(br.to_string());
+            state.seed(ResourceName::PermissionResource, db_pol);
+        }
+
+        // Admin policy on branch-alpha (VehicleResource + SettingResource READ; ActionLogsResource not granted)
+        {
+            let mut admin_pol = crate::permissions::RolePermissionPolicy {
+                schema_version: "1.0".to_string(),
+                tenant_id: "branch-alpha".to_string(),
+                role: "Admin".to_string(),
+                status: "ACTIVE".to_string(),
+                branch_ids: vec![],
+                allow: std::collections::BTreeMap::from([
+                    ("VehicleResource".to_string(), vec!["READ".to_string()]),
+                    ("SettingResource".to_string(), vec!["READ".to_string()]),
+                ]),
+                deny: std::collections::BTreeMap::new(),
+                require_audit: vec![],
+                created_by: Some(1),
+                updated_by: Some(1),
+            };
+            crate::permissions::normalize_and_validate_policy(&mut admin_pol).unwrap();
+            let mut db_admin = crate::permissions::RolePermissionResource {
+                id: Some(203),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: admin_pol,
+                external_content: None,
+            }
+            .to_database_resource();
+            db_admin.sangh_branch = Some("Branch Alpha".to_string());
+            state.seed(ResourceName::PermissionResource, db_admin);
+        }
+
+        // Seed INACTIVE policy on Branch Gamma -> still invalid!
+        let mut gamma_pol = crate::permissions::RolePermissionPolicy {
+            schema_version: "1.0".to_string(),
+            tenant_id: "branch-gamma".to_string(),
+            role: "Cashier".to_string(),
+            status: "INACTIVE".to_string(),
+            branch_ids: vec![],
+            allow: std::collections::BTreeMap::from([(
+                "VehicleResource".to_string(),
+                vec!["READ".to_string()],
+            )]),
+            deny: std::collections::BTreeMap::new(),
+            require_audit: vec![],
+            created_by: Some(1),
+            updated_by: Some(1),
+        };
+        crate::permissions::normalize_and_validate_policy(&mut gamma_pol).unwrap();
+        let mut db_gamma = crate::permissions::RolePermissionResource {
+            id: Some(103),
+            resource_name: ResourceName::PermissionResource,
+            inner_content: gamma_pol,
+            external_content: None,
+        }
+        .to_database_resource();
+        db_gamma.sangh_branch = Some("Branch Gamma".to_string());
+        state.seed(ResourceName::PermissionResource, db_gamma);
+
+        let (s_data, db_state) = test_helpers::create_mock_server_data_with_state(state).await;
+
+        let super_req = actix_web::test::TestRequest::default().to_http_request();
+        super_req.extensions_mut().insert(auth::Claims {
+            sub: "root@platform.com".to_string(),
+            exp: 9_999_999_999,
+            iat: 1_000_000_000,
+            role: Roles::SuperAdmin,
+            user_id: Some(99),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: Some("platform".to_string()),
+            sangh_branch: Some("all".to_string()),
+        });
+
+        // 1. Fails with 400 when Branch Gamma lacks an ACTIVE valid PermissionResource
+        let missing_perm_resp = assign_user_sthaniya_branches(
+            web::Path::from(10),
+            web::Json(AssignUserBranchesRequest {
+                sthaniya_branches: Some(vec![
+                    "Branch Alpha".to_string(),
+                    "Branch Gamma".to_string(),
+                ]),
+                all_branches: Some(false),
+                mode: Some("replace".to_string()),
+            }),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(missing_perm_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Succeeds when all requested branches have valid PermissionResources
+        let ok_resp = assign_user_sthaniya_branches(
+            web::Path::from(10),
+            web::Json(AssignUserBranchesRequest {
+                sthaniya_branches: Some(vec![
+                    "Branch Alpha".to_string(),
+                    "Branch Beta".to_string(),
+                ]),
+                all_branches: Some(false),
+                mode: Some("add".to_string()),
+            }),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(ok_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_json["allBranches"], false);
+        assert_eq!(
+            ok_json["sthaniyaBranches"],
+            serde_json::json!(["Branch Alpha", "Branch Beta"])
+        );
+        assert_eq!(ok_json["sanghBranch"], "Branch Alpha, Branch Beta");
+        assert_eq!(ok_json["validPermissionResources"].as_array().unwrap().len(), 2);
+
+        // 3. Legacy tenant user without a 1:1 PermissionResource fails 400
+        let legacy_missing = assign_user_sthaniya_branches(
+            web::Path::from(20),
+            web::Json(AssignUserBranchesRequest {
+                sthaniya_branches: Some(vec![
+                    "Legacy Alpha".to_string(),
+                    "Legacy Beta".to_string(),
+                ]),
+                all_branches: None,
+                mode: Some("add".to_string()),
+            }),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(legacy_missing.status(), StatusCode::BAD_REQUEST);
+
+        // 4. After creating a valid 1:1 PermissionResource for user 20, assignment succeeds and syncs it
+        let legacy_perm = PermissionResource::new(
+            None,
+            PermissionInnerContent::new_for_user(
+                20,
+                Roles::Operator,
+                Some("Legacy Alpha".to_string()),
+                None,
+                None,
+            ),
+            None,
+        )
+        .to_database_resource();
+        let legacy_perm_id = s_data
+            .db
+            .create_resource(ResourceName::PermissionResource, legacy_perm)
+            .await
+            .unwrap();
+
+        let legacy_ok = assign_user_sthaniya_branches(
+            web::Path::from(20),
+            web::Json(AssignUserBranchesRequest {
+                sthaniya_branches: Some(vec![
+                    "Legacy Alpha".to_string(),
+                    "Legacy Beta".to_string(),
+                ]),
+                all_branches: None,
+                mode: Some("add".to_string()),
+            }),
+            super_req,
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(legacy_ok.status(), StatusCode::OK);
+
+        let guard = db_state.lock().await;
+        let synced_perm = guard
+            .tables
+            .get("permissionresource")
+            .unwrap()
+            .iter()
+            .find(|r| r.id == Some(legacy_perm_id))
+            .unwrap();
+        assert_eq!(
+            synced_perm.inner_content.as_ref().unwrap()["sthaniyaBranch"],
+            "Legacy Alpha, Legacy Beta"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_all_branches_selection_only_allowed_by_super_admin_and_super_admin_is_all_tenant() {
+        use actix_web::http::StatusCode;
+
+        let mut state = test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "root@platform.com",
+                    "role": "SuperAdmin",
+                    "allBranches": true
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "admin@alpha.com",
+                    "role": "Admin",
+                    "sanghBranch": "Branch Alpha"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Alpha".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(serde_json::json!({
+                    "name": "Main Alpha",
+                    "sanghBranch": "Branch Alpha"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Alpha".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(serde_json::json!({
+                    "name": "Main Beta",
+                    "sanghBranch": "Branch Beta"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Beta".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::PermissionResource,
+            PermissionResource::new(
+                Some(50),
+                PermissionInnerContent::new_for_user(
+                    2,
+                    Roles::Admin,
+                    Some("Branch Alpha".to_string()),
+                    None,
+                    None,
+                ),
+                None,
+            )
+            .to_database_resource(),
+        );
+
+        let (s_data, _) = test_helpers::create_mock_server_data_with_state(state).await;
+
+        let admin_req = actix_web::test::TestRequest::default().to_http_request();
+        admin_req.extensions_mut().insert(auth::Claims {
+            sub: "admin@alpha.com".to_string(),
+            exp: 9_999_999_999,
+            iat: 1_000_000_000,
+            role: Roles::Admin,
+            user_id: Some(2),
+            jti: None,
+            role_name: Some("Admin".to_string()),
+            tenant_id: Some("branch-alpha".to_string()),
+            sangh_branch: Some("Branch Alpha".to_string()),
+        });
+
+        let super_req = actix_web::test::TestRequest::default().to_http_request();
+        super_req.extensions_mut().insert(auth::Claims {
+            sub: "root@platform.com".to_string(),
+            exp: 9_999_999_999,
+            iat: 1_000_000_000,
+            role: Roles::SuperAdmin,
+            user_id: Some(1),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: Some("platform".to_string()),
+            sangh_branch: Some("all".to_string()),
+        });
+
+        // 1. Non-SuperAdmin cannot select/assign allBranches (neither boolean nor "all"/"*" token)
+        let admin_all_bool = assign_user_sthaniya_branches(
+            web::Path::from(2),
+            web::Json(AssignUserBranchesRequest {
+                sthaniya_branches: None,
+                all_branches: Some(true),
+                mode: Some("replace".to_string()),
+            }),
+            admin_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(admin_all_bool.status(), StatusCode::FORBIDDEN);
+
+        let admin_all_tok = assign_user_sthaniya_branches(
+            web::Path::from(2),
+            web::Json(AssignUserBranchesRequest {
+                sthaniya_branches: Some(vec!["all".to_string()]),
+                all_branches: None,
+                mode: Some("add".to_string()),
+            }),
+            admin_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(admin_all_tok.status(), StatusCode::FORBIDDEN);
+
+        // 2. Non-SuperAdmin Admin cannot assign a branch outside their own tenant scope
+        let admin_cross = assign_user_sthaniya_branches(
+            web::Path::from(2),
+            web::Json(AssignUserBranchesRequest {
+                sthaniya_branches: Some(vec!["Branch Beta".to_string()]),
+                all_branches: Some(false),
+                mode: Some("add".to_string()),
+            }),
+            admin_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(admin_cross.status(), StatusCode::FORBIDDEN);
+
+        // 3. SuperAdmin sees all sthaniyaBranches on GET /branches and GET /user/{super_id}/branches
+        let super_selectable = get_my_selectable_branches(super_req.clone(), s_data.clone()).await;
+        assert_eq!(super_selectable.status(), StatusCode::OK);
+        let ss_json: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(super_selectable.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ss_json["isSuperAdmin"], true);
+        assert_eq!(ss_json["allBranches"], true);
+        assert_eq!(ss_json["canSelectAllBranches"], true);
+        assert_eq!(
+            ss_json["sthaniyaBranches"],
+            serde_json::json!(["Branch Alpha", "Branch Beta"])
+        );
+
+        let admin_selectable = get_my_selectable_branches(admin_req.clone(), s_data.clone()).await;
+        let as_json: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(admin_selectable.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(as_json["isSuperAdmin"], false);
+        assert_eq!(as_json["allBranches"], false);
+        assert_eq!(as_json["canSelectAllBranches"], false);
+        assert_eq!(as_json["sthaniyaBranches"], serde_json::json!(["Branch Alpha"]));
+
+        // 4. Cannot remove allBranches from SuperAdmin
+        let strip_super = assign_user_sthaniya_branches(
+            web::Path::from(1),
+            web::Json(AssignUserBranchesRequest {
+                sthaniya_branches: Some(vec!["Branch Alpha".to_string()]),
+                all_branches: Some(false),
+                mode: Some("replace".to_string()),
+            }),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(strip_super.status(), StatusCode::BAD_REQUEST);
+
+        // 5. SuperAdmin CAN grant allBranches=true to Admin user 2 (who has valid PermissionResource)
+        let grant_all = assign_user_sthaniya_branches(
+            web::Path::from(2),
+            web::Json(AssignUserBranchesRequest {
+                sthaniya_branches: None,
+                all_branches: Some(true),
+                mode: Some("replace".to_string()),
+            }),
+            super_req,
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(grant_all.status(), StatusCode::OK);
+        let ga_json: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(grant_all.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ga_json["allBranches"], true);
+        assert_eq!(ga_json["sanghBranch"], "all");
+        assert_eq!(
+            ga_json["sthaniyaBranches"],
+            serde_json::json!(["Branch Alpha", "Branch Beta"])
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_multi_branch_and_all_branches_end_to_end_login_and_tenant_isolation() {
+        use actix_web::http::StatusCode;
+
+        let mut state = test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "root@platform.com",
+                    "password": "RootPassword!1",
+                    "role": "SuperAdmin",
+                    "allBranches": true
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "multi@alpha-beta.com",
+                    "password": "MultiPassword!1",
+                    "role": "Cashier",
+                    "sthaniyaBranches": ["Branch Alpha", "Branch Beta"],
+                    "sanghBranch": "Branch Alpha, Branch Beta"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Alpha, Branch Beta".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(3),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "alluser@platform.com",
+                    "password": "AllUserPassword!1",
+                    "role": "Admin",
+                    "allBranches": true,
+                    "sanghBranch": "all"
+                })),
+                external_content: None,
+                sangh_branch: Some("all".to_string()),
+            },
+        );
+
+        // Cashier policies on Alpha and Beta
+        for (pid, tid, br) in [
+            (201, "branch-alpha", "Branch Alpha"),
+            (202, "branch-beta", "Branch Beta"),
+        ] {
+            let mut pol = crate::permissions::RolePermissionPolicy {
+                schema_version: "1.0".to_string(),
+                tenant_id: tid.to_string(),
+                role: "Cashier".to_string(),
+                status: "ACTIVE".to_string(),
+                branch_ids: vec![],
+                allow: std::collections::BTreeMap::from([(
+                    "VehicleResource".to_string(),
+                    vec!["READ".to_string()],
+                )]),
+                deny: std::collections::BTreeMap::new(),
+                require_audit: vec![],
+                created_by: Some(1),
+                updated_by: Some(1),
+            };
+            crate::permissions::normalize_and_validate_policy(&mut pol).unwrap();
+            let mut db_pol = crate::permissions::RolePermissionResource {
+                id: Some(pid),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: pol,
+                external_content: None,
+            }
+            .to_database_resource();
+            db_pol.sangh_branch = Some(br.to_string());
+            state.seed(ResourceName::PermissionResource, db_pol);
+        }
+
+        // Admin policy on branch-alpha (VehicleResource + SettingResource READ; ActionLogsResource not granted)
+        {
+            let mut admin_pol = crate::permissions::RolePermissionPolicy {
+                schema_version: "1.0".to_string(),
+                tenant_id: "branch-alpha".to_string(),
+                role: "Admin".to_string(),
+                status: "ACTIVE".to_string(),
+                branch_ids: vec![],
+                allow: std::collections::BTreeMap::from([
+                    ("VehicleResource".to_string(), vec!["READ".to_string()]),
+                    ("SettingResource".to_string(), vec!["READ".to_string()]),
+                ]),
+                deny: std::collections::BTreeMap::new(),
+                require_audit: vec![],
+                created_by: Some(1),
+                updated_by: Some(1),
+            };
+            crate::permissions::normalize_and_validate_policy(&mut admin_pol).unwrap();
+            let mut db_admin = crate::permissions::RolePermissionResource {
+                id: Some(203),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: admin_pol,
+                external_content: None,
+            }
+            .to_database_resource();
+            db_admin.sangh_branch = Some("Branch Alpha".to_string());
+            state.seed(ResourceName::PermissionResource, db_admin);
+        }
+
+        // Seed vehicles in Alpha, Beta, Gamma + ActionLogs + SettingResource
+        for (vid, br) in [
+            (1001, "Branch Alpha"),
+            (1002, "Branch Beta"),
+            (1003, "Branch Gamma"),
+        ] {
+            state.seed(
+                ResourceName::VehicleResource,
+                DatabaseResource {
+                    id: Some(vid),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleNumber": format!("VEH-{vid}"),
+                        "sanghBranch": br
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(br.to_string()),
+                },
+            );
+        }
+        state.seed(
+            ResourceName::ActionLogsResource,
+            DatabaseResource {
+                id: Some(7001),
+                resource_name: Some(ResourceName::ActionLogsResource),
+                inner_content: Some(serde_json::json!({
+                    "action": "Read",
+                    "sanghBranch": "Branch Alpha"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Alpha".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "sanghBranch": "Branch Alpha",
+                    "smsApiKey": "secret-sms-key"
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Alpha".to_string()),
+            },
+        );
+
+        let (s_data, _) = test_helpers::create_mock_server_data_with_state(state).await;
+        crate::permissions::hydrate_role_policies(&s_data).await;
+
+        // 1. SuperAdmin login returns allBranches=true + all known branches
+        let super_login = crate::login::login(
+            web::Json(crate::login::LoginCredentials {
+                email: "root@platform.com".to_string(),
+                password: Some("RootPassword!1".to_string()),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(super_login.status(), StatusCode::OK);
+        let sl_json: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(super_login.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sl_json["isSuperAdmin"], true);
+        assert_eq!(sl_json["allBranches"], true);
+        assert_eq!(sl_json["sanghBranch"], "all");
+        assert!(sl_json["sthaniyaBranches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Branch Gamma"));
+
+        // 2. Multi-branch Cashier login returns both branches & attaches branch-alpha policy
+        let multi_login = crate::login::login(
+            web::Json(crate::login::LoginCredentials {
+                email: "multi@alpha-beta.com".to_string(),
+                password: Some("MultiPassword!1".to_string()),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(multi_login.status(), StatusCode::OK);
+        let ml_json: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(multi_login.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ml_json["allBranches"], false);
+        assert_eq!(
+            ml_json["sthaniyaBranches"],
+            serde_json::json!(["Branch Alpha", "Branch Beta"])
+        );
+        assert_eq!(ml_json["sanghBranch"], "Branch Alpha, Branch Beta");
+        assert!(ml_json.get("permissionPolicy").is_some());
+
+        // 3. Multi-branch Cashier reads Alpha + Beta, cannot read Gamma or spoof X-Sangh-Branch
+        let multi_claims = auth::Claims {
+            sub: "multi@alpha-beta.com".to_string(),
+            exp: 9_999_999_999,
+            iat: 1_000_000_000,
+            role: Roles::User,
+            user_id: Some(2),
+            jti: None,
+            role_name: Some("Cashier".to_string()),
+            tenant_id: Some("branch-alpha".to_string()),
+            sangh_branch: Some("Branch Alpha, Branch Beta".to_string()),
+        };
+
+        let multi_req = actix_web::test::TestRequest::default().to_http_request();
+        multi_req.extensions_mut().insert(multi_claims.clone());
+        let multi_all = crate::actions::read(
+            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            multi_req,
+        )
+        .await;
+        assert_eq!(multi_all.status(), StatusCode::OK);
+        let multi_rows: Vec<DatabaseResource> = serde_json::from_slice(
+            &actix_web::body::to_bytes(multi_all.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let multi_ids: Vec<i32> = multi_rows.iter().filter_map(|r| r.id).collect();
+        assert!(multi_ids.contains(&1001));
+        assert!(multi_ids.contains(&1002));
+        assert!(!multi_ids.contains(&1003));
+
+        // Multi-branch user filtering to assigned Branch Beta narrows cleanly
+        let multi_beta_req = actix_web::test::TestRequest::default()
+            .insert_header(("X-Sangh-Branch", "Branch Beta"))
+            .to_http_request();
+        multi_beta_req.extensions_mut().insert(multi_claims.clone());
+        let multi_beta = crate::actions::read(
+            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            multi_beta_req,
+        )
+        .await;
+        assert_eq!(multi_beta.status(), StatusCode::OK);
+        let beta_rows: Vec<DatabaseResource> = serde_json::from_slice(
+            &actix_web::body::to_bytes(multi_beta.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(beta_rows.len(), 1);
+        assert_eq!(beta_rows[0].id, Some(1002));
+
+        // Multi-branch user attempting to spoof Branch Gamma via header gets 404 on Gamma row
+        let multi_spoof_req = actix_web::test::TestRequest::default()
+            .insert_header(("X-Sangh-Branch", "Branch Gamma"))
+            .to_http_request();
+        multi_spoof_req.extensions_mut().insert(multi_claims);
+        let gamma_read = crate::actions::read(
+            web::Path::from(("VehicleResource".to_string(), Some("1003".to_string()))),
+            s_data.clone(),
+            multi_spoof_req,
+        )
+        .await;
+        assert_eq!(gamma_read.status(), StatusCode::NOT_FOUND);
+
+        // 4. Non-SuperAdmin Admin with allBranches sees all 3 branches while still blocked from SuperAdmin resources
+        let all_admin_claims = auth::Claims {
+            sub: "alluser@platform.com".to_string(),
+            exp: 9_999_999_999,
+            iat: 1_000_000_000,
+            role: Roles::Admin,
+            user_id: Some(3),
+            jti: None,
+            role_name: Some("Admin".to_string()),
+            tenant_id: Some("branch-alpha".to_string()),
+            sangh_branch: Some("all".to_string()),
+        };
+
+        let all_admin_req = actix_web::test::TestRequest::default().to_http_request();
+        all_admin_req.extensions_mut().insert(all_admin_claims.clone());
+        let all_vehicles = crate::actions::read(
+            web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            all_admin_req.clone(),
+        )
+        .await;
+        assert_eq!(all_vehicles.status(), StatusCode::OK);
+        let av_rows: Vec<DatabaseResource> = serde_json::from_slice(
+            &actix_web::body::to_bytes(all_vehicles.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(av_rows.len(), 3);
+
+        // Non-SuperAdmin allBranches Admin still blocked from ActionLogsResource & gets redacted secrets
+        let logs_denied = crate::actions::read(
+            web::Path::from(("ActionLogsResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            all_admin_req.clone(),
+        )
+        .await;
+        assert_eq!(logs_denied.status(), StatusCode::FORBIDDEN);
+
+        let settings_redacted = crate::actions::read(
+            web::Path::from(("SettingResource".to_string(), Some("all".to_string()))),
+            s_data,
+            all_admin_req,
+        )
+        .await;
+        assert_eq!(settings_redacted.status(), StatusCode::OK);
+        let sr_rows: Vec<DatabaseResource> = serde_json::from_slice(
+            &actix_web::body::to_bytes(settings_redacted.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sr_rows[0].inner_content.as_ref().unwrap()["smsApiKey"],
+            "[REDACTED]"
         );
     }
 }
