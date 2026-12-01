@@ -1,5 +1,12 @@
-/target
+# Folders in the same directory
+/target/
+/logs/
+/uploads/
+
+# Files
 .env
 *.pem
-logs/
-/uploads
+code_deploy.bash
+code_deploy.log
+logrotate-billing-narayani.conf
+haproxy-billingtestapi.cfg
