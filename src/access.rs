@@ -152,7 +152,7 @@ pub async fn get_setting_sangh_branch(s_data: &ServerData) -> Option<String> {
 pub async fn find_user_by_id_in_db(
     db: &Database,
     user_id: i32,
-) -> Result<Option<DatabaseResource>, tokio_postgres::Error> {
+) -> Result<Option<DatabaseResource>, crate::db::DbError> {
     let res = db.read_resource(ResourceName::UserResource, user_id).await?;
     if res.id.is_some() {
         Ok(Some(res))
@@ -164,33 +164,26 @@ pub async fn find_user_by_id_in_db(
 pub async fn find_user_by_email_in_db(
     db: &Database,
     email: &str,
-) -> Result<Option<DatabaseResource>, tokio_postgres::Error> {
-    let target = email.trim().to_lowercase();
-    let users = db.read_all_resource(ResourceName::UserResource).await?;
-    Ok(users.into_iter().find(|user| {
-        user.inner_content
-            .as_ref()
-            .and_then(|c| c.get("email"))
-            .and_then(Value::as_str)
-            .map(|e| e.trim().to_lowercase() == target)
-            .unwrap_or(false)
-    }))
+) -> Result<Option<DatabaseResource>, crate::db::DbError> {
+    db.find_user_by_email(email).await
 }
 
 pub async fn find_permission_by_user_id_in_db(
     db: &Database,
     user_id: i32,
 ) -> Result<Option<PermissionResource>, String> {
-    let all_perms = db
-        .read_all_resource(ResourceName::PermissionResource)
+    let resource_opt = db
+        .find_permission_by_user_id(user_id)
         .await
         .map_err(|e| format!("Failed to read PermissionResource table: {e:?}"))?;
 
-    for resource in all_perms {
-        let Some(inner) = &resource.inner_content else {
-            continue;
-        };
-        if extract_permission_user_id(inner) == Some(user_id) {
+    if let Some(resource) = resource_opt {
+        if resource
+            .inner_content
+            .as_ref()
+            .and_then(extract_permission_user_id)
+            == Some(user_id)
+        {
             let parsed = PermissionResource::from_database_resource(&resource)?;
             return Ok(Some(parsed));
         }
@@ -1939,6 +1932,9 @@ pub(crate) mod test_helpers {
     enum QueryKind {
         SelectAll(String),
         SelectById(String),
+        SelectUserByEmail,
+        SelectPermissionByUserId,
+        SelectPermissionByTenantRole,
         Insert(String),
         Update(String),
         Delete(String),
@@ -1960,6 +1956,12 @@ pub(crate) mod test_helpers {
                 .to_string();
             if lower.contains(" where id = ") {
                 QueryKind::SelectById(table)
+            } else if table == "userresource" && lower.contains("inner_content->>'email'") {
+                QueryKind::SelectUserByEmail
+            } else if table == "permissionresource" && lower.contains("inner_content->>'userid'") {
+                QueryKind::SelectPermissionByUserId
+            } else if table == "permissionresource" && lower.contains("inner_content->>'tenantid'") {
+                QueryKind::SelectPermissionByTenantRole
             } else {
                 QueryKind::SelectAll(table)
             }
@@ -2203,6 +2205,32 @@ pub(crate) mod test_helpers {
                                             ]),
                                         );
                                     }
+                                    QueryKind::SelectUserByEmail | QueryKind::SelectPermissionByUserId => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("id", 23, 4),
+                                                ("inner_content", 3802, -1),
+                                                ("external_content", 3802, -1),
+                                                ("sangh_branch", 25, -1),
+                                            ]),
+                                        );
+                                    }
+                                    QueryKind::SelectPermissionByTenantRole => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25, 25]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("id", 23, 4),
+                                                ("inner_content", 3802, -1),
+                                                ("external_content", 3802, -1),
+                                                ("sangh_branch", 25, -1),
+                                            ]),
+                                        );
+                                    }
                                     QueryKind::Insert(_) => {
                                         push_pg_msg(
                                             &mut resp_buf,
@@ -2322,6 +2350,143 @@ pub(crate) mod test_helpers {
                                         .get(&table)
                                         .and_then(|rows| rows.iter().find(|r| r.id == Some(target_id)))
                                         .filter(|r| st.row_visible_under_mock_rls(r))
+                                        .cloned();
+                                    if let Some(r) = found {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
+                                    } else {
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 0\0");
+                                    }
+                                }
+                                QueryKind::SelectUserByEmail => {
+                                    let target_email = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).trim().to_lowercase())
+                                        .unwrap_or_default();
+                                    let found = st
+                                        .tables
+                                        .get("userresource")
+                                        .and_then(|rows| {
+                                            rows.iter().find(|r| {
+                                                st.row_visible_under_mock_rls(r)
+                                                    && r.inner_content.as_ref().is_some_and(|c| {
+                                                        c.get("email")
+                                                            .and_then(Value::as_str)
+                                                            .is_some_and(|e| e.trim().to_lowercase() == target_email)
+                                                    })
+                                            })
+                                        })
+                                        .cloned();
+                                    if let Some(r) = found {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
+                                    } else {
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 0\0");
+                                    }
+                                }
+                                QueryKind::SelectPermissionByUserId => {
+                                    let target_uid: Option<i32> = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .and_then(|b| String::from_utf8_lossy(b).trim().parse::<i32>().ok());
+                                    let found = st
+                                        .tables
+                                        .get("permissionresource")
+                                        .and_then(|rows| {
+                                            rows.iter().find(|r| {
+                                                st.row_visible_under_mock_rls(r)
+                                                    && target_uid.is_some()
+                                                    && r.inner_content.as_ref().and_then(extract_permission_user_id)
+                                                        == target_uid
+                                            })
+                                        })
+                                        .cloned();
+                                    if let Some(r) = found {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
+                                    } else {
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 0\0");
+                                    }
+                                }
+                                QueryKind::SelectPermissionByTenantRole => {
+                                    let target_tenant = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).trim().to_ascii_lowercase())
+                                        .unwrap_or_default();
+                                    let target_role = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).trim().to_ascii_lowercase())
+                                        .unwrap_or_default();
+                                    let found = st
+                                        .tables
+                                        .get("permissionresource")
+                                        .and_then(|rows| {
+                                            rows.iter().find(|r| {
+                                                if !st.row_visible_under_mock_rls(r) {
+                                                    return false;
+                                                }
+                                                let Some(inner) = r.inner_content.as_ref() else {
+                                                    return false;
+                                                };
+                                                let tid = inner
+                                                    .get("tenantId")
+                                                    .or_else(|| inner.get("tenant_id"))
+                                                    .and_then(Value::as_str)
+                                                    .map(narayani_auth::normalize_tenant_id)
+                                                    .unwrap_or_default();
+                                                let role = inner
+                                                    .get("role")
+                                                    .and_then(Value::as_str)
+                                                    .map(|s| s.trim().to_ascii_lowercase())
+                                                    .unwrap_or_default();
+                                                tid == target_tenant && role == target_role
+                                            })
+                                        })
                                         .cloned();
                                     if let Some(r) = found {
                                         let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();

@@ -1,8 +1,82 @@
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod, Runtime};
 use futures_util::future::{join_all, try_join_all};
 use narayani_core::resource::{DatabaseResource, ResourceName};
 use narayani_core::{extract_sangh_branch_from_resource, TenantContext};
+use std::fmt;
 use std::sync::Arc;
-use tokio_postgres::{self};
+use tokio_postgres::{self, NoTls};
+
+#[derive(Debug)]
+pub enum DbError {
+    Postgres(tokio_postgres::Error),
+    Pool(String),
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Postgres(err) => write!(f, "{err}"),
+            Self::Pool(msg) => write!(f, "PostgreSQL pool error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Postgres(err) => Some(err),
+            Self::Pool(_) => None,
+        }
+    }
+}
+
+impl From<tokio_postgres::Error> for DbError {
+    fn from(err: tokio_postgres::Error) -> Self {
+        Self::Postgres(err)
+    }
+}
+
+impl From<PoolError> for DbError {
+    fn from(err: PoolError) -> Self {
+        match err {
+            PoolError::Backend(pg_err) => Self::Postgres(pg_err),
+            other => Self::Pool(other.to_string()),
+        }
+    }
+}
+
+/// Computes the target PostgreSQL pool size:
+/// honors `DB_POOL_MAX_SIZE` when set, else `2 * CPU_cores + 4` (clamped `4..=64`).
+pub fn default_pool_max_size() -> usize {
+    if let Ok(raw) = std::env::var("DB_POOL_MAX_SIZE") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n >= 1 {
+                return n.clamp(1, 256);
+            }
+        }
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cores.saturating_mul(2) + 4).clamp(4, 64)
+}
+
+pub fn create_db_pool(
+    database_url: &str,
+    max_size: Option<usize>,
+) -> Result<Pool, anyhow::Error> {
+    let pg_config: tokio_postgres::Config = database_url.parse()?;
+    let mgr_config = ManagerConfig {
+        recycling_method: RecyclingMethod::Fast,
+    };
+    let mgr = Manager::from_config(pg_config, NoTls, mgr_config);
+    let size = max_size.unwrap_or_else(default_pool_max_size).max(1);
+    let pool = Pool::builder(mgr)
+        .max_size(size)
+        .runtime(Runtime::Tokio1)
+        .build()?;
+    Ok(pool)
+}
 
 pub fn rls_policy_ddl_for_table(table: &str) -> String {
     let clean = table.trim();
@@ -53,8 +127,7 @@ WITH CHECK (
 pub async fn connect_to_db(
     database_url: &str,
 ) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
-    let (client, connection) = tokio_postgres::connect(database_url, tokio_postgres::NoTls).await?;
-    // Spawn a new thread to run the connection
+    let (client, connection) = tokio_postgres::connect(database_url, NoTls).await?;
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             eprintln!("Connection error: {}", e);
@@ -64,37 +137,152 @@ pub async fn connect_to_db(
 }
 
 #[derive(Debug, Clone)]
+enum DbBackend {
+    Single {
+        client: Arc<tokio_postgres::Client>,
+        rls_lock: Arc<tokio::sync::Mutex<()>>,
+    },
+    Pooled {
+        pool: Pool,
+        max_size: usize,
+    },
+}
+
+enum ConnInner<'a> {
+    Single {
+        client: Arc<tokio_postgres::Client>,
+        _guard: Option<tokio::sync::MutexGuard<'a, ()>>,
+    },
+    Pooled(Object),
+}
+
+struct RlsConn<'a> {
+    inner: ConnInner<'a>,
+    in_tx: bool,
+}
+
+impl<'a> RlsConn<'a> {
+    #[inline]
+    fn client(&self) -> &tokio_postgres::Client {
+        match &self.inner {
+            ConnInner::Single { client, .. } => client.as_ref(),
+            ConnInner::Pooled(obj) => obj,
+        }
+    }
+
+    async fn finish<T>(self, res: Result<T, tokio_postgres::Error>) -> Result<T, DbError> {
+        if !self.in_tx {
+            return res.map_err(DbError::from);
+        }
+        match res {
+            Ok(val) => {
+                self.client().batch_execute("COMMIT").await?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.client().batch_execute("ROLLBACK").await;
+                Err(DbError::from(err))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Database {
     pub resource_name: Vec<ResourceName>,
-    pub client: Arc<tokio_postgres::Client>,
-    pub rls_lock: Arc<tokio::sync::Mutex<()>>,
+    backend: DbBackend,
     pub rls_session_enabled: bool,
+}
+
+fn default_resource_names() -> Vec<ResourceName> {
+    vec![
+        ResourceName::UserResource,
+        ResourceName::PermissionResource,
+        ResourceName::VehicleResource,
+        ResourceName::BillResource,
+        ResourceName::MemberResource,
+        ResourceName::ReportResource,
+        ResourceName::SettingResource,
+        ResourceName::VehicleCategoryResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::BillingEntityResource,
+        ResourceName::BranchResource,
+        ResourceName::ActionLogsResource,
+        ResourceName::AuditTrailResource,
+        ResourceName::VehicleHistoryResource,
+        ResourceName::FileResource,
+    ]
+}
+
+pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String> {
+    let mut statements = Vec::with_capacity(resources.len() + 3);
+    for resource in resources {
+        let table = resource.table_name();
+        statements.push(format!(
+            "CREATE TABLE IF NOT EXISTS {table} (id SERIAL PRIMARY KEY, inner_content JSONB, external_content JSONB, sangh_branch TEXT);\
+             ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sangh_branch TEXT;\
+             CREATE INDEX IF NOT EXISTS idx_{table}_sangh_branch ON {table} (lower(btrim(sangh_branch)));\
+             CREATE INDEX IF NOT EXISTS idx_{table}_nonnull_inner ON {table} (id) WHERE inner_content IS NOT NULL;",
+            table = table
+        ));
+    }
+    statements.push(
+        "CREATE INDEX IF NOT EXISTS idx_userresource_email_lower \
+         ON userresource ((lower(btrim(inner_content->>'email')))) \
+         WHERE inner_content IS NOT NULL;"
+            .to_string(),
+    );
+    statements.push(
+        "CREATE INDEX IF NOT EXISTS idx_permissionresource_tenant_role \
+         ON permissionresource (\
+             (lower(btrim(COALESCE(inner_content->>'tenantId', inner_content->>'tenant_id', '')))),\
+             (lower(btrim(COALESCE(inner_content->>'role', ''))))\
+         ) WHERE inner_content IS NOT NULL;"
+            .to_string(),
+    );
+    statements.push(
+        "CREATE INDEX IF NOT EXISTS idx_permissionresource_user_id \
+         ON permissionresource ((COALESCE(inner_content->>'userId', inner_content->>'user_id'))) \
+         WHERE inner_content IS NOT NULL;"
+            .to_string(),
+    );
+    statements
 }
 
 impl Database {
     pub fn new(client: Arc<tokio_postgres::Client>) -> Self {
-        let resource_name = vec![
-            ResourceName::UserResource,
-            ResourceName::PermissionResource,
-            ResourceName::VehicleResource,
-            ResourceName::BillResource,
-            ResourceName::MemberResource,
-            ResourceName::ReportResource,
-            ResourceName::SettingResource,
-            ResourceName::VehicleCategoryResource,
-            ResourceName::BillingRuleResource,
-            ResourceName::BillingEntityResource,
-            ResourceName::BranchResource,
-            ResourceName::ActionLogsResource,
-            ResourceName::AuditTrailResource,
-            ResourceName::VehicleHistoryResource,
-            ResourceName::FileResource,
-        ];
         Database {
-            resource_name,
-            client,
-            rls_lock: Arc::new(tokio::sync::Mutex::new(())),
+            resource_name: default_resource_names(),
+            backend: DbBackend::Single {
+                client,
+                rls_lock: Arc::new(tokio::sync::Mutex::new(())),
+            },
             rls_session_enabled: false,
+        }
+    }
+
+    pub fn from_pool(pool: Pool, max_size: usize) -> Self {
+        Database {
+            resource_name: default_resource_names(),
+            backend: DbBackend::Pooled { pool, max_size },
+            rls_session_enabled: false,
+        }
+    }
+
+    pub fn connect_pooled(database_url: &str) -> Result<Self, anyhow::Error> {
+        let max_size = default_pool_max_size();
+        let pool = create_db_pool(database_url, Some(max_size))?;
+        Ok(Self::from_pool(pool, max_size))
+    }
+
+    pub fn is_pooled(&self) -> bool {
+        matches!(self.backend, DbBackend::Pooled { .. })
+    }
+
+    pub fn pool_max_size(&self) -> usize {
+        match &self.backend {
+            DbBackend::Single { .. } => 1,
+            DbBackend::Pooled { max_size, .. } => *max_size,
         }
     }
 
@@ -111,74 +299,68 @@ impl Database {
         self.rls_session_enabled
     }
 
-    async fn begin_rls_tx(
-        &self,
-        ctx: &TenantContext,
-    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, tokio_postgres::Error> {
-        if !self.rls_session_enabled {
-            return Ok(None);
-        }
-        let guard = self.rls_lock.lock().await;
-        if let Err(err) = self.client.batch_execute("BEGIN").await {
-            return Err(err);
-        }
-        if let Err(err) = self
-            .client
-            .query(
-                "SELECT set_config('app.is_super_admin', $1, true), set_config('app.current_sangh_branch', $2, true);",
-                &[&ctx.rls_is_super_admin_flag(), &ctx.rls_sangh_branch_setting()],
-            )
-            .await
-        {
-            let _ = self.client.batch_execute("ROLLBACK").await;
-            return Err(err);
-        }
-        Ok(Some(guard))
-    }
-
-    async fn finish_rls_tx<T>(
-        &self,
-        guard: Option<tokio::sync::MutexGuard<'_, ()>>,
-        res: Result<T, tokio_postgres::Error>,
-    ) -> Result<T, tokio_postgres::Error> {
-        let Some(_guard) = guard else {
-            return res;
+    async fn acquire_raw(&self) -> Result<RlsConn<'_>, DbError> {
+        let inner = match &self.backend {
+            DbBackend::Single { client, .. } => ConnInner::Single {
+                client: Arc::clone(client),
+                _guard: None,
+            },
+            DbBackend::Pooled { pool, .. } => ConnInner::Pooled(pool.get().await?),
         };
-        match res {
-            Ok(val) => {
-                self.client.batch_execute("COMMIT").await?;
-                Ok(val)
-            }
-            Err(err) => {
-                let _ = self.client.batch_execute("ROLLBACK").await;
-                Err(err)
-            }
-        }
+        Ok(RlsConn { inner, in_tx: false })
     }
 
-    pub async fn create_tables(&self) -> Result<(), tokio_postgres::Error> {
-        for resource in &self.resource_name {
-            let table = resource.table_name();
-            let query = format!(
-                "CREATE TABLE IF NOT EXISTS {table} (id SERIAL PRIMARY KEY, inner_content JSONB, external_content JSONB, sangh_branch TEXT);\
-                 ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sangh_branch TEXT;\
-                 CREATE INDEX IF NOT EXISTS idx_{table}_sangh_branch ON {table} (lower(btrim(sangh_branch)));\
-                 CREATE INDEX IF NOT EXISTS idx_{table}_nonnull_inner ON {table} (id) WHERE inner_content IS NOT NULL;",
-                table = table
-            );
-            self.client.batch_execute(&query).await?;
-        }
+    async fn acquire_for_ctx(&self, ctx: &TenantContext) -> Result<RlsConn<'_>, DbError> {
+        let inner = match &self.backend {
+            DbBackend::Single { client, rls_lock } => ConnInner::Single {
+                client: Arc::clone(client),
+                _guard: if self.rls_session_enabled {
+                    Some(rls_lock.lock().await)
+                } else {
+                    None
+                },
+            },
+            DbBackend::Pooled { pool, .. } => ConnInner::Pooled(pool.get().await?),
+        };
 
+        let mut conn = RlsConn {
+            inner,
+            in_tx: self.rls_session_enabled,
+        };
+        if conn.in_tx {
+            conn.client().batch_execute("BEGIN").await?;
+            if let Err(err) = conn
+                .client()
+                .query(
+                    "SELECT set_config('app.is_super_admin', $1, true), set_config('app.current_sangh_branch', $2, true);",
+                    &[&ctx.rls_is_super_admin_flag(), &ctx.rls_sangh_branch_setting()],
+                )
+                .await
+            {
+                let _ = conn.client().batch_execute("ROLLBACK").await;
+                conn.in_tx = false;
+                return Err(DbError::from(err));
+            }
+        }
+        Ok(conn)
+    }
+
+    pub async fn create_tables(&self) -> Result<(), DbError> {
+        let conn = self.acquire_raw().await?;
+        for query in create_tables_ddl_for_resources(&self.resource_name) {
+            conn.client().batch_execute(&query).await?;
+        }
         Ok(())
     }
 
-    pub async fn ensure_row_level_security(&self) -> Result<(), tokio_postgres::Error> {
+    pub async fn ensure_row_level_security(&self) -> Result<(), DbError> {
+        let conn = self.acquire_raw().await?;
         for resource in &self.resource_name {
             let ddl = rls_policy_ddl_for_table(&resource.table_name());
-            self.client.batch_execute(&ddl).await?;
+            conn.client().batch_execute(&ddl).await?;
         }
         let report_ddl = rls_policy_ddl_for_table("report_receipts");
-        self.client.batch_execute(&report_ddl).await?;
+        conn.client().batch_execute(&report_ddl).await?;
         Ok(())
     }
 
@@ -200,11 +382,77 @@ impl Database {
         res
     }
 
+    /// Indexed point-lookup for `UserResource` by `lower(btrim(inner_content->>'email'))`.
+    pub async fn find_user_by_email(
+        &self,
+        email: &str,
+    ) -> Result<Option<DatabaseResource>, DbError> {
+        let query = "SELECT id, inner_content, external_content, sangh_branch \
+                     FROM userresource \
+                     WHERE inner_content IS NOT NULL \
+                       AND lower(btrim(inner_content->>'email')) = lower(btrim($1)) \
+                     LIMIT 1;";
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let trimmed = email.trim().to_string();
+        let rows_res = conn.client().query(query, &[&trimmed]).await;
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|r| Self::row_to_resource(ResourceName::UserResource, &r)))
+    }
+
+    /// Indexed point-lookup for legacy 1:1 `PermissionResource` by `userId`.
+    pub async fn find_permission_by_user_id(
+        &self,
+        user_id: i32,
+    ) -> Result<Option<DatabaseResource>, DbError> {
+        let query = "SELECT id, inner_content, external_content, sangh_branch \
+                     FROM permissionresource \
+                     WHERE inner_content IS NOT NULL \
+                       AND COALESCE(inner_content->>'userId', inner_content->>'user_id') = $1 \
+                     LIMIT 1;";
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let uid_str = user_id.to_string();
+        let rows_res = conn.client().query(query, &[&uid_str]).await;
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|r| Self::row_to_resource(ResourceName::PermissionResource, &r)))
+    }
+
+    /// Indexed point-lookup for v1.0 `PermissionResource` role policy by normalized `(tenantId, role)`.
+    pub async fn find_permission_by_tenant_role(
+        &self,
+        tenant_id_slug: &str,
+        role: &str,
+    ) -> Result<Option<DatabaseResource>, DbError> {
+        let query = "SELECT id, inner_content, external_content, sangh_branch \
+                     FROM permissionresource \
+                     WHERE inner_content IS NOT NULL \
+                       AND (\
+                           lower(btrim(COALESCE(inner_content->>'tenantId', inner_content->>'tenant_id', ''))) = $1 \
+                           OR btrim(regexp_replace(lower(btrim(COALESCE(inner_content->>'tenantId', inner_content->>'tenant_id', ''))), '[^a-z0-9]+', '-', 'g'), '-') = $1\
+                       ) \
+                       AND lower(btrim(COALESCE(inner_content->>'role', ''))) = lower(btrim($2)) \
+                     LIMIT 1;";
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let tenant_arg = tenant_id_slug.trim().to_ascii_lowercase();
+        let role_arg = role.trim().to_string();
+        let rows_res = conn.client().query(query, &[&tenant_arg, &role_arg]).await;
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|r| Self::row_to_resource(ResourceName::PermissionResource, &r)))
+    }
+
     pub async fn read_resource(
         &self,
         resource_name: ResourceName,
         id: i32,
-    ) -> Result<DatabaseResource, tokio_postgres::Error> {
+    ) -> Result<DatabaseResource, DbError> {
         self.read_resource_scoped(resource_name, id, &TenantContext::SuperAdmin)
             .await
     }
@@ -214,14 +462,14 @@ impl Database {
         resource_name: ResourceName,
         id: i32,
         ctx: &TenantContext,
-    ) -> Result<DatabaseResource, tokio_postgres::Error> {
+    ) -> Result<DatabaseResource, DbError> {
         let query = format!(
             "SELECT id, inner_content, external_content, sangh_branch FROM {} WHERE id = $1;",
             resource_name.table_name()
         );
-        let guard = self.begin_rls_tx(ctx).await?;
-        let rows_res = self.client.query(&query[..], &[&id]).await;
-        let rows = self.finish_rls_tx(guard, rows_res).await?;
+        let conn = self.acquire_for_ctx(ctx).await?;
+        let rows_res = conn.client().query(&query[..], &[&id]).await;
+        let rows = conn.finish(rows_res).await?;
         if rows.is_empty() {
             return Ok(DatabaseResource {
                 id: None,
@@ -247,7 +495,7 @@ impl Database {
     pub async fn read_all_resource(
         &self,
         resource_name: ResourceName,
-    ) -> Result<Vec<DatabaseResource>, tokio_postgres::Error> {
+    ) -> Result<Vec<DatabaseResource>, DbError> {
         self.read_all_resource_scoped(resource_name, &TenantContext::SuperAdmin)
             .await
     }
@@ -256,14 +504,14 @@ impl Database {
         &self,
         resource_name: ResourceName,
         ctx: &TenantContext,
-    ) -> Result<Vec<DatabaseResource>, tokio_postgres::Error> {
+    ) -> Result<Vec<DatabaseResource>, DbError> {
         let query = format!(
             "SELECT id, inner_content, external_content, sangh_branch FROM {};",
             resource_name.table_name()
         );
-        let guard = self.begin_rls_tx(ctx).await?;
-        let rows_res = self.client.query(&query[..], &[]).await;
-        let rows = self.finish_rls_tx(guard, rows_res).await?;
+        let conn = self.acquire_for_ctx(ctx).await?;
+        let rows_res = conn.client().query(&query[..], &[]).await;
+        let rows = conn.finish(rows_res).await?;
         let mut resources = Vec::with_capacity(rows.len());
         for row in rows {
             let resource = Self::row_to_resource(resource_name, &row);
@@ -297,7 +545,7 @@ impl Database {
         &self,
         resource_name: ResourceName,
         resource: impl std::borrow::Borrow<DatabaseResource>,
-    ) -> Result<i32, tokio_postgres::Error> {
+    ) -> Result<i32, DbError> {
         self.create_resource_with_ctx(resource_name, resource.borrow(), &TenantContext::SuperAdmin)
             .await
     }
@@ -307,22 +555,22 @@ impl Database {
         resource_name: ResourceName,
         resource: &DatabaseResource,
         ctx: &TenantContext,
-    ) -> Result<i32, tokio_postgres::Error> {
+    ) -> Result<i32, DbError> {
         let query = format!(
             "INSERT INTO {} (inner_content, external_content, sangh_branch) VALUES ($1, $2, $3) RETURNING id;",
             resource_name.table_name()
         );
         let external_content = Self::prepare_external_content_for_create(&resource.external_content);
         let sangh_branch = extract_sangh_branch_from_resource(resource);
-        let guard = self.begin_rls_tx(ctx).await?;
-        let rows_res = self
-            .client
+        let conn = self.acquire_for_ctx(ctx).await?;
+        let rows_res = conn
+            .client()
             .query(
                 &query[..],
                 &[&resource.inner_content, &external_content, &sangh_branch],
             )
             .await;
-        let rows = self.finish_rls_tx(guard, rows_res).await?;
+        let rows = conn.finish(rows_res).await?;
         let id: i32 = rows[0].get(0);
         Ok(id)
     }
@@ -344,7 +592,7 @@ impl Database {
         &self,
         resource_name: ResourceName,
         resources: Vec<DatabaseResource>,
-    ) -> Result<Vec<i32>, tokio_postgres::Error> {
+    ) -> Result<Vec<i32>, DbError> {
         let futures = resources
             .into_iter()
             .map(|resource| self.create_resource(resource_name, resource));
@@ -358,7 +606,7 @@ impl Database {
         &self,
         resource_name: ResourceName,
         resources: &[DatabaseResource],
-    ) -> Result<(Vec<i32>, Vec<String>), tokio_postgres::Error> {
+    ) -> Result<(Vec<i32>, Vec<String>), DbError> {
         if resources.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -367,7 +615,7 @@ impl Database {
             "INSERT INTO {} (inner_content, external_content, sangh_branch) VALUES ($1, $2, $3) RETURNING id;",
             resource_name.table_name()
         );
-        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
         let mut created_ids = Vec::with_capacity(resources.len());
         let mut errors = Vec::new();
 
@@ -383,8 +631,9 @@ impl Database {
                 .collect();
             let futures = chunk.iter().zip(ext_and_branches.iter()).map(|(res, (ext, sb))| {
                 let q = &query[..];
+                let client = conn.client();
                 async move {
-                    self.client
+                    client
                         .query(q, &[&res.inner_content, ext, sb])
                         .await
                         .map(|rows| rows[0].get::<usize, i32>(0))
@@ -404,14 +653,14 @@ impl Database {
         }
 
         if !errors.is_empty() {
-            if guard.is_some() {
-                let _ = self.client.batch_execute("ROLLBACK").await;
+            if conn.in_tx {
+                let _ = conn.client().batch_execute("ROLLBACK").await;
             }
-            drop(guard);
+            drop(conn);
             return Ok((Vec::new(), errors));
         }
 
-        self.finish_rls_tx(guard, Ok(())).await?;
+        conn.finish(Ok(())).await?;
         Ok((created_ids, errors))
     }
 
@@ -420,7 +669,7 @@ impl Database {
         resource_name: ResourceName,
         id: i32,
         resource: impl std::borrow::Borrow<DatabaseResource>,
-    ) -> Result<(), tokio_postgres::Error> {
+    ) -> Result<(), DbError> {
         self.update_resource_with_ctx(
             resource_name,
             id,
@@ -434,7 +683,7 @@ impl Database {
         &self,
         resource_name: ResourceName,
         updates: &[(i32, DatabaseResource)],
-    ) -> Result<(usize, Vec<(i32, String)>), tokio_postgres::Error> {
+    ) -> Result<(usize, Vec<(i32, String)>), DbError> {
         if updates.is_empty() {
             return Ok((0, Vec::new()));
         }
@@ -443,7 +692,7 @@ impl Database {
             "UPDATE {} SET inner_content = $1, external_content = $2, sangh_branch = $3 WHERE id = $4;",
             resource_name.table_name()
         );
-        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
         let mut updated = 0usize;
         let mut errors = Vec::new();
 
@@ -454,9 +703,9 @@ impl Database {
                 .collect();
             let futures = chunk.iter().zip(sangh_branches.iter()).map(|((id, res), sb)| {
                 let q = &query[..];
+                let client = conn.client();
                 async move {
-                    let exec = self
-                        .client
+                    let exec = client
                         .execute(
                             q,
                             &[&res.inner_content, &res.external_content, sb, id],
@@ -479,14 +728,14 @@ impl Database {
         }
 
         if !errors.is_empty() {
-            if guard.is_some() {
-                let _ = self.client.batch_execute("ROLLBACK").await;
+            if conn.in_tx {
+                let _ = conn.client().batch_execute("ROLLBACK").await;
             }
-            drop(guard);
+            drop(conn);
             return Ok((0, errors));
         }
 
-        self.finish_rls_tx(guard, Ok(())).await?;
+        conn.finish(Ok(())).await?;
         Ok((updated, errors))
     }
 
@@ -496,15 +745,15 @@ impl Database {
         id: i32,
         resource: &DatabaseResource,
         ctx: &TenantContext,
-    ) -> Result<(), tokio_postgres::Error> {
+    ) -> Result<(), DbError> {
         let query = format!(
             "UPDATE {} SET inner_content = $1, external_content = $2, sangh_branch = $3 WHERE id = $4;",
             resource_name.table_name()
         );
         let sangh_branch = extract_sangh_branch_from_resource(resource);
-        let guard = self.begin_rls_tx(ctx).await?;
-        let exec_res = self
-            .client
+        let conn = self.acquire_for_ctx(ctx).await?;
+        let exec_res = conn
+            .client()
             .execute(
                 &query[..],
                 &[
@@ -515,7 +764,7 @@ impl Database {
                 ],
             )
             .await;
-        self.finish_rls_tx(guard, exec_res).await?;
+        conn.finish(exec_res).await?;
         Ok(())
     }
 
@@ -537,7 +786,7 @@ impl Database {
         &self,
         resource_name: ResourceName,
         id: i32,
-    ) -> Result<(), tokio_postgres::Error> {
+    ) -> Result<(), DbError> {
         self.delete_resource_scoped(resource_name, id, &TenantContext::SuperAdmin)
             .await
     }
@@ -547,36 +796,38 @@ impl Database {
         resource_name: ResourceName,
         id: i32,
         ctx: &TenantContext,
-    ) -> Result<(), tokio_postgres::Error> {
+    ) -> Result<(), DbError> {
         let query = format!(
             "DELETE FROM {} WHERE id = $1;",
             resource_name.table_name()
         );
-        let guard = self.begin_rls_tx(ctx).await?;
-        let exec_res = self.client.execute(&query[..], &[&id]).await;
-        self.finish_rls_tx(guard, exec_res).await?;
+        let conn = self.acquire_for_ctx(ctx).await?;
+        let exec_res = conn.client().execute(&query[..], &[&id]).await;
+        conn.finish(exec_res).await?;
         Ok(())
     }
 
     pub async fn delete_all_resources(
         &self,
         resource_name: ResourceName,
-    ) -> Result<(), tokio_postgres::Error> {
+    ) -> Result<(), DbError> {
         let query = format!("DELETE FROM {};", resource_name.table_name());
-        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
-        let exec_res = self.client.execute(&query[..], &[]).await;
-        self.finish_rls_tx(guard, exec_res).await?;
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let exec_res = conn.client().execute(&query[..], &[]).await;
+        conn.finish(exec_res).await?;
         Ok(())
     }
-    pub async fn delete_tables(&self) -> Result<(), tokio_postgres::Error> {
+
+    pub async fn delete_tables(&self) -> Result<(), DbError> {
+        let conn = self.acquire_raw().await?;
         for resource in &self.resource_name {
             let query = format!("DROP TABLE IF EXISTS {}", resource.table_name());
-            self.client.execute(&query[..], &[]).await?;
+            conn.client().execute(&query[..], &[]).await?;
         }
         Ok(())
     }
 
-    pub async fn create_report_tables(&self) -> Result<(), tokio_postgres::Error> {
+    pub async fn create_report_tables(&self) -> Result<(), DbError> {
         let ddl = r#"
             CREATE TABLE IF NOT EXISTS report_receipts (
                 receipt_id INTEGER PRIMARY KEY,
@@ -650,13 +901,15 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_rr_sangh_branch
                 ON report_receipts (lower(btrim(sangh_branch)));
         "#;
-        self.client.batch_execute(ddl).await
+        let conn = self.acquire_raw().await?;
+        conn.client().batch_execute(ddl).await?;
+        Ok(())
     }
 
     pub async fn upsert_report_receipt(
         &self,
         proj: &crate::report_index::ProjectedReceipt,
-    ) -> Result<(), tokio_postgres::Error> {
+    ) -> Result<(), DbError> {
         let pdate_iso = proj
             .payment_date
             .map(|d| d.format("%Y-%m-%d").to_string())
@@ -725,9 +978,9 @@ impl Database {
                 created_at = EXCLUDED.created_at;
         "#;
 
-        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
         let upsert_res: Result<(), tokio_postgres::Error> = async {
-            self.client
+            conn.client()
                 .execute(
                     stmt,
                     &[
@@ -764,7 +1017,7 @@ impl Database {
                 )
                 .await?;
 
-            self.client
+            conn.client()
                 .execute(
                     "DELETE FROM report_receipt_items WHERE receipt_id = $1;",
                     &[&proj.receipt_id],
@@ -784,7 +1037,7 @@ impl Database {
 
             for item in &proj.items {
                 let idx_i32 = item.item_index as i32;
-                self.client
+                conn.client()
                     .execute(
                         item_stmt,
                         &[
@@ -801,27 +1054,27 @@ impl Database {
             Ok(())
         }
         .await;
-        self.finish_rls_tx(guard, upsert_res).await?;
+        conn.finish(upsert_res).await?;
         Ok(())
     }
 
-    pub async fn delete_report_receipt(&self, bill_id: i32) -> Result<(), tokio_postgres::Error> {
-        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
-        let exec_res = self
-            .client
+    pub async fn delete_report_receipt(&self, bill_id: i32) -> Result<(), DbError> {
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let exec_res = conn
+            .client()
             .execute(
                 "DELETE FROM report_receipts WHERE receipt_id = $1;",
                 &[&bill_id],
             )
             .await;
-        self.finish_rls_tx(guard, exec_res).await?;
+        conn.finish(exec_res).await?;
         Ok(())
     }
 
     pub async fn upsert_report_vehicle_alias(
         &self,
         target: &narayani_vehicle_history::VehicleAliasTarget,
-    ) -> Result<(), tokio_postgres::Error> {
+    ) -> Result<(), DbError> {
         let stmt = r#"
             INSERT INTO report_vehicle_aliases (
                 alias_key, alias_kind, alias_vehicle_id, alias_vehicle_number_norm,
@@ -838,9 +1091,10 @@ impl Database {
             .last()
             .map(String::as_str)
             .unwrap_or("");
+        let conn = self.acquire_raw().await?;
         for pid in &target.previous_vehicle_ids {
             let key = format!("prev_id:{}", pid.trim().to_ascii_lowercase());
-            self.client
+            conn.client()
                 .execute(
                     stmt,
                     &[
@@ -858,7 +1112,7 @@ impl Database {
         for pnum in &target.previous_vehicle_numbers {
             if let Some(norm) = narayani_core::normalize_vehicle_number(pnum) {
                 let key = format!("prev_num:{norm}");
-                self.client
+                conn.client()
                     .execute(
                         stmt,
                         &[
@@ -882,13 +1136,13 @@ impl Database {
     pub async fn backfill_report_tables_if_empty(
         &self,
         index: &crate::report_index::ReportIndex,
-    ) -> Result<usize, tokio_postgres::Error> {
-        let guard = self.begin_rls_tx(&TenantContext::SuperAdmin).await?;
-        let count_res = self
-            .client
+    ) -> Result<usize, DbError> {
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let count_res = conn
+            .client()
             .query_one("SELECT COUNT(*) FROM report_receipts;", &[])
             .await;
-        let count_row = self.finish_rls_tx(guard, count_res).await?;
+        let count_row = conn.finish(count_res).await?;
         let existing: i64 = count_row.get(0);
         if existing > 0 || index.receipts.is_empty() {
             return Ok(0);
@@ -916,5 +1170,29 @@ mod tests {
         assert!(ddl.contains("current_setting('app.is_super_admin', true) = 'true'"));
         assert!(ddl.contains("current_setting('app.current_sangh_branch', true)"));
         assert!(ddl.contains("WITH CHECK"));
+    }
+
+    #[test]
+    fn test_create_tables_ddl_includes_targeted_auth_expression_indexes() {
+        let stmts = create_tables_ddl_for_resources(&[
+            ResourceName::UserResource,
+            ResourceName::PermissionResource,
+        ]);
+        let joined = stmts.join("\n");
+        assert!(joined.contains("idx_userresource_email_lower"));
+        assert!(joined.contains("idx_permissionresource_tenant_role"));
+        assert!(joined.contains("idx_permissionresource_user_id"));
+        assert!(joined.contains("idx_userresource_nonnull_inner"));
+    }
+
+    #[test]
+    fn test_default_pool_max_size_and_pool_construction() {
+        let size = default_pool_max_size();
+        assert!((4..=64).contains(&size));
+        let pool = create_db_pool("postgres://postgres:postgres@127.0.0.1:5432/postgres", Some(12))
+            .expect("valid postgres URI builds deadpool pool");
+        let db = Database::from_pool(pool, 12);
+        assert!(db.is_pooled());
+        assert_eq!(db.pool_max_size(), 12);
     }
 }

@@ -9,7 +9,7 @@ use crate::roles::Roles;
 use crate::ServerData;
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use chrono::NaiveDate;
-use narayani_analytics::dashboard::compute_member_buckets_with_tenant;
+use narayani_analytics::dashboard::compute_member_bucket_refs_with_tenant;
 use narayani_analytics::reports::common::{
     is_receipt_cancelled_status, matches_payment_method_filter, matches_status_filter, paginate,
     round2, DateBasis, DateRangeFilter,
@@ -86,6 +86,9 @@ async fn ensure_cache_buckets_loaded(s_data: &ServerData, resources: &[ResourceN
 }
 
 async fn ensure_reports_fresh_if_needed(s_data: &ServerData) {
+    if !s_data.cache.read().await.is_reports_dirty() {
+        return;
+    }
     let mut cache = s_data.cache.write().await;
     cache.ensure_reports_fresh();
 }
@@ -488,15 +491,13 @@ pub async fn bootstrap_handler(
 
     // 4. Branches + Settings + Fiscal Years
     let (branches, mut app_settings) = {
-        let mut cache = s_data.cache.write().await;
-        cache.ensure_reports_fresh();
-        let settings = (*cache.cached_settings()).clone();
-        let mut branch_rows: Vec<DatabaseResource> = cache
+        let cache = s_data.cache.read().await;
+        let settings = (*cache.cached_settings_ref()).clone();
+        let mut branch_rows: Vec<&DatabaseResource> = cache
             .read_all_scoped(ResourceName::BranchResource, &tenant_ctx)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| is_non_null_tombstone(b))
-            .cloned()
             .collect();
         branch_rows.sort_by_key(|b| b.id.unwrap_or(i32::MAX));
         let branch_dtos: Vec<BootstrapBranchDto> = branch_rows
@@ -619,8 +620,7 @@ pub async fn dashboard_overview_handler(
     let claims_opt = req.extensions().get::<Claims>().cloned();
     let users = load_users_from_db_or_cache(&s_data).await;
 
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    let cache = s_data.cache.read().await;
 
     let requested_sangh = non_empty_opt(q.sangh_branch.as_deref());
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
@@ -646,8 +646,13 @@ pub async fn dashboard_overview_handler(
         sangh_branch: q.sangh_branch.clone(),
         ..Default::default()
     };
-    let buckets =
-        compute_member_buckets_with_tenant(&dash_query, &cache, &db_vehicles, current_date(), &tenant_ctx);
+    let buckets = compute_member_bucket_refs_with_tenant(
+        &dash_query,
+        &cache,
+        &db_vehicles,
+        current_date(),
+        &tenant_ctx,
+    );
 
     let total_members = buckets.total_users.len();
     let active_members = buckets.total_active_users.len();
@@ -958,8 +963,7 @@ pub async fn bills_list_handler(
     let claims_opt = req.extensions().get::<Claims>().cloned();
     let users = load_users_from_db_or_cache(&s_data).await;
 
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    let cache = s_data.cache.read().await;
 
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
         &req,
@@ -1242,12 +1246,13 @@ fn vehicle_matches_member_key_set(
     false
 }
 
-fn collect_member_identity_sets(
-    members: &[DatabaseResource],
-) -> (HashSet<i32>, HashSet<String>, HashSet<String>) {
-    let mut db_ids = HashSet::with_capacity(members.len());
-    let mut vids = HashSet::with_capacity(members.len());
-    let mut plates = HashSet::with_capacity(members.len());
+fn collect_member_identity_sets<'a, I>(members: I) -> (HashSet<i32>, HashSet<String>, HashSet<String>)
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    let mut db_ids = HashSet::new();
+    let mut vids = HashSet::new();
+    let mut plates = HashSet::new();
     for m in members {
         if let Some(id) = m.id {
             db_ids.insert(id);
@@ -1315,14 +1320,15 @@ pub async fn members_counts_handler(
     }
 
     let buckets =
-        compute_member_buckets_with_tenant(&q, &cache, &db_vehicles, current_date(), &tenant_ctx);
+        compute_member_bucket_refs_with_tenant(&q, &cache, &db_vehicles, current_date(), &tenant_ctx);
     let blacklisted_count = buckets
         .total_users
         .iter()
         .filter(|v| v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted))
         .count();
 
-    let (m_ids, m_vids, m_plates) = collect_member_identity_sets(&buckets.total_users);
+    let (m_ids, m_vids, m_plates) =
+        collect_member_identity_sets(buckets.total_users.iter().map(|c| c.as_ref()));
     let non_member_blacklisted = cache
         .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
         .unwrap_or_default()
@@ -1502,8 +1508,7 @@ pub async fn members_list_handler(
 
     let q = query.into_inner();
     let db_vehicles = get_cached_db_vehicles(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    let cache = s_data.cache.read().await;
 
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
         &req,
@@ -1526,28 +1531,34 @@ pub async fn members_list_handler(
         sangh_branch: q.sangh_branch.clone(),
         ..Default::default()
     };
-    let buckets =
-        compute_member_buckets_with_tenant(&dash_query, &cache, &db_vehicles, current_date(), &tenant_ctx);
+    let buckets = compute_member_bucket_refs_with_tenant(
+        &dash_query,
+        &cache,
+        &db_vehicles,
+        current_date(),
+        &tenant_ctx,
+    );
 
     let tab = q.tab.as_deref().unwrap_or("all").trim();
     let tab_lower = tab.to_ascii_lowercase();
 
     let (active_ids, active_vids, active_plates) =
-        collect_member_identity_sets(&buckets.total_active_users);
+        collect_member_identity_sets(buckets.total_active_users.iter().map(|c| c.as_ref()));
     let (displaced_ids, displaced_vids, displaced_plates) =
-        collect_member_identity_sets(&buckets.displaced_users);
-    let (m_ids, m_vids, m_plates) = collect_member_identity_sets(&buckets.total_users);
+        collect_member_identity_sets(buckets.displaced_users.iter().copied());
+    let (m_ids, m_vids, m_plates) =
+        collect_member_identity_sets(buckets.total_users.iter().map(|c| c.as_ref()));
 
-    let source_list: Vec<DatabaseResource> = match tab_lower.as_str() {
-        "active" => buckets.total_active_users.clone(),
-        "new" => buckets.new_users.clone(),
-        "inactive" => buckets.inactive_year.clone(),
-        "displaced" => buckets.displaced_users.clone(),
+    let source_refs: Vec<&DatabaseResource> = match tab_lower.as_str() {
+        "active" => buckets.total_active_users.iter().map(|c| c.as_ref()).collect(),
+        "new" => buckets.new_users.iter().map(|c| c.as_ref()).collect(),
+        "inactive" => buckets.inactive_year.iter().map(|c| c.as_ref()).collect(),
+        "displaced" => buckets.displaced_users.iter().copied().collect(),
         "blacklisted" => buckets
             .total_users
             .iter()
+            .map(|c| c.as_ref())
             .filter(|v| v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted))
-            .cloned()
             .collect(),
         "nonmemberblacklisted" | "non_member_blacklisted" => cache
             .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
@@ -1558,9 +1569,8 @@ pub async fn members_list_handler(
                     && v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted)
                     && !vehicle_matches_member_key_set(v, &m_ids, &m_vids, &m_plates)
             })
-            .cloned()
             .collect(),
-        _ => buckets.total_users.clone(),
+        _ => buckets.total_users.iter().map(|c| c.as_ref()).collect(),
     };
 
     // Index MemberResource metadata by vehicleId / vehicleNumber for memberNumber / registrationDate enrichment
@@ -1602,8 +1612,8 @@ pub async fn members_list_handler(
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
 
-    let mut rows: Vec<MemberRowDto> = Vec::with_capacity(source_list.len());
-    for res in &source_list {
+    let mut rows: Vec<MemberRowDto> = Vec::with_capacity(source_refs.len());
+    for res in source_refs {
         let vf = extract_vehicle_summary_fields(res);
         let is_active = vehicle_matches_member_key_set(res, &active_ids, &active_vids, &active_plates);
         let is_disp =
@@ -2224,8 +2234,7 @@ pub async fn vehicles_compliance_arrears_handler(
     ensure_reports_fresh_if_needed(&s_data).await;
 
     let q = query.into_inner();
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    let cache = s_data.cache.read().await;
 
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
         &req,
@@ -3519,5 +3528,44 @@ mod tests {
             actix_test::read_body_json(actix_test::call_service(&app, req_inc_cancelled).await).await;
         assert_eq!(inc_cancelled["pagination"]["total"], 1);
         assert_eq!(inc_cancelled["rows"][0]["receiptNumber"], "MAIN.303");
+
+        // 10. Zero-clone member bucket refs borrow canonical vehicles without cloning
+        {
+            let cache = s_data.cache.read().await;
+            let q_fy = DashboardQuery {
+                fiscal_year: Some("2083/84".to_string()),
+                ..Default::default()
+            };
+            let tctx = TenantContext::tenant("Loadboard sthaniya");
+            let refs = compute_member_bucket_refs_with_tenant(&q_fy, &cache, &[], current_date(), &tctx);
+            let owned = narayani_analytics::dashboard::compute_member_buckets_with_tenant(
+                &q_fy,
+                &cache,
+                &[],
+                current_date(),
+                &tctx,
+            );
+            assert_eq!(refs.total_users.len(), owned.total_users.len());
+            assert_eq!(refs.total_active_users.len(), owned.total_active_users.len());
+            assert!(refs
+                .total_users
+                .iter()
+                .all(|c| matches!(c, std::borrow::Cow::Borrowed(_))));
+        }
+
+        // 11. Targeted indexed SQL point-lookups work without full-table scan
+        let user_lookup = s_data
+            .db
+            .find_user_by_email("lb-admin@narayani.test")
+            .await
+            .expect("indexed email query")
+            .expect("user found");
+        assert_eq!(user_lookup.id, Some(2));
+        assert!(s_data
+            .db
+            .find_user_by_email("missing@narayani.test")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

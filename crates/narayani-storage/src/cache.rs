@@ -799,6 +799,17 @@ impl Cache {
         self.bump_version(None);
     }
 
+    #[inline]
+    pub fn is_reports_dirty(&self) -> bool {
+        self.dimensions_dirty
+            || self.aliases_dirty
+            || (self.report_index.receipts.is_empty()
+                && self
+                    .cache
+                    .get(&ResourceName::BillResource)
+                    .is_some_and(|m| !m.is_empty()))
+    }
+
     pub fn ensure_reports_fresh(&mut self) {
         if self.dimensions_dirty || (self.report_index.receipts.is_empty()
             && self.cache.get(&ResourceName::BillResource).is_some_and(|m| !m.is_empty()))
@@ -812,6 +823,21 @@ impl Cache {
             );
             self.aliases_dirty = false;
         }
+    }
+
+    pub fn cached_settings_ref(&self) -> Arc<AppSettings> {
+        if let Some(ref s) = self.settings_cache {
+            return Arc::clone(s);
+        }
+        Arc::new(
+            load_settings_from_resources(
+                self.cache
+                    .get(&ResourceName::SettingResource)
+                    .into_iter()
+                    .flat_map(|m| m.values()),
+            )
+            .unwrap_or_default(),
+        )
     }
 
     pub fn cached_settings(&mut self) -> Arc<AppSettings> {
@@ -1441,5 +1467,44 @@ mod tests {
         assert!(cache.read(ResourceName::VehicleResource, 102).is_some());
         assert!(cache.read(ResourceName::VehicleResource, 103).is_some());
         assert!(cache.read(ResourceName::VehicleResource, 101).is_none());
+    }
+
+    #[test]
+    fn test_reports_dirty_flag_short_circuit() {
+        let mut cache = Cache::new();
+        assert!(!cache.is_reports_dirty());
+
+        cache.write(
+            ResourceName::VehicleResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({ "VehicleId": 10 })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        assert!(cache.is_reports_dirty());
+        cache.ensure_reports_fresh();
+        assert!(!cache.is_reports_dirty());
+
+        // BillResource write updates report_index incrementally (zero dirty mark)
+        let v0 = cache.global_version();
+        cache.write(
+            ResourceName::BranchResource,
+            2,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(serde_json::json!({ "name": "Main" })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        assert!(cache.is_reports_dirty());
+        assert!(cache.global_version() > v0);
+        cache.ensure_reports_fresh();
+        assert!(!cache.is_reports_dirty());
     }
 }

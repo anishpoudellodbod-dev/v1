@@ -56,14 +56,21 @@ async fn login_inner(
     let mut credentials_for_logging = credentials.clone();
     credentials_for_logging.password = None;
 
-    let all_users = match s_data
-        .db
-        .read_all_resource(crate::resource::ResourceName::UserResource)
-        .await
-    {
-        Ok(users) => users,
+    let user = match s_data.db.find_user_by_email(&credentials.email).await {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            return (
+                HttpResponse::NotFound().json(serde_json::json!({
+                    "success": false,
+                    "message": "User not found in all users"
+                })),
+                None,
+                None,
+                Some("User not found".to_string()),
+            );
+        }
         Err(error) => {
-            eprintln!("Error reading all users: {:?}", error);
+            eprintln!("Error looking up user by email: {:?}", error);
 
             return (
                 HttpResponse::InternalServerError().json(serde_json::json!({
@@ -73,30 +80,6 @@ async fn login_inner(
                 None,
                 None,
                 Some("Database error reading users".to_string()),
-            );
-        }
-    };
-
-    let user = match all_users.iter().find(|user| {
-        user.inner_content
-            .as_ref()
-            .and_then(|content| {
-                content
-                    .get("email")
-                    .and_then(|email| email.as_str().map(|s| s.to_lowercase()))
-            })
-            == Some(credentials.email.as_str().to_lowercase())
-    }) {
-        Some(user) => user,
-        None => {
-            return (
-                HttpResponse::NotFound().json(serde_json::json!({
-                    "success": false,
-                    "message": "User not found in all users"
-                })),
-                None,
-                None,
-                Some("User not found".to_string()),
             );
         }
     };
@@ -238,7 +221,7 @@ async fn login_inner(
 
     let is_super_admin = role.is_super_admin() || crate::permissions::is_super_admin_role(&raw_role_name);
     let (assigned_branches, user_has_all_branches) =
-        narayani_core::extract_user_sthaniya_branches(user);
+        narayani_core::extract_user_sthaniya_branches(&user);
     let effective_all_branches = is_super_admin || user_has_all_branches;
 
     let explicit_raw_tenant = user_resource
@@ -361,7 +344,7 @@ async fn login_inner(
             }
         } else if is_builtin_legacy_role {
             let permission_resource =
-                match crate::access::load_permission_on_login(&s_data, user, &role).await {
+                match crate::access::load_permission_on_login(&s_data, &user, &role).await {
                     Ok(perm) => perm,
                     Err(error) => {
                         eprintln!("Failed to load PermissionResource on login: {}", error);

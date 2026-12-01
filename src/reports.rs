@@ -152,6 +152,14 @@ fn report_etag(
     crate::http_cache::make_etag(&[endpoint_tag, &ver, &caller_key, &qfp])
 }
 
+async fn ensure_reports_fresh_if_dirty(s_data: &ServerData) {
+    if !s_data.cache.read().await.is_reports_dirty() {
+        return;
+    }
+    let mut cache = s_data.cache.write().await;
+    cache.ensure_reports_fresh();
+}
+
 pub async fn get_filter_options_handler(
     req: HttpRequest,
     query: web::Query<FilterOptionsQuery>,
@@ -159,14 +167,14 @@ pub async fn get_filter_options_handler(
 ) -> HttpResponse {
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let etag = report_etag(&cache, &caller, "reports/filter-options", &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
     }
-    let settings = cache.cached_settings();
+    let settings = cache.cached_settings_ref();
     let vehicles = cache
         .read_all(ResourceName::VehicleResource)
         .unwrap_or_default();
@@ -188,8 +196,8 @@ pub async fn get_income_report_handler(
 ) -> HttpResponse {
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let etag = report_etag(&cache, &caller, "reports/income", &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
@@ -211,8 +219,8 @@ pub async fn export_income_report_handler(
     };
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let (rows, m, o, g) =
         build_amdani_export_rows(&query.into_inner(), &caller, &cache.report_index, &users);
@@ -226,8 +234,8 @@ pub async fn get_fee_head_wise_handler(
 ) -> HttpResponse {
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let etag = report_etag(&cache, &caller, "reports/fee-head-wise", &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
@@ -250,8 +258,8 @@ pub async fn export_fee_head_wise_handler(
     };
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let data =
         compute_fee_head_wise_all_rows(&query.into_inner(), &caller, &cache.report_index, &users);
@@ -265,8 +273,8 @@ pub async fn get_vehicle_category_handler(
 ) -> HttpResponse {
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let etag = report_etag(&cache, &caller, "reports/vehicle-category", &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
@@ -293,8 +301,8 @@ pub async fn export_vehicle_category_handler(
     };
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let (rows, totals, _) = build_vehicle_category_rows(
         &query.into_inner(),
@@ -313,9 +321,9 @@ pub async fn post_mahasang_handler(
     let filter_req = body.map(|b| b.into_inner()).unwrap_or_default();
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
-    let settings = cache.cached_settings();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
+    let settings = cache.cached_settings_ref();
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let resp = compute_mahasang_report(
         &filter_req,
@@ -335,14 +343,14 @@ pub async fn get_mahasang_handler(
     let filter_req = query.into_inner();
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let etag = report_etag(&cache, &caller, "reports/mahasang", &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
     }
-    let settings = cache.cached_settings();
+    let settings = cache.cached_settings_ref();
     let resp = compute_mahasang_report(
         &filter_req,
         &caller,
@@ -369,9 +377,9 @@ pub async fn post_mahasang_export_handler(
     };
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
-    let settings = cache.cached_settings();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
+    let settings = cache.cached_settings_ref();
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let (rows, summary, _) = build_mahasang_rows(
         &payload.filters,
@@ -395,8 +403,8 @@ pub async fn search_member_transactions_handler(
 ) -> HttpResponse {
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let members = cache
         .read_all(ResourceName::MemberResource)
@@ -424,8 +432,8 @@ pub async fn get_member_transactions_handler(
     let vehicle_key = path.into_inner();
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let ep_tag = format!("reports/member-transactions/{vehicle_key}");
     let etag = report_etag(&cache, &caller, &ep_tag, &req);
@@ -463,8 +471,8 @@ pub async fn export_member_transactions_handler(
     let vehicle_key = path.into_inner();
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let cache = s_data.cache.read().await;
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
     let members = cache
         .read_all(ResourceName::MemberResource)

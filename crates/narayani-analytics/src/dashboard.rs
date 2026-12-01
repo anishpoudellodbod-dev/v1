@@ -820,6 +820,17 @@ pub struct ComputedMemberBuckets {
     pub date: Date,
 }
 
+pub struct MemberBucketRefs<'a> {
+    pub fiscal_year: String,
+    pub fiscal_year_range: Option<FiscalYearDateRange>,
+    pub total_users: Vec<std::borrow::Cow<'a, DatabaseResource>>,
+    pub total_active_users: Vec<std::borrow::Cow<'a, DatabaseResource>>,
+    pub new_users: Vec<std::borrow::Cow<'a, DatabaseResource>>,
+    pub displaced_users: Vec<&'a DatabaseResource>,
+    pub inactive_year: Vec<std::borrow::Cow<'a, DatabaseResource>>,
+    pub date: Date,
+}
+
 enum ResolvedEntry<'a> {
     Canonical(usize),
     External(&'a Value),
@@ -830,6 +841,15 @@ impl<'a> ResolvedEntry<'a> {
         match self {
             ResolvedEntry::Canonical(idx) => canonical_vehicles[idx].clone(),
             ResolvedEntry::External(inner) => synthesize_external_vehicle_resource(inner),
+        }
+    }
+
+    fn to_cow(self, canonical_vehicles: &[&'a DatabaseResource]) -> std::borrow::Cow<'a, DatabaseResource> {
+        match self {
+            ResolvedEntry::Canonical(idx) => std::borrow::Cow::Borrowed(canonical_vehicles[idx]),
+            ResolvedEntry::External(inner) => {
+                std::borrow::Cow::Owned(synthesize_external_vehicle_resource(inner))
+            }
         }
     }
 }
@@ -1167,6 +1187,62 @@ pub fn compute_member_buckets_with_tenant(
         displaced_users,
         inactive_year,
         total_inactive_users,
+        date: kb.date,
+    }
+}
+
+/// Zero-clone variant of `compute_member_buckets_with_tenant`: borrows canonical cached
+/// `VehicleResource` records as `Cow::Borrowed(&DatabaseResource)` and only allocates for
+/// unlinked external bill entries.
+pub fn compute_member_bucket_refs_with_tenant<'a>(
+    query: &DashboardQuery,
+    cache: &'a Cache,
+    db_vehicles: &[DatabaseResource],
+    current_date: Date,
+    tenant: &TenantContext,
+) -> MemberBucketRefs<'a> {
+    let kb = compute_member_key_buckets(query, cache, db_vehicles, current_date, tenant);
+
+    let mut member_pairs: Vec<(VehicleKey, ResolvedEntry<'_>)> =
+        kb.member_entries.into_iter().collect();
+    member_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut total_users = Vec::with_capacity(member_pairs.len());
+    let mut total_active_users = Vec::with_capacity(kb.active_keys.len());
+    let mut new_users = Vec::new();
+    let mut inactive_year = Vec::with_capacity(member_pairs.len().saturating_sub(kb.active_keys.len()));
+
+    let borrow_slice_item = |c: &std::borrow::Cow<'a, DatabaseResource>| -> std::borrow::Cow<'a, DatabaseResource> {
+        match c {
+            std::borrow::Cow::Borrowed(r) => std::borrow::Cow::Borrowed(r),
+            std::borrow::Cow::Owned(r) => std::borrow::Cow::Owned(r.clone()),
+        }
+    };
+
+    for (key, entry) in member_pairs {
+        let cow_res = entry.to_cow(&kb.index.canonical_vehicles);
+        if kb.active_keys.contains(&key) {
+            if !kb.billed_in_prior.contains(&key) {
+                new_users.push(borrow_slice_item(&cow_res));
+            }
+            total_active_users.push(borrow_slice_item(&cow_res));
+        } else {
+            inactive_year.push(borrow_slice_item(&cow_res));
+        }
+        total_users.push(cow_res);
+    }
+
+    let displaced_users: Vec<&'a DatabaseResource> =
+        kb.displaced.into_iter().map(|(_, res)| res).collect();
+
+    MemberBucketRefs {
+        fiscal_year: kb.fiscal_year,
+        fiscal_year_range: kb.fiscal_year_range,
+        total_users,
+        total_active_users,
+        new_users,
+        displaced_users,
+        inactive_year,
         date: kb.date,
     }
 }

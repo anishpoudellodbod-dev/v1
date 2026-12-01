@@ -9,7 +9,7 @@ use std::io::{self, BufReader};
 use std::sync::Arc;
 mod db;
 mod login;
-use crate::db::{connect_to_db, Database};
+use crate::db::Database;
 use crate::resource::DatabaseResource;
 mod actions;
 mod auth;
@@ -2500,11 +2500,12 @@ async fn main() -> std::io::Result<()> {
     dotenv().ok();
 
     let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    let client = connect_to_db(&database_url).await.unwrap();
-
-    // Create database tables if they don't exist
-    let client = Arc::new(client);
-    let mut db = Database::new(client.clone());
+    let mut db = Database::connect_pooled(&database_url)
+        .expect("Failed to create PostgreSQL connection pool");
+    println!(
+        "Initialized PostgreSQL connection pool (max_size={})",
+        db.pool_max_size()
+    );
 
     if env::args().any(|arg| arg == "--run-migrations") {
         let mut setup_logs = Vec::new();

@@ -39,11 +39,21 @@ pub async fn find_role_policy_in_db(
 ) -> Result<Option<RolePermissionResource>, String> {
     let target_tenant = normalize_tenant_id(tenant_id);
     let target_role = role.trim();
-    let all = find_all_role_policies_in_db(db).await?;
-    Ok(all.into_iter().find(|p| {
-        normalize_tenant_id(&p.inner_content.tenant_id) == target_tenant
-            && p.inner_content.role.eq_ignore_ascii_case(target_role)
-    }))
+    let row_opt = db
+        .find_permission_by_tenant_role(&target_tenant, target_role)
+        .await
+        .map_err(|e| format!("Failed to query PermissionResource policy: {e:?}"))?;
+    let Some(row) = row_opt else {
+        return Ok(None);
+    };
+    let parsed = RolePermissionResource::from_database_resource(&row)?;
+    if normalize_tenant_id(&parsed.inner_content.tenant_id) == target_tenant
+        && parsed.inner_content.role.eq_ignore_ascii_case(target_role)
+    {
+        Ok(Some(parsed))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Hydrates v1.0 role policies from DB into `cache.role_policies`.
