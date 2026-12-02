@@ -1,5 +1,5 @@
-use chrono::Utc;
-use narayani_core::{extract_string_or_int, normalize_vehicle_number, DatabaseResource};
+use chrono::{DateTime, Utc};
+use narayani_core::{extract_string_or_int, normalize_vehicle_number, DatabaseResource, ResourceName};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1155,10 +1155,491 @@ impl VehicleAliasMap {
     }
 }
 
+#[derive(Debug, Clone)]
+struct LatestNumberEntry {
+    rank: (Option<DateTime<Utc>>, u64, i32),
+    vehicle_number: String,
+}
+
+/// Read-only index mapping vehicle DB IDs, vehicle IDs, and historical/canonical plates
+/// to the latest recorded vehicle number from `VehicleHistoryResource`.
+#[derive(Debug, Clone, Default)]
+pub struct VehicleHistoryLatestNumberIndex {
+    by_db_id: HashMap<i32, LatestNumberEntry>,
+    by_vehicle_id: HashMap<String, LatestNumberEntry>,
+    by_norm_number: HashMap<String, LatestNumberEntry>,
+    by_canonical_number: HashMap<String, LatestNumberEntry>,
+}
+
+fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn node_raw_vehicle_number(node: &VehicleHistoryNode) -> Option<String> {
+    non_empty_trimmed(node.vehicle_number.as_deref())
+        .or_else(|| node.snapshot.as_ref().and_then(extract_raw_vehicle_number))
+        .or_else(|| non_empty_trimmed(node.canonical_vehicle_number.as_deref()))
+        .or_else(|| non_empty_trimmed(node.normalized_vehicle_number.as_deref()))
+}
+
+fn raw_json_node_vehicle_number(node: &serde_json::Map<String, Value>) -> Option<String> {
+    non_empty_trimmed(
+        node.get("vehicleNumber")
+            .or_else(|| node.get("VehicleNumber"))
+            .and_then(Value::as_str),
+    )
+    .or_else(|| node.get("snapshot").and_then(extract_raw_vehicle_number))
+    .or_else(|| {
+        non_empty_trimmed(
+            node.get("canonicalVehicleNumber")
+                .or_else(|| node.get("normalizedVehicleNumber"))
+                .and_then(Value::as_str),
+        )
+    })
+}
+
+fn parse_utc_timestamp(raw: Option<&str>) -> Option<DateTime<Utc>> {
+    non_empty_trimmed(raw)
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn extract_latest_vehicle_number_and_rank(
+    res: &DatabaseResource,
+) -> Option<(String, (Option<DateTime<Utc>>, u64, i32))> {
+    let inner = res.inner_content.as_ref()?;
+    let res_id = res.id.unwrap_or(0);
+
+    if let Ok(chain) = VehicleHistoryChain::from_json_value(inner) {
+        let nodes = chain.traverse_nodes();
+        let latest = non_empty_trimmed(chain.current_vehicle_number.as_deref())
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .find(|n| n.change_type != VehicleChangeType::Delete)
+                    .and_then(|n| node_raw_vehicle_number(n))
+            })
+            .or_else(|| nodes.iter().find_map(|n| node_raw_vehicle_number(n)))?;
+
+        let head_ts = nodes
+            .first()
+            .and_then(|n| parse_utc_timestamp(Some(n.timestamp.as_str())));
+        let head_seq = nodes
+            .first()
+            .map(|n| n.sequence)
+            .unwrap_or(chain.node_count as u64);
+
+        return Some((latest, (head_ts, head_seq, res_id)));
+    }
+
+    let mut latest = non_empty_trimmed(
+        inner
+            .get("currentVehicleNumber")
+            .or_else(|| inner.get("CurrentVehicleNumber"))
+            .and_then(Value::as_str),
+    );
+    let mut first_any = None;
+    let mut first_non_delete = None;
+    let mut head_ts = None;
+    let mut head_seq = None;
+
+    let mut cursor = inner.get("head");
+    let mut is_head = true;
+    while let Some(Value::Object(node)) = cursor {
+        if is_head {
+            head_ts = parse_utc_timestamp(node.get("timestamp").and_then(Value::as_str));
+            head_seq = node.get("sequence").and_then(Value::as_u64);
+            is_head = false;
+        }
+        if let Some(num) = raw_json_node_vehicle_number(node) {
+            if first_any.is_none() {
+                first_any = Some(num.clone());
+            }
+            let is_delete = node
+                .get("changeType")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("DELETE"));
+            if !is_delete && first_non_delete.is_none() {
+                first_non_delete = Some(num);
+            }
+        }
+        cursor = node.get("next");
+    }
+
+    if latest.is_none() {
+        latest = first_non_delete.or(first_any);
+    }
+    let latest_num = latest?;
+    let seq = head_seq.unwrap_or_else(|| {
+        inner
+            .get("nodeCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    });
+
+    Some((latest_num, (head_ts, seq, res_id)))
+}
+
+fn insert_best_entry<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, LatestNumberEntry>,
+    key: K,
+    candidate: &LatestNumberEntry,
+) {
+    match map.get_mut(&key) {
+        Some(existing) if existing.rank >= candidate.rank => {}
+        Some(existing) => *existing = candidate.clone(),
+        None => {
+            map.insert(key, candidate.clone());
+        }
+    }
+}
+
+fn pick_higher_rank<'a>(
+    best: &mut Option<&'a LatestNumberEntry>,
+    candidate: Option<&'a LatestNumberEntry>,
+) {
+    if let Some(cand) = candidate {
+        if best.is_none_or(|cur| cand.rank > cur.rank) {
+            *best = Some(cand);
+        }
+    }
+}
+
+impl VehicleHistoryLatestNumberIndex {
+    pub fn build<'a, I>(histories: I) -> Self
+    where
+        I: IntoIterator<Item = &'a DatabaseResource>,
+    {
+        let mut idx = Self::default();
+
+        for res in histories {
+            let Some(inner) = res.inner_content.as_ref() else {
+                continue;
+            };
+            let Some((latest_num, rank)) = extract_latest_vehicle_number_and_rank(res) else {
+                continue;
+            };
+            let entry = LatestNumberEntry {
+                rank,
+                vehicle_number: latest_num.clone(),
+            };
+
+            let (db_ids, vids, mut norm_nums) = extract_all_identifiers_from_history(inner);
+            if let Some(latest_norm) = normalize_vehicle_number(&latest_num) {
+                push_unique_str(&mut norm_nums, &latest_norm);
+            }
+
+            let mut canonical_keys: Vec<String> = Vec::new();
+            if let Some(c) = narayani_plate::canonical_normalized_key(&latest_num) {
+                push_unique_str(&mut canonical_keys, &c);
+            }
+            for n in &norm_nums {
+                if let Some(c) = narayani_plate::canonical_normalized_key(n) {
+                    push_unique_str(&mut canonical_keys, &c);
+                }
+            }
+            if let Some(arr) = inner
+                .get("knownCanonicalVehicleNumbers")
+                .and_then(Value::as_array)
+            {
+                for v in arr {
+                    if let Some(raw) = v.as_str() {
+                        if let Some(c) = narayani_plate::canonical_normalized_key(raw) {
+                            push_unique_str(&mut canonical_keys, &c);
+                        }
+                    }
+                }
+            }
+
+            for id in db_ids {
+                insert_best_entry(&mut idx.by_db_id, id, &entry);
+            }
+            for vid in vids {
+                let key = vid.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    insert_best_entry(&mut idx.by_vehicle_id, key, &entry);
+                }
+            }
+            for norm in norm_nums {
+                let key = norm.trim().to_string();
+                if !key.is_empty() {
+                    insert_best_entry(&mut idx.by_norm_number, key, &entry);
+                }
+            }
+            for canon in canonical_keys {
+                let key = canon.trim().to_string();
+                if !key.is_empty() {
+                    insert_best_entry(&mut idx.by_canonical_number, key, &entry);
+                }
+            }
+        }
+
+        idx
+    }
+
+    pub fn resolve_latest_vehicle_number(
+        &self,
+        db_id: Option<i32>,
+        vehicle_id: Option<&str>,
+        vehicle_number: Option<&str>,
+    ) -> Option<&str> {
+        let mut best: Option<&LatestNumberEntry> = None;
+
+        if let Some(id) = db_id {
+            pick_higher_rank(&mut best, self.by_db_id.get(&id));
+        }
+        if let Some(vid) = vehicle_id.map(str::trim).filter(|s| !s.is_empty()) {
+            pick_higher_rank(&mut best, self.by_vehicle_id.get(&vid.to_ascii_lowercase()));
+        }
+        if let Some(raw_num) = vehicle_number.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(norm) = normalize_vehicle_number(raw_num) {
+                pick_higher_rank(&mut best, self.by_norm_number.get(&norm));
+            }
+            if let Some(canon) = narayani_plate::canonical_normalized_key(raw_num) {
+                pick_higher_rank(&mut best, self.by_canonical_number.get(&canon));
+            }
+        }
+
+        let mut current = best?;
+        let mut visited_norms: HashSet<String> = HashSet::new();
+        if let Some(n) = normalize_vehicle_number(&current.vehicle_number) {
+            visited_norms.insert(n);
+        }
+
+        for _ in 0..8 {
+            let mut next_best: Option<&LatestNumberEntry> = None;
+            if let Some(norm) = normalize_vehicle_number(&current.vehicle_number) {
+                pick_higher_rank(&mut next_best, self.by_norm_number.get(&norm));
+            }
+            if let Some(canon) = narayani_plate::canonical_normalized_key(&current.vehicle_number) {
+                pick_higher_rank(&mut next_best, self.by_canonical_number.get(&canon));
+            }
+
+            let Some(cand) = next_best else {
+                break;
+            };
+            if cand.rank < current.rank {
+                break;
+            }
+            let cand_norm = normalize_vehicle_number(&cand.vehicle_number)
+                .unwrap_or_else(|| cand.vehicle_number.trim().to_ascii_uppercase());
+            if !visited_norms.insert(cand_norm) {
+                break;
+            }
+            current = cand;
+        }
+
+        Some(current.vehicle_number.as_str())
+    }
+}
+
+pub fn apply_latest_vehicle_number_to_resource(
+    res: &mut DatabaseResource,
+    index: &VehicleHistoryLatestNumberIndex,
+) -> bool {
+    let latest = {
+        let Some(inner) = res.inner_content.as_ref() else {
+            return false;
+        };
+        let is_member = res.resource_name == Some(ResourceName::MemberResource);
+        let db_id = (res.resource_name == Some(ResourceName::VehicleResource))
+            .then_some(res.id)
+            .flatten();
+        let vehicle_id = extract_string_or_int(inner.get("VehicleId"))
+            .or_else(|| extract_string_or_int(inner.get("vehicleId")))
+            .or_else(|| {
+                if is_member {
+                    None
+                } else {
+                    extract_string_or_int(inner.get("id"))
+                }
+            });
+        let vehicle_number = extract_raw_vehicle_number(inner);
+
+        let Some(resolved) = index.resolve_latest_vehicle_number(
+            db_id,
+            vehicle_id.as_deref(),
+            vehicle_number.as_deref(),
+        ) else {
+            return false;
+        };
+        resolved.to_string()
+    };
+
+    let Some(Value::Object(map)) = res.inner_content.as_mut() else {
+        return false;
+    };
+
+    let has_pascal = map.contains_key("VehicleNumber");
+    let has_camel = map.contains_key("vehicleNumber");
+    if has_pascal {
+        map.insert("VehicleNumber".to_string(), Value::String(latest.clone()));
+    }
+    if has_camel {
+        map.insert("vehicleNumber".to_string(), Value::String(latest.clone()));
+    }
+    if !has_pascal && !has_camel {
+        let key = if map.contains_key("VehicleId") || map.contains_key("NormalizedVehicleNumber") {
+            "VehicleNumber"
+        } else {
+            "vehicleNumber"
+        };
+        map.insert(key.to_string(), Value::String(latest.clone()));
+    }
+
+    let norm_val = normalize_vehicle_number(&latest).unwrap_or(latest);
+    if map.contains_key("NormalizedVehicleNumber") {
+        map.insert(
+            "NormalizedVehicleNumber".to_string(),
+            Value::String(norm_val.clone()),
+        );
+    }
+    if map.contains_key("normalizedVehicleNumber") {
+        map.insert(
+            "normalizedVehicleNumber".to_string(),
+            Value::String(norm_val),
+        );
+    }
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use narayani_core::ResourceName;
+
+    #[test]
+    fn latest_number_index_resolves_single_delete_transitive_and_resource_application() {
+        // 1. Single chain update + subsequent Delete node preserves pre-delete number
+        let mut chain_single = VehicleHistoryChain::new("VHIST-SINGLE".to_string());
+        let snap1 = json!({ "VehicleId": "101", "VehicleNumber": "BA-01-PA-1001" });
+        let snap2 = json!({ "VehicleId": "101", "VehicleNumber": "Province-3-01-PA-2002" });
+        chain_single.prepend_node(
+            VehicleChangeType::Create,
+            Some(10),
+            None,
+            Some(&snap1),
+            None,
+            None,
+        );
+        chain_single.prepend_node(
+            VehicleChangeType::VehicleNumberChange,
+            Some(10),
+            Some(&snap1),
+            Some(&snap2),
+            None,
+            None,
+        );
+        chain_single.prepend_node(
+            VehicleChangeType::Delete,
+            Some(10),
+            Some(&snap2),
+            None,
+            None,
+            None,
+        );
+        let h_single = DatabaseResource {
+            id: Some(1),
+            resource_name: Some(ResourceName::VehicleHistoryResource),
+            inner_content: Some(chain_single.to_json_value()),
+            external_content: None,
+            sangh_branch: None,
+        };
+
+        // 2. Multi-record transitive chain A -> B -> C across two history documents
+        let mut chain_ab = VehicleHistoryChain::new("VHIST-AB".to_string());
+        let snap_a = json!({ "VehicleId": "501", "VehicleNumber": "NA-01-KA-1111" });
+        let snap_b = json!({ "VehicleId": "502", "VehicleNumber": "NA-02-KA-2222" });
+        chain_ab.prepend_node(
+            VehicleChangeType::Update,
+            Some(20),
+            Some(&snap_a),
+            Some(&snap_b),
+            None,
+            None,
+        );
+        let h_ab = DatabaseResource {
+            id: Some(2),
+            resource_name: Some(ResourceName::VehicleHistoryResource),
+            inner_content: Some(chain_ab.to_json_value()),
+            external_content: None,
+            sangh_branch: None,
+        };
+
+        let mut chain_bc = VehicleHistoryChain::new("VHIST-BC".to_string());
+        let snap_c = json!({ "VehicleId": "503", "VehicleNumber": "Province-2-03-KA-3333" });
+        chain_bc.prepend_node(
+            VehicleChangeType::IdentityChange,
+            Some(21),
+            Some(&snap_b),
+            Some(&snap_c),
+            None,
+            None,
+        );
+        let h_bc = DatabaseResource {
+            id: Some(3),
+            resource_name: Some(ResourceName::VehicleHistoryResource),
+            inner_content: Some(chain_bc.to_json_value()),
+            external_content: None,
+            sangh_branch: None,
+        };
+
+        let idx = VehicleHistoryLatestNumberIndex::build([&h_single, &h_ab, &h_bc]);
+        assert_eq!(
+            idx.resolve_latest_vehicle_number(Some(10), Some("101"), Some("BA-01-PA-1001")),
+            Some("Province-3-01-PA-2002")
+        );
+        assert_eq!(
+            idx.resolve_latest_vehicle_number(None, Some("501"), Some("NA-01-KA-1111")),
+            Some("Province-2-03-KA-3333")
+        );
+
+        // VehicleResource updates VehicleNumber and NormalizedVehicleNumber
+        let mut v_res = DatabaseResource {
+            id: Some(10),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(json!({
+                "VehicleId": "101",
+                "VehicleNumber": "BA-01-PA-1001",
+                "NormalizedVehicleNumber": "BA01PA1001"
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        assert!(apply_latest_vehicle_number_to_resource(&mut v_res, &idx));
+        assert_eq!(
+            v_res.inner_content.as_ref().unwrap()["VehicleNumber"],
+            "Province-3-01-PA-2002"
+        );
+        assert_eq!(
+            v_res.inner_content.as_ref().unwrap()["NormalizedVehicleNumber"],
+            "PROVINCE301PA2002"
+        );
+
+        // MemberResource row id=10 must NOT collide with VehicleResource db_id=10
+        let mut m_res_unrelated = DatabaseResource {
+            id: Some(10),
+            resource_name: Some(ResourceName::MemberResource),
+            inner_content: Some(json!({
+                "id": "101",
+                "vehicleId": "99999",
+                "vehicleNumber": "LU-01-PA-9999"
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        assert!(!apply_latest_vehicle_number_to_resource(
+            &mut m_res_unrelated,
+            &idx
+        ));
+        assert_eq!(
+            m_res_unrelated.inner_content.as_ref().unwrap()["vehicleNumber"],
+            "LU-01-PA-9999"
+        );
+    }
 
     #[test]
     fn alias_map_resolves_previous_before_current() {

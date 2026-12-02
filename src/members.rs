@@ -1091,4 +1091,188 @@ mod tests {
         assert_eq!(br.start_bs, "2083-01-01");
         assert!(br.end_bs.starts_with("2083-12-"));
     }
+
+    #[actix_web::test]
+    async fn test_members_routes_show_latest_vehicle_number_from_history() {
+        let mut cache = Cache::new();
+        cache.write(
+            ResourceName::SettingResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "schemaVersion": 1,
+                    "vehicleManagement": { "displacedTagging": { "enabled": true } }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+
+        // 1. Active + New vehicle (101)
+        let mut v1 = make_vehicle(1, 101, "BA-01-PA-1001", Some("2026-11-01T00:00:00Z"));
+        v1.sangh_branch = Some("Loadboard sthaniya".to_string());
+        cache.write(ResourceName::VehicleResource, 1, v1);
+
+        // 2. Inactive vehicle (102)
+        let mut v2 = make_vehicle(2, 102, "BA-01-PA-1002", Some("2024-11-01T00:00:00Z"));
+        v2.sangh_branch = Some("Loadboard sthaniya".to_string());
+        cache.write(ResourceName::VehicleResource, 2, v2);
+
+        // 3. Displaced vehicle (103)
+        let mut v3 = make_vehicle(3, 103, "BA-01-PA-1003", Some("2026-11-02T00:00:00Z"));
+        v3.sangh_branch = Some("Loadboard sthaniya".to_string());
+        cache.write(ResourceName::VehicleResource, 3, v3);
+
+        // Bills: 101 in 2083/84 (active+new), 102 in 2081/82 (inactive), external 999 in 2083/84 (active+new)
+        let mut b1 = make_bill(1, "101", "BA-01-PA-1001", "2083/84", Some("2026-11-16"), Some("PAID"));
+        b1.sangh_branch = Some("Loadboard sthaniya".to_string());
+        cache.write(ResourceName::BillResource, 1, b1);
+
+        let mut b2 = make_bill(2, "102", "BA-01-PA-1002", "2081/82", Some("2024-11-05"), Some("PAID"));
+        b2.sangh_branch = Some("Loadboard sthaniya".to_string());
+        cache.write(ResourceName::BillResource, 2, b2);
+
+        let mut b3 = make_bill(3, "999", "NA-09-KHA-9999", "2083/84", Some("2026-11-16"), Some("PAID"));
+        b3.sangh_branch = Some("Loadboard sthaniya".to_string());
+        cache.write(ResourceName::BillResource, 3, b3);
+
+        // Displaced MemberResource for 103
+        let mut m3 = make_member(1, "103", "BA-01-PA-1003", true, "DISPLACED", Some("2026-11-10T00:00:00Z"));
+        m3.sangh_branch = Some("Loadboard sthaniya".to_string());
+        cache.write(ResourceName::MemberResource, 1, m3);
+
+        // VehicleHistoryResource updates with sangh_branch = None (real-world update behavior)
+        for (hid, db_id, vid, old_num, new_num) in [
+            (1, Some(1), "101", "BA-01-PA-1001", "Province-3-01-PA-1001"),
+            (2, Some(2), "102", "BA-01-PA-1002", "Province-3-01-PA-1002"),
+            (3, Some(3), "103", "BA-01-PA-1003", "Province-3-01-PA-1003"),
+            (4, None, "999", "NA-09-KHA-9999", "Province-2-09-KHA-9999"),
+        ] {
+            let mut chain = crate::vehicle_history::VehicleHistoryChain::new(format!("VHIST-{hid}"));
+            let old_s = json!({ "VehicleId": vid, "VehicleNumber": old_num });
+            let new_s = json!({ "VehicleId": vid, "VehicleNumber": new_num });
+            chain.prepend_node(
+                crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+                db_id,
+                Some(&old_s),
+                Some(&new_s),
+                None,
+                None,
+            );
+            cache.write(
+                ResourceName::VehicleHistoryResource,
+                hid,
+                DatabaseResource {
+                    id: Some(hid),
+                    resource_name: Some(ResourceName::VehicleHistoryResource),
+                    inner_content: Some(chain.to_json_value()),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+        }
+
+        let s_data = create_mock_server_data(cache).await;
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data)
+                .service(
+                    web::scope("/api/v1/members")
+                        .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                            crate::roles::Roles::Admin,
+                            crate::roles::Roles::SuperAdmin,
+                        ]))
+                        .configure(configure_routes),
+                ),
+        )
+        .await;
+
+        let tenant_tok = crate::auth::create_jwt_with_tenant_context(
+            "lb-admin@narayani.test",
+            &crate::roles::Roles::Admin,
+            Some(2),
+            Some("Admin".to_string()),
+            Some("Loadboard sthaniya".to_string()),
+            Some("Loadboard sthaniya".to_string()),
+        )
+        .unwrap();
+
+        let extract_nums = |list: &[DatabaseResource]| -> Vec<String> {
+            list.iter()
+                .filter_map(|r| {
+                    let inner = r.inner_content.as_ref()?;
+                    inner
+                        .get("VehicleNumber")
+                        .or_else(|| inner.get("vehicleNumber"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                })
+                .collect()
+        };
+
+        // Combined /api/v1/members
+        let resp_all = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members?fiscal_year=2083/84")
+                .insert_header(("Authorization", format!("Bearer {tenant_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_all.status(), StatusCode::OK);
+        let body_all: DashboardMembers = actix_test::read_body_json(resp_all).await;
+        let total_nums = extract_nums(&body_all.total_users);
+        assert!(total_nums.contains(&"Province-3-01-PA-1001".to_string()));
+        assert!(total_nums.contains(&"Province-3-01-PA-1002".to_string()));
+        assert!(total_nums.contains(&"Province-2-09-KHA-9999".to_string()));
+        assert!(!total_nums.contains(&"BA-01-PA-1001".to_string()));
+
+        // Individual member sub-routes
+        for (path, expected_nums) in [
+            (
+                "/api/v1/members/total?fiscal_year=2083/84",
+                vec![
+                    "Province-3-01-PA-1001",
+                    "Province-3-01-PA-1002",
+                    "Province-2-09-KHA-9999",
+                ],
+            ),
+            (
+                "/api/v1/members/active?fiscal_year=2083/84",
+                vec!["Province-3-01-PA-1001", "Province-2-09-KHA-9999"],
+            ),
+            (
+                "/api/v1/members/new?fiscal_year=2083/84",
+                vec!["Province-3-01-PA-1001", "Province-2-09-KHA-9999"],
+            ),
+            (
+                "/api/v1/members/displaced?fiscal_year=2083/84",
+                vec!["Province-3-01-PA-1003"],
+            ),
+            (
+                "/api/v1/members/inactive?fiscal_year=2083/84",
+                vec!["Province-3-01-PA-1002"],
+            ),
+        ] {
+            let resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri(path)
+                    .insert_header(("Authorization", format!("Bearer {tenant_tok}")))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "failed route {path}");
+            let list: Vec<DatabaseResource> = actix_test::read_body_json(resp).await;
+            let got = extract_nums(&list);
+            for exp in expected_nums {
+                assert!(
+                    got.contains(&exp.to_string()),
+                    "route {path} missing latest vehicle number {exp}, got {got:?}"
+                );
+            }
+        }
+    }
 }
