@@ -31,7 +31,10 @@ use narayani_settings::{
     current_bs_fiscal_year_start_year, generate_fiscal_year_selector, load_settings_from_resources,
 };
 use narayani_storage::{ProjectedReceipt, ReportIndex};
-use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
+use narayani_vehicle_history::{
+    extract_current_vehicle_number_field, pick_preferred_display_vehicle_number,
+    VehicleHistoryLatestNumberIndex,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1518,7 +1521,7 @@ pub async fn members_list_handler(
     );
     let qfp = query_fingerprint(&req);
     let etag = make_etag(&[
-        "members/list",
+        "members/list/v2",
         &cache.global_version().to_string(),
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -1608,13 +1611,7 @@ pub async fn members_list_handler(
 
     let history_refs: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|h| match extract_sangh_branch_from_resource(h) {
-            Some(branch) => tenant_ctx.allows_branch(Some(&branch)),
-            None => true,
-        })
-        .collect();
+        .unwrap_or_default();
     let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs);
 
     let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -1642,14 +1639,21 @@ pub async fn members_list_handler(
                     }
                 })
         });
-        let display_vehicle_number = latest_plate_index
-            .resolve_latest_vehicle_number(
-                vehicle_db_id,
-                lookup_vid.as_deref(),
-                (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
-            )
-            .map(str::to_string)
-            .unwrap_or_else(|| vf.vehicle_number.clone());
+        let from_history = latest_plate_index.resolve_latest_vehicle_number(
+            vehicle_db_id,
+            lookup_vid.as_deref(),
+            (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
+        );
+        let from_resource_current = res
+            .inner_content
+            .as_ref()
+            .and_then(extract_current_vehicle_number_field);
+        let display_vehicle_number = pick_preferred_display_vehicle_number(
+            from_history,
+            from_resource_current.as_deref(),
+            (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
+        )
+        .unwrap_or_else(|| vf.vehicle_number.clone());
 
         let is_active = vehicle_matches_member_key_set(res, &active_ids, &active_vids, &active_plates);
         let is_disp =
@@ -3844,5 +3848,82 @@ mod tests {
             .collect();
         assert!(read_nums.contains(&"RA-9-GA-9990".to_string()));
         assert!(!read_nums.contains(&"Province-5-01-GA-9990".to_string()));
+
+        // 3. Stale plate on BillResource + VehicleResource.currentVehicleNumber -> members/list shows currentVehicleNumber (not stale bill plate)
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::VehicleResource,
+                106,
+                DatabaseResource {
+                    id: Some(106),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "34487",
+                        "VehicleNumber": "OLD-BILL-777",
+                        "currentVehicleNumber": "Province-4-01-KA-7770",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Current Plate Owner", "Phone": "9844444444", "Address": "Kaski" }]
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-11-29T12:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                305,
+                DatabaseResource {
+                    id: Some(305),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "MAIN.305",
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "paymentMethod": "नगद",
+                        "billingDate": "2026-11-30",
+                        "paidAt": "2026-11-30T10:00:00Z",
+                        "total": 500.0,
+                        "vehicle": { "id": "34487", "vehicleNumber": "OLD-BILL-777", "vehicleType": "Truck" },
+                        "items": [{ "feeHeadId": "3", "title": "सदस्यता नविकरण शूल्क", "amount": 500.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+
+        let req_curr = actix_test::TestRequest::get()
+            .uri("/api/v1/members/list?tab=active&fiscalYear=2083/84&pageSize=50")
+            .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+            .to_request();
+        let body_curr: Value =
+            actix_test::read_body_json(actix_test::call_service(&app, req_curr).await).await;
+        let curr_nums: Vec<String> = body_curr["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["vehicleNumber"].as_str().map(String::from))
+            .collect();
+        assert!(curr_nums.contains(&"Province-4-01-KA-7770".to_string()));
+        assert!(!curr_nums.contains(&"OLD-BILL-777".to_string()));
+
+        let req_blist_2 = actix_test::TestRequest::get()
+            .uri("/api/v1/bills/list?fiscalYear=2083/84&page=1&pageSize=20")
+            .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+            .to_request();
+        let blist_2: Value =
+            actix_test::read_body_json(actix_test::call_service(&app, req_blist_2).await).await;
+        let blist_2_nums: Vec<String> = blist_2["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["vehicleNumber"].as_str().map(String::from))
+            .collect();
+        assert!(blist_2_nums.contains(&"OLD-BILL-777".to_string()));
+        assert!(!blist_2_nums.contains(&"Province-4-01-KA-7770".to_string()));
     }
 }

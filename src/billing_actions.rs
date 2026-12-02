@@ -92,7 +92,7 @@ fn resolve_selected_fiscal_year_from_cache(cache: &crate::cache::Cache) -> Strin
                                 .and_then(Value::as_str)
                                 .is_some_and(|st| st.trim().eq_ignore_ascii_case("ACTIVE"));
                         if is_active {
-                            for k in ["fiscalYear", "label", "name"] {
+                            for k in ["fiscalYear", "code", "label", "name"] {
                                 if let Some(s) = entry.get(k).and_then(Value::as_str).map(str::trim)
                                 {
                                     if !s.is_empty()
@@ -100,6 +100,27 @@ fn resolve_selected_fiscal_year_from_cache(cache: &crate::cache::Cache) -> Strin
                                     {
                                         return s.to_string();
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(years) = inner.get("fiscalYears").and_then(Value::as_array) {
+                for entry in years {
+                    let is_active = entry.get("isCurrent").and_then(Value::as_bool) == Some(true)
+                        || entry.get("isActive").and_then(Value::as_bool) == Some(true)
+                        || entry
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|st| st.trim().eq_ignore_ascii_case("ACTIVE"));
+                    if is_active {
+                        for k in ["fiscalYear", "code", "label", "name"] {
+                            if let Some(s) = entry.get(k).and_then(Value::as_str).map(str::trim) {
+                                if !s.is_empty()
+                                    && narayani_date::parse_fiscal_year_start(s).is_some()
+                                {
+                                    return s.to_string();
                                 }
                             }
                         }
@@ -2867,10 +2888,12 @@ mod tests {
         }];
 
         let fees = generate_applicable_fees(None, None, &paid);
-        let p_2083_06 = fees[0].periods.iter().find(|p| p.period_id == "2083-06").unwrap();
-        assert_eq!(p_2083_06.status, "PAID");
-        assert!(!p_2083_06.payable);
-        assert_eq!(p_2083_06.receipt_number, Some("REC-00120".to_string()));
+        assert_eq!(fees[0].periods.len(), 11);
+        assert!(!fees[0].periods.iter().any(|p| p.period_id == "2083-06"));
+        assert!(fees[0]
+            .periods
+            .iter()
+            .all(|p| p.status == "UNPAID" && p.payable));
 
         let p_2083_07 = fees[0].periods.iter().find(|p| p.period_id == "2083-07").unwrap();
         assert_eq!(p_2083_07.status, "UNPAID");
@@ -3468,8 +3491,7 @@ mod tests {
         }
 
         let fees = generate_applicable_fees(None, None, &paid);
-        assert_eq!(fees[0].periods.len(), 12);
-        assert!(fees[0].periods.iter().all(|p| p.status == "PAID" && !p.payable));
+        assert!(fees[0].periods.is_empty());
     }
 
     #[test]
@@ -3518,9 +3540,7 @@ mod tests {
 
         // Fees generated with default full format "2083/2084"
         let fees = generate_applicable_fees(None, None, &paid);
-        assert_eq!(fees[1].periods[0].status, "PAID");
-        assert!(!fees[1].periods[0].payable);
-        assert_eq!(fees[1].periods[0].receipt_number, Some("REC-0200".to_string()));
+        assert!(fees[1].periods.is_empty());
     }
 
     #[test]
@@ -6629,21 +6649,14 @@ mod tests {
             hist_wo.lodbod_payment_reference_id.as_deref(),
             Some("LB-PAY-1100")
         );
-        assert_eq!(parsed_without.data[0].fees[0].periods.len(), 12);
-        let p_2083_07_wo = parsed_without.data[0].fees[0]
+        assert_eq!(parsed_without.data[0].fees[0].periods.len(), 11);
+        assert!(!parsed_without.data[0].fees[0]
             .periods
             .iter()
-            .find(|p| p.period_id == "2083-07")
-            .expect("2083-07 period present");
-        assert_eq!(p_2083_07_wo.status, "PAID");
-        assert!(!p_2083_07_wo.payable);
-        assert!(p_2083_07_wo.receipt_number.is_some());
-        assert!(p_2083_07_wo.payment_date.is_some());
-        assert!(p_2083_07_wo.payment_method.is_some());
+            .any(|p| p.period_id == "2083-07"));
         assert!(parsed_without.data[0].fees[0]
             .periods
             .iter()
-            .filter(|p| p.period_id != "2083-07")
             .all(|p| p.status == "UNPAID"
                 && p.payable
                 && p.receipt_number.is_none()
@@ -6741,21 +6754,14 @@ mod tests {
             hist_w.lodbod_payment_reference_id.as_deref(),
             Some("LB-PAY-1100")
         );
-        assert_eq!(parsed_with.data[0].fees[0].periods.len(), 12);
-        let p_2083_07_w = parsed_with.data[0].fees[0]
+        assert_eq!(parsed_with.data[0].fees[0].periods.len(), 11);
+        assert!(!parsed_with.data[0].fees[0]
             .periods
             .iter()
-            .find(|p| p.period_id == "2083-07")
-            .expect("2083-07 period present");
-        assert_eq!(p_2083_07_w.status, "PAID");
-        assert!(!p_2083_07_w.payable);
-        assert!(p_2083_07_w.receipt_number.is_some());
-        assert!(p_2083_07_w.payment_date.is_some());
-        assert!(p_2083_07_w.payment_method.is_some());
+            .any(|p| p.period_id == "2083-07"));
         assert!(parsed_with.data[0].fees[0]
             .periods
             .iter()
-            .filter(|p| p.period_id != "2083-07")
             .all(|p| p.status == "UNPAID"
                 && p.payable
                 && p.receipt_number.is_none()
@@ -8330,7 +8336,7 @@ mod tests {
         assert_eq!(status_json["data"]["vehicles"][0]["receiptStatus"], "GENERATED");
         assert_eq!(status_json["data"]["vehicles"][0]["receiptUrl"], generated_url);
 
-        // 3. After payment: period 2083-07 is marked PAID (payable=false) with receipt details; remaining periods stay UNPAID (payable=true)
+        // 3. After payment: period 2083-07 is omitted from unpaid periods (recorded in paymentHistory); remaining periods stay UNPAID (payable=true)
         let after_resp = get_vehicle_billing_details(
             actix_web::test::TestRequest::post()
                 .insert_header(("Authorization", "Bearer lodbod-service-secret"))
@@ -8350,17 +8356,19 @@ mod tests {
             &actix_web::body::to_bytes(after_resp.into_body()).await.unwrap(),
         )
         .unwrap();
-        assert_eq!(after_parsed.data[0].fees[0].periods.len(), 12);
-        let paid_07 = after_parsed.data[0].fees[0]
+        assert_eq!(after_parsed.data[0].fees[0].periods.len(), 11);
+        assert!(!after_parsed.data[0].fees[0]
             .periods
             .iter()
-            .find(|p| p.period_id == "2083-07")
-            .expect("paid period 2083-07 present");
-        assert_eq!(paid_07.status, "PAID");
-        assert!(!paid_07.payable);
-        assert!(paid_07.receipt_number.is_some());
-        assert!(paid_07.payment_date.is_some());
-        assert_eq!(paid_07.payment_method.as_deref(), Some("eSewa"));
+            .any(|p| p.period_id == "2083-07"));
+        assert!(after_parsed.data[0].fees[0]
+            .periods
+            .iter()
+            .all(|p| p.status == "UNPAID" && p.payable && p.receipt_number.is_none()));
+        assert!(after_parsed.data[0]
+            .payment_history
+            .iter()
+            .any(|h| h.fee_id == "FEE-01" && h.billing_period == "2083-07" && h.payment_status == "PAID"));
 
         let unpaid_08 = after_parsed.data[0].fees[0]
             .periods
@@ -8470,7 +8478,7 @@ mod tests {
         assert_eq!(resp_1.status(), StatusCode::CREATED);
         let _ = actix_web::body::to_bytes(resp_1.into_body()).await.unwrap();
 
-        // Loadboard sthaniya marks 2082-07 as PAID (payable=false), while Lumbini Truck still shows 2082-07 as UNPAID (payable=true)
+        // Loadboard sthaniya omits paid 2082-07 from unpaid periods (recorded in paymentHistory), while Lumbini Truck still shows 2082-07 as UNPAID (payable=true)
         let split_details_resp = get_vehicle_billing_details(
             actix_web::test::TestRequest::post()
                 .insert_header(("Authorization", "Bearer lodbod-service-secret"))
@@ -8499,17 +8507,15 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(split_parsed.data[0].fees[0].periods.len(), 12);
-        let br0_07 = split_parsed.data[0].fees[0]
+        assert_eq!(split_parsed.data[0].fees[0].periods.len(), 11);
+        assert!(!split_parsed.data[0].fees[0]
             .periods
             .iter()
-            .find(|p| p.period_id == "2082-07")
-            .unwrap();
-        assert_eq!(br0_07.status, "PAID");
-        assert!(!br0_07.payable);
-        assert!(br0_07.receipt_number.is_some());
-        assert!(br0_07.payment_date.is_some());
-        assert!(br0_07.payment_method.is_some());
+            .any(|p| p.period_id == "2082-07"));
+        assert!(split_parsed.data[0]
+            .payment_history
+            .iter()
+            .any(|h| h.fee_id == "FEE-01" && h.billing_period == "2082-07" && h.payment_status == "PAID"));
 
         assert_eq!(split_parsed.data[1].fees[0].periods.len(), 12);
         let br1_07 = split_parsed.data[1].fees[0]

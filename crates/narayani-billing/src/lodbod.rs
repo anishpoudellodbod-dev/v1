@@ -178,7 +178,7 @@ pub struct FeeItem {
     pub billing_period_type: String,
     #[serde(rename = "vehicleDetails")]
     pub vehicle_details: Option<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub periods: Vec<PeriodItem>,
 }
 
@@ -766,22 +766,11 @@ pub fn generate_applicable_fees(
 
     let mut sadahitkosh_periods = Vec::with_capacity(month_periods.len());
     for (pid, plabel, due) in month_periods {
-        let paid_match = paid_history.iter().find(|h| {
+        let is_paid = paid_history.iter().any(|h| {
             h.fee_id.eq_ignore_ascii_case("FEE-01") && h.billing_period.trim() == pid
         });
 
-        if let Some(hist) = paid_match {
-            sadahitkosh_periods.push(PeriodItem {
-                period_id: pid,
-                period_label: plabel,
-                status: "PAID".to_string(),
-                due_date: Some(due),
-                payable: false,
-                receipt_number: Some(hist.receipt_number.clone()),
-                payment_date: Some(hist.payment_date.clone()),
-                payment_method: Some(hist.payment_method.clone()),
-            });
-        } else {
+        if !is_paid {
             sadahitkosh_periods.push(PeriodItem {
                 period_id: pid,
                 period_label: plabel,
@@ -807,7 +796,7 @@ pub fn generate_applicable_fees(
         periods: sadahitkosh_periods,
     };
 
-    let membership_paid = paid_history.iter().find(|h| {
+    let membership_paid = paid_history.iter().any(|h| {
         h.fee_id.eq_ignore_ascii_case("FEE-02")
             && (h.fiscal_year.trim() == current_fiscal_year.trim()
                 || parse_fiscal_year(&h.fiscal_year) == (bs_start_year, bs_end_year))
@@ -816,19 +805,10 @@ pub fn generate_applicable_fees(
     let fee2_due = format!("{}-10-31", ad_start_year);
     let fee2_label = format!("FY {}", current_fiscal_year);
 
-    let fee2_period = if let Some(hist) = membership_paid {
-        PeriodItem {
-            period_id: current_fiscal_year.clone(),
-            period_label: fee2_label,
-            status: "PAID".to_string(),
-            due_date: Some(fee2_due),
-            payable: false,
-            receipt_number: Some(hist.receipt_number.clone()),
-            payment_date: Some(hist.payment_date.clone()),
-            payment_method: Some(hist.payment_method.clone()),
-        }
+    let fee2_periods = if membership_paid {
+        Vec::new()
     } else {
-        PeriodItem {
+        vec![PeriodItem {
             period_id: current_fiscal_year.clone(),
             period_label: fee2_label,
             status: "UNPAID".to_string(),
@@ -837,7 +817,7 @@ pub fn generate_applicable_fees(
             receipt_number: None,
             payment_date: None,
             payment_method: None,
-        }
+        }]
     };
 
     let fee2 = FeeItem {
@@ -849,7 +829,7 @@ pub fn generate_applicable_fees(
         fiscal_year_eligibility: "CURRENT_YEAR_ONLY".to_string(),
         billing_period_type: "YEAR".to_string(),
         vehicle_details,
-        periods: vec![fee2_period],
+        periods: fee2_periods,
     };
 
     vec![fee1, fee2]

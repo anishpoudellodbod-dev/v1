@@ -881,7 +881,7 @@ fn compute_member_key_buckets<'a>(
         .cloned()
         .collect();
     let vehicle_histories: Vec<&DatabaseResource> = cache
-        .read_all_scoped(ResourceName::VehicleHistoryResource, tenant)
+        .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
 
     let mut index = VehicleIndex::build_with_history(
