@@ -222,7 +222,7 @@ pub struct VehicleBillingDetails {
     pub vehicle_status: String,
     pub owners: Option<OwnersResolution>,
     pub fees: Vec<FeeItem>,
-    #[serde(rename = "paymentHistory", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "paymentHistory", default)]
     pub payment_history: Vec<PaymentHistoryItem>,
     #[serde(rename = "isSampleBillingData", default, skip_serializing_if = "Option::is_none")]
     pub is_sample_billing_data: Option<bool>,

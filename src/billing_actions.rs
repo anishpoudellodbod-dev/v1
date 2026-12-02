@@ -578,7 +578,7 @@ async fn resolve_single_vehicle_billing_details(
         vehicle_status,
         owners,
         fees,
-        payment_history: vec![],
+        payment_history: paid_history,
         is_sample_billing_data,
         sample_source_branch,
         message,
@@ -6155,12 +6155,18 @@ mod tests {
         assert_eq!(resp_ok.status(), StatusCode::OK);
         let bytes_ok = actix_web::body::to_bytes(resp_ok.into_body()).await.unwrap();
         let raw_ok: Value = serde_json::from_slice(&bytes_ok).unwrap();
-        assert!(raw_ok["data"][0].get("paymentHistory").is_none());
+        assert_eq!(
+            raw_ok["data"][0].get("paymentHistory"),
+            Some(&serde_json::json!([]))
+        );
         assert_eq!(
             raw_ok["data"][0]["fees"][0]["periods"].as_array().map(|a| a.len()),
             Some(12)
         );
-        assert!(raw_ok["data"][1].get("paymentHistory").is_none());
+        assert_eq!(
+            raw_ok["data"][1].get("paymentHistory"),
+            Some(&serde_json::json!([]))
+        );
         assert_eq!(
             raw_ok["data"][1]["fees"][0]["periods"].as_array().map(|a| a.len()),
             Some(12)
@@ -6218,12 +6224,18 @@ mod tests {
             .await
             .unwrap();
         let raw_non_loadboard: Value = serde_json::from_slice(&bytes_non_loadboard).unwrap();
-        assert!(raw_non_loadboard["data"][0].get("paymentHistory").is_none());
+        assert_eq!(
+            raw_non_loadboard["data"][0].get("paymentHistory"),
+            Some(&serde_json::json!([]))
+        );
         assert_eq!(
             raw_non_loadboard["data"][0]["fees"][0]["periods"].as_array().map(|a| a.len()),
             Some(12)
         );
-        assert!(raw_non_loadboard["data"][1].get("paymentHistory").is_none());
+        assert_eq!(
+            raw_non_loadboard["data"][1].get("paymentHistory"),
+            Some(&serde_json::json!([]))
+        );
         let parsed_non_loadboard: ApiResponse<Vec<VehicleBillingDetails>> =
             serde_json::from_slice(&bytes_non_loadboard).unwrap();
         assert_eq!(parsed_non_loadboard.data.len(), 2);
@@ -6525,7 +6537,7 @@ mod tests {
             },
         );
 
-        // Seed a prior BillResource payment to ensure paymentHistory and periods stay omitted even when bills exist
+        // Seed a prior BillResource payment to verify paid period status and paymentHistory output
         s_data.cache.write().await.write(
             ResourceName::BillResource,
             255,
@@ -6576,7 +6588,23 @@ mod tests {
             .await
             .unwrap();
         let raw_without: Value = serde_json::from_slice(&bytes_without).unwrap();
-        assert!(raw_without["data"][0].get("paymentHistory").is_none());
+        let keys_without: Vec<&str> = raw_without["data"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let fees_idx_without = keys_without.iter().position(|&k| k == "fees").unwrap();
+        assert_eq!(
+            keys_without.get(fees_idx_without + 1).copied(),
+            Some("paymentHistory")
+        );
+        assert_eq!(
+            raw_without["data"][0]["paymentHistory"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(1)
+        );
         let parsed_without: ApiResponse<Vec<VehicleBillingDetails>> =
             serde_json::from_slice(&bytes_without).unwrap();
         assert_eq!(parsed_without.data.len(), 1);
@@ -6584,7 +6612,23 @@ mod tests {
         assert_eq!(parsed_without.data[0].fees.len(), 2);
         assert_eq!(parsed_without.data[0].fees[0].fee_id, "FEE-01");
         assert_eq!(parsed_without.data[0].fees[1].fee_id, "FEE-02");
-        assert!(parsed_without.data[0].payment_history.is_empty());
+        assert_eq!(parsed_without.data[0].payment_history.len(), 1);
+        let hist_wo = &parsed_without.data[0].payment_history[0];
+        assert_eq!(hist_wo.billing_id, "BILL-255");
+        assert_eq!(hist_wo.fee_id, "FEE-01");
+        assert_eq!(hist_wo.fee_title, "Sadahitkosh Sulka");
+        assert_eq!(hist_wo.amount, "2000.00");
+        assert_eq!(hist_wo.currency, "NPR");
+        assert_eq!(hist_wo.fiscal_year, "2083/84");
+        assert_eq!(hist_wo.billing_period, "2083-07");
+        assert_eq!(hist_wo.payment_status, "PAID");
+        assert_eq!(hist_wo.payment_method, "eSewa");
+        assert_eq!(hist_wo.payment_date, "2026-10-28");
+        assert_eq!(hist_wo.receipt_number, "ONL-000986");
+        assert_eq!(
+            hist_wo.lodbod_payment_reference_id.as_deref(),
+            Some("LB-PAY-1100")
+        );
         assert_eq!(parsed_without.data[0].fees[0].periods.len(), 12);
         let p_2083_07_wo = parsed_without.data[0].fees[0]
             .periods
@@ -6659,12 +6703,44 @@ mod tests {
             .await
             .unwrap();
         let raw_with: Value = serde_json::from_slice(&bytes_with).unwrap();
-        assert!(raw_with["data"][0].get("paymentHistory").is_none());
+        let keys_with: Vec<&str> = raw_with["data"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let fees_idx_with = keys_with.iter().position(|&k| k == "fees").unwrap();
+        assert_eq!(
+            keys_with.get(fees_idx_with + 1).copied(),
+            Some("paymentHistory")
+        );
+        assert_eq!(
+            raw_with["data"][0]["paymentHistory"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(1)
+        );
         let parsed_with: ApiResponse<Vec<VehicleBillingDetails>> =
             serde_json::from_slice(&bytes_with).unwrap();
         assert_eq!(parsed_with.data.len(), 1);
         assert_eq!(parsed_with.data[0].vehicle_status, "ELIGIBLE");
-        assert!(parsed_with.data[0].payment_history.is_empty());
+        assert_eq!(parsed_with.data[0].payment_history.len(), 1);
+        let hist_w = &parsed_with.data[0].payment_history[0];
+        assert_eq!(hist_w.billing_id, "BILL-255");
+        assert_eq!(hist_w.fee_id, "FEE-01");
+        assert_eq!(hist_w.fee_title, "Sadahitkosh Sulka");
+        assert_eq!(hist_w.amount, "2000.00");
+        assert_eq!(hist_w.currency, "NPR");
+        assert_eq!(hist_w.fiscal_year, "2083/84");
+        assert_eq!(hist_w.billing_period, "2083-07");
+        assert_eq!(hist_w.payment_status, "PAID");
+        assert_eq!(hist_w.payment_method, "eSewa");
+        assert_eq!(hist_w.payment_date, "2026-10-28");
+        assert_eq!(hist_w.receipt_number, "ONL-000986");
+        assert_eq!(
+            hist_w.lodbod_payment_reference_id.as_deref(),
+            Some("LB-PAY-1100")
+        );
         assert_eq!(parsed_with.data[0].fees[0].periods.len(), 12);
         let p_2083_07_w = parsed_with.data[0].fees[0]
             .periods
