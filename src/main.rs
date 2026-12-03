@@ -691,6 +691,29 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         serde_json::json!({ "body": { "to": "9800000000", "message": "Hello" } }),
         serde_json::json!({ "success": true }),
     );
+    push_route(
+        &mut routes,
+        "POST",
+        "/api/v1/sms/send-bulk",
+        "Bearer JWT",
+        serde_json::json!({
+            "body": {
+                "vehicleIds": ["34482", "34483"],
+                "msg": "Important notice from Sangh"
+            }
+        }),
+        serde_json::json!({
+            "success": true,
+            "mode": "raw",
+            "provider": "samayasms",
+            "requestedCount": 2,
+            "sentCount": 2,
+            "failedCount": 0,
+            "skippedCount": 0,
+            "shootIds": ["12345"],
+            "results": []
+        }),
+    );
 
     // Access & Permissions
     push_route(

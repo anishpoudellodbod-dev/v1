@@ -3,7 +3,9 @@ use crate::ServerData;
 use actix_web::{web, HttpMessage, HttpResponse};
 use anyhow::{anyhow, bail, Result};
 pub use narayani_integrations::sms::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -123,6 +125,285 @@ pub struct SendRawSmsRequest {
     pub msg: String,
     #[serde(default, alias = "scheduled_time")]
     pub time: Option<String>,
+}
+
+const BULK_SMS_CONTACT_BATCH_SIZE: usize = 100;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum VehicleIdInput {
+    Str(String),
+    Int(i64),
+}
+
+impl VehicleIdInput {
+    fn into_trimmed_string(self) -> String {
+        match self {
+            VehicleIdInput::Str(s) => s.trim().to_string(),
+            VehicleIdInput::Int(n) => n.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SendBulkVehicleSmsRequest {
+    #[serde(alias = "vehicleIds")]
+    pub vehicle_ids: Vec<VehicleIdInput>,
+    #[serde(default, alias = "message")]
+    pub msg: Option<String>,
+    #[serde(default, alias = "smsType")]
+    pub sms_type: Option<SmsType>,
+    #[serde(default, alias = "templateId", alias = "id")]
+    pub template_id: Option<String>,
+    #[serde(
+        default,
+        alias = "sanghBranch",
+        alias = "organizationName",
+        alias = "organization_name"
+    )]
+    pub sangh_branch: Option<String>,
+    #[serde(
+        default,
+        alias = "expiryDate",
+        alias = "expiryBs",
+        alias = "expiry_date"
+    )]
+    pub expiry_bs: Option<String>,
+    #[serde(
+        default,
+        alias = "due_day_bs",
+        alias = "dueDate",
+        alias = "dueDayBs",
+        alias = "due_date"
+    )]
+    pub due_date_bs: Option<String>,
+    #[serde(default)]
+    pub amount: Option<f64>,
+    #[serde(default, alias = "time", alias = "scheduledTime")]
+    pub scheduled_time: Option<String>,
+    #[serde(default)]
+    pub variables: HashMap<String, Value>,
+    #[serde(default = "default_true", alias = "skipDummyPhone")]
+    pub skip_dummy_phone: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkVehicleSmsItemResult {
+    pub vehicle_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_id: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vehicle_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shoot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkVehicleSmsResponse {
+    pub success: bool,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    pub provider: String,
+    pub requested_count: usize,
+    pub sent_count: usize,
+    pub failed_count: usize,
+    pub skipped_count: usize,
+    pub shoot_ids: Vec<String>,
+    pub results: Vec<BulkVehicleSmsItemResult>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedVehicleSmsInfo {
+    db_id: Option<i32>,
+    vehicle_number: Option<String>,
+    sangh_branch: Option<String>,
+    owner_name: Option<String>,
+    raw_phone: Option<String>,
+    dummy_phone_skipped: bool,
+}
+
+struct ReadyBulkSmsItem {
+    result_idx: usize,
+    normalized_phone: String,
+    rendered_message: String,
+    info: ResolvedVehicleSmsInfo,
+}
+
+async fn load_vehicles_from_server_data(
+    s_data: &ServerData,
+) -> Vec<crate::resource::DatabaseResource> {
+    {
+        let cache = s_data.cache.read().await;
+        if let Ok(cached) = cache.read_all(ResourceName::VehicleResource) {
+            if !cached.is_empty() {
+                return cached.into_iter().cloned().collect();
+            }
+        }
+    }
+
+    s_data
+        .db
+        .read_all_resource(ResourceName::VehicleResource)
+        .await
+        .unwrap_or_default()
+}
+
+fn json_string_or_int(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn first_non_empty_json_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(val) = obj.get(*key).and_then(json_string_or_int) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn json_bool(obj: &Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn extract_vehicle_sms_contact(
+    res: &crate::resource::DatabaseResource,
+    skip_dummy_phone: bool,
+) -> ResolvedVehicleSmsInfo {
+    let inner = res.inner_content.as_ref().unwrap_or(&Value::Null);
+
+    let vehicle_number = first_non_empty_json_str(
+        inner,
+        &[
+            "currentVehicleNumber",
+            "VehicleNumber",
+            "vehicleNumber",
+            "NormalizedVehicleNumber",
+            "normalizedVehicleNumber",
+        ],
+    );
+
+    let sangh_branch = res
+        .sangh_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            first_non_empty_json_str(inner, &["SanghBranch", "sanghBranch", "sthaniyaBranch"])
+        });
+
+    let mut owner_name =
+        first_non_empty_json_str(inner, &["ownerName", "OwnerName", "customerName"]);
+    let mut main_owner_name: Option<String> = None;
+    let mut fallback_owner_name: Option<String> = None;
+
+    let mut chosen_phone: Option<String> = None;
+    let mut saw_skipped_dummy_phone = false;
+
+    if let Some(owners) = inner
+        .get("Owners")
+        .or_else(|| inner.get("owners"))
+        .and_then(Value::as_array)
+    {
+        let mut fallback_non_op_phone: Option<String> = None;
+        let mut fallback_any_phone: Option<String> = None;
+
+        for owner in owners {
+            let otype = first_non_empty_json_str(owner, &["Type", "type"])
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let oname = first_non_empty_json_str(owner, &["Name", "name"]);
+            let ophone =
+                first_non_empty_json_str(owner, &["Phone", "phone", "SmsPhone", "smsPhone"]);
+            let is_dummy = json_bool(owner, &["IsDummyPhoneUsed", "isDummyPhoneUsed"]);
+            let is_operator = otype.contains("sanchalak") || otype.contains("operator");
+            let is_main = otype.contains("main");
+
+            if is_main && main_owner_name.is_none() {
+                main_owner_name = oname.clone();
+            }
+            if !is_operator && fallback_owner_name.is_none() {
+                fallback_owner_name = oname.clone();
+            }
+
+            if let Some(phone_val) = ophone {
+                if is_dummy && skip_dummy_phone {
+                    saw_skipped_dummy_phone = true;
+                } else if is_main && chosen_phone.is_none() {
+                    chosen_phone = Some(phone_val);
+                } else if !is_operator && fallback_non_op_phone.is_none() {
+                    fallback_non_op_phone = Some(phone_val);
+                } else if fallback_any_phone.is_none() {
+                    fallback_any_phone = Some(phone_val);
+                }
+            }
+        }
+
+        if owner_name.is_none() {
+            owner_name = main_owner_name
+                .or(fallback_owner_name)
+                .or_else(|| {
+                    owners
+                        .first()
+                        .and_then(|o| first_non_empty_json_str(o, &["Name", "name"]))
+                });
+        }
+        chosen_phone = chosen_phone.or(fallback_non_op_phone).or(fallback_any_phone);
+    }
+
+    if chosen_phone.is_none() {
+        if let Some(top_phone) = first_non_empty_json_str(
+            inner,
+            &["phone", "Phone", "ownerPhone", "smsPhone", "SmsPhone"],
+        ) {
+            let top_dummy = json_bool(inner, &["isDummyPhoneUsed", "IsDummyPhoneUsed"]);
+            if top_dummy && skip_dummy_phone {
+                saw_skipped_dummy_phone = true;
+            } else {
+                chosen_phone = Some(top_phone);
+            }
+        }
+    }
+
+    let dummy_phone_skipped = chosen_phone.is_none() && saw_skipped_dummy_phone;
+
+    ResolvedVehicleSmsInfo {
+        db_id: res.id,
+        vehicle_number,
+        sangh_branch,
+        owner_name,
+        raw_phone: chosen_phone,
+        dummy_phone_skipped,
+    }
 }
 
 /// GET /api/v1/sms/templates — Lists SMS templates generated dynamically from `SettingResource`.
@@ -427,12 +708,560 @@ pub async fn send_raw_sms(
     response
 }
 
+fn feature_denied_response(msg: &str, guidance_target: &str) -> HttpResponse {
+    let body = crate::permissions::build_feature_denied_body(
+        msg,
+        "SettingResource",
+        guidance_target,
+    );
+    HttpResponse::Forbidden().json(serde_json::json!({
+        "success": false,
+        "error": msg,
+        "code": body.code,
+        "message": body.message,
+        "missingAccess": body.missing_access,
+        "supportContact": body.support_contact,
+        "supportGuidance": body.support_guidance
+    }))
+}
+
+fn emit_bulk_sms_audit(
+    http_req: &actix_web::HttpRequest,
+    status_code: u16,
+    started_at: Instant,
+    summary: String,
+    branch_override: Option<String>,
+    metadata: Value,
+) {
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: Some(http_req),
+        category: crate::audit::AuditCategory::Notification,
+        action: crate::audit::AuditAction::SmsSend,
+        status_code,
+        started_at: Some(started_at),
+        resource_name: Some("SettingResource".to_string()),
+        summary,
+        branch_override,
+        metadata: Some(metadata),
+        ..Default::default()
+    });
+}
+
+fn skipped_bulk_item(
+    vehicle_id: String,
+    info: Option<&ResolvedVehicleSmsInfo>,
+    error: impl Into<String>,
+) -> BulkVehicleSmsItemResult {
+    BulkVehicleSmsItemResult {
+        vehicle_id,
+        db_id: info.and_then(|i| i.db_id),
+        vehicle_number: info.and_then(|i| i.vehicle_number.clone()),
+        owner_name: info.and_then(|i| i.owner_name.clone()),
+        phone: None,
+        status: "skipped".to_string(),
+        shoot_id: None,
+        message: None,
+        error: Some(error.into()),
+    }
+}
+
+/// POST /api/v1/sms/send-bulk — Resolves vehicles by ID and sends either a raw SMS or a rendered
+/// `SettingResource` template SMS in batches via SamayaSMS.
+pub async fn send_bulk_vehicle_sms(
+    req: web::Json<SendBulkVehicleSmsRequest>,
+    http_req: actix_web::HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let started_at = Instant::now();
+    if http_req.extensions().get::<crate::auth::Claims>().is_some() {
+        if let Some(denied_body) = crate::permissions::enforce_request_permission(
+            &http_req,
+            &s_data,
+            "SettingResource",
+            crate::permissions::action::MANAGE_SMS,
+            crate::permissions::extract_branch_id_from_req(&http_req),
+        )
+        .await
+        .denied_body()
+        {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "success": false,
+                "error": denied_body.message,
+                "code": denied_body.code,
+                "message": denied_body.message,
+                "missingAccess": denied_body.missing_access,
+                "supportContact": denied_body.support_contact,
+                "supportGuidance": denied_body.support_guidance
+            }));
+        }
+    }
+
+    let body = req.into_inner();
+    let mut seen_ids = HashSet::new();
+    let mut unique_vehicle_ids = Vec::new();
+    for v_id in body.vehicle_ids {
+        let trimmed = v_id.into_trimmed_string();
+        if !trimmed.is_empty() && seen_ids.insert(trimmed.clone()) {
+            unique_vehicle_ids.push(trimmed);
+        }
+    }
+
+    if unique_vehicle_ids.is_empty() {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "At least one vehicleId is required"
+        }));
+    }
+
+    let raw_msg = body
+        .msg
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let template_id_trimmed = body
+        .template_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let has_template = template_id_trimmed.is_some() || body.sms_type.is_some();
+
+    if raw_msg.is_some() && has_template {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "Provide either 'msg'/'message' or 'templateId'/'smsType', not both"
+        }));
+    }
+    if raw_msg.is_none() && !has_template {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "Either 'msg'/'message' or 'templateId'/'smsType' is required"
+        }));
+    }
+    if let Some(ref msg) = raw_msg {
+        let char_count = msg.chars().count();
+        if char_count > MAX_SMS_CHAR_LEN {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "error": format!("SMS message exceeds maximum length of {MAX_SMS_CHAR_LEN} characters (got {char_count})")
+            }));
+        }
+    }
+
+    let setting_sms = find_sms_notification_settings_in_server_data(&s_data).await;
+    let cfg = SmsConfig::from_setting_or_env(setting_sms.as_ref());
+    let provider = cfg.provider.clone();
+    let branch_override = body
+        .sangh_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if !cfg.enabled {
+        let err_msg = "SMS notifications are disabled in SettingResource";
+        let resp = feature_denied_response(err_msg, "enabling SMS notifications in SettingResource");
+        emit_bulk_sms_audit(
+            &http_req,
+            resp.status().as_u16(),
+            started_at,
+            format!("Bulk SMS send blocked: {err_msg}"),
+            branch_override,
+            serde_json::json!({
+                "provider": provider,
+                "vehicleIds": unique_vehicle_ids,
+                "error": err_msg,
+            }),
+        );
+        return resp;
+    }
+
+    if !cfg.provider.trim().eq_ignore_ascii_case("samayasms") {
+        let err_msg = format!(
+            "Unsupported SMS provider '{}' configured in SettingResource",
+            cfg.provider
+        );
+        let resp = HttpResponse::BadRequest().json(serde_json::json!({ "error": err_msg }));
+        emit_bulk_sms_audit(
+            &http_req,
+            resp.status().as_u16(),
+            started_at,
+            format!("Bulk SMS send failed: {err_msg}"),
+            branch_override,
+            serde_json::json!({
+                "provider": provider,
+                "vehicleIds": unique_vehicle_ids,
+                "error": err_msg,
+            }),
+        );
+        return resp;
+    }
+
+    let effective_cc = cfg.default_country_code.clone().or_else(|| {
+        setting_sms
+            .as_ref()
+            .map(|s| s.default_country_code.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    let requested_sms_type = body.sms_type.clone().unwrap_or_else(|| {
+        template_id_trimmed
+            .as_deref()
+            .map(SmsType::from_id)
+            .unwrap_or_default()
+    });
+
+    let setting_tpl = if has_template {
+        let Some(tpl) = find_sms_template_in_server_data(
+            &s_data,
+            &requested_sms_type,
+            template_id_trimmed.as_deref(),
+        )
+        .await
+        else {
+            let err_msg = format!(
+                "SMS template for {:?} not found in SettingResource",
+                requested_sms_type
+            );
+            let resp = HttpResponse::NotFound().json(serde_json::json!({ "error": err_msg }));
+            emit_bulk_sms_audit(
+                &http_req,
+                resp.status().as_u16(),
+                started_at,
+                format!("Bulk SMS send failed: {err_msg}"),
+                branch_override,
+                serde_json::json!({
+                    "templateId": template_id_trimmed,
+                    "provider": provider,
+                    "vehicleIds": unique_vehicle_ids,
+                    "error": err_msg,
+                }),
+            );
+            return resp;
+        };
+
+        if !tpl.active {
+            let err_msg = format!("SMS template '{}' is inactive in SettingResource", tpl.id);
+            let resp = feature_denied_response(
+                &err_msg,
+                "enabling SMS settings/template in SettingResource",
+            );
+            emit_bulk_sms_audit(
+                &http_req,
+                resp.status().as_u16(),
+                started_at,
+                format!("Bulk SMS send blocked: {err_msg}"),
+                branch_override,
+                serde_json::json!({
+                    "templateId": tpl.id,
+                    "provider": provider,
+                    "vehicleIds": unique_vehicle_ids,
+                    "error": err_msg,
+                }),
+            );
+            return resp;
+        }
+        Some(tpl)
+    } else {
+        None
+    };
+
+    let resolved_template_id = setting_tpl.as_ref().map(|t| t.id.clone());
+
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&http_req, &s_data).await;
+    let all_vehicles = load_vehicles_from_server_data(&s_data).await;
+
+    let mut by_vehicle_id: HashMap<String, &crate::resource::DatabaseResource> = HashMap::new();
+    let mut by_db_id: HashMap<String, &crate::resource::DatabaseResource> = HashMap::new();
+
+    for vehicle in all_vehicles
+        .iter()
+        .filter(|v| tenant_ctx.allows_resource(v))
+    {
+        if let Some(inner) = vehicle.inner_content.as_ref() {
+            if let Some(vid) = first_non_empty_json_str(inner, &["VehicleId", "vehicleId"]) {
+                by_vehicle_id.entry(vid).or_insert(vehicle);
+            }
+        }
+        if let Some(id) = vehicle.id.filter(|&id| id > 0) {
+            by_db_id.entry(id.to_string()).or_insert(vehicle);
+        }
+    }
+
+    let mut results: Vec<Option<BulkVehicleSmsItemResult>> = vec![None; unique_vehicle_ids.len()];
+    let mut ready_items: Vec<ReadyBulkSmsItem> = Vec::new();
+
+    for (idx, req_id) in unique_vehicle_ids.iter().enumerate() {
+        let Some(vehicle) = by_vehicle_id.get(req_id).or_else(|| by_db_id.get(req_id)) else {
+            results[idx] = Some(skipped_bulk_item(
+                req_id.clone(),
+                None,
+                "Vehicle not found",
+            ));
+            continue;
+        };
+
+        let info = extract_vehicle_sms_contact(vehicle, body.skip_dummy_phone);
+        if info.dummy_phone_skipped {
+            results[idx] = Some(skipped_bulk_item(
+                req_id.clone(),
+                Some(&info),
+                "Vehicle uses a dummy phone number",
+            ));
+            continue;
+        }
+
+        let Some(raw_phone) = info.raw_phone.clone() else {
+            results[idx] = Some(skipped_bulk_item(
+                req_id.clone(),
+                Some(&info),
+                "Vehicle has no phone number",
+            ));
+            continue;
+        };
+
+        let normalized_phone =
+            match normalize_contacts_with_country_code(&raw_phone, effective_cc.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    results[idx] = Some(skipped_bulk_item(
+                        req_id.clone(),
+                        Some(&info),
+                        format!("Invalid phone number: {e}"),
+                    ));
+                    continue;
+                }
+            };
+
+        let rendered_message = if let Some(ref raw) = raw_msg {
+            raw.clone()
+        } else if let Some(ref setting_tpl) = setting_tpl {
+            let mut vars = body.variables.clone();
+            if let Some(ref owner_name) = info.owner_name {
+                for key in ["ownerName", "owner_name", "memberName", "member_name"] {
+                    vars.entry(key.to_string())
+                        .or_insert_with(|| Value::String(owner_name.clone()));
+                }
+            }
+            for key in ["vehicleId", "vehicle_id"] {
+                vars.entry(key.to_string())
+                    .or_insert_with(|| Value::String(req_id.clone()));
+            }
+            vars.entry("phone".to_string())
+                .or_insert_with(|| Value::String(normalized_phone.clone()));
+
+            let effective_branch = branch_override
+                .clone()
+                .or_else(|| info.sangh_branch.clone())
+                .unwrap_or_default();
+
+            let tpl = SmsTemplate {
+                receiver: normalized_phone.clone(),
+                sms_type: requested_sms_type.clone(),
+                template_id: Some(setting_tpl.id.clone()),
+                vehicle_number: info.vehicle_number.clone().unwrap_or_default(),
+                sangh_branch: effective_branch,
+                expiry_bs: body.expiry_bs.clone(),
+                due_date_bs: body.due_date_bs.clone(),
+                amount: body.amount,
+                scheduled_time: body.scheduled_time.clone(),
+                variables: vars,
+            };
+
+            match tpl.render_with_template(&setting_tpl.content) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    results[idx] = Some(BulkVehicleSmsItemResult {
+                        vehicle_id: req_id.clone(),
+                        db_id: info.db_id,
+                        vehicle_number: info.vehicle_number.clone(),
+                        owner_name: info.owner_name.clone(),
+                        phone: Some(normalized_phone),
+                        status: "failed".to_string(),
+                        shoot_id: None,
+                        message: None,
+                        error: Some(e.to_string()),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            unreachable!("validated raw_msg xor setting_tpl");
+        };
+
+        ready_items.push(ReadyBulkSmsItem {
+            result_idx: idx,
+            normalized_phone,
+            rendered_message,
+            info,
+        });
+    }
+
+    let mut message_groups: Vec<(String, Vec<ReadyBulkSmsItem>)> = Vec::new();
+    let mut group_idx_by_msg: HashMap<String, usize> = HashMap::new();
+    for item in ready_items {
+        if let Some(&grp_idx) = group_idx_by_msg.get(&item.rendered_message) {
+            message_groups[grp_idx].1.push(item);
+        } else {
+            let grp_idx = message_groups.len();
+            group_idx_by_msg.insert(item.rendered_message.clone(), grp_idx);
+            message_groups.push((item.rendered_message.clone(), vec![item]));
+        }
+    }
+
+    let client = SmsClient::new(cfg);
+    let mut shoot_ids: Vec<String> = Vec::new();
+    let mut any_gateway_error = false;
+
+    for (message, items) in message_groups {
+        let mut unique_phones: Vec<String> = Vec::new();
+        let mut phone_to_item_indices: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for (item_pos, item) in items.iter().enumerate() {
+            phone_to_item_indices
+                .entry(item.normalized_phone.clone())
+                .or_insert_with(|| {
+                    unique_phones.push(item.normalized_phone.clone());
+                    Vec::new()
+                })
+                .push(item_pos);
+        }
+
+        for phone_chunk in unique_phones.chunks(BULK_SMS_CONTACT_BATCH_SIZE) {
+            let contacts_csv = phone_chunk.join(",");
+            match client
+                .send_raw_with_contacts(&contacts_csv, &message, body.scheduled_time.as_deref())
+                .await
+            {
+                Ok(send_res) => {
+                    shoot_ids.push(send_res.shoot_id.clone());
+                    for phone in phone_chunk {
+                        if let Some(indices) = phone_to_item_indices.get(phone) {
+                            for &item_pos in indices {
+                                let item = &items[item_pos];
+                                results[item.result_idx] = Some(BulkVehicleSmsItemResult {
+                                    vehicle_id: unique_vehicle_ids[item.result_idx].clone(),
+                                    db_id: item.info.db_id,
+                                    vehicle_number: item.info.vehicle_number.clone(),
+                                    owner_name: item.info.owner_name.clone(),
+                                    phone: Some(item.normalized_phone.clone()),
+                                    status: "sent".to_string(),
+                                    shoot_id: Some(send_res.shoot_id.clone()),
+                                    message: Some(send_res.message.clone()),
+                                    error: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    any_gateway_error = true;
+                    let err_msg = e.to_string();
+                    for phone in phone_chunk {
+                        if let Some(indices) = phone_to_item_indices.get(phone) {
+                            for &item_pos in indices {
+                                let item = &items[item_pos];
+                                results[item.result_idx] = Some(BulkVehicleSmsItemResult {
+                                    vehicle_id: unique_vehicle_ids[item.result_idx].clone(),
+                                    db_id: item.info.db_id,
+                                    vehicle_number: item.info.vehicle_number.clone(),
+                                    owner_name: item.info.owner_name.clone(),
+                                    phone: Some(item.normalized_phone.clone()),
+                                    status: "failed".to_string(),
+                                    shoot_id: None,
+                                    message: Some(message.clone()),
+                                    error: Some(err_msg.clone()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let final_results: Vec<BulkVehicleSmsItemResult> = results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            item.unwrap_or_else(|| {
+                skipped_bulk_item(
+                    unique_vehicle_ids[idx].clone(),
+                    None,
+                    "Vehicle was not processed",
+                )
+            })
+        })
+        .collect();
+
+    let sent_count = final_results
+        .iter()
+        .filter(|r| r.status == "sent")
+        .count();
+    let failed_count = final_results
+        .iter()
+        .filter(|r| r.status == "failed")
+        .count();
+    let skipped_count = final_results
+        .iter()
+        .filter(|r| r.status == "skipped")
+        .count();
+
+    let mode = if raw_msg.is_some() { "raw" } else { "template" }.to_string();
+    let resp_body = BulkVehicleSmsResponse {
+        success: sent_count > 0 && failed_count == 0,
+        mode: mode.clone(),
+        template_id: resolved_template_id.clone(),
+        provider: provider.clone(),
+        requested_count: unique_vehicle_ids.len(),
+        sent_count,
+        failed_count,
+        skipped_count,
+        shoot_ids: shoot_ids.clone(),
+        results: final_results,
+    };
+
+    let response = if sent_count == 0 && failed_count > 0 && any_gateway_error {
+        HttpResponse::BadGateway().json(&resp_body)
+    } else {
+        HttpResponse::Ok().json(&resp_body)
+    };
+
+    let summary = format!(
+        "Bulk SMS ({mode}): requested={}, sent={}, failed={}, skipped={}",
+        unique_vehicle_ids.len(),
+        sent_count,
+        failed_count,
+        skipped_count
+    );
+    let meta = serde_json::json!({
+        "mode": mode,
+        "templateId": resolved_template_id,
+        "provider": provider,
+        "requestedCount": unique_vehicle_ids.len(),
+        "sentCount": sent_count,
+        "failedCount": failed_count,
+        "skippedCount": skipped_count,
+        "vehicleIds": unique_vehicle_ids,
+        "shootIds": shoot_ids,
+        "scheduledTime": body.scheduled_time,
+    });
+    emit_bulk_sms_audit(
+        &http_req,
+        response.status().as_u16(),
+        started_at,
+        summary,
+        branch_override,
+        meta,
+    );
+
+    response
+}
+
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
     cfg.route("/templates", web::get().to(list_sms_templates))
         .route("/templates/{template_id}", web::get().to(get_sms_template_by_id))
         .route("/preview", web::post().to(preview_sms_template))
         .route("/send", web::post().to(send_template_sms))
-        .route("/send-raw", web::post().to(send_raw_sms));
+        .route("/send-raw", web::post().to(send_raw_sms))
+        .route("/send-bulk", web::post().to(send_bulk_vehicle_sms));
 }
 
 #[cfg(test)]
@@ -1546,5 +2375,434 @@ mod tests {
         assert!(raw_http.contains("routeid=20500"));
         assert!(raw_http.contains("campaign=9901"));
         assert!(raw_http.contains("senderid=Bit_Alert"));
+    }
+
+    fn make_test_vehicle(
+        id: i32,
+        vehicle_id: Value,
+        vehicle_number: &str,
+        sangh_branch: &str,
+        owner_name: &str,
+        phone: Option<&str>,
+        is_dummy_phone: bool,
+    ) -> DatabaseResource {
+        let owners = match phone {
+            Some(p) => serde_json::json!([
+                {
+                    "Name": owner_name,
+                    "Type": "Main Owner",
+                    "Phone": p,
+                    "IsDummyPhoneUsed": is_dummy_phone
+                }
+            ]),
+            None => serde_json::json!([
+                {
+                    "Name": owner_name,
+                    "Type": "Main Owner"
+                }
+            ]),
+        };
+
+        DatabaseResource {
+            id: Some(id),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(serde_json::json!({
+                "VehicleId": vehicle_id,
+                "VehicleNumber": vehicle_number,
+                "currentVehicleNumber": vehicle_number,
+                "SanghBranch": sangh_branch,
+                "Owners": owners
+            })),
+            external_content: None,
+            sangh_branch: Some(sangh_branch.to_string()),
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_send_bulk_vehicle_sms_raw_batches_and_skips_missing_and_dummy() {
+        let (mock_url, mut rx) = spawn_multi_mock_sms_server(2, "SMS-SHOOT-ID/BULK-RAW").await;
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::SettingResource,
+            user_exact_notifications_setting(&mock_url),
+        );
+        // Seed into DB (testing DB fallback when cache is cold too) and copy into cache
+        let v101 = make_test_vehicle(
+            1,
+            serde_json::json!(101),
+            "BA-01-KA-1101",
+            "Narayani Sangh",
+            "Ram Bahadur",
+            Some("9841000001"),
+            false,
+        );
+        let v102 = make_test_vehicle(
+            2,
+            serde_json::json!("102"),
+            "BA-01-KA-1102",
+            "Narayani Sangh",
+            "Sita Kumari",
+            Some("9841000002"),
+            false,
+        );
+        // Same phone as v101 -> deduplicated into single SamayaSMS contact list, both marked sent
+        let v103 = make_test_vehicle(
+            3,
+            serde_json::json!(103),
+            "BA-01-KA-1103",
+            "Narayani Sangh",
+            "Ram Bahadur",
+            Some("9841000001"),
+            false,
+        );
+        let v104_dummy = make_test_vehicle(
+            4,
+            serde_json::json!(104),
+            "BA-01-KA-1104",
+            "Narayani Sangh",
+            "Hari Prasad",
+            Some("9800000000"),
+            true,
+        );
+
+        let (s_data, _) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(ResourceName::VehicleResource, 1, v101);
+            cache.write(ResourceName::VehicleResource, 2, v102);
+            cache.write(ResourceName::VehicleResource, 3, v103);
+            cache.write(ResourceName::VehicleResource, 4, v104_dummy);
+        }
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(s_data)
+                .service(web::scope("/api/v1/sms").configure(configure_routes)),
+        )
+        .await;
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/sms/send-bulk")
+                .set_json(serde_json::json!({
+                    "vehicleIds": [101, "102", 103, 101, 104, 999],
+                    "msg": "Office notice for all active vehicles"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let body: Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(body["success"], true);
+        assert_eq!(body["mode"], "raw");
+        assert_eq!(body["requestedCount"], 5);
+        assert_eq!(body["sentCount"], 3);
+        assert_eq!(body["failedCount"], 0);
+        assert_eq!(body["skippedCount"], 2);
+        assert_eq!(body["shootIds"], serde_json::json!(["BULK-RAW-1"]));
+
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 5);
+        assert_eq!(results[0]["vehicleId"], "101");
+        assert_eq!(results[0]["status"], "sent");
+        assert_eq!(results[0]["phone"], "9779841000001");
+        assert_eq!(results[1]["vehicleId"], "102");
+        assert_eq!(results[1]["status"], "sent");
+        assert_eq!(results[1]["phone"], "9779841000002");
+        assert_eq!(results[2]["vehicleId"], "103");
+        assert_eq!(results[2]["status"], "sent");
+        assert_eq!(results[2]["shootId"], "BULK-RAW-1");
+        assert_eq!(results[3]["vehicleId"], "104");
+        assert_eq!(results[3]["status"], "skipped");
+        assert!(results[3]["error"]
+            .as_str()
+            .unwrap()
+            .contains("dummy phone"));
+        assert_eq!(results[4]["vehicleId"], "999");
+        assert_eq!(results[4]["status"], "skipped");
+        assert_eq!(results[4]["error"], "Vehicle not found");
+
+        let raw_http = rx.recv().await.unwrap();
+        assert!(raw_http.contains("contacts=9779841000001%2C9779841000002"));
+
+        // Explicit skipDummyPhone: false includes vehicle 104
+        let resp2 = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/sms/send-bulk")
+                .set_json(serde_json::json!({
+                    "vehicleIds": [104],
+                    "message": "Second notice",
+                    "skipDummyPhone": false
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp2.status(), actix_web::http::StatusCode::OK);
+        let body2: Value = actix_web::test::read_body_json(resp2).await;
+        assert_eq!(body2["sentCount"], 1);
+        assert_eq!(body2["shootIds"], serde_json::json!(["BULK-RAW-2"]));
+        let raw_http2 = rx.recv().await.unwrap();
+        assert!(raw_http2.contains("contacts=9779800000000"));
+    }
+
+    #[actix_web::test]
+    async fn test_send_bulk_vehicle_sms_template_per_vehicle_rendering_and_tenant_scoping() {
+        let (mock_url, mut rx) = spawn_multi_mock_sms_server(2, "SMS-SHOOT-ID/BULK-TPL").await;
+        let state = crate::access::test_helpers::MockDbState::default();
+        let (s_data, _) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::SettingResource,
+                1,
+                user_exact_notifications_setting(&mock_url),
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                11,
+                make_test_vehicle(
+                    11,
+                    serde_json::json!(501),
+                    "LU-01-KA-501",
+                    "Branch A",
+                    "Owner A",
+                    Some("9841111111"),
+                    false,
+                ),
+            );
+            // Match via DB id fallback (db id 12) in same branch
+            cache.write(
+                ResourceName::VehicleResource,
+                12,
+                make_test_vehicle(
+                    12,
+                    serde_json::json!(502),
+                    "LU-01-KA-502",
+                    "Branch A",
+                    "Owner A2",
+                    Some("9842222222"),
+                    false,
+                ),
+            );
+            // Different branch -> should be inaccessible for Branch A Admin
+            cache.write(
+                ResourceName::VehicleResource,
+                13,
+                make_test_vehicle(
+                    13,
+                    serde_json::json!(503),
+                    "GA-01-KA-503",
+                    "Branch B",
+                    "Owner B",
+                    Some("9843333333"),
+                    false,
+                ),
+            );
+        }
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new().app_data(s_data).service(
+                web::scope("/api/v1/sms")
+                    .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                        crate::roles::Roles::Admin,
+                        crate::roles::Roles::SuperAdmin,
+                    ]))
+                    .configure(configure_routes),
+            ),
+        )
+        .await;
+
+        let branch_a_tok = crate::auth::create_jwt_with_tenant_context(
+            "branch-a-admin@narayani.test",
+            &crate::roles::Roles::Admin,
+            Some(10),
+            Some("Admin".to_string()),
+            Some("Branch A".to_string()),
+            Some("Branch A".to_string()),
+        )
+        .unwrap();
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/sms/send-bulk")
+                .insert_header(("Authorization", format!("Bearer {branch_a_tok}")))
+                .set_json(serde_json::json!({
+                    "vehicleIds": [501, 12, 503],
+                    "smsType": "PAYMENT REMAINDER",
+                    "amount": 2000,
+                    "dueDate": "2083-12-25"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let body: Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(body["success"], true);
+        assert_eq!(body["mode"], "template");
+        assert_eq!(body["templateId"], "PAYMENT REMAINDER");
+        assert_eq!(body["sentCount"], 2);
+        assert_eq!(body["skippedCount"], 1);
+        assert_eq!(body["failedCount"], 0);
+        assert_eq!(
+            body["shootIds"],
+            serde_json::json!(["BULK-TPL-1", "BULK-TPL-2"])
+        );
+
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results[0]["status"], "sent");
+        assert!(results[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("LU-01-KA-501"));
+        assert!(results[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Branch A"));
+        assert_eq!(results[1]["status"], "sent");
+        assert!(results[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("LU-01-KA-502"));
+        assert_eq!(results[2]["status"], "skipped");
+        assert_eq!(results[2]["error"], "Vehicle not found");
+
+        let req1 = rx.recv().await.unwrap();
+        assert!(req1.contains("contacts=9779841111111"));
+        let req2 = rx.recv().await.unwrap();
+        assert!(req2.contains("contacts=9779842222222"));
+
+        // Inactive template returns 403 Forbidden
+        let inactive_resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/sms/send-bulk")
+                .insert_header(("Authorization", format!("Bearer {branch_a_tok}")))
+                .set_json(serde_json::json!({
+                    "vehicleIds": [501],
+                    "smsType": "URGENT",
+                    "dueDate": "2083-12-25"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            inactive_resp.status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_send_bulk_vehicle_sms_validation_and_disabled_settings() {
+        let state = crate::access::test_helpers::MockDbState::default();
+        let (s_data, _) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(s_data.clone())
+                .service(web::scope("/api/v1/sms").configure(configure_routes)),
+        )
+        .await;
+
+        // 1. Empty vehicleIds -> 400
+        let empty_ids = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/sms/send-bulk")
+                .set_json(serde_json::json!({
+                    "vehicleIds": [],
+                    "msg": "Hello"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(empty_ids.status(), actix_web::http::StatusCode::BAD_REQUEST);
+
+        // 2. Neither msg nor templateId/smsType -> 400
+        let missing_mode = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/sms/send-bulk")
+                .set_json(serde_json::json!({
+                    "vehicleIds": [101]
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            missing_mode.status(),
+            actix_web::http::StatusCode::BAD_REQUEST
+        );
+
+        // 3. Both msg and templateId -> 400
+        let both_modes = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/sms/send-bulk")
+                .set_json(serde_json::json!({
+                    "vehicleIds": [101],
+                    "msg": "Hello",
+                    "templateId": "PAID"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(both_modes.status(), actix_web::http::StatusCode::BAD_REQUEST);
+
+        // 4. Missing template -> 404
+        {
+            s_data.cache.write().await.write(
+                ResourceName::SettingResource,
+                1,
+                user_exact_notifications_setting(DEFAULT_SMS_BASE_URL),
+            );
+        }
+        let missing_tpl = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/sms/send-bulk")
+                .set_json(serde_json::json!({
+                    "vehicleIds": [101],
+                    "templateId": "NON_EXISTENT_TEMPLATE"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(missing_tpl.status(), actix_web::http::StatusCode::NOT_FOUND);
+
+        // 5. Disabled SMS notifications -> 403
+        let mut disabled_setting = user_exact_notifications_setting(DEFAULT_SMS_BASE_URL);
+        disabled_setting
+            .inner_content
+            .as_mut()
+            .and_then(|v| v.pointer_mut("/notifications/sms/enabled"))
+            .map(|b| *b = serde_json::json!(false));
+        {
+            s_data
+                .cache
+                .write()
+                .await
+                .write(ResourceName::SettingResource, 1, disabled_setting);
+        }
+        let disabled_resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/sms/send-bulk")
+                .set_json(serde_json::json!({
+                    "vehicleIds": [101],
+                    "msg": "Notice"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            disabled_resp.status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
     }
 }
