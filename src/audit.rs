@@ -78,6 +78,7 @@ impl AuditCategory {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AuditAction {
     Create,
+    Read,
     Update,
     Delete,
     Modify,
@@ -95,6 +96,7 @@ impl AuditAction {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Create => "CREATE",
+            Self::Read => "READ",
             Self::Update => "UPDATE",
             Self::Delete => "DELETE",
             Self::Modify => "MODIFY",
@@ -119,6 +121,7 @@ impl AuditAction {
             .collect();
         match norm.as_str() {
             "create" => Some(Self::Create),
+            "read" => Some(Self::Read),
             "update" => Some(Self::Update),
             "delete" => Some(Self::Delete),
             "modify" => Some(Self::Modify),
@@ -875,6 +878,11 @@ impl ParsedAuditFilter {
                 || entry
                     .request
                     .request_id
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(needle))
+                || entry
+                    .request
+                    .path
                     .as_deref()
                     .is_some_and(|s| s.to_lowercase().contains(needle));
             if !hit {

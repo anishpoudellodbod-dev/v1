@@ -236,11 +236,17 @@ pub fn authenticate_lodbod_request(req: &HttpRequest) -> Result<(), ApiErrorResp
                 return Ok(());
             }
         }
-        Err(_) => return Ok(()),
+        Err(_) => {
+            if let Ok(claims) = crate::auth::verify_jwt(token) {
+                req.extensions_mut().insert(claims);
+            }
+            return Ok(());
+        }
     }
 
     match crate::auth::verify_jwt(token) {
         Ok(claims) => {
+            req.extensions_mut().insert(claims.clone());
             if claims.allows_route(req.path()) {
                 return Ok(());
             }
@@ -346,6 +352,102 @@ fn vehicle_mismatch_response(request_id: String, detail: String) -> HttpResponse
         },
         request_id,
     })
+}
+
+#[derive(Debug, Clone, Default)]
+struct LodbodAuditActor {
+    email: Option<String>,
+    user_id: Option<i32>,
+    role: Option<String>,
+    branch: Option<String>,
+}
+
+fn resolve_lodbod_actor(req: &HttpRequest, authenticated: bool) -> LodbodAuditActor {
+    if let Some(claims) = req.extensions().get::<crate::auth::Claims>() {
+        return LodbodAuditActor {
+            email: Some(claims.sub.clone()),
+            user_id: claims.user_id,
+            role: Some(String::from(claims.role.clone())),
+            branch: claims.sangh_branch.clone(),
+        };
+    }
+
+    if authenticated {
+        return LodbodAuditActor {
+            email: Some("lodbod-integration".to_string()),
+            user_id: None,
+            role: Some("Integration".to_string()),
+            branch: None,
+        };
+    }
+
+    LodbodAuditActor::default()
+}
+
+struct LodbodAuditRecord<'a> {
+    req: Option<&'a HttpRequest>,
+    actor: &'a LodbodAuditActor,
+    audit_action: crate::audit::AuditAction,
+    log_action: crate::log::ResourceActionKind,
+    outcome_override: Option<crate::audit::AuditOutcome>,
+    status_code: u16,
+    started_at: std::time::Instant,
+    resource_name: &'static str,
+    resource_id: Option<String>,
+    summary: String,
+    before_state: Option<Value>,
+    after_state: Option<Value>,
+    branch_override: Option<String>,
+    request_id_override: Option<String>,
+    method_override: Option<&'a str>,
+    path_override: Option<&'a str>,
+    metadata: Option<Value>,
+}
+
+fn record_lodbod_audit_and_log(rec: LodbodAuditRecord<'_>) {
+    let branch_override = rec
+        .branch_override
+        .and_then(|b| {
+            let trimmed = b.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .or_else(|| rec.actor.branch.clone());
+
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: rec.req,
+        category: crate::audit::AuditCategory::Integration,
+        action: rec.audit_action,
+        outcome_override: rec.outcome_override,
+        status_code: rec.status_code,
+        started_at: Some(rec.started_at),
+        resource_name: Some(rec.resource_name.to_string()),
+        resource_id: rec.resource_id.clone(),
+        summary: rec.summary.clone(),
+        before_state: rec.before_state,
+        after_state: rec.after_state,
+        metadata: rec.metadata.clone(),
+        actor_email_override: rec.actor.email.clone(),
+        actor_user_id_override: rec.actor.user_id,
+        actor_role_override: rec.actor.role.clone(),
+        branch_override,
+        request_id_override: rec.request_id_override,
+        method_override: rec.method_override,
+        path_override: rec.path_override,
+    });
+
+    crate::log::record_http_action_with_actor_async(
+        rec.req,
+        rec.log_action,
+        Some(rec.resource_name.to_string()),
+        rec.resource_id,
+        rec.status_code,
+        rec.started_at,
+        Some(rec.summary),
+        rec.metadata,
+        rec.actor.email.clone(),
+        rec.actor.user_id,
+        rec.actor.role.clone(),
+    );
 }
 
 
@@ -613,12 +715,59 @@ pub async fn get_vehicle_billing_details(
     body: web::Json<GetVehicleBillingDetailsRequest>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
+    let started_at = std::time::Instant::now();
     if let Err(err) = authenticate_lodbod_request(&req) {
+        let actor = resolve_lodbod_actor(&req, false);
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::AccessDenied,
+            log_action: crate::log::ResourceActionKind::Read,
+            outcome_override: None,
+            status_code: StatusCode::UNAUTHORIZED.as_u16(),
+            started_at,
+            resource_name: "VehicleResource",
+            resource_id: None,
+            summary: format!("Unauthorized Lodbod billing details request: {}", err.error.message),
+            before_state: None,
+            after_state: None,
+            branch_override: None,
+            request_id_override: Some(err.request_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": err.error.code,
+            })),
+        });
         return HttpResponse::build(StatusCode::UNAUTHORIZED).json(err);
     }
+    let actor = resolve_lodbod_actor(&req, true);
     let req_id = extract_request_id(&req);
 
     if body.vehicles.is_empty() {
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Read,
+            log_action: crate::log::ResourceActionKind::Read,
+            outcome_override: Some(crate::audit::AuditOutcome::Failure),
+            status_code: StatusCode::BAD_REQUEST.as_u16(),
+            started_at,
+            resource_name: "VehicleResource",
+            resource_id: None,
+            summary: "Lodbod billing details rejected: vehicles array is empty".to_string(),
+            before_state: None,
+            after_state: None,
+            branch_override: None,
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": "INVALID_REQUEST",
+            })),
+        });
         return HttpResponse::BadRequest().json(ApiErrorResponse {
             success: false,
             error: ApiErrorDetails {
@@ -631,6 +780,29 @@ pub async fn get_vehicle_billing_details(
     }
 
     if body.vehicles.iter().any(|q| q.vehicle_id.trim().is_empty() || q.vehicle_number.trim().is_empty()) {
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Read,
+            log_action: crate::log::ResourceActionKind::Read,
+            outcome_override: Some(crate::audit::AuditOutcome::Failure),
+            status_code: StatusCode::BAD_REQUEST.as_u16(),
+            started_at,
+            resource_name: "VehicleResource",
+            resource_id: None,
+            summary: "Lodbod billing details rejected: missing vehicleId or vehicleNumber".to_string(),
+            before_state: None,
+            after_state: None,
+            branch_override: None,
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": "INVALID_REQUEST",
+                "vehicleCount": body.vehicles.len(),
+            })),
+        });
         return HttpResponse::BadRequest().json(ApiErrorResponse {
             success: false,
             error: ApiErrorDetails {
@@ -651,6 +823,29 @@ pub async fn get_vehicle_billing_details(
         .iter()
         .any(|q| q.sthaniya_branch.trim().is_empty())
     {
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Read,
+            log_action: crate::log::ResourceActionKind::Read,
+            outcome_override: Some(crate::audit::AuditOutcome::Failure),
+            status_code: StatusCode::BAD_REQUEST.as_u16(),
+            started_at,
+            resource_name: "VehicleResource",
+            resource_id: None,
+            summary: "Lodbod billing details rejected: missing sthaniyaBranch".to_string(),
+            before_state: None,
+            after_state: None,
+            branch_override: None,
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": "INVALID_REQUEST",
+                "vehicleCount": body.vehicles.len(),
+            })),
+        });
         return HttpResponse::BadRequest().json(ApiErrorResponse {
             success: false,
             error: ApiErrorDetails {
@@ -701,13 +896,119 @@ pub async fn get_vehicle_billing_details(
         {
             Ok(details) => results.push(details),
             Err(VehicleBillingDetailsError::VehicleMismatch { detail }) => {
+                record_lodbod_audit_and_log(LodbodAuditRecord {
+                    req: Some(&req),
+                    actor: &actor,
+                    audit_action: crate::audit::AuditAction::Read,
+                    log_action: crate::log::ResourceActionKind::Read,
+                    outcome_override: Some(crate::audit::AuditOutcome::Failure),
+                    status_code: StatusCode::BAD_REQUEST.as_u16(),
+                    started_at,
+                    resource_name: "VehicleResource",
+                    resource_id: Some(q_id.to_string()),
+                    summary: format!(
+                        "Lodbod billing details failed (VEHICLE_MISMATCH) for vehicle {} ({})",
+                        q_id, q_num
+                    ),
+                    before_state: None,
+                    after_state: None,
+                    branch_override: Some(q_branch.to_string()),
+                    request_id_override: Some(req_id.clone()),
+                    method_override: None,
+                    path_override: None,
+                    metadata: Some(serde_json::json!({
+                        "integration": "lodbod",
+                        "code": "VEHICLE_MISMATCH",
+                        "vehicleId": q_id,
+                        "vehicleNumber": q_num,
+                        "sthaniyaBranch": q_branch,
+                        "detail": detail,
+                    })),
+                });
                 return vehicle_mismatch_response(req_id, detail)
             }
             Err(VehicleBillingDetailsError::BranchUnavailable) => {
+                record_lodbod_audit_and_log(LodbodAuditRecord {
+                    req: Some(&req),
+                    actor: &actor,
+                    audit_action: crate::audit::AuditAction::Read,
+                    log_action: crate::log::ResourceActionKind::Read,
+                    outcome_override: Some(crate::audit::AuditOutcome::Failure),
+                    status_code: StatusCode::BAD_REQUEST.as_u16(),
+                    started_at,
+                    resource_name: "VehicleResource",
+                    resource_id: Some(q_id.to_string()),
+                    summary: format!(
+                        "Lodbod billing details failed (BRANCH_UNAVAILABLE) for vehicle {} ({}) on branch {}",
+                        q_id, q_num, q_branch
+                    ),
+                    before_state: None,
+                    after_state: None,
+                    branch_override: Some(q_branch.to_string()),
+                    request_id_override: Some(req_id.clone()),
+                    method_override: None,
+                    path_override: None,
+                    metadata: Some(serde_json::json!({
+                        "integration": "lodbod",
+                        "code": "BRANCH_UNAVAILABLE",
+                        "vehicleId": q_id,
+                        "vehicleNumber": q_num,
+                        "sthaniyaBranch": q_branch,
+                    })),
+                });
                 return branch_unavailable_response(req_id)
             }
         }
     }
+
+    let vehicle_ids: Vec<String> = results.iter().map(|r| r.vehicle_id.clone()).collect();
+    let vehicle_numbers: Vec<String> = results.iter().map(|r| r.vehicle_number.clone()).collect();
+    let sthaniya_branches: Vec<String> = results
+        .iter()
+        .filter_map(|r| r.sthaniya_branch.clone())
+        .collect();
+    let resource_id = if results.len() == 1 {
+        Some(results[0].vehicle_id.clone())
+    } else {
+        None
+    };
+    let branch_override = results
+        .first()
+        .and_then(|r| r.sthaniya_branch.clone())
+        .or_else(|| {
+            body.vehicles
+                .first()
+                .map(|q| q.sthaniya_branch.trim().to_string())
+        });
+
+    record_lodbod_audit_and_log(LodbodAuditRecord {
+        req: Some(&req),
+        actor: &actor,
+        audit_action: crate::audit::AuditAction::Read,
+        log_action: crate::log::ResourceActionKind::Read,
+        outcome_override: Some(crate::audit::AuditOutcome::Success),
+        status_code: StatusCode::OK.as_u16(),
+        started_at,
+        resource_name: "VehicleResource",
+        resource_id,
+        summary: format!(
+            "Lodbod billing details lookup for {} vehicle(s)",
+            results.len()
+        ),
+        before_state: None,
+        after_state: None,
+        branch_override,
+        request_id_override: Some(req_id.clone()),
+        method_override: None,
+        path_override: None,
+        metadata: Some(serde_json::json!({
+            "integration": "lodbod",
+            "vehicleCount": results.len(),
+            "vehicleIds": vehicle_ids,
+            "vehicleNumbers": vehicle_numbers,
+            "sthaniyaBranches": sthaniya_branches,
+        })),
+    });
 
     HttpResponse::Ok().json(ApiResponse {
         success: true,
@@ -959,19 +1260,32 @@ pub async fn submit_vehicle_payment(
 ) -> HttpResponse {
     let started_at = std::time::Instant::now();
     if let Err(err) = authenticate_lodbod_request(&req) {
-        crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        let actor = resolve_lodbod_actor(&req, false);
+        record_lodbod_audit_and_log(LodbodAuditRecord {
             req: Some(&req),
-            category: crate::audit::AuditCategory::Integration,
-            action: crate::audit::AuditAction::AccessDenied,
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::AccessDenied,
+            log_action: crate::log::ResourceActionKind::Create,
+            outcome_override: None,
             status_code: StatusCode::UNAUTHORIZED.as_u16(),
-            started_at: Some(started_at),
-            resource_name: Some("BillResource".to_string()),
+            started_at,
+            resource_name: "BillResource",
+            resource_id: None,
             summary: format!("Unauthorized Lodbod payment submission: {}", err.error.message),
-            metadata: Some(serde_json::json!({ "code": err.error.code })),
-            ..Default::default()
+            before_state: None,
+            after_state: None,
+            branch_override: None,
+            request_id_override: Some(err.request_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": err.error.code,
+            })),
         });
         return HttpResponse::build(StatusCode::UNAUTHORIZED).json(err);
     }
+    let actor = resolve_lodbod_actor(&req, true);
     let req_id = extract_request_id(&req);
 
     let payload = body.into_inner();
@@ -1002,6 +1316,35 @@ pub async fn submit_vehicle_payment(
         let store = get_idempotency_store().read().unwrap();
         if let Some((stored_req, stored_res)) = store.get(&idempotency_key) {
             if stored_req == &payload {
+                record_lodbod_audit_and_log(LodbodAuditRecord {
+                    req: Some(&req),
+                    actor: &actor,
+                    audit_action: crate::audit::AuditAction::Payment,
+                    log_action: crate::log::ResourceActionKind::Create,
+                    outcome_override: Some(crate::audit::AuditOutcome::Failure),
+                    status_code: StatusCode::CONFLICT.as_u16(),
+                    started_at,
+                    resource_name: "BillResource",
+                    resource_id: stored_res.billing_id.clone(),
+                    summary: format!(
+                        "Duplicate Lodbod payment submission {} for vehicle {} (existing billingId: {:?})",
+                        payload.lodbod_payment_reference_id, payload.vehicle_id, stored_res.billing_id
+                    ),
+                    before_state: None,
+                    after_state: None,
+                    branch_override: payload.sangh_branch.clone(),
+                    request_id_override: Some(req_id.clone()),
+                    method_override: None,
+                    path_override: None,
+                    metadata: Some(serde_json::json!({
+                        "integration": "lodbod",
+                        "code": "DUPLICATE_BILL",
+                        "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
+                        "esewaTransactionId": payload.esewa_transaction_id,
+                        "vehicleId": payload.vehicle_id,
+                        "vehicleNumber": payload.vehicle_number,
+                    })),
+                });
                 return HttpResponse::Conflict().json(ApiErrorResponse {
                     success: false,
                     error: ApiErrorDetails {
@@ -1016,6 +1359,35 @@ pub async fn submit_vehicle_payment(
                     request_id: req_id,
                 });
             } else {
+                record_lodbod_audit_and_log(LodbodAuditRecord {
+                    req: Some(&req),
+                    actor: &actor,
+                    audit_action: crate::audit::AuditAction::Payment,
+                    log_action: crate::log::ResourceActionKind::Create,
+                    outcome_override: Some(crate::audit::AuditOutcome::Failure),
+                    status_code: StatusCode::CONFLICT.as_u16(),
+                    started_at,
+                    resource_name: "BillResource",
+                    resource_id: stored_res.billing_id.clone(),
+                    summary: format!(
+                        "Lodbod payment {} rejected (IDEMPOTENCY_CONFLICT) for vehicle {}",
+                        payload.lodbod_payment_reference_id, payload.vehicle_id
+                    ),
+                    before_state: None,
+                    after_state: None,
+                    branch_override: payload.sangh_branch.clone(),
+                    request_id_override: Some(req_id.clone()),
+                    method_override: None,
+                    path_override: None,
+                    metadata: Some(serde_json::json!({
+                        "integration": "lodbod",
+                        "code": "IDEMPOTENCY_CONFLICT",
+                        "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
+                        "esewaTransactionId": payload.esewa_transaction_id,
+                        "vehicleId": payload.vehicle_id,
+                        "vehicleNumber": payload.vehicle_number,
+                    })),
+                });
                 return HttpResponse::Conflict().json(ApiErrorResponse {
                     success: false,
                     error: ApiErrorDetails {
@@ -1035,6 +1407,35 @@ pub async fn submit_vehicle_payment(
         || (payload.vehicle_id.trim().is_empty() && payload.vehicle_number.trim().is_empty())
         || payload.selected_fees.is_empty()
     {
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Payment,
+            log_action: crate::log::ResourceActionKind::Create,
+            outcome_override: Some(crate::audit::AuditOutcome::Failure),
+            status_code: StatusCode::BAD_REQUEST.as_u16(),
+            started_at,
+            resource_name: "BillResource",
+            resource_id: None,
+            summary: format!(
+                "Lodbod payment rejected (INVALID_REQUEST): missing required payment fields (ref={})",
+                payload.lodbod_payment_reference_id
+            ),
+            before_state: None,
+            after_state: None,
+            branch_override: payload.sangh_branch.clone(),
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": "INVALID_REQUEST",
+                "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
+                "esewaTransactionId": payload.esewa_transaction_id,
+                "vehicleId": payload.vehicle_id,
+                "vehicleNumber": payload.vehicle_number,
+            })),
+        });
         return HttpResponse::BadRequest().json(ApiErrorResponse {
             success: false,
             error: ApiErrorDetails {
@@ -1050,6 +1451,35 @@ pub async fn submit_vehicle_payment(
     let total_amount: f64 = match payload.paid_amount.parse() {
         Ok(amt) if amt > 0.0 => amt,
         _ => {
+            record_lodbod_audit_and_log(LodbodAuditRecord {
+                req: Some(&req),
+                actor: &actor,
+                audit_action: crate::audit::AuditAction::Payment,
+                log_action: crate::log::ResourceActionKind::Create,
+                outcome_override: Some(crate::audit::AuditOutcome::Failure),
+                status_code: StatusCode::BAD_REQUEST.as_u16(),
+                started_at,
+                resource_name: "BillResource",
+                resource_id: None,
+                summary: format!(
+                    "Lodbod payment {} rejected (INVALID_AMOUNT: '{}')",
+                    payload.lodbod_payment_reference_id, payload.paid_amount
+                ),
+                before_state: None,
+                after_state: None,
+                branch_override: payload.sangh_branch.clone(),
+                request_id_override: Some(req_id.clone()),
+                method_override: None,
+                path_override: None,
+                metadata: Some(serde_json::json!({
+                    "integration": "lodbod",
+                    "code": "INVALID_AMOUNT",
+                    "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
+                    "esewaTransactionId": payload.esewa_transaction_id,
+                    "vehicleId": payload.vehicle_id,
+                    "paidAmount": payload.paid_amount,
+                })),
+            });
             return HttpResponse::BadRequest().json(ApiErrorResponse {
                 success: false,
                 error: ApiErrorDetails {
@@ -1250,10 +1680,70 @@ pub async fn submit_vehicle_payment(
     };
 
     if branch_unavailable {
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Payment,
+            log_action: crate::log::ResourceActionKind::Create,
+            outcome_override: Some(crate::audit::AuditOutcome::Failure),
+            status_code: StatusCode::BAD_REQUEST.as_u16(),
+            started_at,
+            resource_name: "BillResource",
+            resource_id: None,
+            summary: format!(
+                "Lodbod payment {} failed (BRANCH_UNAVAILABLE) for vehicle {}",
+                payload.lodbod_payment_reference_id, payload.vehicle_id
+            ),
+            before_state: None,
+            after_state: None,
+            branch_override: payload.sangh_branch.clone(),
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": "BRANCH_UNAVAILABLE",
+                "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
+                "esewaTransactionId": payload.esewa_transaction_id,
+                "vehicleId": payload.vehicle_id,
+                "vehicleNumber": payload.vehicle_number,
+                "sanghBranch": payload.sangh_branch,
+            })),
+        });
         return branch_unavailable_response(req_id);
     }
 
     if let Some(existing_id) = duplicate_bill_id {
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Payment,
+            log_action: crate::log::ResourceActionKind::Create,
+            outcome_override: Some(crate::audit::AuditOutcome::Failure),
+            status_code: StatusCode::CONFLICT.as_u16(),
+            started_at,
+            resource_name: "BillResource",
+            resource_id: Some(existing_id.to_string()),
+            summary: format!(
+                "Lodbod payment {} rejected (DUPLICATE_BILL of bill {}) for vehicle {}",
+                payload.lodbod_payment_reference_id, existing_id, payload.vehicle_id
+            ),
+            before_state: None,
+            after_state: None,
+            branch_override: resolved_branch.clone().or_else(|| payload.sangh_branch.clone()),
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": "DUPLICATE_BILL",
+                "existingBillId": existing_id,
+                "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
+                "esewaTransactionId": payload.esewa_transaction_id,
+                "vehicleId": payload.vehicle_id,
+                "vehicleNumber": payload.vehicle_number,
+            })),
+        });
         return HttpResponse::Conflict().json(ApiErrorResponse {
             success: false,
             error: ApiErrorDetails {
@@ -1266,8 +1756,50 @@ pub async fn submit_vehicle_payment(
         });
     }
 
+    let effective_branch = resolved_branch
+        .clone()
+        .or_else(|| {
+            payload
+                .sangh_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .or_else(|| actor.branch.clone());
+
     // If vehicle could not be found or has invalid state, preserve verified payment for reconciliation
     let Some(vehicle_meta) = resolved_vehicle_meta else {
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Payment,
+            log_action: crate::log::ResourceActionKind::Create,
+            outcome_override: Some(crate::audit::AuditOutcome::Failure),
+            status_code: StatusCode::OK.as_u16(),
+            started_at,
+            resource_name: "BillResource",
+            resource_id: None,
+            summary: format!(
+                "Lodbod payment {} requires reconciliation (VEHICLE_NOT_FOUND) for vehicle {}",
+                payload.lodbod_payment_reference_id, payload.vehicle_id
+            ),
+            before_state: None,
+            after_state: None,
+            branch_override: effective_branch,
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "reasonCode": "VEHICLE_NOT_FOUND",
+                "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
+                "esewaTransactionId": payload.esewa_transaction_id,
+                "vehicleId": payload.vehicle_id,
+                "vehicleNumber": payload.vehicle_number,
+                "paidAmount": payload.paid_amount,
+            })),
+        });
         let recon_result = record_reconciliation_and_idempotency(
             idempotency_key,
             payload,
@@ -1343,27 +1875,34 @@ pub async fn submit_vehicle_payment(
         Ok(Ok(id)) => id,
         Ok(Err(err)) => {
             eprintln!("Failed to create BillResource in database: {:?}", err);
-            crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+            record_lodbod_audit_and_log(LodbodAuditRecord {
                 req: Some(&req),
-                category: crate::audit::AuditCategory::Integration,
-                action: crate::audit::AuditAction::Payment,
+                actor: &actor,
+                audit_action: crate::audit::AuditAction::Payment,
+                log_action: crate::log::ResourceActionKind::Create,
                 outcome_override: Some(crate::audit::AuditOutcome::Failure),
                 status_code: StatusCode::OK.as_u16(),
-                started_at: Some(started_at),
-                resource_name: Some("BillResource".to_string()),
+                started_at,
+                resource_name: "BillResource",
+                resource_id: None,
                 summary: format!(
                     "Lodbod payment {} requires reconciliation (BILLING_RECORD_CREATION_FAILED)",
                     payload.lodbod_payment_reference_id
                 ),
-                branch_override: payload.sangh_branch.clone(),
+                before_state: None,
+                after_state: None,
+                branch_override: effective_branch.clone(),
                 request_id_override: Some(req_id.clone()),
+                method_override: None,
+                path_override: None,
                 metadata: Some(serde_json::json!({
+                    "integration": "lodbod",
                     "reasonCode": "BILLING_RECORD_CREATION_FAILED",
                     "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
                     "esewaTransactionId": payload.esewa_transaction_id,
                     "vehicleId": payload.vehicle_id,
+                    "vehicleNumber": payload.vehicle_number,
                 })),
-                ..Default::default()
             });
             let recon_result = record_reconciliation_and_idempotency(
                 idempotency_key,
@@ -1380,27 +1919,34 @@ pub async fn submit_vehicle_payment(
         }
         Err(_) => {
             eprintln!("Database operation timed out while creating BillResource");
-            crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+            record_lodbod_audit_and_log(LodbodAuditRecord {
                 req: Some(&req),
-                category: crate::audit::AuditCategory::Integration,
-                action: crate::audit::AuditAction::Payment,
+                actor: &actor,
+                audit_action: crate::audit::AuditAction::Payment,
+                log_action: crate::log::ResourceActionKind::Create,
                 outcome_override: Some(crate::audit::AuditOutcome::Failure),
                 status_code: StatusCode::OK.as_u16(),
-                started_at: Some(started_at),
-                resource_name: Some("BillResource".to_string()),
+                started_at,
+                resource_name: "BillResource",
+                resource_id: None,
                 summary: format!(
                     "Lodbod payment {} requires reconciliation (DATABASE_TIMEOUT)",
                     payload.lodbod_payment_reference_id
                 ),
-                branch_override: payload.sangh_branch.clone(),
+                before_state: None,
+                after_state: None,
+                branch_override: effective_branch.clone(),
                 request_id_override: Some(req_id.clone()),
+                method_override: None,
+                path_override: None,
                 metadata: Some(serde_json::json!({
+                    "integration": "lodbod",
                     "reasonCode": "DATABASE_TIMEOUT",
                     "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
                     "esewaTransactionId": payload.esewa_transaction_id,
                     "vehicleId": payload.vehicle_id,
+                    "vehicleNumber": payload.vehicle_number,
                 })),
-                ..Default::default()
             });
             let recon_result = record_reconciliation_and_idempotency(
                 idempotency_key,
@@ -1445,34 +1991,71 @@ pub async fn submit_vehicle_payment(
         duplicate: false,
     };
 
-    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+    crate::log::add_log(crate::log::BillLogEntry {
+        id: crate::log::generate_log_id(),
+        action: crate::log::ActionType::Create,
+        bill_id: created_id,
+        performed_by: actor.email.clone(),
+        performed_at: Utc::now().to_rfc3339(),
+        previous_state: None,
+        new_state: bill_after_state.clone(),
+        details: Some(format!(
+            "Created bill {} via Lodbod payment {} (eSewa {}, receipt {})",
+            created_id,
+            payload.lodbod_payment_reference_id,
+            payload.esewa_transaction_id,
+            receipt_number
+        )),
+        is_rolled_back: false,
+        rolled_back_at: None,
+        rolled_back_by: None,
+    });
+
+    record_lodbod_audit_and_log(LodbodAuditRecord {
         req: Some(&req),
-        category: crate::audit::AuditCategory::Integration,
-        action: crate::audit::AuditAction::Payment,
+        actor: &actor,
+        audit_action: crate::audit::AuditAction::Payment,
+        log_action: crate::log::ResourceActionKind::Create,
+        outcome_override: Some(crate::audit::AuditOutcome::Success),
         status_code: StatusCode::CREATED.as_u16(),
-        started_at: Some(started_at),
-        resource_name: Some("BillResource".to_string()),
+        started_at,
+        resource_name: "BillResource",
         resource_id: Some(created_id.to_string()),
         summary: format!(
             "Processed Lodbod vehicle payment {} for vehicle {} (Bill {})",
             payload.lodbod_payment_reference_id, payload.vehicle_id, created_id
         ),
+        before_state: None,
         after_state: bill_after_state.clone(),
-        branch_override: payload.sangh_branch.clone(),
+        branch_override: effective_branch.clone(),
         request_id_override: Some(req_id.clone()),
+        method_override: None,
+        path_override: None,
         metadata: Some(serde_json::json!({
+            "integration": "lodbod",
             "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
             "esewaTransactionId": payload.esewa_transaction_id,
             "vehicleId": payload.vehicle_id,
+            "vehicleNumber": payload.vehicle_number,
             "receiptNumber": generating_result.receipt_number,
+            "paidAmount": payload.paid_amount,
         })),
-        ..Default::default()
     });
 
     get_idempotency_store()
         .write()
         .unwrap()
         .insert(idempotency_key.clone(), (payload.clone(), generating_result.clone()));
+
+    let bill_before_pdf = bill_after_state.clone();
+    let req_id_bg = req_id.clone();
+    let actor_bg = actor.clone();
+    let branch_bg = effective_branch.clone();
+    let lodbod_ref_bg = payload.lodbod_payment_reference_id.clone();
+    let esewa_tx_bg = payload.esewa_transaction_id.clone();
+    let vehicle_id_bg = payload.vehicle_id.clone();
+    let receipt_num_bg = receipt_number.clone();
+    let pdf_started_at = std::time::Instant::now();
 
     let job = PdfRenderJob {
         job_id: format!("pdf-{}-{}", created_id, Utc::now().timestamp_nanos_opt().unwrap_or(0)),
@@ -1503,6 +2086,35 @@ pub async fn submit_vehicle_payment(
                     let mut failed_res = base_res_bg;
                     failed_res.receipt_status = Some("FAILED".to_string());
                     failed_res.message = Some("PDF worker channel closed".to_string());
+                    record_lodbod_audit_and_log(LodbodAuditRecord {
+                        req: None,
+                        actor: &actor_bg,
+                        audit_action: crate::audit::AuditAction::Update,
+                        log_action: crate::log::ResourceActionKind::Update,
+                        outcome_override: Some(crate::audit::AuditOutcome::Failure),
+                        status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                        started_at: pdf_started_at,
+                        resource_name: "BillResource",
+                        resource_id: Some(created_id.to_string()),
+                        summary: format!(
+                            "Lodbod receipt PDF generation failed for Bill {} (ref={}): worker channel closed",
+                            created_id, lodbod_ref_bg
+                        ),
+                        before_state: bill_before_pdf,
+                        after_state: None,
+                        branch_override: branch_bg,
+                        request_id_override: Some(req_id_bg),
+                        method_override: Some("POST"),
+                        path_override: Some("/api/integrations/lodbod/v1/payments/vehicle-receipts"),
+                        metadata: Some(serde_json::json!({
+                            "integration": "lodbod",
+                            "receiptStatus": "FAILED",
+                            "lodbodPaymentReferenceId": lodbod_ref_bg,
+                            "esewaTransactionId": esewa_tx_bg,
+                            "vehicleId": vehicle_id_bg,
+                            "receiptNumber": receipt_num_bg,
+                        })),
+                    });
                     let _ = sse_tx.send(("receipt_failed", failed_res));
                     return;
                 };
@@ -1556,6 +2168,49 @@ pub async fn submit_vehicle_payment(
                         .await;
                 }
 
+                let pdf_status_code = if matches!(event.status, PdfRenderStatus::Generated) {
+                    StatusCode::OK.as_u16()
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR.as_u16()
+                };
+                let pdf_outcome = if pdf_status_code == StatusCode::OK.as_u16() {
+                    crate::audit::AuditOutcome::Success
+                } else {
+                    crate::audit::AuditOutcome::Failure
+                };
+                record_lodbod_audit_and_log(LodbodAuditRecord {
+                    req: None,
+                    actor: &actor_bg,
+                    audit_action: crate::audit::AuditAction::Update,
+                    log_action: crate::log::ResourceActionKind::Update,
+                    outcome_override: Some(pdf_outcome),
+                    status_code: pdf_status_code,
+                    started_at: pdf_started_at,
+                    resource_name: "BillResource",
+                    resource_id: Some(created_id.to_string()),
+                    summary: format!(
+                        "Lodbod receipt PDF {} for Bill {} (ref={})",
+                        final_res.receipt_status.as_deref().unwrap_or("UNKNOWN"),
+                        created_id,
+                        lodbod_ref_bg
+                    ),
+                    before_state: bill_before_pdf,
+                    after_state: updated_resource.as_ref().and_then(|u| u.inner_content.clone()),
+                    branch_override: branch_bg,
+                    request_id_override: Some(req_id_bg),
+                    method_override: Some("POST"),
+                    path_override: Some("/api/integrations/lodbod/v1/payments/vehicle-receipts"),
+                    metadata: Some(serde_json::json!({
+                        "integration": "lodbod",
+                        "receiptStatus": final_res.receipt_status,
+                        "receiptUrl": final_res.receipt_url,
+                        "lodbodPaymentReferenceId": lodbod_ref_bg,
+                        "esewaTransactionId": esewa_tx_bg,
+                        "vehicleId": vehicle_id_bg,
+                        "receiptNumber": receipt_num_bg,
+                    })),
+                });
+
                 get_idempotency_store()
                     .write()
                     .unwrap()
@@ -1567,7 +2222,37 @@ pub async fn submit_vehicle_payment(
         Err(err) => {
             let mut failed_res = generating_result.clone();
             failed_res.receipt_status = Some("FAILED".to_string());
-            failed_res.message = Some(err);
+            failed_res.message = Some(err.clone());
+            record_lodbod_audit_and_log(LodbodAuditRecord {
+                req: None,
+                actor: &actor_bg,
+                audit_action: crate::audit::AuditAction::Update,
+                log_action: crate::log::ResourceActionKind::Update,
+                outcome_override: Some(crate::audit::AuditOutcome::Failure),
+                status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                started_at: pdf_started_at,
+                resource_name: "BillResource",
+                resource_id: Some(created_id.to_string()),
+                summary: format!(
+                    "Lodbod receipt PDF publish failed for Bill {} (ref={}): {}",
+                    created_id, lodbod_ref_bg, err
+                ),
+                before_state: bill_before_pdf,
+                after_state: None,
+                branch_override: branch_bg,
+                request_id_override: Some(req_id_bg),
+                method_override: Some("POST"),
+                path_override: Some("/api/integrations/lodbod/v1/payments/vehicle-receipts"),
+                metadata: Some(serde_json::json!({
+                    "integration": "lodbod",
+                    "receiptStatus": "FAILED",
+                    "error": err,
+                    "lodbodPaymentReferenceId": lodbod_ref_bg,
+                    "esewaTransactionId": esewa_tx_bg,
+                    "vehicleId": vehicle_id_bg,
+                    "receiptNumber": receipt_num_bg,
+                })),
+            });
             let _ = sse_tx.send(("receipt_failed", failed_res));
         }
     }
@@ -1713,9 +2398,34 @@ pub async fn get_payment_receipt_status(
     path: web::Path<String>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
+    let started_at = std::time::Instant::now();
     if let Err(err) = authenticate_lodbod_request(&req) {
+        let actor = resolve_lodbod_actor(&req, false);
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::AccessDenied,
+            log_action: crate::log::ResourceActionKind::Read,
+            outcome_override: None,
+            status_code: StatusCode::UNAUTHORIZED.as_u16(),
+            started_at,
+            resource_name: "BillResource",
+            resource_id: None,
+            summary: format!("Unauthorized Lodbod receipt status request: {}", err.error.message),
+            before_state: None,
+            after_state: None,
+            branch_override: None,
+            request_id_override: Some(err.request_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": err.error.code,
+            })),
+        });
         return HttpResponse::build(StatusCode::UNAUTHORIZED).json(err);
     }
+    let actor = resolve_lodbod_actor(&req, true);
     let req_id = extract_request_id(&req);
 
     let lodbod_payment_reference_id = path.into_inner();
@@ -1781,6 +2491,32 @@ pub async fn get_payment_receipt_status(
             .collect();
         all_statuses.sort_by(|a, b| a.lodbod_payment_reference_id.cmp(&b.lodbod_payment_reference_id));
 
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Read,
+            log_action: crate::log::ResourceActionKind::Read,
+            outcome_override: Some(crate::audit::AuditOutcome::Success),
+            status_code: StatusCode::OK.as_u16(),
+            started_at,
+            resource_name: "BillResource",
+            resource_id: Some("all".to_string()),
+            summary: format!(
+                "Lodbod receipt status lookup for all ({} references)",
+                all_statuses.len()
+            ),
+            before_state: None,
+            after_state: None,
+            branch_override: None,
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "referenceCount": all_statuses.len(),
+            })),
+        });
+
         return HttpResponse::Ok().json(ApiResponse {
             success: true,
             data: all_statuses,
@@ -1824,6 +2560,32 @@ pub async fn get_payment_receipt_status(
     }
 
     if found_vehicles.is_empty() {
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Read,
+            log_action: crate::log::ResourceActionKind::Read,
+            outcome_override: Some(crate::audit::AuditOutcome::Failure),
+            status_code: StatusCode::NOT_FOUND.as_u16(),
+            started_at,
+            resource_name: "BillResource",
+            resource_id: Some(lodbod_payment_reference_id.clone()),
+            summary: format!(
+                "Lodbod receipt status not found for payment reference {}",
+                lodbod_payment_reference_id
+            ),
+            before_state: None,
+            after_state: None,
+            branch_override: None,
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": "PAYMENT_NOT_FOUND",
+                "lodbodPaymentReferenceId": lodbod_payment_reference_id,
+            })),
+        });
         return HttpResponse::NotFound().json(ApiErrorResponse {
             success: false,
             error: ApiErrorDetails {
@@ -1836,6 +2598,37 @@ pub async fn get_payment_receipt_status(
     }
 
     let overall_status = compute_overall_payment_status(&found_vehicles);
+
+    record_lodbod_audit_and_log(LodbodAuditRecord {
+        req: Some(&req),
+        actor: &actor,
+        audit_action: crate::audit::AuditAction::Read,
+        log_action: crate::log::ResourceActionKind::Read,
+        outcome_override: Some(crate::audit::AuditOutcome::Success),
+        status_code: StatusCode::OK.as_u16(),
+        started_at,
+        resource_name: "BillResource",
+        resource_id: Some(lodbod_payment_reference_id.clone()),
+        summary: format!(
+            "Lodbod receipt status lookup for {} ({}, {} vehicle(s))",
+            lodbod_payment_reference_id,
+            overall_status,
+            found_vehicles.len()
+        ),
+        before_state: None,
+        after_state: None,
+        branch_override: None,
+        request_id_override: Some(req_id.clone()),
+        method_override: None,
+        path_override: None,
+        metadata: Some(serde_json::json!({
+            "integration": "lodbod",
+            "lodbodPaymentReferenceId": lodbod_payment_reference_id,
+            "esewaTransactionId": esewa_id,
+            "overallStatus": overall_status,
+            "vehicleCount": found_vehicles.len(),
+        })),
+    });
 
     HttpResponse::Ok().json(ApiResponse {
         success: true,
@@ -8772,5 +9565,320 @@ mod tests {
             assert_eq!(branch["name"], "Esewa");
             assert_eq!(branch["BranchCode"], "8");
         }
+    }
+
+    #[actix_web::test]
+    async fn test_lodbod_integration_endpoints_emit_audit_trails_and_action_and_bill_logs() {
+        let s_data = create_mock_server_data().await;
+        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+
+        s_data.cache.write().await.write(
+            ResourceName::VehicleResource,
+            78001,
+            DatabaseResource {
+                id: Some(78001),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 78001,
+                    "VehicleNumber": "NA-08-KHA-7801",
+                    "VehicleType": "Truck",
+                    "SanghBranch": "Loadboard sthaniya",
+                    "Registration": { "Status": "ACTIVE" },
+                    "Owners": [{ "Name": "Audit Test Owner", "Phone": "9800078001" }]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+
+        let jwt_tok = crate::auth::create_jwt_with_tenant_context(
+            "lodbod-caller@narayani.test",
+            &crate::roles::Roles::Admin,
+            Some(42),
+            Some("Admin".to_string()),
+            Some("Loadboard sthaniya".to_string()),
+            Some("Loadboard sthaniya".to_string()),
+        )
+        .unwrap();
+
+        // 1. Billing details: 401 unauthorized + 200 OK with JWT
+        let req_bd_unauth = actix_web::test::TestRequest::post()
+            .uri("/api/integrations/lodbod/v1/vehicles/billing-details")
+            .insert_header(("X-Correlation-ID", format!("req-bd-unauth-{uniq}")))
+            .to_http_request();
+        let resp_bd_unauth = get_vehicle_billing_details(
+            req_bd_unauth,
+            web::Json(GetVehicleBillingDetailsRequest { vehicles: vec![] }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_bd_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let req_bd_ok = actix_web::test::TestRequest::post()
+            .uri("/api/integrations/lodbod/v1/vehicles/billing-details")
+            .insert_header(("Authorization", format!("Bearer {jwt_tok}")))
+            .insert_header(("X-Correlation-ID", format!("req-bd-ok-{uniq}")))
+            .to_http_request();
+        let resp_bd_ok = get_vehicle_billing_details(
+            req_bd_ok,
+            web::Json(GetVehicleBillingDetailsRequest {
+                vehicles: vec![LodbodVehicleQuery {
+                    vehicle_id: "78001".to_string(),
+                    sthaniya_branch: "Loadboard sthaniya".to_string(),
+                    vehicle_number: "NA-08-KHA-7801".to_string(),
+                }],
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_bd_ok.status(), StatusCode::OK);
+
+        // 2. Payment submission: 400 validation error, 200 VEHICLE_NOT_FOUND reconciliation, 201 Created
+        let req_pay_bad = actix_web::test::TestRequest::post()
+            .uri("/api/integrations/lodbod/v1/payments/vehicle-receipts")
+            .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+            .insert_header(("X-Correlation-ID", format!("req-pay-bad-{uniq}")))
+            .to_http_request();
+        let resp_pay_bad = submit_vehicle_payment(
+            req_pay_bad,
+            web::Json(SubmitVehiclePaymentRequest {
+                lodbod_payment_reference_id: format!("LB-BAD-{uniq}"),
+                esewa_transaction_id: format!("ESW-BAD-{uniq}"),
+                payment_verified_by: "LODBOD".to_string(),
+                payment_verified_at: "2026-10-28T11:30:00+05:45".to_string(),
+                vehicle_id: "78001".to_string(),
+                vehicle_number: "NA-08-KHA-7801".to_string(),
+                paid_amount: "not-a-number".to_string(),
+                currency: "NPR".to_string(),
+                selected_fees: vec![SelectedFee {
+                    fee_id: "FEE-01".to_string(),
+                    fee_title: "Sadahitkosh Sulka".to_string(),
+                    fiscal_year: "2083/84".to_string(),
+                    billing_period_type: "MONTH".to_string(),
+                    amount: Some("2000.00".to_string()),
+                    periods: vec![],
+                }],
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_pay_bad.status(), StatusCode::BAD_REQUEST);
+
+        let recon_ref = format!("LB-RECON-{uniq}");
+        let req_pay_recon = actix_web::test::TestRequest::post()
+            .uri("/api/integrations/lodbod/v1/payments/vehicle-receipts")
+            .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+            .insert_header(("X-Correlation-ID", format!("req-pay-recon-{uniq}")))
+            .to_http_request();
+        let resp_pay_recon = submit_vehicle_payment(
+            req_pay_recon,
+            web::Json(SubmitVehiclePaymentRequest {
+                lodbod_payment_reference_id: recon_ref.clone(),
+                esewa_transaction_id: format!("ESW-RECON-{uniq}"),
+                payment_verified_by: "LODBOD".to_string(),
+                payment_verified_at: "2026-10-28T11:30:00+05:45".to_string(),
+                vehicle_id: "999998".to_string(),
+                vehicle_number: "NA-99-KHA-9998".to_string(),
+                paid_amount: "500.00".to_string(),
+                currency: "NPR".to_string(),
+                selected_fees: vec![SelectedFee {
+                    fee_id: "FEE-01".to_string(),
+                    fee_title: "Sadahitkosh Sulka".to_string(),
+                    fiscal_year: "2083/84".to_string(),
+                    billing_period_type: "ONE_TIME".to_string(),
+                    amount: Some("500.00".to_string()),
+                    periods: vec![],
+                }],
+                sangh_branch: None,
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_pay_recon.status(), StatusCode::OK);
+
+        let ok_ref = format!("LB-OK-{uniq}");
+        let req_pay_ok = actix_web::test::TestRequest::post()
+            .uri("/api/integrations/lodbod/v1/payments/vehicle-receipts")
+            .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+            .insert_header(("X-Correlation-ID", format!("req-pay-ok-{uniq}")))
+            .to_http_request();
+        let resp_pay_ok = submit_vehicle_payment(
+            req_pay_ok,
+            web::Json(SubmitVehiclePaymentRequest {
+                lodbod_payment_reference_id: ok_ref.clone(),
+                esewa_transaction_id: format!("ESW-OK-{uniq}"),
+                payment_verified_by: "LODBOD".to_string(),
+                payment_verified_at: "2026-10-28T11:30:00+05:45".to_string(),
+                vehicle_id: "78001".to_string(),
+                vehicle_number: "NA-08-KHA-7801".to_string(),
+                paid_amount: "2000.00".to_string(),
+                currency: "NPR".to_string(),
+                selected_fees: vec![SelectedFee {
+                    fee_id: "FEE-01".to_string(),
+                    fee_title: "Sadahitkosh Sulka".to_string(),
+                    fiscal_year: "2083/84".to_string(),
+                    billing_period_type: "MONTH".to_string(),
+                    amount: None,
+                    periods: vec![SelectedFeePeriod {
+                        period_id: "2083-07".to_string(),
+                        amount: "2000.00".to_string(),
+                    }],
+                }],
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_pay_ok.status(), StatusCode::CREATED);
+        // Consume full SSE stream so background PDF task completes (Update audit/log emitted)
+        let _ = actix_web::body::to_bytes(resp_pay_ok.into_body())
+            .await
+            .unwrap();
+
+        let created_bill_id = {
+            let cache = s_data.cache.read().await;
+            cache
+                .cache
+                .get(&ResourceName::BillResource)
+                .unwrap()
+                .values()
+                .find(|b| {
+                    b.inner_content
+                        .as_ref()
+                        .and_then(|c| c.get("lodbodPaymentReferenceId"))
+                        .and_then(Value::as_str)
+                        == Some(ok_ref.as_str())
+                })
+                .and_then(|b| b.id)
+                .expect("created bill id")
+        };
+
+        // 3. Receipt status lookup: 404 not found + 200 OK
+        let missing_ref = format!("LB-MISSING-{uniq}");
+        let req_st_404 = actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "/api/integrations/lodbod/v1/payments/{missing_ref}/vehicle-receipts"
+            ))
+            .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+            .insert_header(("X-Correlation-ID", format!("req-st-404-{uniq}")))
+            .to_http_request();
+        let resp_st_404 = get_payment_receipt_status(
+            req_st_404,
+            web::Path::from(missing_ref.clone()),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_st_404.status(), StatusCode::NOT_FOUND);
+
+        let req_st_ok = actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "/api/integrations/lodbod/v1/payments/{ok_ref}/vehicle-receipts"
+            ))
+            .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+            .insert_header(("X-Correlation-ID", format!("req-st-ok-{uniq}")))
+            .to_http_request();
+        let resp_st_ok = get_payment_receipt_status(
+            req_st_ok,
+            web::Path::from(ok_ref.clone()),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_st_ok.status(), StatusCode::OK);
+
+        crate::audit::flush_audit_trail().await;
+        crate::log::flush_action_logs().await;
+
+        let audits = crate::audit::global_audit_logger().all();
+        let lodbod_audits: Vec<_> = audits
+            .iter()
+            .filter(|e| e.category == crate::audit::AuditCategory::Integration)
+            .collect();
+
+        // AccessDenied on billing-details 401
+        assert!(lodbod_audits.iter().any(|e| {
+            e.action == crate::audit::AuditAction::AccessDenied
+                && e.outcome == crate::audit::AuditOutcome::Denied
+                && e.request.request_id.as_deref() == Some(&format!("req-bd-unauth-{uniq}"))
+        }));
+        // Read on billing-details 200 with JWT actor & branch
+        assert!(lodbod_audits.iter().any(|e| {
+            e.action == crate::audit::AuditAction::Read
+                && e.outcome == crate::audit::AuditOutcome::Success
+                && e.request.request_id.as_deref() == Some(&format!("req-bd-ok-{uniq}"))
+                && e.actor.email.as_deref() == Some("lodbod-caller@narayani.test")
+                && e.actor.role.as_deref() == Some("Admin")
+                && e.actor.branch.as_deref() == Some("Loadboard sthaniya")
+                && e.metadata.as_ref().and_then(|m| m.get("integration")) == Some(&serde_json::json!("lodbod"))
+        }));
+        // Payment Failure (400 & reconciliation 200)
+        assert!(lodbod_audits.iter().any(|e| {
+            e.action == crate::audit::AuditAction::Payment
+                && e.outcome == crate::audit::AuditOutcome::Failure
+                && e.request.request_id.as_deref() == Some(&format!("req-pay-bad-{uniq}"))
+        }));
+        assert!(lodbod_audits.iter().any(|e| {
+            e.action == crate::audit::AuditAction::Payment
+                && e.outcome == crate::audit::AuditOutcome::Failure
+                && e.request.request_id.as_deref() == Some(&format!("req-pay-recon-{uniq}"))
+        }));
+        // Payment Success (201) + PDF Update (200/500) with service-token actor
+        assert!(lodbod_audits.iter().any(|e| {
+            e.action == crate::audit::AuditAction::Payment
+                && e.outcome == crate::audit::AuditOutcome::Success
+                && e.status_code == 201
+                && e.request.request_id.as_deref() == Some(&format!("req-pay-ok-{uniq}"))
+                && e.actor.email.as_deref() == Some("lodbod-integration")
+                && e.actor.role.as_deref() == Some("Integration")
+                && e.actor.branch.as_deref() == Some("Loadboard sthaniya")
+                && e.resource_id.as_deref() == Some(&created_bill_id.to_string())
+        }));
+        assert!(lodbod_audits.iter().any(|e| {
+            e.action == crate::audit::AuditAction::Update
+                && e.request.request_id.as_deref() == Some(&format!("req-pay-ok-{uniq}"))
+                && e.resource_id.as_deref() == Some(&created_bill_id.to_string())
+        }));
+        // Receipt status 404 & 200
+        assert!(lodbod_audits.iter().any(|e| {
+            e.action == crate::audit::AuditAction::Read
+                && e.outcome == crate::audit::AuditOutcome::Failure
+                && e.status_code == 404
+                && e.request.request_id.as_deref() == Some(&format!("req-st-404-{uniq}"))
+        }));
+        assert!(lodbod_audits.iter().any(|e| {
+            e.action == crate::audit::AuditAction::Read
+                && e.outcome == crate::audit::AuditOutcome::Success
+                && e.status_code == 200
+                && e.request.request_id.as_deref() == Some(&format!("req-st-ok-{uniq}"))
+        }));
+
+        // Action logs recorded for Read, Create, and Update
+        let action_logs = crate::log::get_all_action_logs();
+        assert!(action_logs.iter().any(|l| {
+            l.action == crate::log::ResourceActionKind::Read
+                && l.resource_name.as_deref() == Some("VehicleResource")
+                && l.performed_by.as_deref() == Some("lodbod-caller@narayani.test")
+                && l.role.as_deref() == Some("Admin")
+        }));
+        assert!(action_logs.iter().any(|l| {
+            l.action == crate::log::ResourceActionKind::Create
+                && l.resource_name.as_deref() == Some("BillResource")
+                && l.resource_id.as_deref() == Some(&created_bill_id.to_string())
+                && l.performed_by.as_deref() == Some("lodbod-integration")
+                && l.role.as_deref() == Some("Integration")
+        }));
+        assert!(action_logs.iter().any(|l| {
+            l.action == crate::log::ResourceActionKind::Update
+                && l.resource_name.as_deref() == Some("BillResource")
+                && l.resource_id.as_deref() == Some(&created_bill_id.to_string())
+        }));
+
+        // Bill log recorded for created Lodbod bill
+        let bill_logs = crate::log::get_logs_for_bill(created_bill_id);
+        assert!(bill_logs.iter().any(|l| {
+            l.action == crate::log::ActionType::Create
+                && l.bill_id == created_bill_id
+                && l.performed_by.as_deref() == Some("lodbod-integration")
+        }));
     }
 }

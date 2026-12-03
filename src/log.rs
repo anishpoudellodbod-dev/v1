@@ -779,7 +779,7 @@ pub fn log_action_async(entry: ActionLogEntry) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn record_http_action_async(
+pub fn record_http_action_with_actor_async(
     req: Option<&HttpRequest>,
     action: ResourceActionKind,
     resource_name: Option<String>,
@@ -788,8 +788,11 @@ pub fn record_http_action_async(
     started_at: std::time::Instant,
     details: Option<String>,
     metadata: Option<Value>,
+    actor_email_override: Option<String>,
+    actor_user_id_override: Option<i32>,
+    actor_role_override: Option<String>,
 ) {
-    let (performed_by, user_id, role) = req
+    let (claims_email, claims_uid, claims_role) = req
         .and_then(|r| {
             r.extensions().get::<crate::auth::Claims>().map(|c| {
                 (
@@ -800,6 +803,10 @@ pub fn record_http_action_async(
             })
         })
         .unwrap_or((None, None, None));
+
+    let performed_by = claims_email.or(actor_email_override);
+    let user_id = claims_uid.or(actor_user_id_override);
+    let role = claims_role.or(actor_role_override);
 
     let duration_ms = started_at.elapsed().as_millis() as u64;
     let success = (200..300).contains(&status_code);
@@ -819,6 +826,32 @@ pub fn record_http_action_async(
         details,
         metadata,
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_http_action_async(
+    req: Option<&HttpRequest>,
+    action: ResourceActionKind,
+    resource_name: Option<String>,
+    resource_id: Option<String>,
+    status_code: u16,
+    started_at: std::time::Instant,
+    details: Option<String>,
+    metadata: Option<Value>,
+) {
+    record_http_action_with_actor_async(
+        req,
+        action,
+        resource_name,
+        resource_id,
+        status_code,
+        started_at,
+        details,
+        metadata,
+        None,
+        None,
+        None,
+    );
 }
 
 pub fn log_login_async(
