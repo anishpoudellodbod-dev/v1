@@ -261,6 +261,18 @@ pub(crate) fn user_payload_targets_super_admin(inner: &serde_json::Value) -> boo
         .is_some_and(crate::permissions::is_super_admin_role)
 }
 
+fn read_all_cache_control(resource_name: ResourceName) -> &'static str {
+    match resource_name {
+        ResourceName::SettingResource
+        | ResourceName::BranchResource
+        | ResourceName::BillingEntityResource
+        | ResourceName::UserResource
+        | ResourceName::VehicleCategoryResource
+        | ResourceName::BillingRuleResource => "private, max-age=60, must-revalidate",
+        _ => "private, no-cache",
+    }
+}
+
 async fn read_uncached_resource_from_db(
     resource_name: ResourceName,
     id: Option<String>,
@@ -321,7 +333,12 @@ async fn read_uncached_resource_from_db(
             serde_json::to_value(&db_resources).unwrap_or_else(|_| serde_json::json!([]))
         };
         let etag = crate::http_cache::json_value_etag(resource_label, &payload);
-        let resp = crate::http_cache::json_response_with_etag(req, &etag, &payload);
+        let resp = crate::http_cache::json_response_with_cache_control(
+            req,
+            &etag,
+            read_all_cache_control(resource_name),
+            &payload,
+        );
         return (
             resp,
             resource_label.to_string(),
@@ -626,8 +643,27 @@ async fn search_inner(
             false,
         )
     } else {
+        let res_ver = cache.resource_version(resource_name).to_string();
+        let hist_ver = if resource_name == ResourceName::VehicleResource {
+            cache
+                .resource_version(ResourceName::VehicleHistoryResource)
+                .to_string()
+        } else {
+            String::new()
+        };
+        let etag = crate::http_cache::make_etag(&[
+            "search",
+            &resource_label,
+            &res_ver,
+            &hist_ver,
+            &format!("{tenant_ctx:?}"),
+            &is_super_admin_caller.to_string(),
+            &search_item,
+            &search_query,
+            &limit,
+        ]);
         (
-            HttpResponse::Ok().json(db_resources),
+            crate::http_cache::json_response_with_etag(req, &etag, &db_resources),
             resource_label,
             Some(format!("Matched {} resource(s)", result_count)),
             metadata,
@@ -1360,6 +1396,88 @@ pub async fn write(
     response
 }
 
+async fn persist_vehicle_resource_upsert_or_create(
+    s_data: &ServerData,
+    resource: &mut DatabaseResource,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> Result<(i32, Option<serde_json::Value>), String> {
+    if !s_data
+        .cache
+        .read()
+        .await
+        .is_fully_loaded(ResourceName::VehicleResource)
+    {
+        if let Ok(db_vehicles) = s_data
+            .db
+            .read_all_resource(ResourceName::VehicleResource)
+            .await
+        {
+            let mut cache = s_data.cache.write().await;
+            for v in db_vehicles {
+                if let Some(vid) = v.id {
+                    cache.write(ResourceName::VehicleResource, vid, v);
+                }
+            }
+            cache.mark_fully_loaded(ResourceName::VehicleResource);
+        }
+    }
+
+    let incoming_vid = resource.inner_content.as_ref().and_then(|inner| {
+        narayani_core::extract_string_or_int(inner.get("VehicleId"))
+            .or_else(|| narayani_core::extract_string_or_int(inner.get("vehicleId")))
+    });
+    let incoming_branch_slug = narayani_core::extract_sangh_branch_from_resource(resource)
+        .map(|b| narayani_core::normalize_tenant_slug(&b))
+        .unwrap_or_default();
+
+    let existing_match: Option<(i32, Option<serde_json::Value>)> =
+        if let Some(ref target_vid) = incoming_vid {
+            let cache = s_data.cache.read().await;
+            cache
+                .read_all(ResourceName::VehicleResource)
+                .ok()
+                .and_then(|rows| {
+                    rows.into_iter()
+                        .filter(|r| crate::http_cache::is_non_null_tombstone(r))
+                        .filter(|r| {
+                            let row_slug = narayani_core::extract_sangh_branch_from_resource(r)
+                                .map(|b| narayani_core::normalize_tenant_slug(&b))
+                                .unwrap_or_default();
+                            row_slug == incoming_branch_slug
+                        })
+                        .filter(|r| {
+                            r.inner_content.as_ref().is_some_and(|inner| {
+                                narayani_core::extract_string_or_int(inner.get("VehicleId"))
+                                    .or_else(|| {
+                                        narayani_core::extract_string_or_int(inner.get("vehicleId"))
+                                    })
+                                    .is_some_and(|v| v == *target_vid)
+                            })
+                        })
+                        .filter_map(|r| r.id.map(|id| (id, r.inner_content.clone())))
+                        .max_by_key(|(id, _)| *id)
+                })
+        } else {
+            None
+        };
+
+    if let Some((existing_id, before_inner)) = existing_match {
+        resource.id = Some(existing_id);
+        resource.resource_name = Some(ResourceName::VehicleResource);
+        s_data
+            .db
+            .update_resource_scoped(ResourceName::VehicleResource, existing_id, resource, tenant_ctx)
+            .await?;
+        Ok((existing_id, before_inner))
+    } else {
+        let new_id = s_data
+            .db
+            .create_resource_scoped(ResourceName::VehicleResource, resource, tenant_ctx)
+            .await?;
+        Ok((new_id, None))
+    }
+}
+
 async fn write_inner(
     resource_name: ResourceName,
     mut db_resource: DatabaseResource,
@@ -1740,6 +1858,7 @@ async fn write_inner(
             .as_ref()
             .is_some_and(user_payload_targets_super_admin);
 
+    let mut primary_before_state: Option<serde_json::Value> = None;
     let id = if skip_tenant_stamp {
         match s_data.db.create_resource(resource_name, &db_resource).await {
             Ok(id) => id,
@@ -1777,7 +1896,8 @@ async fn write_inner(
 
         if allowed_multi.len() > 1 {
             let mut first_id: Option<i32> = None;
-            let mut created_extra: Vec<(i32, DatabaseResource)> = Vec::new();
+            let mut created_extra: Vec<(i32, DatabaseResource, Option<serde_json::Value>)> =
+                Vec::new();
             for (idx, branch) in allowed_multi.into_iter().enumerate() {
                 let mut copy = db_resource.clone();
                 copy.sangh_branch = Some(branch.clone());
@@ -1803,14 +1923,13 @@ async fn write_inner(
                         audit_required,
                     );
                 }
-                match s_data
-                    .db
-                    .create_resource_scoped(resource_name, &copy, &tenant_ctx)
+                match persist_vehicle_resource_upsert_or_create(&s_data, &mut copy, &tenant_ctx)
                     .await
                 {
-                    Ok(new_id) => {
+                    Ok((new_id, before_opt)) => {
                         if idx == 0 {
                             first_id = Some(new_id);
+                            primary_before_state = before_opt;
                             db_resource = copy;
                         } else {
                             let stored = DatabaseResource {
@@ -1818,7 +1937,7 @@ async fn write_inner(
                                 resource_name: Some(resource_name),
                                 ..copy
                             };
-                            created_extra.push((new_id, stored));
+                            created_extra.push((new_id, stored, before_opt));
                         }
                     }
                     Err(msg) => {
@@ -1833,12 +1952,17 @@ async fn write_inner(
                     }
                 }
             }
-            for (extra_id, extra_res) in created_extra {
+            for (extra_id, extra_res, before_opt) in created_extra {
+                let change_type = if before_opt.is_some() {
+                    crate::vehicle_history::VehicleChangeType::Update
+                } else {
+                    crate::vehicle_history::VehicleChangeType::Create
+                };
                 let _ = crate::vehicle_history::record_vehicle_change(
                     &s_data,
-                    crate::vehicle_history::VehicleChangeType::Create,
+                    change_type,
                     Some(extra_id),
-                    None,
+                    before_opt.as_ref(),
                     extra_res.inner_content.as_ref(),
                     actor_email.clone(),
                     None,
@@ -1880,12 +2004,13 @@ async fn write_inner(
                     audit_required,
                 );
             }
-            match s_data
-                .db
-                .create_resource_scoped(resource_name, &db_resource, &tenant_ctx)
+            match persist_vehicle_resource_upsert_or_create(&s_data, &mut db_resource, &tenant_ctx)
                 .await
             {
-                Ok(id) => id,
+                Ok((id, before_opt)) => {
+                    primary_before_state = before_opt;
+                    id
+                }
                 Err(msg) => {
                     return (
                         HttpResponse::InternalServerError().body(msg.clone()),
@@ -1965,11 +2090,16 @@ async fn write_inner(
     let after_state = created_res.inner_content.clone();
 
     if resource_name == ResourceName::VehicleResource {
+        let change_type = if primary_before_state.is_some() {
+            crate::vehicle_history::VehicleChangeType::Update
+        } else {
+            crate::vehicle_history::VehicleChangeType::Create
+        };
         if let Err(err) = crate::vehicle_history::record_vehicle_change(
             &s_data,
-            crate::vehicle_history::VehicleChangeType::Create,
+            change_type,
             Some(id),
-            None,
+            primary_before_state.as_ref(),
             after_state.as_ref(),
             actor_email,
             None,
@@ -2199,9 +2329,10 @@ async fn read_inner(
                         ]);
                         if crate::http_cache::if_none_match_matches(req, &etag) {
                             return (
-                                crate::http_cache::json_response_with_etag(
+                                crate::http_cache::json_response_with_cache_control(
                                     req,
                                     &etag,
+                                    read_all_cache_control(resource_name),
                                     &serde_json::Value::Null,
                                 ),
                                 resource_label,
@@ -2210,6 +2341,7 @@ async fn read_inner(
                                 false,
                             );
                         }
+                        let cache_control = read_all_cache_control(resource_name);
                         let resp = if let Some(ref f) = fields {
                             let projected: Vec<serde_json::Value> = if resource_name
                                 == ResourceName::SettingResource
@@ -2229,7 +2361,12 @@ async fn read_inner(
                                     .map(|r| crate::http_cache::project_resource_fields(r, f))
                                     .collect()
                             };
-                            crate::http_cache::json_response_with_etag(req, &etag, &projected)
+                            crate::http_cache::json_response_with_cache_control(
+                                req,
+                                &etag,
+                                cache_control,
+                                &projected,
+                            )
                         } else if resource_name == ResourceName::SettingResource
                             && !allow_sms_secrets
                         {
@@ -2238,9 +2375,19 @@ async fn read_inner(
                             for r in &mut sanitized {
                                 redact_sms_secrets_on_resource(r, false);
                             }
-                            crate::http_cache::json_response_with_etag(req, &etag, &sanitized)
+                            crate::http_cache::json_response_with_cache_control(
+                                req,
+                                &etag,
+                                cache_control,
+                                &sanitized,
+                            )
                         } else {
-                            crate::http_cache::json_response_with_etag(req, &etag, &cache_result)
+                            crate::http_cache::json_response_with_cache_control(
+                                req,
+                                &etag,
+                                cache_control,
+                                &cache_result,
+                            )
                         };
                         return (
                             resp,
@@ -2310,14 +2457,25 @@ async fn read_inner(
         let count = scoped_rows.len();
         let ver_str = res_ver.to_string();
         let etag = crate::http_cache::make_etag(&[&resource_label, &ver_str, &scope_key, &qfp]);
+        let cache_control = read_all_cache_control(resource_name);
         let response = if let Some(ref f) = fields {
             let projected: Vec<serde_json::Value> = scoped_rows
                 .iter()
                 .map(|r| crate::http_cache::project_resource_fields(r, f))
                 .collect();
-            crate::http_cache::json_response_with_etag(req, &etag, &projected)
+            crate::http_cache::json_response_with_cache_control(
+                req,
+                &etag,
+                cache_control,
+                &projected,
+            )
         } else {
-            crate::http_cache::json_response_with_etag(req, &etag, &scoped_rows)
+            crate::http_cache::json_response_with_cache_control(
+                req,
+                &etag,
+                cache_control,
+                &scoped_rows,
+            )
         };
 
         return (
@@ -2365,12 +2523,20 @@ async fn read_inner(
                     false,
                 );
             }
+            let res_ver = cache.resource_version(resource_name).to_string();
+            let etag = crate::http_cache::make_etag(&[
+                &resource_label,
+                &parsed_id.to_string(),
+                &res_ver,
+                &format!("{tenant_ctx:?}"),
+                &allow_sms_secrets.to_string(),
+            ]);
             let resp = if resource_name == ResourceName::SettingResource && !allow_sms_secrets {
                 let mut cloned = resource.clone();
                 redact_sms_secrets_on_resource(&mut cloned, false);
-                HttpResponse::Ok().json(cloned)
+                crate::http_cache::json_response_with_etag(req, &etag, &cloned)
             } else {
-                HttpResponse::Ok().json(resource)
+                crate::http_cache::json_response_with_etag(req, &etag, resource)
             };
             return (
                 resp,
@@ -2411,11 +2577,19 @@ async fn read_inner(
     }
 
     redact_sms_secrets_on_resource(&mut db_resource, allow_sms_secrets);
-    let response = HttpResponse::Ok().json(&db_resource);
-    {
+    let response = {
         let mut cache = s_data.cache.write().await;
-        cache.write(resource_name, parsed_id, db_resource);
-    }
+        cache.write(resource_name, parsed_id, db_resource.clone());
+        let res_ver = cache.resource_version(resource_name).to_string();
+        let etag = crate::http_cache::make_etag(&[
+            &resource_label,
+            &parsed_id.to_string(),
+            &res_ver,
+            &format!("{tenant_ctx:?}"),
+            &allow_sms_secrets.to_string(),
+        ]);
+        crate::http_cache::json_response_with_etag(req, &etag, &db_resource)
+    };
 
     (
         response,
@@ -4791,5 +4965,142 @@ mod tests {
         let super_beta_items: Vec<DatabaseResource> = parse_http_json(super_beta_resp).await;
         assert_eq!(super_beta_items.len(), 1);
         assert_eq!(super_beta_items[0].id, Some(1002));
+    }
+
+    #[actix_web::test]
+    async fn test_vehicle_write_upserts_by_vehicle_id_and_master_reads_emit_cache_headers() {
+        let mut db_state = crate::access::test_helpers::MockDbState::default();
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(701),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": "88001",
+                    "VehicleNumber": "LU-01-KA-8801",
+                    "SanghBranch": "Loadboard sthaniya",
+                    "metadata": { "isBlacklisted": false }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({ "schemaVersion": 1 })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        let (s_data, db_guard) =
+            crate::access::test_helpers::create_mock_server_data_with_state(db_state).await;
+
+        let admin_req = || {
+            let r = actix_web::test::TestRequest::default().to_http_request();
+            r.extensions_mut().insert(crate::auth::Claims {
+                sub: "root@platform.com".to_string(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role: crate::roles::Roles::SuperAdmin,
+                user_id: Some(1),
+                jti: None,
+                role_name: Some("SuperAdmin".to_string()),
+                tenant_id: None,
+                sangh_branch: None,
+                allowed_routes: None,
+            });
+            r
+        };
+
+        // Write with same VehicleId + SanghBranch upserts existing id 701 instead of inserting duplicate
+        let upsert_resp = write(
+            web::Path::from(ResourceName::VehicleResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: None,
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": "88001",
+                    "VehicleNumber": "LU-01-KA-8801",
+                    "SanghBranch": "Loadboard sthaniya",
+                    "metadata": { "isBlacklisted": true }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(upsert_resp.status(), actix_web::http::StatusCode::OK);
+        let upserted: DatabaseResource = parse_http_json(upsert_resp).await;
+        assert_eq!(upserted.id, Some(701));
+        assert_eq!(
+            db_guard.lock().await.tables.get("vehicleresource").unwrap().len(),
+            1
+        );
+
+        // Master resource SettingResource/all returns max-age=60, must-revalidate
+        let setting_resp = read(
+            web::Path::from(("SettingResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            admin_req(),
+        )
+        .await;
+        assert_eq!(setting_resp.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(
+            setting_resp
+                .headers()
+                .get(actix_web::http::header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "private, max-age=60, must-revalidate"
+        );
+
+        // Single-ID read returns ETag & honors If-None-Match -> 304 Not Modified
+        let single_resp = read(
+            web::Path::from(("VehicleResource".to_string(), Some("701".to_string()))),
+            s_data.clone(),
+            admin_req(),
+        )
+        .await;
+        assert_eq!(single_resp.status(), actix_web::http::StatusCode::OK);
+        let single_etag = single_resp
+            .headers()
+            .get(actix_web::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let single_req_304 = actix_web::test::TestRequest::default()
+            .insert_header((actix_web::http::header::IF_NONE_MATCH, single_etag))
+            .to_http_request();
+        single_req_304.extensions_mut().insert(crate::auth::Claims {
+            sub: "root@platform.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::SuperAdmin,
+            user_id: Some(1),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: None,
+            sangh_branch: None,
+            allowed_routes: None,
+        });
+        let single_304 = read(
+            web::Path::from(("VehicleResource".to_string(), Some("701".to_string()))),
+            s_data,
+            single_req_304,
+        )
+        .await;
+        assert_eq!(
+            single_304.status(),
+            actix_web::http::StatusCode::NOT_MODIFIED
+        );
     }
 }

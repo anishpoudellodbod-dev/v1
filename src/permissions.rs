@@ -1050,12 +1050,14 @@ pub async fn get_my_role_permission(
 
     let tenant_id = resolve_request_tenant_id(Some(&req), &s_data).await;
     if is_super_admin_role(&caller.role_name) {
-        return HttpResponse::Ok().json(serde_json::json!({
+        let payload = serde_json::json!({
             "superAdmin": true,
             "tenantId": tenant_id,
             "role": PLATFORM_SUPER_ADMIN_ROLE,
             "message": "Platform SuperAdmin is checked in code across tenants"
-        }));
+        });
+        let etag = crate::http_cache::json_value_etag("permissions/me", &payload);
+        return crate::http_cache::json_response_with_etag(&req, &etag, &payload);
     }
 
     let cached = {
@@ -1065,13 +1067,17 @@ pub async fn get_my_role_permission(
             .cloned()
     };
     if let Some(policy) = cached {
-        return HttpResponse::Ok().json(policy);
+        let payload = serde_json::to_value(&policy).unwrap_or(serde_json::Value::Null);
+        let etag = crate::http_cache::json_value_etag("permissions/me", &payload);
+        return crate::http_cache::json_response_with_etag(&req, &etag, &policy);
     }
 
     match find_role_policy_in_db(&s_data.db, &tenant_id, &caller.role_name).await {
         Ok(Some(policy)) => {
             s_data.cache.write().await.upsert_role_policy(policy.clone());
-            HttpResponse::Ok().json(policy)
+            let payload = serde_json::to_value(&policy).unwrap_or(serde_json::Value::Null);
+            let etag = crate::http_cache::json_value_etag("permissions/me", &payload);
+            crate::http_cache::json_response_with_etag(&req, &etag, &policy)
         }
         Ok(None) => HttpResponse::NotFound().json(serde_json::json!({
             "success": false,

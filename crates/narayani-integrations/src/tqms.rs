@@ -144,6 +144,10 @@ impl TQMSClient {
             .context("TQMS_BASE_URL environment variable is not set")
     }
 
+    pub fn base_url_key(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
     /// Thread-safe token validation and refresh. Prevents expired token bugs
     /// across clones and avoids stampeding token requests during concurrent calls.
     pub async fn ensure_token(&self) -> Result<String> {
@@ -174,6 +178,15 @@ impl TQMSClient {
 
     /// Unified authenticated GET helper eliminating boilerplate and server-crashing panics.
     async fn get_json(&self, endpoint: &str, query: Option<&[(&str, String)]>) -> Result<Value> {
+        self.get_json_with_timeout(endpoint, query, None).await
+    }
+
+    async fn get_json_with_timeout(
+        &self,
+        endpoint: &str,
+        query: Option<&[(&str, String)]>,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
         let token = self.ensure_token().await?;
         let base_url = self.base_url()?;
         let url = format!("{}/{}", base_url, endpoint.trim_start_matches('/'));
@@ -181,6 +194,9 @@ impl TQMSClient {
         let mut req = self.http.get(&url).bearer_auth(token);
         if let Some(q) = query {
             req = req.query(q);
+        }
+        if let Some(t) = timeout {
+            req = req.timeout(t);
         }
 
         let res = req.send().await?;
@@ -198,10 +214,30 @@ impl TQMSClient {
         self.get_json(&path, None).await
     }
 
+    pub async fn get_vehicle_details_with_timeout(
+        &self,
+        vehicle_number: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let normalized = normalize_ascii_digits(vehicle_number);
+        let path = format!("api/v1/cts/vehicle/{normalized}");
+        self.get_json_with_timeout(&path, None, Some(timeout)).await
+    }
+
     pub async fn get_vehicle_documents(&self, vehicle_number: &str) -> Result<Value> {
         let normalized = normalize_ascii_digits(vehicle_number);
         let path = format!("api/v1/cts/vehicle/{normalized}/documents");
         self.get_json(&path, None).await
+    }
+
+    pub async fn get_vehicle_documents_with_timeout(
+        &self,
+        vehicle_number: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let normalized = normalize_ascii_digits(vehicle_number);
+        let path = format!("api/v1/cts/vehicle/{normalized}/documents");
+        self.get_json_with_timeout(&path, None, Some(timeout)).await
     }
 
     pub async fn validate_vehicles(&self, vehicle_number: &str) -> Result<Value> {
@@ -235,7 +271,17 @@ impl TQMSClient {
             ),
         ];
 
-        self.get_json("api/v1/cts/vehicle/search", Some(&query))
-            .await
+        let timeout_secs = std::env::var("TQMS_SEARCH_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(8);
+
+        self.get_json_with_timeout(
+            "api/v1/cts/vehicle/search",
+            Some(&query),
+            Some(Duration::from_secs(timeout_secs)),
+        )
+        .await
     }
 }

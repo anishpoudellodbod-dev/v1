@@ -340,6 +340,31 @@ pub struct BootstrapBranchDto {
     pub code: String,
     pub name: String,
     pub status: String,
+    pub address: String,
+    pub phone: String,
+    pub contact_person: String,
+    pub billing_entity_ids: Vec<String>,
+    pub allow_manual_receipt_amount_override: bool,
+}
+
+fn extract_string_array(obj: &Value, keys: &[&str]) -> Vec<String> {
+    for key in keys {
+        if let Some(arr) = obj.get(*key).and_then(Value::as_array) {
+            let vals: Vec<String> = arr
+                .iter()
+                .filter_map(|v| {
+                    extract_string_or_int(Some(v)).or_else(|| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                    })
+                })
+                .collect();
+            return vals;
+        }
+    }
+    Vec::new()
 }
 
 pub async fn bootstrap_handler(
@@ -347,7 +372,15 @@ pub async fn bootstrap_handler(
     query: web::Query<BootstrapQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    ensure_cache_buckets_loaded(&s_data, &[ResourceName::BranchResource, ResourceName::SettingResource]).await;
+    ensure_cache_buckets_loaded(
+        &s_data,
+        &[
+            ResourceName::BranchResource,
+            ResourceName::SettingResource,
+            ResourceName::BillingEntityResource,
+        ],
+    )
+    .await;
     ensure_reports_fresh_if_needed(&s_data).await;
 
     let q = query.into_inner();
@@ -357,7 +390,13 @@ pub async fn bootstrap_handler(
 
     let cache_ver = {
         let cache = s_data.cache.read().await;
-        cache.global_version()
+        cache.resources_version_fingerprint(&[
+            ResourceName::BranchResource,
+            ResourceName::SettingResource,
+            ResourceName::BillingEntityResource,
+            ResourceName::PermissionResource,
+            ResourceName::UserResource,
+        ])
     };
     let caller_sub = claims_opt
         .as_ref()
@@ -373,8 +412,8 @@ pub async fn bootstrap_handler(
         .map(Claims::effective_role_name)
         .unwrap_or_else(|| "User".to_string());
     let etag = make_etag(&[
-        "bootstrap",
-        &cache_ver.to_string(),
+        "bootstrap/v2",
+        &cache_ver,
         caller_sub,
         &caller_uid,
         &caller_role,
@@ -493,8 +532,8 @@ pub async fn bootstrap_handler(
             .unwrap_or(Value::Null)
     };
 
-    // 4. Branches + Settings + Fiscal Years
-    let (branches, mut app_settings) = {
+    // 4. Branches (deduplicated & enriched) + BillingEntities + Settings + Fiscal Years
+    let (branches, billing_entities, mut app_settings, collapsed_branch_id_map) = {
         let cache = s_data.cache.read().await;
         let settings = (*cache.cached_settings_ref()).clone();
         let mut branch_rows: Vec<&DatabaseResource> = cache
@@ -503,30 +542,108 @@ pub async fn bootstrap_handler(
             .into_iter()
             .filter(|b| is_non_null_tombstone(b))
             .collect();
-        branch_rows.sort_by_key(|b| b.id.unwrap_or(i32::MAX));
-        let branch_dtos: Vec<BootstrapBranchDto> = branch_rows
-            .into_iter()
-            .map(|b| {
-                let inner = b.inner_content.as_ref().unwrap_or(&Value::Null);
-                let id_str = extract_string_or_int(inner.get("id"))
-                    .unwrap_or_else(|| b.id.map(|i| i.to_string()).unwrap_or_default());
-                let code = s_field(inner, &["code", "BranchCode", "branchCode"]);
-                let name = s_field(inner, &["name", "branchName"]);
-                let status = s_field(inner, &["status", "Status"]);
-                BootstrapBranchDto {
-                    id: id_str,
-                    code,
-                    name,
-                    status: if status.is_empty() {
-                        "ACTIVE".to_string()
-                    } else {
-                        status
-                    },
+        branch_rows.sort_by_key(|b| {
+            let inner = b.inner_content.as_ref().unwrap_or(&Value::Null);
+            let st = s_field(inner, &["status", "Status"]);
+            let is_inactive = !st.is_empty() && !st.eq_ignore_ascii_case("ACTIVE");
+            (is_inactive, b.id.unwrap_or(i32::MAX))
+        });
+
+        let mut deduped_branches: Vec<BootstrapBranchDto> = Vec::new();
+        let mut seen_branch_keys: HashMap<(String, String, String), String> = HashMap::new();
+        let mut collapsed_ids: HashMap<String, String> = HashMap::new();
+
+        for b in branch_rows {
+            let inner = b.inner_content.as_ref().unwrap_or(&Value::Null);
+            let id_str = extract_string_or_int(inner.get("id"))
+                .unwrap_or_else(|| b.id.map(|i| i.to_string()).unwrap_or_default());
+            let code = s_field(inner, &["code", "BranchCode", "branchCode"]);
+            let name = s_field(inner, &["name", "branchName"]);
+            let status_raw = s_field(inner, &["status", "Status"]);
+            let status = if status_raw.is_empty() {
+                "ACTIVE".to_string()
+            } else {
+                status_raw
+            };
+            let branch_scope = b
+                .sangh_branch
+                .as_deref()
+                .map(narayani_core::normalize_tenant_slug)
+                .unwrap_or_default();
+
+            let code_l = code.to_ascii_lowercase();
+            let name_l = name.to_ascii_lowercase();
+            if !code_l.is_empty() && !name_l.is_empty() {
+                let dedup_key = (branch_scope, code_l, name_l);
+                if let Some(canonical_id) = seen_branch_keys.get(&dedup_key) {
+                    collapsed_ids.insert(id_str, canonical_id.clone());
+                    continue;
                 }
+                seen_branch_keys.insert(dedup_key, id_str.clone());
+            }
+
+            deduped_branches.push(BootstrapBranchDto {
+                id: id_str,
+                code,
+                name,
+                status,
+                address: s_field(inner, &["address", "Address"]),
+                phone: s_field(inner, &["phone", "Phone", "contactPhone"]),
+                contact_person: s_field(inner, &["contactPerson", "contact_person"]),
+                billing_entity_ids: extract_string_array(
+                    inner,
+                    &["billingEntityIds", "billing_entity_ids"],
+                ),
+                allow_manual_receipt_amount_override: b_field(
+                    inner,
+                    &[
+                        "allowManualReceiptAmountOverride",
+                        "allow_manual_receipt_amount_override",
+                    ],
+                ),
+            });
+        }
+
+        let mut entity_rows: Vec<&DatabaseResource> = cache
+            .read_all_scoped(ResourceName::BillingEntityResource, &tenant_ctx)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| is_non_null_tombstone(e))
+            .collect();
+        entity_rows.sort_by_key(|e| e.id.unwrap_or(i32::MAX));
+        let entity_dtos: Vec<Value> = entity_rows
+            .into_iter()
+            .map(|e| {
+                let mut map = e
+                    .inner_content
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let id_str = extract_string_or_int(map.get("id"))
+                    .unwrap_or_else(|| e.id.map(|i| i.to_string()).unwrap_or_default());
+                map.insert("id".to_string(), Value::String(id_str));
+                if let Some(ref sb) = e.sangh_branch {
+                    map.entry("sanghBranch".to_string())
+                        .or_insert_with(|| Value::String(sb.clone()));
+                }
+                Value::Object(map)
             })
             .collect();
-        (branch_dtos, settings)
+
+        (deduped_branches, entity_dtos, settings, collapsed_ids)
     };
+
+    let reconciled_branch_id = user_branch_id
+        .map(|bid| collapsed_branch_id_map.get(&bid).cloned().unwrap_or(bid))
+        .filter(|bid| branches.iter().any(|b| b.id == *bid))
+        .or_else(|| {
+            branches
+                .iter()
+                .find(|b| b.status.eq_ignore_ascii_case("ACTIVE"))
+                .or_else(|| branches.first())
+                .map(|b| b.id.clone())
+        });
 
     if !caller_is_super_admin {
         if !app_settings.notifications.sms.api_key.trim().is_empty() {
@@ -548,7 +665,7 @@ pub async fn bootstrap_handler(
             "email": user_email,
             "role": caller_role,
             "tenantId": tenant_id,
-            "branchId": user_branch_id,
+            "branchId": reconciled_branch_id,
         },
         "permissions": permissions_val,
         "access": {
@@ -559,6 +676,7 @@ pub async fn bootstrap_handler(
             "activeFilterBranch": active_filter_branch,
         },
         "branches": branches,
+        "billingEntities": billing_entities,
         "fiscalYears": {
             "current": fy_selector.current_fiscal_year,
             "selectable": fy_selector.selectable_years,
@@ -582,6 +700,8 @@ pub struct DashboardOverviewQuery {
     pub branch: Option<String>,
     #[serde(alias = "sangh_branch")]
     pub sangh_branch: Option<String>,
+    #[serde(alias = "full_breakdown")]
+    pub full_breakdown: Option<bool>,
 }
 
 const BS_FY_MONTHS: &[(u32, &str)] = &[
@@ -634,9 +754,18 @@ pub async fn dashboard_overview_handler(
     );
     let caller = resolve_caller_branch_context(claims_opt.as_ref(), &users, &cache.report_index);
     let qfp = query_fingerprint(&req);
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::SettingResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::BillResource,
+        ResourceName::VehicleResource,
+        ResourceName::MemberResource,
+        ResourceName::VehicleHistoryResource,
+        ResourceName::BranchResource,
+    ]);
     let etag = make_etag(&[
         "dashboard/overview",
-        &cache.global_version().to_string(),
+        &ver_fp,
         &format!("{tenant_ctx:?}"),
         caller.assigned_branch_name.as_deref().unwrap_or(""),
         &qfp,
@@ -843,10 +972,25 @@ pub async fn dashboard_overview_handler(
     }
     let mut vehicle_breakdown: Vec<(String, usize)> = vt_counts.into_iter().collect();
     vehicle_breakdown.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let vehicle_breakdown_json: Vec<Value> = vehicle_breakdown
-        .into_iter()
-        .map(|(label, count)| json!({ "label": label, "count": count }))
-        .collect();
+    let vehicle_breakdown_total_types = vehicle_breakdown.len();
+    let full_breakdown = q.full_breakdown.unwrap_or(false);
+    let vehicle_breakdown_json: Vec<Value> = if !full_breakdown && vehicle_breakdown.len() > 15 {
+        let mut trimmed: Vec<Value> = vehicle_breakdown
+            .iter()
+            .take(15)
+            .map(|(label, count)| json!({ "label": label, "count": count }))
+            .collect();
+        let other_count: usize = vehicle_breakdown.iter().skip(15).map(|(_, c)| *c).sum();
+        if other_count > 0 {
+            trimmed.push(json!({ "label": "अन्य", "count": other_count, "isOther": true }));
+        }
+        trimmed
+    } else {
+        vehicle_breakdown
+            .into_iter()
+            .map(|(label, count)| json!({ "label": label, "count": count }))
+            .collect()
+    };
 
     matching_receipts.sort_by(|a, b| {
         b.payment_date
@@ -887,6 +1031,7 @@ pub async fn dashboard_overview_handler(
         "paymentMethods": payment_methods,
         "feeHeadSummary": fee_head_summary,
         "vehicleBreakdown": vehicle_breakdown_json,
+        "vehicleBreakdownTotalTypes": vehicle_breakdown_total_types,
         "recentBillings": recent_billings,
     });
 
@@ -925,6 +1070,8 @@ pub struct BillsListQuery {
     pub sort_by: Option<String>,
     #[serde(alias = "sort_dir")]
     pub sort_dir: Option<String>,
+    #[serde(alias = "include_filter_options")]
+    pub include_filter_options: Option<bool>,
 }
 
 fn printed_copy_count_for_bill(bill_res: Option<&DatabaseResource>) -> usize {
@@ -976,10 +1123,15 @@ pub async fn bills_list_handler(
     );
     let caller = resolve_caller_branch_context(claims_opt.as_ref(), &users, &cache.report_index);
     let qfp = query_fingerprint(&req);
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::BillResource,
+        ResourceName::BranchResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::SettingResource,
+    ]);
     let etag = make_etag(&[
         "bills/list",
-        &cache.resource_version(ResourceName::BillResource).to_string(),
-        &cache.global_version().to_string(),
+        &ver_fp,
         &format!("{tenant_ctx:?}"),
         caller.assigned_branch_name.as_deref().unwrap_or(""),
         &qfp,
@@ -1014,6 +1166,7 @@ pub async fn bills_list_handler(
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
 
+    let include_filter_options = q.include_filter_options.unwrap_or(true);
     let mut opt_fys: BTreeSet<String> = BTreeSet::new();
     let mut opt_branches: BTreeSet<String> = BTreeSet::new();
     let mut opt_users: BTreeSet<String> = BTreeSet::new();
@@ -1027,19 +1180,21 @@ pub async fn bills_list_handler(
         if !caller.matches_receipt(r, None) {
             continue;
         }
-        if !r.fiscal_year_canonical.is_empty() {
-            opt_fys.insert(r.fiscal_year_canonical.clone());
-        }
-        if !r.branch_name.trim().is_empty() {
-            opt_branches.insert(r.branch_name.trim().to_string());
-        }
-        if !r.created_by_name.trim().is_empty() {
-            opt_users.insert(r.created_by_name.trim().to_string());
-        } else if !r.created_by_username.trim().is_empty() {
-            opt_users.insert(r.created_by_username.trim().to_string());
-        }
-        if !r.payment_method.trim().is_empty() {
-            opt_payment_methods.insert(r.payment_method.trim().to_string());
+        if include_filter_options {
+            if !r.fiscal_year_canonical.is_empty() {
+                opt_fys.insert(r.fiscal_year_canonical.clone());
+            }
+            if !r.branch_name.trim().is_empty() {
+                opt_branches.insert(r.branch_name.trim().to_string());
+            }
+            if !r.created_by_name.trim().is_empty() {
+                opt_users.insert(r.created_by_name.trim().to_string());
+            } else if !r.created_by_username.trim().is_empty() {
+                opt_users.insert(r.created_by_username.trim().to_string());
+            }
+            if !r.payment_method.trim().is_empty() {
+                opt_payment_methods.insert(r.payment_method.trim().to_string());
+            }
         }
 
         if dr.invalid_range {
@@ -1170,19 +1325,29 @@ pub async fn bills_list_handler(
         })
         .collect();
 
-    let payload = json!({
-        "total": pagination.total,
-        "page": pagination.page,
-        "pageSize": pagination.page_size,
-        "totalPages": pagination.total_pages,
-        "filterOptions": {
-            "fiscalYears": opt_fys.into_iter().collect::<Vec<_>>(),
-            "branches": opt_branches.into_iter().collect::<Vec<_>>(),
-            "users": opt_users.into_iter().collect::<Vec<_>>(),
-            "paymentMethods": opt_payment_methods.into_iter().collect::<Vec<_>>(),
-        },
-        "rows": rows,
-    });
+    let payload = if include_filter_options {
+        json!({
+            "total": pagination.total,
+            "page": pagination.page,
+            "pageSize": pagination.page_size,
+            "totalPages": pagination.total_pages,
+            "filterOptions": {
+                "fiscalYears": opt_fys.into_iter().collect::<Vec<_>>(),
+                "branches": opt_branches.into_iter().collect::<Vec<_>>(),
+                "users": opt_users.into_iter().collect::<Vec<_>>(),
+                "paymentMethods": opt_payment_methods.into_iter().collect::<Vec<_>>(),
+            },
+            "rows": rows,
+        })
+    } else {
+        json!({
+            "total": pagination.total,
+            "page": pagination.page,
+            "pageSize": pagination.page_size,
+            "totalPages": pagination.total_pages,
+            "rows": rows,
+        })
+    };
 
     json_response_with_etag(&req, &etag, &payload)
 }
@@ -1207,6 +1372,8 @@ pub struct MembersListQuery {
     pub sort_by: Option<String>,
     #[serde(alias = "sort_dir")]
     pub sort_dir: Option<String>,
+    #[serde(alias = "include_filter_options")]
+    pub include_filter_options: Option<bool>,
 }
 
 fn vehicle_matches_member_key_set(
@@ -1313,9 +1480,17 @@ pub async fn members_counts_handler(
     );
 
     let qfp = query_fingerprint(&req);
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::SettingResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::BillResource,
+        ResourceName::VehicleResource,
+        ResourceName::MemberResource,
+        ResourceName::VehicleHistoryResource,
+    ]);
     let etag = make_etag(&[
         "members/counts",
-        &cache.global_version().to_string(),
+        &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
     ]);
@@ -1520,9 +1695,17 @@ pub async fn members_list_handler(
         non_empty_opt(q.sangh_branch.as_deref()),
     );
     let qfp = query_fingerprint(&req);
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::SettingResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::BillResource,
+        ResourceName::VehicleResource,
+        ResourceName::MemberResource,
+        ResourceName::VehicleHistoryResource,
+    ]);
     let etag = make_etag(&[
         "members/list/v2",
-        &cache.global_version().to_string(),
+        &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
     ]);
@@ -2211,38 +2394,22 @@ pub struct VehicleComplianceArrearsQuery {
     #[serde(alias = "overdue_age")]
     pub overdue_age: Option<String>,
     pub search: Option<String>,
+    #[serde(alias = "sort_by")]
+    pub sort_by: Option<String>,
+    #[serde(alias = "sort_order")]
+    pub sort_order: Option<String>,
+    #[serde(alias = "hydrate_compliance")]
+    pub hydrate_compliance: Option<bool>,
     pub page: Option<usize>,
     #[serde(alias = "page_size")]
     pub page_size: Option<usize>,
 }
 
-fn extract_compliance_expiry(inner: &Value, doc_keys: &[&str]) -> (String, Option<NaiveDate>) {
-    let comp = inner.get("Compliance").or_else(|| inner.get("compliance"));
-    let doc_obj = comp.and_then(|c| doc_keys.iter().find_map(|k| c.get(*k)));
-    let raw = doc_obj
-        .map(|d| {
-            s_field(
-                d,
-                &[
-                    "ExpiryAd",
-                    "expiryAd",
-                    "ExpiryBs",
-                    "expiryBs",
-                    "expiryDate",
-                    "ExpiryDate",
-                    "validUntil",
-                    "ValidUntil",
-                    "nextRenewalDate",
-                ],
-            )
-        })
-        .unwrap_or_default();
-    let parsed = if raw.is_empty() {
-        None
-    } else {
-        parse_naive_date_converting_bs_to_ad(&raw)
-    };
-    (raw, parsed)
+fn is_document_compliance_view(view_lower: &str) -> bool {
+    matches!(
+        view_lower,
+        "insurance" | "bluebook" | "routepermit" | "route_permit" | "checkpass" | "check_pass"
+    )
 }
 
 fn overdue_age_matches(overdue_days: Option<i64>, filter_raw: Option<&str>) -> bool {
@@ -2296,9 +2463,16 @@ pub async fn vehicles_compliance_arrears_handler(
         non_empty_opt(q.sangh_branch.as_deref()),
     );
     let qfp = query_fingerprint(&req);
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::VehicleResource,
+        ResourceName::BillResource,
+        ResourceName::SettingResource,
+    ]);
+    let comp_ver = crate::tqms_integration::compliance_cache_version().to_string();
     let etag = make_etag(&[
         "vehicles/compliance/arrears",
-        &cache.global_version().to_string(),
+        &ver_fp,
+        &comp_ver,
         &format!("{tenant_ctx:?}"),
         &qfp,
     ]);
@@ -2308,6 +2482,8 @@ pub async fn vehicles_compliance_arrears_handler(
 
     let view = q.view.as_deref().unwrap_or("membership").trim();
     let view_lower = view.to_ascii_lowercase();
+    let is_doc_view = is_document_compliance_view(&view_lower);
+    let hydrate_compliance = q.hydrate_compliance.unwrap_or(true);
     let branch_filter = q
         .branch
         .as_deref()
@@ -2356,42 +2532,39 @@ pub async fn vehicles_compliance_arrears_handler(
             &vf.vehicle_number,
         );
 
+        let ttl_comp = if is_doc_view {
+            crate::tqms_integration::get_cached_compliance_for_plate(&s_data, &vf.vehicle_number)
+        } else {
+            None
+        };
+        let local_comp =
+            crate::tqms_integration::extract_normalized_compliance_from_vehicle(inner);
+        let effective_comp = if let Some(ref c) = ttl_comp {
+            crate::tqms_integration::merge_tqms_details_and_documents_to_compliance(
+                Some(&local_comp),
+                None,
+                None,
+            )
+            .pipe_merge_sections(c)
+        } else {
+            local_comp
+        };
+        let row_hydrated = !is_doc_view
+            || ttl_comp.is_some()
+            || crate::tqms_integration::has_sufficient_document_compliance(
+                &effective_comp,
+                &view_lower,
+            );
+
         let (include, expiry_date_str, parsed_expiry_date, comp_status) = match view_lower.as_str()
         {
-            "insurance" => {
-                let (s, d) = extract_compliance_expiry(inner, &["Insurance", "insurance"]);
-                let st = match d {
-                    Some(exp) if exp < today => "expired",
-                    Some(_) => "valid",
-                    None => "unknown",
-                };
-                (true, s, d, st)
-            }
-            "bluebook" => {
-                let (s, d) = extract_compliance_expiry(inner, &["Bluebook", "bluebook"]);
-                let st = match d {
-                    Some(exp) if exp < today => "expired",
-                    Some(_) => "valid",
-                    None => "unknown",
-                };
-                (true, s, d, st)
-            }
-            "routepermit" | "route_permit" => {
-                let (s, d) = extract_compliance_expiry(inner, &["RoutePermit", "routePermit"]);
-                let st = match d {
-                    Some(exp) if exp < today => "expired",
-                    Some(_) => "valid",
-                    None => "unknown",
-                };
-                (true, s, d, st)
-            }
-            "checkpass" | "check_pass" => {
-                let (s, d) = extract_compliance_expiry(inner, &["CheckPass", "checkPass"]);
-                let st = match d {
-                    Some(exp) if exp < today => "expired",
-                    Some(_) => "valid",
-                    None => "unknown",
-                };
+            "insurance" | "bluebook" | "routepermit" | "route_permit" | "checkpass"
+            | "check_pass" => {
+                let (s, d, st) = crate::tqms_integration::extract_compliance_expiry_and_status(
+                    &effective_comp,
+                    &view_lower,
+                    today,
+                );
                 (true, s, d, st)
             }
             "neverbilled" | "never_billed" => {
@@ -2472,6 +2645,7 @@ pub async fn vehicles_compliance_arrears_handler(
         }
 
         matched.push(json!({
+            "key": vf.vehicle_id,
             "id": vf.id,
             "vehicleId": vf.vehicle_id,
             "vehicleNumber": vf.vehicle_number,
@@ -2484,26 +2658,124 @@ pub async fn vehicles_compliance_arrears_handler(
             "lastBillingDate": latest_receipt.map(|lr| lr.billing_date.as_str()).unwrap_or(""),
             "expiryDate": expiry_date_str,
             "complianceStatus": comp_status,
+            "complianceHydrated": row_hydrated,
+            "compliance": effective_comp,
             "overdueDays": overdue_days.unwrap_or(0),
         }));
     }
 
+    let sort_by_raw = q.sort_by.as_deref().map(str::trim).unwrap_or("");
+    let sort_order_raw = q.sort_order.as_deref().map(str::trim).unwrap_or("");
     matched.sort_by(|a, b| {
-        b["overdueDays"]
-            .as_i64()
-            .unwrap_or(0)
-            .cmp(&a["overdueDays"].as_i64().unwrap_or(0))
-            .then_with(|| {
+        if sort_by_raw.eq_ignore_ascii_case("vehicleNumber") {
+            let asc = !sort_order_raw.eq_ignore_ascii_case("desc");
+            let ord = a["vehicleNumber"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["vehicleNumber"].as_str().unwrap_or(""));
+            if asc { ord } else { ord.reverse() }
+        } else if sort_by_raw.eq_ignore_ascii_case("expiryDate") {
+            let asc = !sort_order_raw.eq_ignore_ascii_case("desc");
+            let da = non_empty_opt(a["expiryDate"].as_str())
+                .and_then(parse_naive_date_converting_bs_to_ad);
+            let db = non_empty_opt(b["expiryDate"].as_str())
+                .and_then(parse_naive_date_converting_bs_to_ad);
+            let ord = match (da, db) {
+                (Some(x), Some(y)) => {
+                    let o = x.cmp(&y);
+                    if asc { o } else { o.reverse() }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            ord.then_with(|| {
                 a["vehicleNumber"]
                     .as_str()
                     .unwrap_or("")
                     .cmp(b["vehicleNumber"].as_str().unwrap_or(""))
             })
+        } else {
+            let desc = if sort_order_raw.eq_ignore_ascii_case("asc") {
+                false
+            } else {
+                true
+            };
+            let ord = a["overdueDays"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&b["overdueDays"].as_i64().unwrap_or(0));
+            let primary = if desc { ord.reverse() } else { ord };
+            primary.then_with(|| {
+                a["vehicleNumber"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["vehicleNumber"].as_str().unwrap_or(""))
+            })
+        }
     });
 
     let page = q.page.unwrap_or(1);
     let page_size = q.page_size.unwrap_or(25).clamp(1, 100);
-    let (rows, pagination) = paginate(&matched, page, page_size, 100);
+    let (rows_slice, pagination) = paginate(&matched, page, page_size, 100);
+    let mut rows: Vec<Value> = rows_slice.to_vec();
+    drop(cache);
+
+    if is_doc_view && hydrate_compliance {
+        let missing_plates: Vec<String> = rows
+            .iter()
+            .filter(|r| {
+                !r["complianceHydrated"].as_bool().unwrap_or(false)
+                    && !crate::tqms_integration::has_sufficient_document_compliance(
+                        &r["compliance"],
+                        &view_lower,
+                    )
+            })
+            .filter_map(|r| non_empty_opt(r["vehicleNumber"].as_str()).map(String::from))
+            .collect();
+
+        if !missing_plates.is_empty() {
+            let hydrated_map =
+                crate::tqms_integration::hydrate_vehicle_compliance_batch(&s_data, &missing_plates)
+                    .await;
+            if !hydrated_map.is_empty() {
+                for row in &mut rows {
+                    let plate = row["vehicleNumber"].as_str().unwrap_or("").to_string();
+                    if let Some(fresh_comp) = hydrated_map.get(&plate) {
+                        let merged = row["compliance"].clone().pipe_merge_sections(fresh_comp);
+                        let (exp_str, exp_date, comp_st) =
+                            crate::tqms_integration::extract_compliance_expiry_and_status(
+                                &merged,
+                                &view_lower,
+                                today,
+                            );
+                        let ov = exp_date
+                            .and_then(|exp| {
+                                let d = today.signed_duration_since(exp).num_days();
+                                (d > 0).then_some(d)
+                            })
+                            .unwrap_or(0);
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.insert("compliance".to_string(), merged);
+                            obj.insert("complianceHydrated".to_string(), Value::Bool(true));
+                            if obj
+                                .get("expiryDate")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| s.is_empty())
+                            {
+                                obj.insert("expiryDate".to_string(), Value::String(exp_str));
+                                obj.insert(
+                                    "complianceStatus".to_string(),
+                                    Value::String(comp_st.to_string()),
+                                );
+                                obj.insert("overdueDays".to_string(), json!(ov));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let payload = json!({
         "view": view,
@@ -2514,6 +2786,346 @@ pub async fn vehicles_compliance_arrears_handler(
         "rows": rows,
     });
     json_response_with_etag(&req, &etag, &payload)
+}
+
+trait MergeComplianceSectionsExt {
+    fn pipe_merge_sections(self, incoming: &Value) -> Value;
+}
+
+impl MergeComplianceSectionsExt for Value {
+    fn pipe_merge_sections(mut self, incoming: &Value) -> Value {
+        if let (Some(dst_root), Some(src_root)) = (self.as_object_mut(), incoming.as_object()) {
+            for sec in ["insurance", "bluebook", "checkPass", "routePermit"] {
+                if let Some(src_sec) = src_root.get(sec).and_then(Value::as_object) {
+                    let dst_sec = dst_root
+                        .entry(sec.to_string())
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(dst_map) = dst_sec.as_object_mut() {
+                        for (k, v) in src_sec {
+                            if !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                                dst_map.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self
+    }
+}
+
+// =========================================================================
+// 4.7B GET /api/v1/bills/by-vehicle & GET /api/v1/billing-rules/active
+// =========================================================================
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BillsByVehicleQuery {
+    #[serde(alias = "vehicle_number")]
+    pub vehicle_number: Option<String>,
+    #[serde(alias = "vehicle_id")]
+    pub vehicle_id: Option<String>,
+    #[serde(alias = "alt_vehicle_numbers")]
+    pub alt_vehicle_numbers: Option<String>,
+    #[serde(alias = "alt_vehicle_ids")]
+    pub alt_vehicle_ids: Option<String>,
+    pub limit: Option<usize>,
+    #[serde(alias = "sangh_branch")]
+    pub sangh_branch: Option<String>,
+}
+
+fn push_comma_tokens(raw: Option<&str>, out: &mut Vec<String>) {
+    let Some(s) = raw else {
+        return;
+    };
+    for part in s.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+}
+
+fn bill_sort_timestamp(res: &DatabaseResource) -> (String, String, i32) {
+    let inner = res.inner_content.as_ref().unwrap_or(&Value::Null);
+    let pay_d = s_field(inner, &["paymentDate", "payment_date", "paidAt"]);
+    let bill_d = s_field(inner, &["billingDate", "billing_date", "createdAt"]);
+    (pay_d, bill_d, res.id.unwrap_or(0))
+}
+
+pub async fn bills_by_vehicle_handler(
+    req: HttpRequest,
+    query: web::Query<BillsByVehicleQuery>,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    if let Some(denied) = enforce_read_resource(&req, &s_data, ResourceName::BillResource).await {
+        return denied;
+    }
+
+    let q = query.into_inner();
+    let mut vehicle_numbers: Vec<String> = Vec::new();
+    push_comma_tokens(q.vehicle_number.as_deref(), &mut vehicle_numbers);
+    push_comma_tokens(q.alt_vehicle_numbers.as_deref(), &mut vehicle_numbers);
+
+    let mut vehicle_ids: Vec<String> = Vec::new();
+    push_comma_tokens(q.vehicle_id.as_deref(), &mut vehicle_ids);
+    push_comma_tokens(q.alt_vehicle_ids.as_deref(), &mut vehicle_ids);
+
+    if vehicle_numbers.is_empty() && vehicle_ids.is_empty() {
+        return HttpResponse::BadRequest().json(json!({
+            "error": "At least one of vehicleNumber or vehicleId is required"
+        }));
+    }
+
+    ensure_cache_buckets_loaded(
+        &s_data,
+        &[ResourceName::BillResource, ResourceName::VehicleHistoryResource],
+    )
+    .await;
+    ensure_reports_fresh_if_needed(&s_data).await;
+
+    let cache = s_data.cache.read().await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+        &req,
+        &cache,
+        non_empty_opt(q.sangh_branch.as_deref()),
+    );
+    let qfp = query_fingerprint(&req);
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::BillResource,
+        ResourceName::VehicleHistoryResource,
+    ]);
+    let etag = make_etag(&[
+        "bills/by-vehicle",
+        &ver_fp,
+        &format!("{tenant_ctx:?}"),
+        &qfp,
+    ]);
+    if if_none_match_matches(&req, &etag) {
+        return json_response_with_etag(&req, &etag, &Value::Null);
+    }
+
+    let mut target_plates: HashSet<String> = HashSet::new();
+    for num in &vehicle_numbers {
+        let ascii = narayani_core::normalize_ascii_digits(num);
+        if let Some(norm) = normalize_vehicle_number(&ascii) {
+            target_plates.insert(norm);
+        }
+        if let Some(canon) = canonical_normalized_key(&ascii) {
+            target_plates.insert(canon);
+        }
+    }
+    let mut target_vids: HashSet<String> = vehicle_ids
+        .iter()
+        .map(|s| narayani_core::normalize_ascii_digits(s))
+        .collect();
+
+    // Expand across VehicleHistoryResource links if available so historical plates/IDs resolve together
+    if let Ok(histories) = cache.read_all(ResourceName::VehicleHistoryResource) {
+        for hist in histories {
+            if !tenant_ctx.allows_resource(hist) {
+                continue;
+            }
+            let Some(inner) = hist.inner_content.as_ref() else {
+                continue;
+            };
+            let (_, h_vids, h_norms) =
+                crate::vehicle_history::extract_all_identifiers_from_history(inner);
+            if h_vids.iter().any(|v| target_vids.contains(v))
+                || h_norms.iter().any(|n| target_plates.contains(n))
+            {
+                target_vids.extend(h_vids);
+                target_plates.extend(h_norms);
+            }
+        }
+    }
+
+    let mut deduped: HashMap<i32, DatabaseResource> = HashMap::new();
+    let mut fallback_unkeyed: Vec<DatabaseResource> = Vec::new();
+    for bill in cache
+        .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
+        .unwrap_or_default()
+    {
+        if !is_non_null_tombstone(bill) {
+            continue;
+        }
+        let Some(inner) = bill.inner_content.as_ref() else {
+            continue;
+        };
+        let (b_vid_opt, b_vnum_opt) = narayani_core::extract_bill_vehicle(inner);
+        let vid_matched = b_vid_opt
+            .as_deref()
+            .is_some_and(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(v)));
+        let tqms_vid_matched = inner
+            .pointer("/vehicle/tqmsVehicleId")
+            .and_then(|v| extract_string_or_int(Some(v)))
+            .is_some_and(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(&v)));
+        let num_matched = b_vnum_opt.is_some_and(|vn| {
+            normalize_vehicle_number(vn).is_some_and(|n| target_plates.contains(&n))
+                || canonical_normalized_key(vn).is_some_and(|c| target_plates.contains(&c))
+        });
+
+        if !(vid_matched || tqms_vid_matched || num_matched) {
+            continue;
+        }
+        if let Some(bid) = bill.id {
+            deduped.entry(bid).or_insert_with(|| bill.clone());
+        } else {
+            fallback_unkeyed.push(bill.clone());
+        }
+    }
+
+    let mut matched: Vec<DatabaseResource> = deduped.into_values().chain(fallback_unkeyed).collect();
+    matched.sort_by(|a, b| bill_sort_timestamp(b).cmp(&bill_sort_timestamp(a)));
+
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let total = matched.len();
+    matched.truncate(limit);
+
+    let payload = json!({
+        "items": matched,
+        "total": total,
+        "matchedBy": {
+            "vehicleNumbers": vehicle_numbers,
+            "vehicleIds": vehicle_ids,
+        }
+    });
+    json_response_with_etag(&req, &etag, &payload)
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveBillingRulesQuery {
+    #[serde(alias = "fiscal_year")]
+    pub fiscal_year: Option<String>,
+    #[serde(alias = "resource_type")]
+    pub resource_type: Option<String>,
+    #[serde(alias = "sangh_branch")]
+    pub sangh_branch: Option<String>,
+    #[serde(alias = "include_inactive")]
+    pub include_inactive: Option<bool>,
+}
+
+pub async fn active_billing_rules_handler(
+    req: HttpRequest,
+    query: web::Query<ActiveBillingRulesQuery>,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    if let Some(denied) =
+        enforce_read_resource(&req, &s_data, ResourceName::BillingRuleResource).await
+    {
+        return denied;
+    }
+
+    ensure_cache_buckets_loaded(
+        &s_data,
+        &[ResourceName::BillingRuleResource, ResourceName::SettingResource],
+    )
+    .await;
+
+    let q = query.into_inner();
+    let cache = s_data.cache.read().await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+        &req,
+        &cache,
+        non_empty_opt(q.sangh_branch.as_deref()),
+    );
+    let qfp = query_fingerprint(&req);
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::BillingRuleResource,
+        ResourceName::SettingResource,
+    ]);
+    let etag = make_etag(&[
+        "billing-rules/active",
+        &ver_fp,
+        &format!("{tenant_ctx:?}"),
+        &qfp,
+    ]);
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_cache_control(
+            &req,
+            &etag,
+            "private, max-age=60, must-revalidate",
+            &Value::Null,
+        );
+    }
+
+    let settings = cache.cached_settings_ref();
+    let current_start = current_bs_fiscal_year_start_year();
+    let fy_selector = generate_fiscal_year_selector(&settings.fiscal_year.selector, current_start);
+    let requested_fy = q
+        .fiscal_year
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(canonical_fiscal_year_short);
+    let active_fy_canon = requested_fy
+        .clone()
+        .unwrap_or_else(|| canonical_fiscal_year_short(&fy_selector.current_fiscal_year));
+    let fy_filter_active = q
+        .fiscal_year
+        .as_deref()
+        .is_none_or(|s| !s.trim().eq_ignore_ascii_case("all"));
+    let include_inactive = q.include_inactive.unwrap_or(false);
+    let rtype_filter = q
+        .resource_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_uppercase);
+
+    let mut items: Vec<DatabaseResource> = cache
+        .read_all_scoped(ResourceName::BillingRuleResource, &tenant_ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| is_non_null_tombstone(r))
+        .filter(|r| {
+            let Some(inner) = r.inner_content.as_ref() else {
+                return false;
+            };
+            if !include_inactive {
+                let st = s_field(inner, &["status", "Status"]);
+                if !st.is_empty() && !st.eq_ignore_ascii_case("ACTIVE") {
+                    return false;
+                }
+            }
+            if let Some(ref rt) = rtype_filter {
+                let r_type = s_field(inner, &["resourceType", "resource_type"]).to_ascii_uppercase();
+                if r_type != *rt {
+                    return false;
+                }
+            }
+            if fy_filter_active {
+                let rule_fy = s_field(inner, &["fiscalYear", "fiscal_year"]);
+                if !rule_fy.is_empty() && canonical_fiscal_year_short(&rule_fy) != active_fy_canon {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    items.sort_by_key(|r| {
+        let order = r
+            .inner_content
+            .as_ref()
+            .and_then(|i| i.get("displayOrder").and_then(Value::as_i64))
+            .unwrap_or(i64::MAX);
+        (order, r.id.unwrap_or(i32::MAX))
+    });
+
+    let payload = json!({
+        "fiscalYear": active_fy_canon,
+        "total": items.len(),
+        "items": items,
+    });
+    crate::http_cache::json_response_with_cache_control(
+        &req,
+        &etag,
+        "private, max-age=60, must-revalidate",
+        &payload,
+    )
 }
 
 // =========================================================================
@@ -2552,9 +3164,17 @@ pub async fn platform_overview_handler(
     let known_branches = crate::access::collect_all_known_sthaniya_branches(&s_data).await;
 
     let cache = s_data.cache.read().await;
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::BranchResource,
+        ResourceName::VehicleResource,
+        ResourceName::BillResource,
+        ResourceName::SettingResource,
+        ResourceName::ActionLogsResource,
+        ResourceName::AuditTrailResource,
+    ]);
     let etag = make_etag(&[
         "platform/overview",
-        &cache.global_version().to_string(),
+        &ver_fp,
         &users.len().to_string(),
     ]);
     if if_none_match_matches(&req, &etag) {
@@ -3925,5 +4545,458 @@ mod tests {
             .collect();
         assert!(blist_2_nums.contains(&"OLD-BILL-777".to_string()));
         assert!(!blist_2_nums.contains(&"Province-4-01-KA-7770".to_string()));
+    }
+
+    #[actix_web::test]
+    async fn test_backend_optimizations_bootstrap_etags_arrears_by_vehicle_and_active_rules() {
+        let (s_data, _super_tok, lb_admin_tok, _ots_op_tok) = setup_full_test_server().await;
+
+        {
+            let mut cache = s_data.cache.write().await;
+            // Enrich branch 1 & add duplicate LB branch (id=11) + BillingEntityResource
+            cache.write(
+                ResourceName::BranchResource,
+                1,
+                DatabaseResource {
+                    id: Some(1),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(json!({
+                        "id": "1",
+                        "code": "MAIN",
+                        "name": "Main Branch",
+                        "status": "ACTIVE",
+                        "address": "Bharatpur-10",
+                        "phone": "056-500001",
+                        "contactPerson": "Branch Lead",
+                        "billingEntityIds": [1],
+                        "allowManualReceiptAmountOverride": true,
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BranchResource,
+                11,
+                DatabaseResource {
+                    id: Some(11),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(json!({
+                        "id": "11",
+                        "code": "MAIN",
+                        "name": "Main Branch",
+                        "status": "ACTIVE",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingEntityResource,
+                1,
+                DatabaseResource {
+                    id: Some(1),
+                    resource_name: Some(ResourceName::BillingEntityResource),
+                    inner_content: Some(json!({
+                        "name": "Narayani Sangh",
+                        "nameNepali": "नारायणी यातायात संघ",
+                        "officeAddress": "Narayangadh"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+
+            // Seed dedicated compliance vehicle for isolated arrears assertion
+            cache.write(
+                ResourceName::VehicleResource,
+                299,
+                DatabaseResource {
+                    id: Some(299),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "49991",
+                        "VehicleNumber": "TEST-99-KA-9991",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Compliance Owner", "Type": "Main Owner", "Phone": "9800000099" }],
+                        "Compliance": {
+                            "Insurance": {
+                                "StartBs": "2076-01-01",
+                                "ExpiryAd": "2020-01-01",
+                                "Company": "Test Insurance"
+                            }
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+
+            // Seed > 16 distinct vehicle types to test top-15 + Other trimming
+            for i in 0..17 {
+                cache.write(
+                    ResourceName::VehicleResource,
+                    200 + i,
+                    DatabaseResource {
+                        id: Some(200 + i),
+                        resource_name: Some(ResourceName::VehicleResource),
+                        inner_content: Some(json!({
+                            "VehicleId": (40000 + i).to_string(),
+                            "VehicleNumber": format!("NA-01-KA-{:04}", 2000 + i),
+                            "VehicleType": format!("Type-{i:02}"),
+                            "sanghBranch": "Loadboard sthaniya",
+                            "Registration": { "Status": "ACTIVE" },
+                            "Owners": [{ "Name": "Test Owner", "Type": "Main Owner", "Phone": "9800000000" }]
+                        })),
+                        external_content: None,
+                        sangh_branch: Some("Loadboard sthaniya".into()),
+                    },
+                );
+            }
+
+            // Seed BillingRules: 1 active 2083/84, 1 inactive 2083/84, 1 active 2080/81
+            cache.write(
+                ResourceName::BillingRuleResource,
+                50,
+                DatabaseResource {
+                    id: Some(50),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(json!({
+                        "name": "Active 2083 Rule",
+                        "status": "ACTIVE",
+                        "fiscalYear": "2083/84",
+                        "resourceType": "FEE_RULE",
+                        "displayOrder": 2
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                51,
+                DatabaseResource {
+                    id: Some(51),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(json!({
+                        "name": "Inactive 2083 Rule",
+                        "status": "INACTIVE",
+                        "fiscalYear": "2083/84",
+                        "resourceType": "FEE_RULE",
+                        "displayOrder": 3
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                52,
+                DatabaseResource {
+                    id: Some(52),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(json!({
+                        "name": "Old 2080 Rule",
+                        "status": "ACTIVE",
+                        "fiscalYear": "2080/81",
+                        "resourceType": "FEE_RULE",
+                        "displayOrder": 1
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/bootstrap")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("", web::get().to(bootstrap_handler)),
+                )
+                .service(
+                    web::scope("/api/v1/dashboard")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/overview", web::get().to(dashboard_overview_handler)),
+                )
+                .service(
+                    web::scope("/api/v1/bills")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/list", web::get().to(bills_list_handler))
+                        .route("/by-vehicle", web::get().to(bills_by_vehicle_handler)),
+                )
+                .service(
+                    web::scope("/api/v1/billing-rules")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/active", web::get().to(active_billing_rules_handler)),
+                )
+                .service(
+                    web::scope("/api/v1/members")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .configure(members::configure_routes),
+                )
+                .service(
+                    web::scope("/api/v1/vehicles")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route(
+                            "/compliance/arrears",
+                            web::get().to(vehicles_compliance_arrears_handler),
+                        ),
+                ),
+        )
+        .await;
+
+        // 1. Bootstrap returns deduplicated enriched branch & billingEntities & reconciled user.branchId
+        let boot_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bootstrap")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(boot_resp.status(), StatusCode::OK);
+        let boot_etag = boot_resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let boot: Value = actix_test::read_body_json(boot_resp).await;
+        assert_eq!(boot["branches"].as_array().unwrap().len(), 1);
+        assert_eq!(boot["branches"][0]["id"], "1");
+        assert_eq!(boot["branches"][0]["address"], "Bharatpur-10");
+        assert_eq!(boot["branches"][0]["contactPerson"], "Branch Lead");
+        assert_eq!(boot["branches"][0]["allowManualReceiptAmountOverride"], true);
+        assert_eq!(boot["branches"][0]["billingEntityIds"], json!(["1"]));
+        assert_eq!(boot["billingEntities"].as_array().unwrap().len(), 1);
+        assert_eq!(boot["billingEntities"][0]["name"], "Narayani Sangh");
+        assert_eq!(boot["user"]["branchId"], "1");
+
+        // Write an AuditTrailResource -> must NOT invalidate bootstrap/overview/members ETags!
+        {
+            s_data.cache.write().await.write(
+                ResourceName::AuditTrailResource,
+                900,
+                DatabaseResource {
+                    id: Some(900),
+                    resource_name: Some(ResourceName::AuditTrailResource),
+                    inner_content: Some(json!({ "action": "READ" })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+        }
+
+        let boot_304 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bootstrap")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .insert_header((header::IF_NONE_MATCH, boot_etag.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(boot_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 2. Dashboard overview ETag 304 after audit write + top-15 vehicleBreakdown trimming vs fullBreakdown
+        let ov_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/dashboard/overview?fiscalYear=2083/84")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(ov_resp.status(), StatusCode::OK);
+        let ov_etag = ov_resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let ov: Value = actix_test::read_body_json(ov_resp).await;
+        let vb = ov["vehicleBreakdown"].as_array().unwrap();
+        assert_eq!(vb.len(), 16);
+        assert_eq!(vb.last().unwrap()["label"], "अन्य");
+        assert_eq!(vb.last().unwrap()["isOther"], true);
+        assert!(ov["vehicleBreakdownTotalTypes"].as_u64().unwrap() >= 17);
+
+        let ov_full: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/dashboard/overview?fiscalYear=2083/84&fullBreakdown=true")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert!(ov_full["vehicleBreakdown"].as_array().unwrap().len() >= 17);
+
+        {
+            s_data.cache.write().await.write(
+                ResourceName::ActionLogsResource,
+                901,
+                DatabaseResource {
+                    id: Some(901),
+                    resource_name: Some(ResourceName::ActionLogsResource),
+                    inner_content: Some(json!({ "action": "READ" })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+        }
+
+        let ov_304 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/dashboard/overview?fiscalYear=2083/84")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .insert_header((header::IF_NONE_MATCH, ov_etag.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(ov_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 3. Members counts & list deterministic 304
+        for uri in [
+            "/api/v1/members/counts?fiscalYear=2083/84",
+            "/api/v1/members/list?tab=all&fiscalYear=2083/84&page=1&pageSize=10",
+        ] {
+            let r1 = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri(uri)
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(r1.status(), StatusCode::OK);
+            let etag = r1.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+            let r2 = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri(uri)
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .insert_header((header::IF_NONE_MATCH, etag.as_str()))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        }
+
+        // 4. bills/list includeFilterOptions=false & bills/by-vehicle deduplication
+        let blist_no_opts: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/bills/list?fiscalYear=2083/84&includeFilterOptions=false")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert!(blist_no_opts.get("filterOptions").is_none());
+
+        let by_v_bad = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/by-vehicle")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(by_v_bad.status(), StatusCode::BAD_REQUEST);
+
+        let by_v_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/by-vehicle?vehicleNumber=RA-9-GA-9990&vehicleId=34482")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(by_v_resp.status(), StatusCode::OK);
+        let by_v: Value = actix_test::read_body_json(by_v_resp).await;
+        assert_eq!(by_v["total"], 2);
+        assert_eq!(by_v["items"].as_array().unwrap().len(), 2);
+        assert_eq!(by_v["items"][0]["inner_content"]["receiptNumber"], "MAIN.300");
+
+        // 5. Compliance arrears returns embedded compliance + complianceHydrated + sortBy
+        let arrears: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/vehicles/compliance/arrears?view=insurance&search=TEST-99-KA-9991&sortBy=vehicleNumber&sortOrder=asc&hydrateCompliance=false")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(arrears["rows"][0]["key"], "49991");
+        assert!(arrears["rows"][0]["compliance"].is_object());
+        assert_eq!(arrears["rows"][0]["complianceHydrated"], true);
+        assert_eq!(arrears["rows"][0]["compliance"]["insurance"]["ExpiryAd"], "2020-01-01");
+        assert_eq!(arrears["rows"][0]["compliance"]["insurance"]["Company"], "Test Insurance");
+
+        // 6. billing-rules/active scopes by fiscalYear + status=ACTIVE and emits max-age=60, must-revalidate
+        let rules_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/billing-rules/active?fiscalYear=2083/84&resourceType=FEE_RULE")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(rules_resp.status(), StatusCode::OK);
+        assert_eq!(
+            rules_resp.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "private, max-age=60, must-revalidate"
+        );
+        let rules_body: Value = actix_test::read_body_json(rules_resp).await;
+        assert_eq!(rules_body["total"], 1);
+        assert_eq!(rules_body["items"][0]["inner_content"]["name"], "Active 2083 Rule");
     }
 }

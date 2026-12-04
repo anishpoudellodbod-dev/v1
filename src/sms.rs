@@ -407,12 +407,20 @@ fn extract_vehicle_sms_contact(
 }
 
 /// GET /api/v1/sms/templates — Lists SMS templates generated dynamically from `SettingResource`.
-pub async fn list_sms_templates(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
+pub async fn list_sms_templates(
+    req: actix_web::HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
     let templates = generate_templates_from_server_data(&s_data).await;
     let setting_sms = find_sms_notification_settings_in_server_data(&s_data).await;
     let resolved_cfg = SmsConfig::from_setting_or_env(setting_sms.as_ref());
+    let settings_ver = s_data
+        .cache
+        .read()
+        .await
+        .resource_version(ResourceName::SettingResource);
 
-    HttpResponse::Ok().json(serde_json::json!({
+    let payload = serde_json::json!({
         "source": "SettingResource",
         "enabled": resolved_cfg.enabled,
         "provider": resolved_cfg.provider,
@@ -422,7 +430,9 @@ pub async fn list_sms_templates(s_data: web::Data<Arc<ServerData>>) -> HttpRespo
         "campaignId": resolved_cfg.campaign_id,
         "defaultCountryCode": resolved_cfg.default_country_code.unwrap_or_default(),
         "templates": templates,
-    }))
+    });
+    let etag = crate::http_cache::json_value_etag(&format!("sms/templates/v{settings_ver}"), &payload);
+    crate::http_cache::json_response_with_cache_control(&req, &etag, "private, max-age=120", &payload)
 }
 
 /// GET /api/v1/sms/templates/{template_id} — Returns a generated SMS template by ID or alias.

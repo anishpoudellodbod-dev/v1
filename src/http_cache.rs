@@ -60,6 +60,26 @@ pub fn if_none_match_matches(req: &HttpRequest, etag: &str) -> bool {
     })
 }
 
+/// Serializes `body` as JSON with `ETag` and custom `Cache-Control`,
+/// or returns `304 Not Modified` when `If-None-Match` matches.
+pub fn json_response_with_cache_control<T: Serialize>(
+    req: &HttpRequest,
+    etag: &str,
+    cache_control: &str,
+    body: &T,
+) -> HttpResponse {
+    if if_none_match_matches(req, etag) {
+        return HttpResponse::NotModified()
+            .insert_header((header::ETAG, etag))
+            .insert_header((header::CACHE_CONTROL, cache_control))
+            .finish();
+    }
+    HttpResponse::Ok()
+        .insert_header((header::ETAG, etag))
+        .insert_header((header::CACHE_CONTROL, cache_control))
+        .json(body)
+}
+
 /// Serializes `body` as JSON with `ETag` and `Cache-Control: private, no-cache`,
 /// or returns `304 Not Modified` when `If-None-Match` matches.
 pub fn json_response_with_etag<T: Serialize>(
@@ -67,16 +87,7 @@ pub fn json_response_with_etag<T: Serialize>(
     etag: &str,
     body: &T,
 ) -> HttpResponse {
-    if if_none_match_matches(req, etag) {
-        return HttpResponse::NotModified()
-            .insert_header((header::ETAG, etag))
-            .insert_header((header::CACHE_CONTROL, "private, no-cache"))
-            .finish();
-    }
-    HttpResponse::Ok()
-        .insert_header((header::ETAG, etag))
-        .insert_header((header::CACHE_CONTROL, "private, no-cache"))
-        .json(body)
+    json_response_with_cache_control(req, etag, "private, no-cache", body)
 }
 
 /// Returns `false` for dead/tombstone rows whose `inner_content` is SQL `NULL` or JSON `null`.

@@ -489,6 +489,14 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
     );
     push_route(
         &mut routes,
+        "POST",
+        "/api/v1/tqms/vehicles/batch-compliance",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "body": { "vehicleNumbers": [ctx.vehicle_number], "documentType": "insurance" } }),
+        serde_json::json!({ "documentType": "insurance", "count": 1, "items": {} }),
+    );
+    push_route(
+        &mut routes,
         "GET",
         "/api/v1/tqms/sync",
         "Bearer JWT (Admin|SuperAdmin)",
@@ -972,8 +980,24 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         "GET",
         "/api/v1/bills/list",
         "Bearer JWT (User|Admin|Operator|SuperAdmin)",
-        serde_json::json!({ "query": { "page": 1, "pageSize": 10, "fiscalYear": ctx.fiscal_year } }),
+        serde_json::json!({ "query": { "page": 1, "pageSize": 10, "fiscalYear": ctx.fiscal_year, "includeFilterOptions": true } }),
         serde_json::json!({ "total": 0, "page": 1, "pageSize": 10, "totalPages": 0, "filterOptions": {}, "rows": [] }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/bills/by-vehicle",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "query": { "vehicleNumber": ctx.vehicle_number, "vehicleId": 35867, "limit": 50 } }),
+        serde_json::json!({ "items": [], "total": 0, "matchedBy": { "vehicleNumbers": [ctx.vehicle_number], "vehicleIds": ["35867"] } }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/billing-rules/active",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "query": { "fiscalYear": ctx.fiscal_year } }),
+        serde_json::json!({ "fiscalYear": ctx.fiscal_year, "total": 0, "items": [] }),
     );
     push_route(
         &mut routes,
@@ -2664,6 +2688,9 @@ async fn main() -> std::io::Result<()> {
             .allow_any_header()
             .expose_headers([
                 "ETag",
+                "Cache-Control",
+                "Content-Encoding",
+                "Vary",
                 "X-Stream-Format",
                 "X-Batch-Size",
                 "X-Concurrency",
@@ -2835,6 +2862,16 @@ async fn main() -> std::io::Result<()> {
                             ])),
                     )
                     .service(
+                        web::resource("/vehicles/batch-compliance")
+                            .route(web::post().to(tqms_integration::batch_vehicle_compliance))
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
+                                roles::Roles::Admin,
+                                roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
+                            ])),
+                    )
+                    .service(
                         web::resource("/sync")
                             .route(web::get().to(tqms_integration::sync_vehicles_tqms))
                             .wrap(middleware::AuthMiddleware::with_roles(&[
@@ -2903,6 +2940,16 @@ async fn main() -> std::io::Result<()> {
                             ])),
                     )
                     .service(
+                        web::resource("/by-vehicle")
+                            .route(web::get().to(views::bills_by_vehicle_handler))
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
+                                roles::Roles::Admin,
+                                roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
+                            ])),
+                    )
+                    .service(
                         web::resource("/create")
                             .route(web::post().to(billing_actions::create_bill))
                             .wrap(middleware::AuthMiddleware::with_roles(&[
@@ -2941,6 +2988,16 @@ async fn main() -> std::io::Result<()> {
                             .route(web::get().to(billing_actions::get_bill_logs_by_bill_id))
                             .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
                     ),
+            )
+            .service(
+                web::scope("/api/v1/billing-rules")
+                    .wrap(middleware::AuthMiddleware::with_roles(&[
+                        roles::Roles::User,
+                        roles::Roles::Admin,
+                        roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
+                    ]))
+                    .route("/active", web::get().to(views::active_billing_rules_handler)),
             )
             .service(
                 web::scope("/api/v1/vehicles/history")
@@ -3902,5 +3959,33 @@ mod tests {
         assert_eq!(stats2.updated, 0);
         assert_eq!(stats2.created, 0);
         assert_eq!(stats2.failed, 0);
+    }
+
+    #[actix_web::test]
+    async fn test_gzip_compression_middleware_compresses_json_responses() {
+        use actix_web::{http::header, http::StatusCode, test, App};
+
+        let state = MockDbState::default();
+        let (s_data, _) = create_mock_server_data_with_state(state).await;
+        let app = test::init_service(
+            App::new()
+                .wrap(actix_web::middleware::Compress::default())
+                .app_data(s_data)
+                .route("/", web::get().to(server_routes)),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/")
+            .insert_header((header::ACCEPT_ENCODING, "gzip"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
     }
 }

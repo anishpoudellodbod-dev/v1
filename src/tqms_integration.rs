@@ -1,4 +1,4 @@
-use crate::resource::{DatabaseResource, ResourceName::VehicleResource};
+use crate::resource::{DatabaseResource, ResourceName, ResourceName::VehicleResource};
 use crate::ServerData;
 use actix_web::{error::ErrorInternalServerError, http::header, web, Error, HttpRequest, HttpResponse};
 use anyhow::{bail, Context, Result};
@@ -8,8 +8,80 @@ pub use narayani_integrations::tqms::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+use std::sync::{
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc, OnceLock,
+};
 use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+
+const TQMS_DETAILS_DOC_TTL: Duration = Duration::from_secs(60);
+const TQMS_COMPLIANCE_TTL: Duration = Duration::from_secs(600);
+const TQMS_COMPLIANCE_HYDRATE_TIMEOUT: Duration = Duration::from_secs(5);
+const TQMS_MAX_BATCH_COMPLIANCE_PLATES: usize = 50;
+
+#[derive(Clone)]
+struct CachedTtlPayload {
+    payload: Value,
+    fetched_at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedComplianceEntry {
+    compliance: Value,
+    fetched_at: Instant,
+}
+
+static TQMS_DETAILS_CACHE: OnceLock<RwLock<HashMap<(String, String), CachedTtlPayload>>> =
+    OnceLock::new();
+static TQMS_DOCUMENTS_CACHE: OnceLock<RwLock<HashMap<(String, String), CachedTtlPayload>>> =
+    OnceLock::new();
+static TQMS_COMPLIANCE_CACHE: OnceLock<RwLock<HashMap<(String, String), CachedComplianceEntry>>> =
+    OnceLock::new();
+static COMPLIANCE_CACHE_VERSION: AtomicU64 = AtomicU64::new(1);
+
+fn tqms_details_cache() -> &'static RwLock<HashMap<(String, String), CachedTtlPayload>> {
+    TQMS_DETAILS_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn tqms_documents_cache() -> &'static RwLock<HashMap<(String, String), CachedTtlPayload>> {
+    TQMS_DOCUMENTS_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn tqms_compliance_cache() -> &'static RwLock<HashMap<(String, String), CachedComplianceEntry>> {
+    TQMS_COMPLIANCE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[inline]
+pub fn compliance_cache_version() -> u64 {
+    COMPLIANCE_CACHE_VERSION.load(Ordering::Relaxed)
+}
+
+fn tqms_cache_key(s_data: &ServerData, plate: &str) -> Option<(String, String)> {
+    let base = s_data
+        .tqms_client
+        .base_url_key()
+        .unwrap_or("default")
+        .to_string();
+    let normalized = narayani_core::normalize_ascii_digits(plate.trim());
+    let norm_key = narayani_core::normalize_vehicle_number(&normalized)
+        .unwrap_or_else(|| normalize_vehicle_num(&normalized));
+    if norm_key.is_empty() {
+        return None;
+    }
+    Some((base, norm_key))
+}
+
+pub fn get_cached_compliance_for_plate(s_data: &ServerData, plate: &str) -> Option<Value> {
+    let key = tqms_cache_key(s_data, plate)?;
+    let guard = tqms_compliance_cache().try_read().ok()?;
+    let entry = guard.get(&key)?;
+    if entry.fetched_at.elapsed() <= TQMS_COMPLIANCE_TTL {
+        Some(entry.compliance.clone())
+    } else {
+        None
+    }
+}
 
 fn normalize_vehicle_num(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -319,7 +391,28 @@ fn search_cache_vehicles_with_id_lookup_scoped(
         .into_iter()
         .filter_map(|res| {
             let id = res.id;
-            res.inner_content.map(|inner| (id, inner))
+            let ext_meta = res
+                .external_content
+                .as_ref()
+                .and_then(|e| e.get("metadata"))
+                .and_then(Value::as_object)
+                .cloned();
+            res.inner_content.map(|mut inner| {
+                if let Some(obj) = inner.as_object_mut() {
+                    let meta_entry = obj
+                        .entry("metadata".to_string())
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if !meta_entry.is_object() {
+                        *meta_entry = Value::Object(serde_json::Map::new());
+                    }
+                    if let (Some(target_meta), Some(ext)) = (meta_entry.as_object_mut(), ext_meta) {
+                        for (k, v) in ext {
+                            target_meta.entry(k).or_insert(v);
+                        }
+                    }
+                }
+                (id, inner)
+            })
         })
         .collect()
 }
@@ -640,6 +733,292 @@ fn merge_and_annotate_vehicle_results(
     merge_and_annotate_vehicle_results_scoped(cache, params, tqms_result, None)
 }
 
+fn extract_valid_vehicle_type_id(val: &Value) -> Option<Value> {
+    for key in ["VehicleTypeId", "vehicleTypeId", "tqmsVehicleTypeId"] {
+        if let Some(v) = val.get(key) {
+            match v {
+                Value::Number(n) => {
+                    if n.as_i64().is_some_and(|i| i > 0) || n.as_u64().is_some_and(|u| u > 0) {
+                        return Some(Value::Number(n.clone()));
+                    }
+                }
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && trimmed != "0" {
+                        if let Ok(parsed) = trimmed.parse::<i64>() {
+                            return Some(json!(parsed));
+                        }
+                        return Some(Value::String(trimmed.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn extract_vehicle_type_str(val: &Value) -> Option<String> {
+    for key in ["VehicleType", "vehicleType", "tqmsVehicleType"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+struct VehicleTypeLookups {
+    by_type_name: HashMap<String, Value>,
+    category_by_type_name: HashMap<String, (Option<Value>, Option<String>)>,
+}
+
+fn build_vehicle_type_lookups(
+    cache: &crate::cache::Cache,
+    tqms_items: &[Value],
+) -> VehicleTypeLookups {
+    let mut by_type_name: HashMap<String, Value> = HashMap::new();
+    let mut category_by_type_name: HashMap<String, (Option<Value>, Option<String>)> = HashMap::new();
+
+    for item in tqms_items {
+        if let (Some(vt), Some(vtid)) = (
+            extract_vehicle_type_str(item),
+            extract_valid_vehicle_type_id(item),
+        ) {
+            by_type_name.entry(vt.to_ascii_lowercase()).or_insert(vtid);
+        }
+    }
+
+    if let Ok(vehicles) = cache.read_all(VehicleResource) {
+        for res in vehicles {
+            let Some(inner) = res.inner_content.as_ref() else {
+                continue;
+            };
+            if let (Some(vt), Some(vtid)) = (
+                extract_vehicle_type_str(inner),
+                extract_valid_vehicle_type_id(inner),
+            ) {
+                by_type_name.entry(vt.to_ascii_lowercase()).or_insert(vtid);
+            }
+        }
+    }
+
+    if let Ok(categories) = cache.read_all(ResourceName::VehicleCategoryResource) {
+        for cat in categories {
+            let Some(inner) = cat.inner_content.as_ref() else {
+                continue;
+            };
+            let cat_id = cat
+                .id
+                .map(|id| json!(id))
+                .or_else(|| inner.get("id").cloned().filter(|v| !v.is_null()));
+            let cat_name = inner
+                .get("category_name")
+                .or_else(|| inner.get("categoryName"))
+                .or_else(|| inner.get("category"))
+                .or_else(|| inner.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            let Some(arr) = inner
+                .get("vehicle_types")
+                .or_else(|| inner.get("vehicleTypes"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+
+            for vt_val in arr {
+                if let Some(vt_str) = vt_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let key = vt_str.to_ascii_lowercase();
+                    category_by_type_name
+                        .entry(key)
+                        .or_insert_with(|| (cat_id.clone(), cat_name.clone()));
+                } else if let Some(vt_obj) = vt_val.as_object() {
+                    if let Some(vt_str) = vt_obj
+                        .get("name")
+                        .or_else(|| vt_obj.get("vehicleType"))
+                        .or_else(|| vt_obj.get("VehicleType"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let key = vt_str.to_ascii_lowercase();
+                        if let Some(vtid) = extract_valid_vehicle_type_id(vt_val) {
+                            by_type_name.entry(key.clone()).or_insert(vtid);
+                        }
+                        category_by_type_name
+                            .entry(key)
+                            .or_insert_with(|| (cat_id.clone(), cat_name.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    VehicleTypeLookups {
+        by_type_name,
+        category_by_type_name,
+    }
+}
+
+fn annotate_vehicle_type_and_category(
+    item: &mut Value,
+    lookups: &VehicleTypeLookups,
+    peer_type_id: Option<&Value>,
+) {
+    let vt_lower = extract_vehicle_type_str(item).map(|s| s.to_ascii_lowercase());
+    let cat_entry = vt_lower
+        .as_ref()
+        .and_then(|k| lookups.category_by_type_name.get(k));
+
+    let resolved_vtid = extract_valid_vehicle_type_id(item)
+        .or_else(|| peer_type_id.cloned())
+        .or_else(|| {
+            vt_lower
+                .as_ref()
+                .and_then(|k| lookups.by_type_name.get(k).cloned())
+        })
+        .or_else(|| cat_entry.and_then(|(cid, _)| cid.clone()));
+
+    if let Some(map) = item.as_object_mut() {
+        if let Some(vtid) = resolved_vtid {
+            map.entry("VehicleTypeId".to_string()).or_insert(vtid);
+        }
+        if let Some((cid, cname)) = cat_entry {
+            if let Some(id_val) = cid {
+                map.entry("vehicleCategoryId".to_string())
+                    .or_insert_with(|| id_val.clone());
+            }
+            if let Some(name_str) = cname {
+                map.entry("vehicleCategoryName".to_string())
+                    .or_insert_with(|| Value::String(name_str.clone()));
+            }
+        }
+    }
+}
+
+struct ValidBillIndex {
+    by_vid: HashMap<String, (i32, usize)>,
+    by_plate: HashMap<String, (i32, usize)>,
+}
+
+fn record_bill_stat(map: &mut HashMap<String, (i32, usize)>, key: String, bill_id: i32) {
+    if key.is_empty() {
+        return;
+    }
+    match map.get_mut(&key) {
+        Some((latest_id, count)) => {
+            *count += 1;
+            if bill_id > *latest_id {
+                *latest_id = bill_id;
+            }
+        }
+        None => {
+            map.insert(key, (bill_id, 1));
+        }
+    }
+}
+
+fn build_valid_bill_index(
+    cache: &crate::cache::Cache,
+    tenant: Option<&narayani_core::TenantContext>,
+) -> ValidBillIndex {
+    let mut by_vid: HashMap<String, (i32, usize)> = HashMap::new();
+    let mut by_plate: HashMap<String, (i32, usize)> = HashMap::new();
+
+    if let Ok(bills) = cache.read_all(ResourceName::BillResource) {
+        for bill in bills {
+            if !crate::http_cache::is_non_null_tombstone(bill) {
+                continue;
+            }
+            if tenant.is_some_and(|ctx| !ctx.allows_resource(bill)) {
+                continue;
+            }
+            let Some(inner) = bill.inner_content.as_ref() else {
+                continue;
+            };
+            if narayani_core::is_bill_ignored(inner) {
+                continue;
+            }
+            let Some(bill_id) = bill.id.filter(|&id| id > 0) else {
+                continue;
+            };
+            let (vid_opt, vnum_opt) = narayani_core::extract_bill_vehicle(inner);
+            if let Some(vid) = vid_opt {
+                record_bill_stat(&mut by_vid, vid, bill_id);
+            }
+            if let Some(vnum) = vnum_opt {
+                if let Some(norm) = narayani_core::normalize_vehicle_number(vnum) {
+                    record_bill_stat(&mut by_plate, norm, bill_id);
+                }
+                if let Some(canon) = crate::vehicle_number::canonical_normalized_key(vnum) {
+                    record_bill_stat(&mut by_plate, canon, bill_id);
+                }
+            }
+        }
+    }
+
+    ValidBillIndex { by_vid, by_plate }
+}
+
+fn lookup_valid_bill_stats(
+    index: &ValidBillIndex,
+    item: &Value,
+    expanded_vids: &HashSet<String>,
+    expanded_norms: &HashSet<String>,
+) -> Option<(i32, usize)> {
+    let mut best: Option<(i32, usize)> = None;
+    let mut consider = |candidate: Option<&(i32, usize)>| {
+        if let Some(&(bid, cnt)) = candidate {
+            match best {
+                Some((prev_id, prev_cnt)) => {
+                    best = Some((prev_id.max(bid), prev_cnt.max(cnt)));
+                }
+                None => best = Some((bid, cnt)),
+            }
+        }
+    };
+
+    if let Some(vid) = extract_vehicle_id_str(item) {
+        consider(index.by_vid.get(&vid));
+    }
+    let norm = extract_vehicle_norm_num(item);
+    if !norm.is_empty() {
+        consider(index.by_plate.get(&norm));
+    }
+    if let Some(canon) = extract_canonical_norm_num(item) {
+        consider(index.by_plate.get(&canon));
+    }
+    for vid in expanded_vids {
+        consider(index.by_vid.get(vid));
+    }
+    for p in expanded_norms {
+        consider(index.by_plate.get(p));
+    }
+    best
+}
+
+fn cache_match_rank(item: &Value, q_raw: &str, q_norm: &str) -> (u8, i32) {
+    let cid = item.get("cache_id").and_then(Value::as_i64).unwrap_or(0) as i32;
+    if q_norm.is_empty() && q_raw.is_empty() {
+        return (2, cid);
+    }
+    let norm = extract_vehicle_norm_num(item);
+    let exact_id = extract_vehicle_id_str(item).is_some_and(|v| v == q_raw);
+    if exact_id || (!q_norm.is_empty() && norm == q_norm) {
+        return (3, cid);
+    }
+    if !q_norm.is_empty() && norm.starts_with(q_norm) {
+        return (2, cid);
+    }
+    (1, cid)
+}
+
 fn merge_and_annotate_vehicle_results_scoped(
     cache: &crate::cache::Cache,
     params: &VehicleSearchParameters,
@@ -673,35 +1052,65 @@ fn merge_and_annotate_vehicle_results_scoped(
 
     let mut tqms_ids: HashSet<String> = HashSet::with_capacity(tqms_items.len());
     let mut tqms_norms: HashSet<String> = HashSet::with_capacity(tqms_items.len() * 2);
+    let mut tqms_type_id_by_vid: HashMap<String, Value> = HashMap::new();
+    let mut tqms_type_id_by_norm: HashMap<String, Value> = HashMap::new();
     for item in &tqms_items {
+        let vtid = extract_valid_vehicle_type_id(item);
         if let Some(vid) = extract_vehicle_id_str(item) {
+            if let Some(ref tid) = vtid {
+                tqms_type_id_by_vid.entry(vid.clone()).or_insert_with(|| tid.clone());
+            }
             tqms_ids.insert(vid);
         }
         let norm = extract_vehicle_norm_num(item);
         if !norm.is_empty() {
+            if let Some(ref tid) = vtid {
+                tqms_type_id_by_norm.entry(norm.clone()).or_insert_with(|| tid.clone());
+            }
             tqms_norms.insert(norm);
         }
         if let Some(canon_norm) = extract_canonical_norm_num(item) {
+            if let Some(ref tid) = vtid {
+                tqms_type_id_by_norm
+                    .entry(canon_norm.clone())
+                    .or_insert_with(|| tid.clone());
+            }
             tqms_norms.insert(canon_norm);
         }
     }
 
     let mut cache_ids: HashSet<String> = HashSet::with_capacity(raw_cache_hits.len());
     let mut cache_norms: HashSet<String> = HashSet::with_capacity(raw_cache_hits.len() * 2);
+    let mut cache_type_id_by_vid: HashMap<String, Value> = HashMap::new();
+    let mut cache_type_id_by_norm: HashMap<String, Value> = HashMap::new();
     for (_, item) in &raw_cache_hits {
+        let vtid = extract_valid_vehicle_type_id(item);
         if let Some(vid) = extract_vehicle_id_str(item) {
+            if let Some(ref tid) = vtid {
+                cache_type_id_by_vid.entry(vid.clone()).or_insert_with(|| tid.clone());
+            }
             cache_ids.insert(vid);
         }
         let norm = extract_vehicle_norm_num(item);
         if !norm.is_empty() {
+            if let Some(ref tid) = vtid {
+                cache_type_id_by_norm.entry(norm.clone()).or_insert_with(|| tid.clone());
+            }
             cache_norms.insert(norm);
         }
         if let Some(canon_norm) = extract_canonical_norm_num(item) {
+            if let Some(ref tid) = vtid {
+                cache_type_id_by_norm
+                    .entry(canon_norm.clone())
+                    .or_insert_with(|| tid.clone());
+            }
             cache_norms.insert(canon_norm);
         }
     }
 
     // Broaden billing <-> TQMS cross-matching across cached VehicleHistoryResource links
+    let mut hist_vid_aliases: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut hist_norm_aliases: HashMap<String, HashSet<String>> = HashMap::new();
     if let Ok(histories) = cache.read_all(crate::resource::ResourceName::VehicleHistoryResource) {
         for hist in histories {
             let Some(inner) = hist.inner_content.as_ref() else {
@@ -718,33 +1127,148 @@ fn merge_and_annotate_vehicle_results_scoped(
             if h_vids.iter().any(|id| cache_ids.contains(id))
                 || h_norms.iter().any(|n| cache_norms.contains(n))
             {
-                cache_ids.extend(h_vids);
-                cache_norms.extend(h_norms);
+                cache_ids.extend(h_vids.iter().cloned());
+                cache_norms.extend(h_norms.iter().cloned());
+            }
+            for vid in &h_vids {
+                hist_vid_aliases
+                    .entry(vid.clone())
+                    .or_default()
+                    .extend(h_vids.iter().cloned());
+                hist_norm_aliases
+                    .entry(vid.clone())
+                    .or_default()
+                    .extend(h_norms.iter().cloned());
+            }
+            for n in &h_norms {
+                hist_vid_aliases
+                    .entry(n.clone())
+                    .or_default()
+                    .extend(h_vids.iter().cloned());
+                hist_norm_aliases
+                    .entry(n.clone())
+                    .or_default()
+                    .extend(h_norms.iter().cloned());
             }
         }
     }
 
-    let mut cache_results: Vec<Value> = Vec::with_capacity(raw_cache_hits.len());
+    let valid_bill_index = build_valid_bill_index(cache, tenant);
+    let type_lookups = build_vehicle_type_lookups(cache, &tqms_items);
+    let tqms_live_ok = tqms_err.is_none();
+
+    let mut cache_in_tqms_items: Vec<Value> = Vec::new();
+    let mut cache_only_items: Vec<Value> = Vec::new();
     for (cache_id, mut item) in raw_cache_hits {
-        let in_tqms = extract_vehicle_id_str(&item).is_some_and(|vid| tqms_ids.contains(&vid))
-            || {
-                let norm = extract_vehicle_norm_num(&item);
-                !norm.is_empty() && tqms_norms.contains(&norm)
+        let vid_opt = extract_vehicle_id_str(&item);
+        let norm = extract_vehicle_norm_num(&item);
+        let canon_opt = extract_canonical_norm_num(&item);
+
+        let in_tqms = vid_opt.as_ref().is_some_and(|vid| tqms_ids.contains(vid))
+            || (!norm.is_empty() && tqms_norms.contains(&norm))
+            || canon_opt.as_ref().is_some_and(|c| tqms_norms.contains(c));
+
+        let mut exp_vids = HashSet::new();
+        let mut exp_norms = HashSet::new();
+        if let Some(ref vid) = vid_opt {
+            if let Some(s) = hist_vid_aliases.get(vid) {
+                exp_vids.extend(s.iter().cloned());
             }
-            || extract_canonical_norm_num(&item).is_some_and(|c| tqms_norms.contains(&c));
+            if let Some(s) = hist_norm_aliases.get(vid) {
+                exp_norms.extend(s.iter().cloned());
+            }
+        }
+        if !norm.is_empty() {
+            if let Some(s) = hist_vid_aliases.get(&norm) {
+                exp_vids.extend(s.iter().cloned());
+            }
+            if let Some(s) = hist_norm_aliases.get(&norm) {
+                exp_norms.extend(s.iter().cloned());
+            }
+        }
+        let bill_stats = lookup_valid_bill_stats(&valid_bill_index, &item, &exp_vids, &exp_norms);
+        let (has_valid_bill, valid_bill_id, valid_bill_count) = match bill_stats {
+            Some((bid, cnt)) => (true, Some(bid.to_string()), cnt),
+            None => (false, None, 0usize),
+        };
+
+        // Decision #6.2: When live TQMS succeeded, omit cache-only items that have NO valid BillResource.
+        if tqms_live_ok && !in_tqms && !has_valid_bill {
+            continue;
+        }
+
         insert_vehicle_flags(&mut item, "cache", true, in_tqms, cache_id);
-        cache_results.push(item);
+        if let Value::Object(ref mut map) = item {
+            map.insert("has_valid_bill".to_string(), Value::Bool(has_valid_bill));
+            if let Some(bid) = valid_bill_id {
+                map.insert("valid_bill_resource_id".to_string(), Value::String(bid));
+            }
+            map.insert("valid_bill_count".to_string(), json!(valid_bill_count));
+        }
+
+        let peer_tid = vid_opt
+            .as_ref()
+            .and_then(|vid| tqms_type_id_by_vid.get(vid))
+            .or_else(|| tqms_type_id_by_norm.get(&norm))
+            .or_else(|| canon_opt.as_ref().and_then(|c| tqms_type_id_by_norm.get(c)));
+        annotate_vehicle_type_and_category(&mut item, &type_lookups, peer_tid);
+
+        if in_tqms {
+            cache_in_tqms_items.push(item);
+        } else {
+            cache_only_items.push(item);
+        }
+    }
+
+    let q_raw = params.vehicle_number.as_deref().map(str::trim).unwrap_or("");
+    let q_norm = normalize_vehicle_num(q_raw);
+    cache_only_items.sort_by(|a, b| {
+        cache_match_rank(b, q_raw, &q_norm).cmp(&cache_match_rank(a, q_raw, &q_norm))
+    });
+
+    let page = params.page.unwrap_or(1).max(1) as usize;
+    let page_size = params.page_size.unwrap_or(20).clamp(1, 100) as usize;
+
+    let mut cache_results: Vec<Value> = if tqms_items.is_empty() {
+        let offset = page.saturating_sub(1).saturating_mul(page_size);
+        cache_in_tqms_items
+            .into_iter()
+            .chain(cache_only_items)
+            .skip(offset)
+            .take(page_size)
+            .collect()
+    } else {
+        let mut combined = cache_in_tqms_items;
+        let remaining_slots = page_size.saturating_sub(combined.len());
+        if remaining_slots > 0 {
+            combined.extend(cache_only_items.into_iter().take(remaining_slots));
+        }
+        combined
+    };
+
+    // Ensure consistent ordering on in_tqms cache items if no cache_only items filled remaining slots
+    if cache_results.len() > page_size && tqms_items.is_empty() {
+        cache_results.truncate(page_size);
     }
 
     let mut tqms_results: Vec<Value> = Vec::with_capacity(tqms_items.len());
     for mut item in tqms_items {
-        let in_billing = extract_vehicle_id_str(&item).is_some_and(|vid| cache_ids.contains(&vid))
-            || {
-                let norm = extract_vehicle_norm_num(&item);
-                !norm.is_empty() && cache_norms.contains(&norm)
-            }
-            || extract_canonical_norm_num(&item).is_some_and(|c| cache_norms.contains(&c));
+        let vid_opt = extract_vehicle_id_str(&item);
+        let norm = extract_vehicle_norm_num(&item);
+        let canon_opt = extract_canonical_norm_num(&item);
+
+        let in_billing = vid_opt.as_ref().is_some_and(|vid| cache_ids.contains(vid))
+            || (!norm.is_empty() && cache_norms.contains(&norm))
+            || canon_opt.as_ref().is_some_and(|c| cache_norms.contains(c));
         insert_vehicle_flags(&mut item, "tqms", in_billing, true, None);
+
+        let peer_tid = vid_opt
+            .as_ref()
+            .and_then(|vid| cache_type_id_by_vid.get(vid))
+            .or_else(|| cache_type_id_by_norm.get(&norm))
+            .or_else(|| canon_opt.as_ref().and_then(|c| cache_type_id_by_norm.get(c)));
+        annotate_vehicle_type_and_category(&mut item, &type_lookups, peer_tid);
+
         tqms_results.push(item);
     }
 
@@ -809,28 +1333,26 @@ pub async fn search_vehicles(
         ensure_tqms_vehicles_in_cache_and_db(&s_data, &tqms_items).await;
     }
 
-    if !s_data
-        .cache
-        .read()
-        .await
-        .is_fully_loaded(crate::resource::ResourceName::VehicleHistoryResource)
-    {
-        if let Ok(hist_resources) = s_data
-            .db
-            .read_all_resource(crate::resource::ResourceName::VehicleHistoryResource)
-            .await
-        {
-            let mut cache_w = s_data.cache.write().await;
-            for hist in hist_resources {
-                if let Some(hid) = hist.id {
-                    cache_w.write(
-                        crate::resource::ResourceName::VehicleHistoryResource,
-                        hid,
-                        hist,
-                    );
+    for res_name in [
+        crate::resource::ResourceName::VehicleHistoryResource,
+        crate::resource::ResourceName::BillResource,
+        crate::resource::ResourceName::VehicleCategoryResource,
+    ] {
+        let needs_load = {
+            let cache_r = s_data.cache.read().await;
+            let is_empty = cache_r.read_all(res_name).map(|v| v.is_empty()).unwrap_or(true);
+            !cache_r.is_fully_loaded(res_name) && is_empty
+        };
+        if needs_load {
+            if let Ok(items) = s_data.db.read_all_resource(res_name).await {
+                let mut cache_w = s_data.cache.write().await;
+                for item in items {
+                    if let Some(id) = item.id {
+                        cache_w.write(res_name, id, item);
+                    }
                 }
+                cache_w.mark_fully_loaded(res_name);
             }
-            cache_w.mark_fully_loaded(crate::resource::ResourceName::VehicleHistoryResource);
         }
     }
 
@@ -1427,8 +1949,42 @@ pub async fn read_all_vehicle_types(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
+    {
+        let cache_r = s_data.cache.read().await;
+        let is_empty = cache_r
+            .read_all(VehicleResource)
+            .map(|v| v.is_empty())
+            .unwrap_or(true);
+        if !cache_r.is_fully_loaded(VehicleResource) && is_empty {
+            drop(cache_r);
+            if let Ok(items) = s_data.db.read_all_resource(VehicleResource).await {
+                let mut cache_w = s_data.cache.write().await;
+                for item in items {
+                    if let Some(id) = item.id {
+                        cache_w.write(VehicleResource, id, item);
+                    }
+                }
+                cache_w.mark_fully_loaded(VehicleResource);
+            }
+        }
+    }
+
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
     let cache = s_data.cache.read().await;
+    let v_ver = cache.resource_version(VehicleResource).to_string();
+    let etag = crate::http_cache::make_etag(&[
+        "read_all/VehicleTypes",
+        &v_ver,
+        &format!("{tenant_ctx:?}"),
+    ]);
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_cache_control(
+            &req,
+            &etag,
+            "private, max-age=300",
+            &Value::Null,
+        );
+    }
 
     // Count using borrowed `&str` keys first so we only allocate Strings for unique vehicle types
     let mut counts: HashMap<&str, u64> = HashMap::new();
@@ -1446,15 +2002,16 @@ pub async fn read_all_vehicle_types(
         }
     }
 
-    let result: Vec<VehicleTypeCount> = counts
+    let mut result: Vec<VehicleTypeCount> = counts
         .into_iter()
         .map(|(vehicle_type, vehicle_count)| VehicleTypeCount {
             vehicle_type: vehicle_type.to_owned(),
             vehicle_count,
         })
         .collect();
+    result.sort_by(|a, b| a.vehicle_type.cmp(&b.vehicle_type));
 
-    HttpResponse::Ok().json(result)
+    crate::http_cache::json_response_with_cache_control(&req, &etag, "private, max-age=300", &result)
 }
 
 pub async fn validate_vehicle(
@@ -1469,16 +2026,559 @@ pub async fn validate_vehicle(
     }
 }
 
+fn non_empty_val_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = obj.get(*k).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route: bool) -> Value {
+    let mut map = serde_json::Map::new();
+    let Some(obj) = raw.and_then(|v| v.as_object()) else {
+        return Value::Object(map);
+    };
+    let val = Value::Object(obj.clone());
+
+    if let Some(v) = non_empty_val_str(&val, &["StartBs", "startBs", "StartDateBs", "startDateBs"]) {
+        map.insert("StartBs".to_string(), Value::String(v));
+    }
+    if let Some(v) = non_empty_val_str(&val, &["StartAd", "startAd", "StartDate", "startDate", "StartDateAd", "startDateAd"]) {
+        map.insert("StartAd".to_string(), Value::String(v));
+    }
+    if let Some(v) = non_empty_val_str(&val, &["ExpiryBs", "expiryBs", "ExpiryDateBs", "expiryDateBs"]) {
+        map.insert("ExpiryBs".to_string(), Value::String(v));
+    }
+    if let Some(v) = non_empty_val_str(
+        &val,
+        &["ExpiryAd", "expiryAd", "ExpiryDate", "expiryDate", "validUntil", "ValidUntil"],
+    ) {
+        map.insert("ExpiryAd".to_string(), Value::String(v));
+    }
+    if include_company {
+        if let Some(v) = non_empty_val_str(
+            &val,
+            &["Company", "company", "InsuranceCompany", "insuranceCompany", "Provider", "provider"],
+        ) {
+            map.insert("Company".to_string(), Value::String(v));
+        }
+        if let Some(v) = non_empty_val_str(&val, &["PolicyNumber", "policyNumber"]) {
+            map.insert("PolicyNumber".to_string(), Value::String(v));
+        }
+        if let Some(v) = non_empty_val_str(&val, &["PolicyType", "policyType"]) {
+            map.insert("PolicyType".to_string(), Value::String(v));
+        }
+    }
+    if include_route {
+        if let Some(v) = non_empty_val_str(&val, &["Route", "route", "RouteName", "routeName"]) {
+            map.insert("Route".to_string(), Value::String(v));
+        }
+    }
+    if let Some(dl) = val
+        .get("DownloadUrl")
+        .or_else(|| val.get("downloadUrl"))
+        .or_else(|| val.get("DocumentUrl"))
+        .or_else(|| val.get("documentUrl"))
+    {
+        if !dl.is_null() {
+            map.insert("DownloadUrl".to_string(), dl.clone());
+        }
+    }
+    Value::Object(map)
+}
+
+fn merge_doc_section(target: &mut Value, incoming: &Value) {
+    let (Some(t_map), Some(i_map)) = (target.as_object_mut(), incoming.as_object()) else {
+        return;
+    };
+    for (k, v) in i_map {
+        if !v.is_null() {
+            let empty_str = v.as_str().is_some_and(|s| s.trim().is_empty());
+            if !empty_str {
+                t_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+pub fn extract_normalized_compliance_from_vehicle(inner: &Value) -> Value {
+    let comp = inner.get("Compliance").or_else(|| inner.get("compliance"));
+    let ins_raw = comp.and_then(|c| c.get("Insurance").or_else(|| c.get("insurance")));
+    let bb_raw = comp.and_then(|c| c.get("Bluebook").or_else(|| c.get("bluebook")));
+    let cp_raw = comp.and_then(|c| c.get("CheckPass").or_else(|| c.get("checkPass")));
+    let rp_raw = comp.and_then(|c| c.get("RoutePermit").or_else(|| c.get("routePermit")));
+
+    json!({
+        "insurance": normalize_doc_entry(ins_raw, true, false),
+        "bluebook": normalize_doc_entry(bb_raw, false, false),
+        "checkPass": normalize_doc_entry(cp_raw, false, false),
+        "routePermit": normalize_doc_entry(rp_raw, false, true),
+    })
+}
+
+fn find_tqms_doc_section<'a>(root: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    let data = root.get("Data").or_else(|| root.get("data")).unwrap_or(root);
+    let comp = data.get("Compliance").or_else(|| data.get("compliance"));
+    for k in keys {
+        if let Some(v) = data.get(*k) {
+            if v.is_object() {
+                return Some(v);
+            }
+        }
+        if let Some(v) = comp.and_then(|c| c.get(*k)) {
+            if v.is_object() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+pub fn merge_tqms_details_and_documents_to_compliance(
+    base: Option<&Value>,
+    details: Option<&Value>,
+    docs: Option<&Value>,
+) -> Value {
+    let mut result = base
+        .map(extract_normalized_compliance_from_vehicle)
+        .unwrap_or_else(|| {
+            json!({
+                "insurance": {},
+                "bluebook": {},
+                "checkPass": {},
+                "routePermit": {},
+            })
+        });
+
+    if let Some(base_obj) = base.and_then(Value::as_object) {
+        for (section, include_company, include_route) in [
+            ("insurance", true, false),
+            ("bluebook", false, false),
+            ("checkPass", false, false),
+            ("routePermit", false, true),
+        ] {
+            if let Some(sec_val) = base_obj.get(section) {
+                let norm = normalize_doc_entry(Some(sec_val), include_company, include_route);
+                if let Some(target_sec) = result.get_mut(section) {
+                    merge_doc_section(target_sec, &norm);
+                }
+            }
+        }
+    }
+
+    if let Some(det) = details {
+        let ins = find_tqms_doc_section(det, &["Insurance", "insurance", "VehicleInsurance"]);
+        let bb = find_tqms_doc_section(det, &["Bluebook", "bluebook", "BlueBook"]);
+        let cp = find_tqms_doc_section(det, &["CheckPass", "checkPass", "JanchPass"]);
+        let rp = find_tqms_doc_section(det, &["RoutePermit", "routePermit"]);
+
+        if let Some(sec) = ins {
+            let norm = normalize_doc_entry(Some(sec), true, false);
+            if let Some(t) = result.get_mut("insurance") {
+                merge_doc_section(t, &norm);
+            }
+        }
+        if let Some(sec) = bb {
+            let norm = normalize_doc_entry(Some(sec), false, false);
+            if let Some(t) = result.get_mut("bluebook") {
+                merge_doc_section(t, &norm);
+            }
+        }
+        if let Some(sec) = cp {
+            let norm = normalize_doc_entry(Some(sec), false, false);
+            if let Some(t) = result.get_mut("checkPass") {
+                merge_doc_section(t, &norm);
+            }
+        }
+        if let Some(sec) = rp {
+            let norm = normalize_doc_entry(Some(sec), false, true);
+            if let Some(t) = result.get_mut("routePermit") {
+                merge_doc_section(t, &norm);
+            }
+        }
+    }
+
+    if let Some(docs_val) = docs {
+        let items = docs_val
+            .pointer("/Data")
+            .or_else(|| docs_val.pointer("/data"))
+            .and_then(Value::as_array)
+            .or_else(|| docs_val.as_array());
+        if let Some(arr) = items {
+            for doc in arr {
+                let dtype = non_empty_val_str(doc, &["DocumentType", "documentType", "Type", "type"])
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .replace([' ', '_', '-'], "");
+                let (section_key, inc_comp, inc_route) = if dtype.contains("insurance") || dtype.contains("bima") {
+                    ("insurance", true, false)
+                } else if dtype.contains("bluebook") {
+                    ("bluebook", false, false)
+                } else if dtype.contains("checkpass") || dtype.contains("janchpass") {
+                    ("checkPass", false, false)
+                } else if dtype.contains("routepermit") || dtype.contains("permit") {
+                    ("routePermit", false, true)
+                } else {
+                    continue;
+                };
+                let norm = normalize_doc_entry(Some(doc), inc_comp, inc_route);
+                if let Some(t) = result.get_mut(section_key) {
+                    merge_doc_section(t, &norm);
+                }
+            }
+        }
+    }
+
+    result
+}
+
+pub fn has_sufficient_document_compliance(compliance: &Value, view_lower: &str) -> bool {
+    let section_key = match view_lower {
+        "insurance" => "insurance",
+        "bluebook" => "bluebook",
+        "checkpass" | "check_pass" => "checkPass",
+        "routepermit" | "route_permit" => "routePermit",
+        _ => return true,
+    };
+    let Some(sec) = compliance.get(section_key) else {
+        return false;
+    };
+    let has_expiry = non_empty_val_str(sec, &["ExpiryBs", "ExpiryAd", "expiryBs", "expiryAd"]).is_some();
+    if !has_expiry {
+        return false;
+    }
+    match section_key {
+        "insurance" => non_empty_val_str(sec, &["Company", "company"]).is_some(),
+        "routePermit" => non_empty_val_str(sec, &["Route", "route"]).is_some(),
+        "bluebook" | "checkPass" => {
+            non_empty_val_str(sec, &["StartBs", "StartAd", "startBs", "startAd"]).is_some()
+        }
+        _ => true,
+    }
+}
+
+pub fn extract_compliance_expiry_and_status(
+    compliance: &Value,
+    view_lower: &str,
+    today: chrono::NaiveDate,
+) -> (String, Option<chrono::NaiveDate>, &'static str) {
+    let section_key = match view_lower {
+        "insurance" => "insurance",
+        "bluebook" => "bluebook",
+        "checkpass" | "check_pass" => "checkPass",
+        "routepermit" | "route_permit" => "routePermit",
+        _ => return (String::new(), None, "unknown"),
+    };
+    let Some(sec) = compliance.get(section_key) else {
+        return (String::new(), None, "unknown");
+    };
+    let display = non_empty_val_str(sec, &["ExpiryBs", "expiryBs", "ExpiryAd", "expiryAd"])
+        .unwrap_or_default();
+    let parse_src = non_empty_val_str(sec, &["ExpiryAd", "expiryAd", "ExpiryBs", "expiryBs"])
+        .unwrap_or_default();
+    let parsed = if parse_src.is_empty() {
+        None
+    } else {
+        narayani_date::parse_naive_date_converting_bs_to_ad(&parse_src)
+    };
+    let status = match parsed {
+        Some(exp) if exp < today => "expired",
+        Some(_) => "valid",
+        None => "unknown",
+    };
+    (display, parsed, status)
+}
+
+async fn store_compliance_entry(s_data: &ServerData, plate: &str, compliance: Value) {
+    let Some(key) = tqms_cache_key(s_data, plate) else {
+        return;
+    };
+    let mut guard = tqms_compliance_cache().write().await;
+    guard.insert(
+        key,
+        CachedComplianceEntry {
+            compliance,
+            fetched_at: Instant::now(),
+        },
+    );
+    COMPLIANCE_CACHE_VERSION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub async fn hydrate_vehicle_compliance_batch(
+    s_data: &ServerData,
+    plates: &[String],
+) -> HashMap<String, Value> {
+    let mut out: HashMap<String, Value> = HashMap::new();
+    let mut to_fetch: Vec<(String, (String, String))> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    {
+        let guard = tqms_compliance_cache().read().await;
+        for plate in plates {
+            let trimmed = plate.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(key) = tqms_cache_key(s_data, trimmed) {
+                if let Some(entry) = guard.get(&key) {
+                    if entry.fetched_at.elapsed() <= TQMS_COMPLIANCE_TTL {
+                        out.insert(trimmed.to_string(), entry.compliance.clone());
+                        continue;
+                    }
+                }
+                if seen_keys.insert(key.1.clone()) {
+                    to_fetch.push((trimmed.to_string(), key));
+                }
+            }
+        }
+    }
+
+    if to_fetch.is_empty() || s_data.tqms_client.base_url_key().is_none() {
+        return out;
+    }
+
+    let client = s_data.tqms_client.clone();
+    let fetched: Vec<(String, (String, String), Option<Value>, Option<Value>)> =
+        stream::iter(to_fetch.into_iter().map(|(plate, key)| {
+            let c = client.clone();
+            async move {
+                let (det_res, doc_res) = tokio::join!(
+                    c.get_vehicle_details_with_timeout(&plate, TQMS_COMPLIANCE_HYDRATE_TIMEOUT),
+                    c.get_vehicle_documents_with_timeout(&plate, TQMS_COMPLIANCE_HYDRATE_TIMEOUT)
+                );
+                (plate, key, det_res.ok(), doc_res.ok())
+            }
+        }))
+        .buffer_unordered(10)
+        .collect()
+        .await;
+
+    let now = Instant::now();
+    let mut det_cache = tqms_details_cache().write().await;
+    let mut doc_cache = tqms_documents_cache().write().await;
+    let mut comp_cache = tqms_compliance_cache().write().await;
+
+    for (plate, key, det_opt, doc_opt) in fetched {
+        if let Some(ref d) = det_opt {
+            det_cache.insert(
+                key.clone(),
+                CachedTtlPayload {
+                    payload: d.clone(),
+                    fetched_at: now,
+                },
+            );
+        }
+        if let Some(ref docs) = doc_opt {
+            doc_cache.insert(
+                key.clone(),
+                CachedTtlPayload {
+                    payload: docs.clone(),
+                    fetched_at: now,
+                },
+            );
+        }
+        let merged = merge_tqms_details_and_documents_to_compliance(
+            None,
+            det_opt.as_ref(),
+            doc_opt.as_ref(),
+        );
+        comp_cache.insert(
+            key,
+            CachedComplianceEntry {
+                compliance: merged.clone(),
+                fetched_at: now,
+            },
+        );
+        COMPLIANCE_CACHE_VERSION.fetch_add(1, Ordering::Relaxed);
+        out.insert(plate, merged);
+    }
+
+    out
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchComplianceRequest {
+    #[serde(alias = "vehicle_numbers")]
+    pub vehicle_numbers: Vec<String>,
+    #[serde(default, alias = "document_type", alias = "view")]
+    pub document_type: Option<String>,
+}
+
+/// POST /api/v1/tqms/vehicles/batch-compliance — Hydrates compliance metadata for up to 50 vehicles.
+pub async fn batch_vehicle_compliance(
+    body: web::Json<BatchComplianceRequest>,
+    req: HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let payload = body.into_inner();
+    let mut unique_plates: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in payload.vehicle_numbers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = narayani_core::normalize_vehicle_number(trimmed)
+            .unwrap_or_else(|| trimmed.to_ascii_uppercase());
+        if seen.insert(norm) {
+            unique_plates.push(trimmed.to_string());
+        }
+    }
+
+    if unique_plates.is_empty() {
+        return HttpResponse::BadRequest().json(json!({
+            "error": "At least one vehicleNumber is required"
+        }));
+    }
+    if unique_plates.len() > TQMS_MAX_BATCH_COMPLIANCE_PLATES {
+        unique_plates.truncate(TQMS_MAX_BATCH_COMPLIANCE_PLATES);
+    }
+
+    let doc_view = payload
+        .document_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("insurance")
+        .to_ascii_lowercase();
+
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let mut local_by_plate: HashMap<String, Value> = HashMap::new();
+    {
+        let cache = s_data.cache.read().await;
+        if let Ok(vehicles) = cache.read_all_scoped(VehicleResource, &tenant_ctx) {
+            for v in vehicles {
+                let Some(inner) = v.inner_content.as_ref() else {
+                    continue;
+                };
+                if let Some(num) = extract_raw_vehicle_num(inner) {
+                    if let Some(norm) = narayani_core::normalize_vehicle_number(num) {
+                        local_by_plate
+                            .entry(norm)
+                            .or_insert_with(|| extract_normalized_compliance_from_vehicle(inner));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut missing_plates: Vec<String> = Vec::new();
+    for plate in &unique_plates {
+        let norm = narayani_core::normalize_vehicle_number(plate).unwrap_or_default();
+        let cached = get_cached_compliance_for_plate(&s_data, plate);
+        let merged = merge_tqms_details_and_documents_to_compliance(
+            local_by_plate.get(&norm),
+            None,
+            None,
+        );
+        let combined = if let Some(ref c) = cached {
+            merge_tqms_details_and_documents_to_compliance(Some(c), None, None)
+        } else {
+            merged
+        };
+        if !has_sufficient_document_compliance(&combined, &doc_view) {
+            missing_plates.push(plate.clone());
+        }
+    }
+
+    let hydrated = hydrate_vehicle_compliance_batch(&s_data, &missing_plates).await;
+    let today = chrono::Local::now().date_naive();
+    let mut items = serde_json::Map::new();
+
+    for plate in &unique_plates {
+        let norm = narayani_core::normalize_vehicle_number(plate).unwrap_or_default();
+        let mut comp = local_by_plate
+            .get(&norm)
+            .cloned()
+            .unwrap_or_else(|| json!({ "insurance": {}, "bluebook": {}, "checkPass": {}, "routePermit": {} }));
+        if let Some(c) = get_cached_compliance_for_plate(&s_data, plate)
+            .or_else(|| hydrated.get(plate).cloned())
+        {
+            comp = merge_tqms_details_and_documents_to_compliance(Some(&comp), None, None);
+            for key in ["insurance", "bluebook", "checkPass", "routePermit"] {
+                if let (Some(dst), Some(src)) = (comp.get_mut(key), c.get(key)) {
+                    merge_doc_section(dst, src);
+                }
+            }
+        }
+        let (expiry_date, _, status) =
+            extract_compliance_expiry_and_status(&comp, &doc_view, today);
+        items.insert(
+            plate.clone(),
+            json!({
+                "vehicleNumber": plate,
+                "compliance": comp,
+                "complianceHydrated": true,
+                "complianceStatus": status,
+                "expiryDate": expiry_date,
+            }),
+        );
+    }
+
+    HttpResponse::Ok().json(json!({
+        "documentType": doc_view,
+        "count": items.len(),
+        "items": items,
+    }))
+}
+
 pub async fn get_vehicle_details(
+    req: HttpRequest,
     vehicle_number: web::Path<String>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let normalized = narayani_core::normalize_ascii_digits(&vehicle_number);
+    let key = tqms_cache_key(&s_data, &normalized);
+
+    if let Some(ref k) = key {
+        let cached = {
+            let guard = tqms_details_cache().read().await;
+            guard
+                .get(k)
+                .filter(|e| e.fetched_at.elapsed() <= TQMS_DETAILS_DOC_TTL)
+                .map(|e| e.payload.clone())
+        };
+        if let Some(res) = cached {
+            let etag = crate::http_cache::json_value_etag(&format!("tqms/details/{}", k.1), &res);
+            return crate::http_cache::json_response_with_cache_control(
+                &req,
+                &etag,
+                "private, max-age=60",
+                &res,
+            );
+        }
+    }
+
     match s_data.tqms_client.get_vehicle_details(&normalized).await {
         Ok(res) => {
             let tqms_items = extract_tqms_vehicle_items(&res);
             ensure_tqms_vehicles_in_cache_and_db(&s_data, &tqms_items).await;
-            HttpResponse::Ok().json(res)
+            if let Some(ref k) = key {
+                let mut guard = tqms_details_cache().write().await;
+                guard.insert(
+                    k.clone(),
+                    CachedTtlPayload {
+                        payload: res.clone(),
+                        fetched_at: Instant::now(),
+                    },
+                );
+            }
+            let merged_comp = merge_tqms_details_and_documents_to_compliance(None, Some(&res), None);
+            store_compliance_entry(&s_data, &normalized, merged_comp).await;
+
+            let etag = crate::http_cache::json_value_etag(&format!("tqms/details/{normalized}"), &res);
+            crate::http_cache::json_response_with_cache_control(
+                &req,
+                &etag,
+                "private, max-age=60",
+                &res,
+            )
         }
         Err(e) => HttpResponse::InternalServerError()
             .body(format!("Failed to get vehicle details: {e:?}")),
@@ -1486,12 +2586,61 @@ pub async fn get_vehicle_details(
 }
 
 pub async fn get_vehicle_documents(
+    req: HttpRequest,
     vehicle_number: web::Path<String>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let normalized = narayani_core::normalize_ascii_digits(&vehicle_number);
+    let key = tqms_cache_key(&s_data, &normalized);
+
+    if let Some(ref k) = key {
+        let cached = {
+            let guard = tqms_documents_cache().read().await;
+            guard
+                .get(k)
+                .filter(|e| e.fetched_at.elapsed() <= TQMS_DETAILS_DOC_TTL)
+                .map(|e| e.payload.clone())
+        };
+        if let Some(res) = cached {
+            let etag = crate::http_cache::json_value_etag(&format!("tqms/documents/{}", k.1), &res);
+            return crate::http_cache::json_response_with_cache_control(
+                &req,
+                &etag,
+                "private, max-age=60",
+                &res,
+            );
+        }
+    }
+
     match s_data.tqms_client.get_vehicle_documents(&normalized).await {
-        Ok(res) => HttpResponse::Ok().json(res),
+        Ok(res) => {
+            if let Some(ref k) = key {
+                let mut guard = tqms_documents_cache().write().await;
+                guard.insert(
+                    k.clone(),
+                    CachedTtlPayload {
+                        payload: res.clone(),
+                        fetched_at: Instant::now(),
+                    },
+                );
+            }
+            let existing = get_cached_compliance_for_plate(&s_data, &normalized);
+            let merged_comp = merge_tqms_details_and_documents_to_compliance(
+                existing.as_ref(),
+                None,
+                Some(&res),
+            );
+            store_compliance_entry(&s_data, &normalized, merged_comp).await;
+
+            let etag =
+                crate::http_cache::json_value_etag(&format!("tqms/documents/{normalized}"), &res);
+            crate::http_cache::json_response_with_cache_control(
+                &req,
+                &etag,
+                "private, max-age=60",
+                &res,
+            )
+        }
         Err(e) => HttpResponse::InternalServerError()
             .body(format!("Failed to get vehicle documents: {e:?}")),
     }
@@ -4374,5 +5523,236 @@ mod tests {
             db_state.lock().await.tables.get("vehicleresource").unwrap().len(),
             2
         );
+    }
+
+    #[actix_web::test]
+    async fn test_tqms_search_bounds_cache_filters_unbilled_and_projects_metadata_and_type_id() {
+        let mut cache = Cache::new();
+        // 1. Live-matched cache item missing VehicleTypeId & metadata -> gets both projected
+        let mut v_matched = make_cached_vehicle(101, 41001, "GA-01-KHA-0001", "Matched Owner");
+        v_matched.inner_content.as_mut().unwrap().as_object_mut().unwrap().insert(
+            "VehicleType".to_string(),
+            json!("Truck"),
+        );
+        v_matched.external_content = Some(json!({ "metadata": { "tags": ["swoyam"] } }));
+        cache.write(VehicleResource, 101, v_matched);
+
+        // 2. Cache-only vehicles (not in live TQMS): one WITH valid bill, two WITHOUT valid bills
+        let mut v_billed = make_cached_vehicle(102, 41002, "GA-01-KHA-0002", "Billed Cache Owner");
+        v_billed.inner_content.as_mut().unwrap().as_object_mut().unwrap().insert(
+            "VehicleType".to_string(),
+            json!("Bus"),
+        );
+        cache.write(VehicleResource, 102, v_billed);
+        cache.write(
+            VehicleResource,
+            103,
+            make_cached_vehicle(103, 41003, "GA-01-KHA-0003", "Unbilled Cache Owner"),
+        );
+        cache.write(
+            VehicleResource,
+            104,
+            make_cached_vehicle(104, 41004, "GA-01-KHA-0004", "Void Bill Cache Owner"),
+        );
+
+        // Seed VehicleCategoryResource mapping "Bus" -> id=7, category="बस"
+        cache.write(
+            ResourceName::VehicleCategoryResource,
+            7,
+            DatabaseResource {
+                id: Some(7),
+                resource_name: Some(ResourceName::VehicleCategoryResource),
+                inner_content: Some(json!({
+                    "category": "बस",
+                    "vehicle_types": ["Bus", "Truck"]
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        // Valid PAID bill for 41002, VOID bill for 41004
+        cache.write(
+            ResourceName::BillResource,
+            330,
+            DatabaseResource {
+                id: Some(330),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "status": "PAID",
+                    "vehicle": { "id": 41002, "vehicleNumber": "GA-01-KHA-0002" }
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        cache.write(
+            ResourceName::BillResource,
+            331,
+            DatabaseResource {
+                id: Some(331),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "status": "VOID",
+                    "vehicle": { "id": 41004, "vehicleNumber": "GA-01-KHA-0004" }
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        let params = VehicleSearchParameters {
+            page: Some(1),
+            page_size: Some(2),
+            vehicle_number: Some("GA".to_string()),
+            owner_name: None,
+            sangh_branch: None,
+            status: Some(Status::ACTIVE),
+        };
+        let tqms_response = json!({
+            "Code": 200,
+            "Message": "Success",
+            "Data": {
+                "Data": [{
+                    "VehicleId": 41001,
+                    "VehicleTypeId": 12,
+                    "VehicleType": "Truck",
+                    "VehicleNumber": "GA-01-KHA-0001",
+                    "Registration": { "Status": "ACTIVE" },
+                    "Owners": [{ "Name": "Matched Owner" }]
+                }],
+                "Paging": { "Page": 1, "TotalItems": 1 }
+            }
+        });
+
+        let merged = merge_and_annotate_vehicle_results(&cache, &params, Ok(tqms_response)).unwrap();
+        let cache_items = merged.pointer("/Data/cache_results").and_then(Value::as_array).unwrap();
+        let tqms_items = merged.pointer("/Data/tqms_results").and_then(Value::as_array).unwrap();
+
+        assert_eq!(tqms_items.len(), 1);
+        assert_eq!(tqms_items[0]["VehicleTypeId"], 12);
+        assert_eq!(tqms_items[0]["vehicleCategoryId"], 7);
+
+        // Unbilled 41003 and VOID-only 41004 omitted; 41001 (in_tqms) + 41002 (has_valid_bill) kept <= page_size (2)
+        assert_eq!(cache_items.len(), 2);
+        let item_1 = cache_items.iter().find(|v| v["VehicleId"] == 41001).unwrap();
+        assert_eq!(item_1["is_in_tqms"], true);
+        assert_eq!(item_1["VehicleTypeId"], 12);
+        assert_eq!(item_1["metadata"]["tags"], json!(["swoyam"]));
+
+        let item_2 = cache_items.iter().find(|v| v["VehicleId"] == 41002).unwrap();
+        assert_eq!(item_2["is_in_tqms"], false);
+        assert_eq!(item_2["has_valid_bill"], true);
+        assert_eq!(item_2["valid_bill_resource_id"], "330");
+        assert_eq!(item_2["valid_bill_count"], 1);
+        assert!(item_2["metadata"].is_object());
+        assert_eq!(item_2["VehicleTypeId"], 7);
+    }
+
+    #[actix_web::test]
+    async fn test_batch_compliance_and_read_all_vehicle_types_caching() {
+        use crate::access::test_helpers::{create_mock_server_data_with_state, MockDbState};
+        use actix_web::{http::StatusCode, test, App};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if req_text.contains("/documents ") {
+                    json!({
+                        "Code": 200,
+                        "Data": [{
+                            "DocumentType": "Insurance",
+                            "StartBs": "2082-08-18",
+                            "ExpiryBs": "2083-08-18",
+                            "Company": "Sagarmatha Insurance"
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "Code": 200,
+                        "Data": { "VehicleNumber": "NA-5-KHA-8888" }
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let (base_data, _) = create_mock_server_data_with_state(MockDbState::default()).await;
+        {
+            base_data.cache.write().await.write(
+                VehicleResource,
+                1,
+                make_cached_vehicle(1, 777, "NA-5-KHA-8888", "Test Owner"),
+            );
+        }
+        let custom_state = web::Data::new(Arc::new(ServerData {
+            db: base_data.db.clone(),
+            tqms_client: Arc::new(TQMSClient::with_base_url_and_token(
+                format!("http://{addr}"),
+                "test-tqms-token".to_string(),
+            )),
+            cache: base_data.cache.clone(),
+        }));
+
+        let app = test::init_service(
+            App::new()
+                .app_data(custom_state)
+                .route("/api/v1/tqms/vehicles/batch-compliance", web::post().to(batch_vehicle_compliance))
+                .route("/api/v1/read_all/VehicleTypes", web::get().to(read_all_vehicle_types)),
+        )
+        .await;
+
+        let batch_resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/tqms/vehicles/batch-compliance")
+                .set_json(json!({ "vehicleNumbers": ["NA-5-KHA-8888"], "documentType": "insurance" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+        let batch_body: Value = test::read_body_json(batch_resp).await;
+        assert_eq!(batch_body["count"], 1);
+        assert_eq!(
+            batch_body["items"]["NA-5-KHA-8888"]["compliance"]["insurance"]["Company"],
+            "Sagarmatha Insurance"
+        );
+        server_task.await.unwrap();
+
+        let vt_resp = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/api/v1/read_all/VehicleTypes").to_request(),
+        )
+        .await;
+        assert_eq!(vt_resp.status(), StatusCode::OK);
+        assert_eq!(
+            vt_resp.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "private, max-age=300"
+        );
+        let vt_etag = vt_resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        let vt_304 = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/read_all/VehicleTypes")
+                .insert_header((header::IF_NONE_MATCH, vt_etag.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(vt_304.status(), StatusCode::NOT_MODIFIED);
     }
 }

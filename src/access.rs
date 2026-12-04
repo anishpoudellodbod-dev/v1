@@ -1833,7 +1833,7 @@ pub async fn get_my_selectable_branches(
         Vec::new()
     };
 
-    HttpResponse::Ok().json(serde_json::json!({
+    let payload = serde_json::json!({
         "success": true,
         "isSuperAdmin": caller_is_super_admin,
         "allBranches": has_all_branches,
@@ -1844,7 +1844,9 @@ pub async fn get_my_selectable_branches(
         } else {
             tenant_ctx.sangh_branch().map(|b| Value::String(b.to_string())).unwrap_or(Value::Null)
         },
-    }))
+    });
+    let etag = crate::http_cache::json_value_etag("access/branches", &payload);
+    crate::http_cache::json_response_with_etag(&req, &etag, &payload)
 }
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {

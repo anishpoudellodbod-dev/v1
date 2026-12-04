@@ -39,7 +39,12 @@ impl Cache {
 
     #[inline]
     fn bump_version(&mut self, resource_name: Option<ResourceName>) {
-        self.version = self.version.wrapping_add(1);
+        if !matches!(
+            resource_name,
+            Some(ResourceName::AuditTrailResource | ResourceName::ActionLogsResource)
+        ) {
+            self.version = self.version.wrapping_add(1);
+        }
         if let Some(res) = resource_name {
             let entry = self.resource_versions.entry(res).or_insert(0);
             *entry = entry.wrapping_add(1);
@@ -56,10 +61,26 @@ impl Cache {
         self.resource_versions.get(&resource_name).copied().unwrap_or(0)
     }
 
+    pub fn resources_version_fingerprint(&self, resources: &[ResourceName]) -> String {
+        resources
+            .iter()
+            .map(|r| self.resource_version(*r).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     pub fn upsert_role_policy(&mut self, mut policy: narayani_auth::RolePermissionResource) {
         let tenant_key = narayani_auth::normalize_tenant_id(&policy.inner_content.tenant_id);
         let role_key = policy.inner_content.role.trim().to_ascii_lowercase();
         policy.inner_content.tenant_id = tenant_key.clone();
+        if let Some(existing) = self.role_policies.get(&(tenant_key.clone(), role_key.clone())) {
+            let same_content = existing.id == policy.id
+                && serde_json::to_value(&existing.inner_content).ok()
+                    == serde_json::to_value(&policy.inner_content).ok();
+            if same_content {
+                return;
+            }
+        }
         self.role_policies.insert((tenant_key, role_key), policy);
         self.bump_version(Some(ResourceName::PermissionResource));
     }
@@ -223,6 +244,43 @@ impl Cache {
         limit: usize,
         ctx: &TenantContext,
     ) -> (Vec<DatabaseResource>, usize) {
+        if resource_name == ResourceName::VehicleResource
+            && field_name.eq_ignore_ascii_case("isBlacklisted")
+        {
+            let scoped: Vec<DatabaseResource> = self
+                .cache
+                .get(&resource_name)
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter(|res| ctx.allows_resource(res))
+                .cloned()
+                .collect();
+            let deduped = Self::deduplicate_vehicle_resources(scoped);
+            let query_trimmed = search_query.trim();
+            let query_lower = query_trimmed.to_lowercase();
+            let path: Vec<&str> = field_name.split('.').collect();
+
+            let mut matches = Vec::new();
+            let mut found_count = 0usize;
+            for resource in deduped {
+                let matched = if query_trimmed.is_empty() {
+                    true
+                } else {
+                    resource
+                        .inner_content
+                        .as_ref()
+                        .is_some_and(|inner| Self::matches_path(inner, &path, &query_lower))
+                };
+                if matched {
+                    found_count += 1;
+                    if matches.len() < limit {
+                        matches.push(resource);
+                    }
+                }
+            }
+            return (matches, found_count);
+        }
+
         let total_available = self
             .cache
             .get(&resource_name)
@@ -1506,5 +1564,114 @@ mod tests {
         assert!(cache.global_version() > v0);
         cache.ensure_reports_fresh();
         assert!(!cache.is_reports_dirty());
+    }
+
+    #[test]
+    fn test_audit_writes_do_not_bump_global_version_and_blacklist_search_deduplicates() {
+        let mut cache = Cache::new();
+        cache.write(
+            ResourceName::VehicleResource,
+            10,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 500,
+                    "VehicleNumber": "BA-01-KA-500",
+                    "SanghBranch": "Loadboard sthaniya",
+                    "metadata": { "isBlacklisted": true }
+                })),
+                external_content: Some(serde_json::json!({ "createdTime": "2026-01-01T00:00:00Z" })),
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        // Newer snapshot clears blacklist (simulate raw cache insert before dedup)
+        cache.cache.get_mut(&ResourceName::VehicleResource).unwrap().insert(
+            11,
+            DatabaseResource {
+                id: Some(11),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 500,
+                    "VehicleNumber": "BA-01-KA-500",
+                    "SanghBranch": "Loadboard sthaniya",
+                    "metadata": { "isBlacklisted": false }
+                })),
+                external_content: Some(serde_json::json!({ "createdTime": "2026-06-01T00:00:00Z" })),
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+
+        let v_before_audit = cache.global_version();
+        let fp_before = cache.resources_version_fingerprint(&[
+            ResourceName::VehicleResource,
+            ResourceName::BillResource,
+        ]);
+
+        cache.write(
+            ResourceName::AuditTrailResource,
+            100,
+            DatabaseResource {
+                id: Some(100),
+                resource_name: Some(ResourceName::AuditTrailResource),
+                inner_content: Some(serde_json::json!({ "action": "READ" })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        cache.write(
+            ResourceName::ActionLogsResource,
+            101,
+            DatabaseResource {
+                id: Some(101),
+                resource_name: Some(ResourceName::ActionLogsResource),
+                inner_content: Some(serde_json::json!({ "action": "READ" })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        assert_eq!(cache.global_version(), v_before_audit);
+        assert_eq!(
+            cache.resources_version_fingerprint(&[
+                ResourceName::VehicleResource,
+                ResourceName::BillResource,
+            ]),
+            fp_before
+        );
+
+        // Role policy upsert is idempotent (same content does not bump PermissionResource version)
+        let pol = narayani_auth::RolePermissionResource {
+            id: Some(1),
+            resource_name: ResourceName::PermissionResource,
+            inner_content: narayani_auth::RolePermissionPolicy {
+                schema_version: "1.0".to_string(),
+                tenant_id: "default".to_string(),
+                role: "Admin".to_string(),
+                status: "ACTIVE".to_string(),
+                branch_ids: Vec::new(),
+                allow: std::collections::BTreeMap::new(),
+                deny: std::collections::BTreeMap::new(),
+                require_audit: Vec::new(),
+                created_by: None,
+                updated_by: None,
+            },
+            external_content: None,
+        };
+        cache.upsert_role_policy(pol.clone());
+        let p_ver = cache.resource_version(ResourceName::PermissionResource);
+        cache.upsert_role_policy(pol);
+        assert_eq!(cache.resource_version(ResourceName::PermissionResource), p_ver);
+
+        // isBlacklisted search deduplicates so newer unblacklisted record suppresses older blacklisted row
+        let (hits, total) = cache.search_innercontent_scoped(
+            ResourceName::VehicleResource,
+            "isBlacklisted",
+            "true",
+            10,
+            &TenantContext::SuperAdmin,
+        );
+        assert_eq!(total, 0);
+        assert!(hits.is_empty());
     }
 }
