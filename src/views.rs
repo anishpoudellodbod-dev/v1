@@ -1666,6 +1666,54 @@ impl MemberRowDto {
     }
 }
 
+fn is_vehicle_displaced(inner: &Value) -> bool {
+    if inner.get("isDisplaced").and_then(Value::as_bool) == Some(true)
+        || inner.get("is_displaced").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+
+    if let Some(meta) = inner.get("metadata") {
+        if meta
+            .get("isDisplaced")
+            .or_else(|| meta.get("is_displaced"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+        if meta
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| {
+                tags.iter()
+                    .filter_map(Value::as_str)
+                    .any(|t| t.trim().eq_ignore_ascii_case("displaced"))
+            })
+        {
+            return true;
+        }
+    }
+
+    if inner
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter()
+                .filter_map(Value::as_str)
+                .any(|t| t.trim().eq_ignore_ascii_case("displaced"))
+        })
+    {
+        return true;
+    }
+
+    inner
+        .get("status")
+        .or_else(|| inner.get("Registration").and_then(|r| r.get("Status")))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"))
+}
+
 pub async fn members_list_handler(
     req: HttpRequest,
     query: web::Query<MembersListQuery>,
@@ -1704,7 +1752,7 @@ pub async fn members_list_handler(
         ResourceName::VehicleHistoryResource,
     ]);
     let etag = make_etag(&[
-        "members/list/v2",
+        "members/list/v3",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -1729,10 +1777,25 @@ pub async fn members_list_handler(
     let tab = q.tab.as_deref().unwrap_or("all").trim();
     let tab_lower = tab.to_ascii_lowercase();
 
+    let scoped_displaced_vehicles: Vec<&DatabaseResource> = cache
+        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| {
+            is_non_null_tombstone(v)
+                && v.inner_content.as_ref().is_some_and(is_vehicle_displaced)
+        })
+        .collect();
+
     let (active_ids, active_vids, active_plates) =
         collect_member_identity_sets(buckets.total_active_users.iter().map(|c| c.as_ref()));
-    let (displaced_ids, displaced_vids, displaced_plates) =
-        collect_member_identity_sets(buckets.displaced_users.iter().copied());
+    let (displaced_ids, displaced_vids, displaced_plates) = collect_member_identity_sets(
+        buckets
+            .displaced_users
+            .iter()
+            .copied()
+            .chain(scoped_displaced_vehicles.iter().copied()),
+    );
     let (m_ids, m_vids, m_plates) =
         collect_member_identity_sets(buckets.total_users.iter().map(|c| c.as_ref()));
 
@@ -1740,7 +1803,22 @@ pub async fn members_list_handler(
         "active" => buckets.total_active_users.iter().map(|c| c.as_ref()).collect(),
         "new" => buckets.new_users.iter().map(|c| c.as_ref()).collect(),
         "inactive" => buckets.inactive_year.iter().map(|c| c.as_ref()).collect(),
-        "displaced" => buckets.displaced_users.iter().copied().collect(),
+        "displaced" => {
+            let (disp_veh_ids, disp_veh_vids, disp_veh_plates) =
+                collect_member_identity_sets(scoped_displaced_vehicles.iter().copied());
+            let mut combined = scoped_displaced_vehicles;
+            for legacy_disp in buckets.displaced_users.iter().copied() {
+                if !vehicle_matches_member_key_set(
+                    legacy_disp,
+                    &disp_veh_ids,
+                    &disp_veh_vids,
+                    &disp_veh_plates,
+                ) {
+                    combined.push(legacy_disp);
+                }
+            }
+            combined
+        }
         "blacklisted" => buckets
             .total_users
             .iter()
@@ -1841,11 +1919,12 @@ pub async fn members_list_handler(
         let is_active = vehicle_matches_member_key_set(res, &active_ids, &active_vids, &active_plates);
         let is_disp =
             vehicle_matches_member_key_set(res, &displaced_ids, &displaced_vids, &displaced_plates)
+                || normalize_vehicle_number(&display_vehicle_number)
+                    .is_some_and(|n| displaced_plates.contains(&n))
                 || res
                     .inner_content
                     .as_ref()
-                    .and_then(|i| i.get("isDisplaced").and_then(Value::as_bool))
-                    .unwrap_or(false);
+                    .is_some_and(is_vehicle_displaced);
 
         let status = if vf.is_blacklisted {
             "BLACKLISTED".to_string()
@@ -4998,5 +5077,171 @@ mod tests {
         let rules_body: Value = actix_test::read_body_json(rules_resp).await;
         assert_eq!(rules_body["total"], 1);
         assert_eq!(rules_body["items"][0]["inner_content"]["name"], "Active 2083 Rule");
+    }
+
+    #[actix_web::test]
+    async fn test_members_list_displaced_tag_on_all_and_displaced_tabs_within_tenant_scope() {
+        let (s_data, _super_tok, lb_admin_tok, _ots_op_tok) = setup_full_test_server().await;
+
+        {
+            let mut cache = s_data.cache.write().await;
+            // Member + blacklisted + displaced vehicle (matches live State-2-H1-OO-4545 case)
+            cache.write(
+                ResourceName::VehicleResource,
+                10957,
+                DatabaseResource {
+                    id: Some(10957),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "36099",
+                        "VehicleNumber": "State-2-H1-OO-4545",
+                        "NormalizedVehicleNumber": "State-2-H1-OO-4545",
+                        "VehicleType": "20 chakkey truck malbahak",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "DEREGISTERED" },
+                        "isBlacklisted": true,
+                        "Owners": [{ "Name": "aashika dhakal", "Phone": "9826680398", "Address": "Gandaki Province (P4), Tanahun, 0," }],
+                        "metadata": {
+                            "tags": ["blacklisted", "displaced"],
+                            "isDisplaced": true,
+                            "displacedAt": "2026-12-05T15:53:48.094Z",
+                            "displacedReason": "qwerty"
+                        }
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-12-01T06:43:42Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            // Non-member displaced vehicle in same tenant scope (like id=8785 / VehicleId=36064)
+            cache.write(
+                ResourceName::VehicleResource,
+                8785,
+                DatabaseResource {
+                    id: Some(8785),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "36064",
+                        "VehicleNumber": "Ga Pra-12-12-GHA-1223",
+                        "NormalizedVehicleNumber": "Ga Pra-12-12-GHA-1223",
+                        "VehicleType": "Bus 27 seater ",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "isBlacklisted": false,
+                        "Owners": [{ "Name": "neeeeva", "Phone": "9856300000", "Address": "Pradesh 3" }],
+                        "metadata": {
+                            "tags": ["displaced"],
+                            "isDisplaced": true,
+                            "displacedAt": "2026-12-02T12:01:06.641Z",
+                            "displacedReason": "qwerty"
+                        }
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-12-01T06:43:42Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            // Displaced vehicle belonging to a DIFFERENT tenant/branch — must be excluded from caller scope
+            cache.write(
+                ResourceName::VehicleResource,
+                99901,
+                DatabaseResource {
+                    id: Some(99901),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "99901",
+                        "VehicleNumber": "BA-99-KA-9901",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "One Time Sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Other Branch Owner", "Phone": "9800000099", "Address": "Other" }],
+                        "metadata": {
+                            "tags": ["displaced"],
+                            "isDisplaced": true
+                        }
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-12-01T06:43:42Z" })),
+                    sangh_branch: Some("One Time Sthaniya".into()),
+                },
+            );
+            // Membership bill so State-2-H1-OO-4545 is a member in tab=all
+            cache.write(
+                ResourceName::BillResource,
+                399,
+                DatabaseResource {
+                    id: Some(399),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "MAIN.399",
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "paymentMethod": "नगद",
+                        "billingDate": "2026-11-30",
+                        "paidAt": "2026-11-30T10:00:00Z",
+                        "total": 500.0,
+                        "vehicle": { "id": "36099", "vehicleNumber": "State-2-H1-OO-4545", "vehicleType": "20 chakkey truck malbahak" },
+                        "items": [{ "feeHeadId": "3", "title": "सदस्यता नविकरण शूल्क", "amount": 500.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/members")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .configure(members::configure_routes),
+                ),
+        )
+        .await;
+
+        // 1. tab=all&search=State-2-H1-OO-4545 returns isDisplaced=true, isBlacklisted=true, status=BLACKLISTED
+        let all_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members/list?tab=all&search=State-2-H1-OO-4545")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(all_resp.status(), StatusCode::OK);
+        let all_body: Value = actix_test::read_body_json(all_resp).await;
+        assert_eq!(all_body["total"], 1);
+        assert_eq!(all_body["rows"][0]["vehicleNumber"], "State-2-H1-OO-4545");
+        assert_eq!(all_body["rows"][0]["isDisplaced"], true);
+        assert_eq!(all_body["rows"][0]["isBlacklisted"], true);
+        assert_eq!(all_body["rows"][0]["status"], "BLACKLISTED");
+
+        // 2. tab=displaced&fiscalYear=2083-2084 returns displaced vehicles within Loadboard sthaniya scope only
+        let disp_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members/list?tab=displaced&fiscalYear=2083-2084&pageSize=50")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(disp_resp.status(), StatusCode::OK);
+        let disp_body: Value = actix_test::read_body_json(disp_resp).await;
+        let disp_rows = disp_body["rows"].as_array().unwrap();
+        let disp_plates: Vec<String> = disp_rows
+            .iter()
+            .filter_map(|r| r["vehicleNumber"].as_str().map(String::from))
+            .collect();
+        assert!(disp_plates.contains(&"State-2-H1-OO-4545".to_string()));
+        assert!(disp_plates.contains(&"Ga Pra-12-12-GHA-1223".to_string()));
+        assert!(!disp_plates.contains(&"BA-99-KA-9901".to_string()));
+        for row in disp_rows {
+            assert_eq!(row["isDisplaced"], true);
+        }
     }
 }

@@ -544,8 +544,9 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
                     &norm_num,
                     canonical_key.as_deref(),
                 ) {
-                    let clean_item = clean_tqms_vehicle_value(item);
+                    let mut clean_item = clean_tqms_vehicle_value(item);
                     if let Some(existing_inner) = existing.inner_content.as_ref() {
+                        merge_local_metadata(&mut clean_item, existing_inner);
                         if crate::vehicle_history::detect_vehicle_number_only_change(
                             Some(existing_inner),
                             Some(&clean_item),
@@ -599,7 +600,7 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
 
     let mut created_resources = Vec::new();
 
-    for clean_item in uncached_items {
+    for mut clean_item in uncached_items {
         let vid = extract_vehicle_id_str(&clean_item);
         let norm_num = extract_vehicle_norm_num(&clean_item);
         let canonical_key = extract_canonical_norm_num(&clean_item);
@@ -620,6 +621,7 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
                     .write(VehicleResource, db_id, existing_db_res.clone());
             }
             if let Some(existing_inner) = existing_db_res.inner_content.as_ref() {
+                merge_local_metadata(&mut clean_item, existing_inner);
                 if crate::vehicle_history::detect_vehicle_number_only_change(
                     Some(existing_inner),
                     Some(&clean_item),

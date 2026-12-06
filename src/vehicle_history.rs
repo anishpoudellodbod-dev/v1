@@ -132,12 +132,17 @@ pub async fn record_vehicle_change(
             effective_reason,
         );
 
+        let derived_sangh_branch = after_state
+            .and_then(narayani_core::extract_sangh_branch_from_value)
+            .or_else(|| before_state.and_then(narayani_core::extract_sangh_branch_from_value))
+            .or(existing_res.sangh_branch);
+
         let updated_res = DatabaseResource {
             id: Some(hist_id),
             resource_name: Some(ResourceName::VehicleHistoryResource),
             inner_content: Some(chain.to_json_value()),
             external_content: existing_res.external_content,
-            sangh_branch: None,
+            sangh_branch: derived_sangh_branch,
         };
 
         s_data
@@ -908,6 +913,131 @@ mod tests {
             )
             .await;
             assert_eq!(resp.status(), StatusCode::OK, "alias lookup failed for {alias}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_vehicle_history_preserves_tags_and_sangh_branch_across_updates() {
+        let state = MockDbState::default();
+        let (s_data, db_state) = create_mock_server_data_with_state(state).await;
+
+        let make_admin_req = || {
+            let req = actix_test::TestRequest::default().to_http_request();
+            req.extensions_mut().insert(Claims {
+                sub: "admin@narayani.com".to_string(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role: Roles::Admin,
+                user_id: Some(1),
+                jti: None,
+                role_name: Some("Admin".to_string()),
+                tenant_id: Some("loadboard-sthaniya".to_string()),
+                sangh_branch: None,
+                allowed_routes: None,
+            });
+            req
+        };
+
+        // 1. Create vehicle with metadata.tags
+        let create_resp = crate::actions::write(
+            web::Path::from(ResourceName::VehicleResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "88001",
+                    "VehicleNumber": "State-2-H1-OO-4545",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "metadata": {
+                        "tags": ["blacklisted", "displaced"],
+                        "isDisplaced": true
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            make_admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        let created_vehicle: DatabaseResource = serde_json::from_slice(
+            &actix_web::body::to_bytes(create_resp.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let v_db_id = created_vehicle.id.unwrap();
+
+        // 2. Partial/plate-only update omitting metadata.tags should still carry forward tags & preserve sangh_branch
+        let update_resp = crate::actions::update(
+            web::Path::from((ResourceName::VehicleResource, v_db_id)),
+            web::Json(DatabaseResource {
+                id: Some(v_db_id),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "88001",
+                    "VehicleNumber": "Province-2-01-OO-4545",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            make_admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(update_resp.status(), StatusCode::OK);
+
+        // 3. Explicit tag update updates currentTags while retaining knownTags history
+        let retag_resp = crate::actions::update(
+            web::Path::from((ResourceName::VehicleResource, v_db_id)),
+            web::Json(DatabaseResource {
+                id: Some(v_db_id),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "88001",
+                    "VehicleNumber": "Province-2-01-OO-4545",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "metadata": {
+                        "tags": ["swoyam", "displaced"]
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            make_admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(retag_resp.status(), StatusCode::OK);
+
+        {
+            let guard = db_state.lock().await;
+            let hist_rows = guard.tables.get("vehiclehistoryresource").unwrap();
+            assert_eq!(hist_rows.len(), 1);
+            assert_eq!(hist_rows[0].sangh_branch.as_deref(), Some("Loadboard sthaniya"));
+
+            let inner = hist_rows[0].inner_content.as_ref().unwrap();
+            assert_eq!(inner["nodeCount"], 3);
+            assert_eq!(inner["currentTags"], json!(["swoyam", "displaced"]));
+            assert_eq!(
+                inner["knownTags"],
+                json!(["blacklisted", "displaced", "swoyam"])
+            );
+            assert_eq!(inner["head"]["tags"], json!(["swoyam", "displaced"]));
+            // Node 2 (plate update without explicit metadata.tags) carried forward node 1's tags
+            assert_eq!(
+                inner["head"]["next"]["tags"],
+                json!(["blacklisted", "displaced"])
+            );
+            assert_eq!(
+                inner["head"]["next"]["snapshot"]["metadata"]["tags"],
+                json!(["blacklisted", "displaced"])
+            );
         }
     }
 }

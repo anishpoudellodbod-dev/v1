@@ -154,6 +154,8 @@ pub struct VehicleHistoryNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number_change_kind: Option<VehicleNumberChangeKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_fields: Vec<VehicleFieldDiff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Value>,
@@ -179,6 +181,10 @@ pub struct VehicleHistoryChain {
     pub current_vehicle_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_vehicle_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub current_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_tags: Vec<String>,
     #[serde(default)]
     pub known_db_ids: Vec<i32>,
     #[serde(default)]
@@ -209,6 +215,51 @@ fn push_unique_str(list: &mut Vec<String>, value: &str) {
     }
     if !list.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
         list.push(trimmed.to_string());
+    }
+}
+
+pub fn extract_vehicle_tags(inner: &Value) -> Vec<String> {
+    let mut tags = Vec::new();
+    for arr in [
+        inner
+            .get("metadata")
+            .and_then(|m| m.get("tags"))
+            .and_then(Value::as_array),
+        inner.get("tags").and_then(Value::as_array),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for tag in arr.iter().filter_map(Value::as_str) {
+            push_unique_str(&mut tags, tag);
+        }
+    }
+    tags
+}
+
+fn has_explicit_tags_field(inner: &Value) -> bool {
+    inner
+        .get("metadata")
+        .and_then(|m| m.get("tags"))
+        .is_some_and(Value::is_array)
+        || inner.get("tags").is_some_and(Value::is_array)
+}
+
+fn ensure_snapshot_preserves_tags(snapshot: &mut Value, tags: &[String]) {
+    if tags.is_empty() || has_explicit_tags_field(snapshot) {
+        return;
+    }
+    let Some(obj) = snapshot.as_object_mut() else {
+        return;
+    };
+    let meta_entry = obj
+        .entry("metadata".to_string())
+        .or_insert_with(|| json!({}));
+    if !meta_entry.is_object() {
+        *meta_entry = json!({});
+    }
+    if let Some(meta_obj) = meta_entry.as_object_mut() {
+        meta_obj.insert("tags".to_string(), json!(tags));
     }
 }
 
@@ -277,6 +328,8 @@ impl VehicleHistoryChain {
             current_db_id: None,
             current_vehicle_id: None,
             current_vehicle_number: None,
+            current_tags: Vec::new(),
+            known_tags: Vec::new(),
             known_db_ids: Vec::new(),
             known_vehicle_ids: Vec::new(),
             known_vehicle_numbers: Vec::new(),
@@ -348,7 +401,28 @@ impl VehicleHistoryChain {
             self.register_canonical_vehicle_number(a_num.as_deref());
         }
 
+        let before_tags = before_snapshot
+            .map(extract_vehicle_tags)
+            .unwrap_or_default();
+        for tag in &before_tags {
+            push_unique_str(&mut self.known_tags, tag);
+        }
+
+        let effective_tags = match after_snapshot {
+            Some(after) if has_explicit_tags_field(after) => extract_vehicle_tags(after),
+            _ if !before_tags.is_empty() => before_tags.clone(),
+            _ if !self.current_tags.is_empty() => self.current_tags.clone(),
+            _ => Vec::new(),
+        };
+        for tag in &effective_tags {
+            push_unique_str(&mut self.known_tags, tag);
+        }
+
         let effective_snapshot = after_snapshot.or(before_snapshot);
+        let mut node_snapshot = effective_snapshot.cloned();
+        if let Some(ref mut snap) = node_snapshot {
+            ensure_snapshot_preserves_tags(snap, &effective_tags);
+        }
         let (v_id, v_num, norm_num) = effective_snapshot
             .map(extract_vehicle_identifiers)
             .unwrap_or((None, None, None));
@@ -379,8 +453,9 @@ impl VehicleHistoryChain {
             normalized_vehicle_number: norm_num,
             canonical_vehicle_number: canonical_num,
             number_change_kind,
+            tags: effective_tags.clone(),
             changed_fields,
-            snapshot: effective_snapshot.cloned(),
+            snapshot: node_snapshot,
             changed_by,
             reason,
             next: self.head.take(),
@@ -399,6 +474,7 @@ impl VehicleHistoryChain {
             if let Some(num) = v_num {
                 self.current_vehicle_number = Some(num);
             }
+            self.current_tags = effective_tags;
         }
     }
 
@@ -1147,8 +1223,17 @@ impl VehicleAliasMap {
             let sangh_branch = extract_vehicle_sangh_branch(inner);
             let is_displaced = inner
                 .get("isDisplaced")
+                .or_else(|| inner.get("is_displaced"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
+                || inner
+                    .get("metadata")
+                    .and_then(|m| m.get("isDisplaced").or_else(|| m.get("is_displaced")))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || extract_vehicle_tags(inner)
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("displaced"))
                 || inner
                     .get("status")
                     .and_then(Value::as_str)

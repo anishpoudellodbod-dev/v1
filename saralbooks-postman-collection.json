@@ -1,0 +1,1920 @@
+
+
+
+
+{
+    "variable": [
+        {
+            "id": "baseUrl",
+            "key": "baseUrl",
+            "type": "string",
+            "name": "string",
+            "value": "https://lobdob.saralbooks.com"
+        }
+    ],
+    "info": {
+        "name": "ERP API Documentation",
+        "_postman_id": "ee8db080-67b7-400f-84e0-22543b477834",
+        "description": "REST API for the ERP. All endpoints (except obtaining an access token) must be called with an `Authorization: Bearer <access_token>` header. Obtain an access token from the **Obtain an access token** endpoint, using an OAuth client (password grant) created in the Developer section.",
+        "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+    },
+    "item": [
+        {
+            "name": "Authentication",
+            "description": "Endpoints related to authentication and obtaining access tokens.",
+            "item": [
+                {
+                    "name": "Obtain an access token",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "oauth/token",
+                            "query": [],
+                            "raw": "{{baseUrl}}/oauth/token"
+                        },
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\"grant_type\":\"password\",\"client_id\":\"{{client_id}}\",\"client_secret\":\"{{client_secret}}\",\"username\":\"user@example.com\",\"password\":\"password\",\"scope\":\"\"}"
+                        },
+                        "description": "Exchange your user credentials for an access token using the OAuth2 `password` grant. Use the returned `access_token` as a `Bearer` token in the `Authorization` header of all other API requests.\n\n### Prerequisite - get your Client ID and Client Secret\nThe Client ID and Client Secret are **not** shown in these docs. Obtain them from the **Developer** section of the application:\n\n1. Log in with a user account that has the **Developer** permission (`developer-option-view`).\n2. Open **Settings > Developers** from the sidebar (for example `/setting/developers`).\n3. Under **OAuth Clients**, click **Create Client**.\n4. Leave **Password grant** checked (it is checked by default). Uncheck it only if you need a client-credentials client.\n5. Copy the generated **Client ID** and **Client Secret** from the client list. The secret is displayed in the list.\n\nUse those values as `client_id` and `client_secret` in the request below.",
+                        "auth": {
+                            "type": "noauth"
+                        }
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"token_type\": \"Bearer\",\n   \"expires_in\": 604800,\n   \"access_token\": \"eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9...\",\n   \"refresh_token\": \"def50200...\"\n}",
+                            "name": "Successfully authenticated. Copy the full `access_token` and use it as `Bearer <access_token>` (with the `Bearer` prefix) in the **Authorization** header / field when calling the account endpoints."
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"error\": \"invalid_credentials\",\n   \"error_description\": \"The user credentials were incorrect.\",\n   \"message\": \"The user credentials were incorrect.\"\n}",
+                            "name": "Invalid credentials or client."
+                        }
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "Chart of Account",
+            "description": "\nAPIs for viewing chart of accounts.",
+            "item": [
+                {
+                    "name": "List chart of accounts.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/coa",
+                            "query": [
+                                {
+                                    "key": "page",
+                                    "value": "2",
+                                    "description": "The page number. Defaults to 1.",
+                                    "disabled": false
+                                }
+                            ],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/coa?page=2"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a paginated list of active chart of accounts with their account type and account type category.\nPagination is fixed at 10 records per page."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"current_page\": 1,\n   \"data\": [\n      {\n         \"id\": 73,\n         \"name\": \"Petty Cash\",\n         \"account_type_id\": 1,\n         \"code\": \"1.1.3\",\n         \"is_active\": 1,\n         \"account_type\": {\n            \"id\": 1,\n            \"name\": \"Cash\",\n            \"code\": \"1.1\",\n            \"account_type_category_id\": 1,\n            \"account_type_category\": {\n               \"id\": 1,\n               \"name\": \"Asset\",\n               \"code\": \"1\"\n            }\n         }\n      }\n   ],\n   \"first_page_url\": \"http://localhost/api/v2026.1.0/account/coa?page=1\",\n   \"from\": 1,\n   \"last_page\": 5,\n   \"last_page_url\": \"http://localhost/api/v2026.1.0/account/coa?page=5\",\n   \"links\": [],\n   \"next_page_url\": null,\n   \"path\": \"http://localhost/api/v2026.1.0/account/coa\",\n   \"per_page\": 10,\n   \"prev_page_url\": null,\n   \"to\": 10,\n   \"total\": 42\n}",
+                            "name": ""
+                        }
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "Contact",
+            "description": "\nAPIs for viewing contacts and clients in the Account module.",
+            "item": [
+                {
+                    "name": "List contacts.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/contacts",
+                            "query": [
+                                {
+                                    "key": "type",
+                                    "value": "",
+                                    "description": "Filter by contact type: `client`, `vendor`, `employee`, `donor`, or `doctor`.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "status",
+                                    "value": "",
+                                    "description": "Filter by status.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "page",
+                                    "value": "1",
+                                    "description": "Page number.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "per_page",
+                                    "value": "10",
+                                    "description": "Records per page (max 200).",
+                                    "disabled": false
+                                }
+                            ],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/contacts?type=&status=&page=1&per_page=10"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a paginated list of contacts with support for filtering."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n  \"data\": [\n    {\n      \"id\": 12,\n      \"display_name\": \"ABC Traders\",\n      \"company_name\": \"ABC Traders Pvt. Ltd.\",\n      \"code\": \"C-0012\",\n      \"email\": \"abc@example.com\",\n      \"phone\": \"9800000000\",\n      \"contact_type\": [\"client\"],\n      \"status\": true,\n      \"currency\": {\n        \"id\": 81,\n        \"name\": \"Nepalese Rupee\",\n        \"code\": \"NPR\",\n        \"symbol\": \"Rs\"\n      }\n    }\n  ],\n  \"links\": {\n    \"first\": \"http://localhost/api/v2026.1.0/account/contacts?page=1\",\n    \"last\": \"http://localhost/api/v2026.1.0/account/contacts?page=1\",\n    \"prev\": \"\",\n    \"next\": \"\"\n  },\n  \"meta\": {\n    \"current_page\": 1,\n    \"from\": 1,\n    \"last_page\": 1,\n    \"path\": \"http://localhost/api/v2026.1.0/account/contacts\",\n    \"per_page\": 10,\n    \"to\": 1,\n    \"total\": 1\n  }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n  \"message\": \"Unauthorized\",\n  \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n  \"message\": \"Forbidden\",\n  \"status\": 403\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Show a contact.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/contacts/:contact",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/contacts/:contact",
+                            "variable": [
+                                {
+                                    "id": "contact",
+                                    "key": "contact",
+                                    "value": "12",
+                                    "description": "The contact id."
+                                }
+                            ]
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a single contact by id."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n  \"data\": {\n    \"id\": 12,\n    \"display_name\": \"ABC Traders\",\n    \"company_name\": \"ABC Traders Pvt. Ltd.\",\n    \"code\": \"C-0012\",\n    \"email\": \"abc@example.com\",\n    \"phone\": \"9800000000\",\n    \"contact_type\": [\"client\"],\n    \"status\": true,\n    \"currency\": {\n      \"id\": 81,\n      \"name\": \"Nepalese Rupee\",\n      \"code\": \"NPR\",\n      \"symbol\": \"Rs\"\n    }\n  }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 404,
+                            "body": "{\n  \"message\": \"Contact not found.\",\n  \"status\": 404\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "List clients.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/clients",
+                            "query": [
+                                {
+                                    "key": "status",
+                                    "value": "",
+                                    "description": "Filter by status.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "page",
+                                    "value": "1",
+                                    "description": "Page number.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "per_page",
+                                    "value": "10",
+                                    "description": "Records per page (max 200).",
+                                    "disabled": false
+                                }
+                            ],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/clients?status=&page=1&per_page=10"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a paginated list of client contacts."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n  \"data\": [\n    {\n      \"id\": 12,\n      \"display_name\": \"ABC Traders\",\n      \"company_name\": \"ABC Traders Pvt. Ltd.\",\n      \"code\": \"C-0012\",\n      \"email\": \"abc@example.com\",\n      \"phone\": \"9800000000\",\n      \"contact_type\": [\"client\"],\n      \"status\": true,\n      \"currency\": {\n        \"id\": 81,\n        \"name\": \"Nepalese Rupee\",\n        \"code\": \"NPR\",\n        \"symbol\": \"Rs\"\n      }\n    }\n  ]\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n  \"message\": \"Unauthorized\",\n  \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n  \"message\": \"Forbidden\",\n  \"status\": 403\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Show a client.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/clients/:contact",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/clients/:contact",
+                            "variable": [
+                                {
+                                    "id": "contact",
+                                    "key": "contact",
+                                    "value": "12",
+                                    "description": "The client contact id."
+                                }
+                            ]
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a single client contact by id. Returns 404 if the contact is not a client."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n  \"data\": {\n    \"id\": 12,\n    \"display_name\": \"ABC Traders\",\n    \"company_name\": \"ABC Traders Pvt. Ltd.\",\n    \"code\": \"C-0012\",\n    \"email\": \"abc@example.com\",\n    \"phone\": \"9800000000\",\n    \"contact_type\": [\"client\"],\n    \"status\": true,\n    \"currency\": {\n      \"id\": 81,\n      \"name\": \"Nepalese Rupee\",\n      \"code\": \"NPR\",\n      \"symbol\": \"Rs\"\n    }\n  }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 404,
+                            "body": "{\n  \"message\": \"Client not found.\",\n  \"status\": 404\n}",
+                            "name": ""
+                        }
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "Invoice",
+            "description": "\nAPIs for managing invoices in the Account module.",
+            "item": [
+                {
+                    "name": "List invoices.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/invoices",
+                            "query": [
+                                {
+                                    "key": "contact_id",
+                                    "value": "",
+                                    "description": "Filter by client.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "status",
+                                    "value": "",
+                                    "description": "Filter by invoice status: `Pending`, `Approved` or `Canceled`.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "payment_status",
+                                    "value": "",
+                                    "description": "Filter by payment status: `Draft`, `Sent`, `Paid`, `UnPaid` or `Partially Paid`.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "sales_order_id",
+                                    "value": "",
+                                    "description": "Filter by sales order.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "project_id",
+                                    "value": "",
+                                    "description": "Filter by project.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "fiscal_year_id",
+                                    "value": "",
+                                    "description": "Filter by fiscal year.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "external_reference",
+                                    "value": "",
+                                    "description": "Filter by external/TQMS reference.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "date_from",
+                                    "value": "",
+                                    "description": "date Filter invoices on or after this date.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "date_to",
+                                    "value": "",
+                                    "description": "date Filter invoices on or before this date.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "page",
+                                    "value": "1",
+                                    "description": "Page number.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "per_page",
+                                    "value": "10",
+                                    "description": "Records per page (max 200).",
+                                    "disabled": false
+                                }
+                            ],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/invoices?contact_id=&status=&payment_status=&sales_order_id=&project_id=&fiscal_year_id=&external_reference=&date_from=&date_to=&page=1&per_page=10"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a paginated list of invoices with support for filtering."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"data\": [\n      {\n         \"id\": 1,\n         \"invoice_number\": \"IN0001\",\n         \"date\": \"2026-11-16\",\n         \"due_date\": \"2026-11-30\",\n         \"order_number\": \"PO-1\",\n         \"status\": \"Approved\",\n         \"payment_status\": \"UnPaid\",\n         \"contact\": {\n            \"id\": 12,\n            \"display_name\": \"ABC Traders\"\n         },\n         \"currency\": {\n            \"id\": 81,\n            \"name\": \"Nepalese Rupee\",\n            \"code\": \"NPR\",\n            \"symbol\": \"Rs\"\n         },\n         \"sales_order\": null,\n         \"total\": 236.0,\n         \"paid_amount\": 0,\n         \"remaining_amount\": 236.0,\n         \"created_at\": \"2026-11-16T10:00:00.000000Z\",\n         \"updated_at\": \"2026-11-16T10:00:00.000000Z\"\n      }\n   ],\n   \"links\": {\n      \"first\": \"http://localhost/api/v2026.1.0/account/invoices?page=1\",\n      \"last\": \"http://localhost/api/v2026.1.0/account/invoices?page=1\",\n      \"prev\": \"\",\n      \"next\": \"\"\n   },\n   \"meta\": {\n      \"current_page\": 1,\n      \"from\": 1,\n      \"last_page\": 1,\n      \"path\": \"http://localhost/api/v2026.1.0/account/invoices\",\n      \"per_page\": 20,\n      \"to\": 1,\n      \"total\": 1\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Create an invoice.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/invoices",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/invoices"
+                        },
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Idempotency-Key",
+                                "value": "string optional Unique key for safely retrying invoice creation. Reuse the same key only for the same request payload. No-example"
+                            }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\"date\":null,\"contact_id\":null,\"client_name\":null,\"transactions\":[{\"product_id\":null,\"quantity\":null,\"unit_id\":null,\"price\":null}],\"charges\":[{\"charge_id\":null,\"amount\":null}]}"
+                        },
+                        "description": "Creates a pending invoice with its line items and charges. When the invoice code setting\nis `Automatic`, the invoice number is generated. When it is `Manual`, `invoice_number` is\nrequired and must be unique.\n\n## Idempotency (TQMS-safe retries)\n\nTo avoid duplicate invoices after retries/timeouts, send an `Idempotency-Key` header.\nOptionally also send `external_reference` with a stable TQMS/source invoice ID.\n\n**How to create an `Idempotency-Key`:**\n- Use a unique opaque string per logical invoice create request.\n- Recommended: UUID v4, e.g. `550e8400-e29b-41d4-a716-446655440000`.\n- Deterministic alternative when TQMS has a stable source ID: `tqms:invoice:<source-invoice-id>`.\n- Reuse the same key only when retrying the same request payload. Use a new key for a different invoice.\n\n**Behavior:**\n- Same `Idempotency-Key` + same payload + same authenticated API user + same endpoint: returns the original stored response.\n- Same `Idempotency-Key` + different payload: returns `409`.\n- `external_reference`, when provided, must be unique; duplicates return `409`."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 201,
+                            "body": "{\n   \"message\": \"Invoice created successfully.\",\n   \"data\": {\n      \"id\": 1,\n      \"invoice_number\": \"IN0001\",\n      \"date\": \"2026-11-16\",\n      \"status\": \"Pending\",\n      \"payment_status\": \"UnPaid\",\n      \"total\": 236.0,\n      \"total_with_charges\": 286.0\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 422,
+                            "body": "{\n   \"message\": \"The given data was invalid.\",\n   \"errors\": {\n      \"transactions\": [\n         \"At least one invoice line is required.\"\n      ]\n   },\n   \"status\": 422\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 409,
+                            "body": "{\n   \"message\": \"Idempotency-Key has already been used with a different request payload.\",\n   \"status\": 409\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Show an invoice.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/invoices/:invoice",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/invoices/:invoice",
+                            "variable": [
+                                {
+                                    "id": "invoice",
+                                    "key": "invoice",
+                                    "value": "1",
+                                    "description": "The invoice id."
+                                }
+                            ]
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a single invoice with its client, sales order, currency, project, fiscal year,\nline items, charges, payments and computed totals."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"data\": {\n      \"id\": 1,\n      \"invoice_number\": \"IN0001\",\n      \"date\": \"2026-11-16\",\n      \"due_date\": \"2026-11-30\",\n      \"client_name\": \"ABC Traders\",\n      \"client_address\": \"Kathmandu\",\n      \"client_vat_number\": \"123456789\",\n      \"notes\": \"Deliver before Friday.\",\n      \"status\": \"Approved\",\n      \"payment_status\": \"UnPaid\",\n      \"contact\": {\n         \"id\": 12,\n         \"display_name\": \"ABC Traders\",\n         \"code\": \"CL0001\",\n         \"tax_number\": \"123456789\"\n      },\n      \"currency\": {\n         \"id\": 81,\n         \"name\": \"Nepalese Rupee\",\n         \"code\": \"NPR\",\n         \"symbol\": \"Rs\"\n      },\n      \"total\": 236.0,\n      \"total_with_charges\": 286.0,\n      \"paid_amount\": 0,\n      \"remaining_amount\": 286.0,\n      \"invoice_products\": [\n         {\n            \"id\": 1,\n            \"product_id\": 15,\n            \"product_name\": \"Saralbooks\",\n            \"quantity\": 2,\n            \"measurement_unit\": {\n               \"id\": 5,\n               \"name\": \"Pieces\",\n               \"abbreviation\": \"pcs\"\n            },\n            \"price\": 100,\n            \"net_price\": 100,\n            \"tax_amount\": 26,\n            \"net_amount\": 226\n         }\n      ],\n      \"invoice_charges\": [],\n      \"payments_received\": []\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 404,
+                            "body": "{\n   \"message\": \"Invoice not found.\",\n   \"status\": 404\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Download invoice PDF.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/invoices/:invoice/pdf",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/invoices/:invoice/pdf",
+                            "variable": [
+                                {
+                                    "id": "invoice",
+                                    "key": "invoice",
+                                    "value": "1",
+                                    "description": "The invoice id."
+                                }
+                            ]
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns the invoice as a downloadable PDF file."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "<<binary>>",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 404,
+                            "body": "{\n   \"message\": \"Invoice not found.\",\n   \"status\": 404\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Update an invoice.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/invoices/:invoice",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/invoices/:invoice",
+                            "variable": [
+                                {
+                                    "id": "invoice",
+                                    "key": "invoice",
+                                    "value": "1",
+                                    "description": "The invoice id."
+                                }
+                            ]
+                        },
+                        "method": "PUT",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\"date\":null,\"contact_id\":null,\"client_name\":null,\"transactions\":[{\"product_id\":null,\"quantity\":null,\"unit_id\":null,\"price\":null}],\"charges\":[{\"charge_id\":null,\"amount\":null}]}"
+                        },
+                        "description": "Replaces the invoice line items and charges. The invoice cannot be updated when payments\nhave been received, credit notes exist, or the transaction date is locked."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"message\": \"Invoice updated successfully.\",\n   \"data\": {\n      \"id\": 1,\n      \"invoice_number\": \"IN0001\",\n      \"date\": \"2026-11-16\",\n      \"status\": \"Pending\",\n      \"total\": 236.0,\n      \"total_with_charges\": 236.0\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 404,
+                            "body": "{\n   \"message\": \"Invoice not found.\",\n   \"status\": 404\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 409,
+                            "body": "{\n   \"message\": \"Invoice cannot be updated because payments have already been received.\",\n   \"status\": 409\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 422,
+                            "body": "{\n   \"message\": \"The given data was invalid.\",\n   \"errors\": {\n      \"date\": [\n         \"The date doesn't lie in the fiscal year.\"\n      ]\n   },\n   \"status\": 422\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Delete an invoice.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/invoices/:invoice",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/invoices/:invoice",
+                            "variable": [
+                                {
+                                    "id": "invoice",
+                                    "key": "invoice",
+                                    "value": "1",
+                                    "description": "The invoice id."
+                                }
+                            ]
+                        },
+                        "method": "DELETE",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Deletes the invoice with its line items, charges and vouchers. Invoices with\npayments received or credit notes cannot be deleted."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"message\": \"Invoice deleted successfully.\"\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 404,
+                            "body": "{\n   \"message\": \"Invoice not found.\",\n   \"status\": 404\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 409,
+                            "body": "{\n   \"message\": \"Invoice cannot be deleted because payments have already been received.\",\n   \"status\": 409\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Update the invoice status.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/invoices/:invoice/status",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/invoices/:invoice/status",
+                            "variable": [
+                                {
+                                    "id": "invoice",
+                                    "key": "invoice",
+                                    "value": "1",
+                                    "description": "The invoice id."
+                                }
+                            ]
+                        },
+                        "method": "PATCH",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\"status\":\"Approved\"}"
+                        },
+                        "description": "Updates the invoice status. Supported transitions: `Pending -> Approved` and `Pending -> Canceled`.\nThe transaction date of the invoice must not be locked."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"data\": {\n      \"id\": 1,\n      \"invoice_number\": \"IN0001\",\n      \"status\": \"Approved\",\n      \"payment_status\": \"UnPaid\"\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 404,
+                            "body": "{\n   \"message\": \"Invoice not found.\",\n   \"status\": 404\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 409,
+                            "body": "{\n   \"message\": \"Invalid status transition from Approved to Canceled.\",\n   \"status\": 409\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 422,
+                            "body": "{\n   \"message\": \"The given data was invalid.\",\n   \"errors\": {\n      \"status\": [\n         \"The selected status is invalid.\"\n      ]\n   },\n   \"status\": 422\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "Product",
+            "description": "\nAPIs for reading the reference data required to create a product.",
+            "item": [
+                {
+                    "name": "List product categories.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/product-categories",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/product-categories"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a flat list of product categories with their parent category, useful for\nbuilding the product category dropdown."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"data\": [\n      {\n         \"id\": 1,\n         \"name\": \"Electronics\",\n         \"abbreviation\": \"ELEC\",\n         \"parent_id\": null,\n         \"parent_name\": null\n      },\n      {\n         \"id\": 2,\n         \"name\": \"Laptops\",\n         \"abbreviation\": \"LAP\",\n         \"parent_id\": 1,\n         \"parent_name\": \"Electronics\"\n      }\n   ]\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "List measurement units.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/measurement-units",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/measurement-units"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns the list of units that can be used as the product measurement unit\n(`unit_id`) and as other units (`units[]`) with a conversion ratio."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"data\": [\n      {\n         \"id\": 1,\n         \"name\": \"Pieces\",\n         \"abbreviation\": \"pcs\"\n      },\n      {\n         \"id\": 2,\n         \"name\": \"Box\",\n         \"abbreviation\": \"box\"\n      }\n   ]\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "List taxes.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/taxes",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/taxes"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns the taxes that can be assigned to a product (`tax_id`). Grouped taxes\ninclude their individual group rates under `groups`."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"data\": [\n      {\n         \"id\": 3,\n         \"name\": \"VAT 13%\",\n         \"rate\": 13,\n         \"rate_type\": \"percent\",\n         \"is_compound\": false,\n         \"is_grouped\": false,\n         \"is_returnable\": false,\n         \"groups\": []\n      }\n   ]\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Get product create form data.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/product-form-data",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/product-form-data"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns all reference data needed to build a valid create product request: product\ncategories, measurement units, other units, taxes, suppliers, chart of accounts,\nexpiry duration types and the current product code settings."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"data\": {\n      \"product_categories\": [\n         {\n            \"id\": 1,\n            \"name\": \"Electronics\",\n            \"abbreviation\": \"ELEC\",\n            \"parent_id\": null,\n            \"parent_name\": null\n         }\n      ],\n      \"measurement_units\": [\n         {\n            \"id\": 1,\n            \"name\": \"Pieces\",\n            \"abbreviation\": \"pcs\"\n         }\n      ],\n      \"other_units\": [\n         {\n            \"id\": 1,\n            \"name\": \"Pieces\",\n            \"abbreviation\": \"pcs\"\n         }\n      ],\n      \"taxes\": [\n         {\n            \"id\": 3,\n            \"name\": \"VAT 13%\",\n            \"rate\": 13,\n            \"rate_type\": \"percent\",\n            \"is_compound\": false,\n            \"is_grouped\": false,\n            \"is_returnable\": false,\n            \"groups\": []\n         }\n      ],\n      \"suppliers\": [\n         {\n            \"id\": 12,\n            \"display_name\": \"ABC Suppliers\"\n         }\n      ],\n      \"chart_of_accounts\": [\n         {\n            \"id\": 10,\n            \"name\": \"Purchase\",\n            \"code\": \"PUR\"\n         }\n      ],\n      \"expiry_duration_types\": [\n         {\n            \"value\": \"Y\",\n            \"label\": \"Year\"\n         }\n      ],\n      \"product_code\": {\n         \"mode\": \"Automatic\",\n         \"prefix\": \"MED\",\n         \"digits\": 4,\n         \"next\": \"MED0001\"\n      },\n      \"types\": [\n         {\n            \"value\": \"goods\",\n            \"label\": \"Goods\"\n         },\n         {\n            \"value\": \"service\",\n            \"label\": \"Service\"\n         }\n      ]\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "List products.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/products",
+                            "query": [
+                                {
+                                    "key": "product_category_id",
+                                    "value": "",
+                                    "description": "Filter by product category.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "contact_id",
+                                    "value": "",
+                                    "description": "Filter by supplier/vendor.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "type",
+                                    "value": "",
+                                    "description": "Filter by product type.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "status",
+                                    "value": "",
+                                    "description": "Filter by status.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "page",
+                                    "value": "1",
+                                    "description": "Page number.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "per_page",
+                                    "value": "10",
+                                    "description": "Records per page (max 200).",
+                                    "disabled": false
+                                }
+                            ],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/products?product_category_id=&contact_id=&type=&status=&page=1&per_page=10"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a paginated list of products with support for filtering."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"data\": [\n      {\n         \"id\": 1,\n         \"name\": \"Laptop\",\n         \"reference_number\": \"MED0001\",\n         \"type\": \"goods\",\n         \"status\": true,\n         \"purchase_price\": \"75000.0000\",\n         \"selling_price\": \"85000.0000\",\n         \"reorder\": 5,\n         \"product_category\": {\n            \"id\": 1,\n            \"name\": \"Electronics\",\n            \"abbreviation\": \"ELEC\"\n         },\n         \"measurement_unit\": {\n            \"id\": 1,\n            \"name\": \"Pieces\",\n            \"abbreviation\": \"pcs\"\n         },\n         \"contact\": {\n            \"id\": 12,\n            \"display_name\": \"ABC Suppliers\"\n         },\n         \"created_at\": \"2026-11-13T10:00:00.000000Z\",\n         \"updated_at\": \"2026-11-13T10:00:00.000000Z\"\n      }\n   ],\n   \"links\": {\n      \"first\": \"http://localhost/api/v2026.1.0/account/products?page=1\",\n      \"last\": \"http://localhost/api/v2026.1.0/account/products?page=1\",\n      \"prev\": \"\",\n      \"next\": \"\"\n   },\n   \"meta\": {\n      \"current_page\": 1,\n      \"from\": 1,\n      \"last_page\": 1,\n      \"path\": \"http://localhost/api/v2026.1.0/account/products\",\n      \"per_page\": 20,\n      \"to\": 1,\n      \"total\": 1\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Create a product.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/products",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/products"
+                        },
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "multipart/form-data"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": {
+                            "mode": "formdata",
+                            "formdata": [
+                                {
+                                    "key": "product_category_id",
+                                    "value": null,
+                                    "type": "text",
+                                    "description": "The product category id."
+                                },
+                                {
+                                    "key": "name",
+                                    "value": null,
+                                    "type": "text",
+                                    "description": "The product name."
+                                },
+                                {
+                                    "key": "unit_id",
+                                    "value": null,
+                                    "type": "text",
+                                    "description": "The measurement unit id."
+                                },
+                                {
+                                    "key": "units[0][unit_id]",
+                                    "value": null,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "units[0][ratio]",
+                                    "value": null,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "type",
+                                    "value": null,
+                                    "type": "text",
+                                    "description": "The product type: `goods` or `service`."
+                                },
+                                {
+                                    "key": "attachments[]",
+                                    "src": [],
+                                    "type": "file"
+                                }
+                            ]
+                        },
+                        "description": "Creates a product with optional other units and attachments. When the product code\nsetting is `Automatic`, the `reference_number` is generated automatically. When it is\n`Manual`, `reference_number` is required and must be unique."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 201,
+                            "body": "{\n   \"message\": \"Product created successfully.\",\n   \"data\": {\n      \"id\": 1,\n      \"name\": \"Laptop\",\n      \"reference_number\": \"MED0001\",\n      \"type\": \"goods\",\n      \"status\": true\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 422,
+                            "body": "{\n   \"message\": \"The given data was invalid.\",\n   \"errors\": {\n      \"name\": [\n         \"The product name field is required.\"\n      ]\n   },\n   \"status\": 422\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Show a product.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/products/:product",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/products/:product",
+                            "variable": [
+                                {
+                                    "id": "product",
+                                    "key": "product",
+                                    "value": "1",
+                                    "description": "The product id."
+                                }
+                            ]
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a single product with its category, measurement unit, other units, tax,\nsupplier, chart of accounts and attachments."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"data\": {\n      \"id\": 1,\n      \"name\": \"Laptop\",\n      \"description\": \"14 inch business laptop\",\n      \"reference_number\": \"MED0001\",\n      \"type\": \"goods\",\n      \"status\": true,\n      \"reorder\": 5,\n      \"serial_number_tracking\": false,\n      \"batch_tracking\": false,\n      \"purchase\": true,\n      \"sales\": true,\n      \"make\": false,\n      \"buy\": true,\n      \"purchase_price\": \"75000.0000\",\n      \"selling_price\": \"85000.0000\",\n      \"product_category\": {\n         \"id\": 1,\n         \"name\": \"Electronics\",\n         \"abbreviation\": \"ELEC\"\n      },\n      \"measurement_unit\": {\n         \"id\": 1,\n         \"name\": \"Pieces\",\n         \"abbreviation\": \"pcs\"\n      },\n      \"other_units\": [\n         {\n            \"id\": 1,\n            \"unit_id\": 2,\n            \"name\": \"Box\",\n            \"abbreviation\": \"box\",\n            \"ratio\": 12\n         }\n      ],\n      \"attachments\": []\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 404,
+                            "body": "{\n   \"message\": \"Product not found.\",\n   \"status\": 404\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Update a product.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/products/:product",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/products/:product",
+                            "variable": [
+                                {
+                                    "id": "product",
+                                    "key": "product",
+                                    "value": "1",
+                                    "description": "The product id."
+                                }
+                            ]
+                        },
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "multipart/form-data"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": {
+                            "mode": "formdata",
+                            "formdata": [
+                                {
+                                    "key": "product_category_id",
+                                    "value": 1,
+                                    "type": "text",
+                                    "description": "The product category id."
+                                },
+                                {
+                                    "key": "name",
+                                    "value": "Laptop",
+                                    "type": "text",
+                                    "description": "The product name."
+                                },
+                                {
+                                    "key": "description",
+                                    "value": "cum",
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "unit_id",
+                                    "value": 1,
+                                    "type": "text",
+                                    "description": "The measurement unit id."
+                                },
+                                {
+                                    "key": "contact_id",
+                                    "value": 5,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "reorder",
+                                    "value": 0,
+                                    "type": "text",
+                                    "description": "Must be at least 0."
+                                },
+                                {
+                                    "key": "serial_number_tracking",
+                                    "value": true,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "batch_tracking",
+                                    "value": false,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "status",
+                                    "value": true,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "harmonized_code",
+                                    "value": "jzrzayhmiid",
+                                    "type": "text",
+                                    "description": "Must be at least 4 characters. Must not be greater than 255 characters."
+                                },
+                                {
+                                    "key": "purchase_price",
+                                    "value": 0,
+                                    "type": "text",
+                                    "description": "Must be at least 0."
+                                },
+                                {
+                                    "key": "selling_price",
+                                    "value": 0,
+                                    "type": "text",
+                                    "description": "Must be at least 0."
+                                },
+                                {
+                                    "key": "opening_price",
+                                    "value": 0,
+                                    "type": "text",
+                                    "description": "Must be at least 0."
+                                },
+                                {
+                                    "key": "opening_quantity",
+                                    "value": 0,
+                                    "type": "text",
+                                    "description": "Must be at least 0."
+                                },
+                                {
+                                    "key": "tax_id",
+                                    "value": 16,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "expiry_duration",
+                                    "value": 0,
+                                    "type": "text",
+                                    "description": "Must be at least 0."
+                                },
+                                {
+                                    "key": "purchase",
+                                    "value": true,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "sales",
+                                    "value": false,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "make",
+                                    "value": false,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "buy",
+                                    "value": true,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "purchase_coa_id",
+                                    "value": 16,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "sales_coa_id",
+                                    "value": 20,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "tags",
+                                    "value": "dolorem",
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "comment",
+                                    "value": "vitae",
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "manufacturing_company",
+                                    "value": "pcpvsntycmhjoccjbfeaqfbbimarkgwfnpkbxivdxtaylaffxuitfzftteyoifnijmngnfevshgpgtyhomaptcxcekwdytwwkvxuuygpfowquvkganlcimnirrhekjviwhxlscxejjpvzzwkoplbvgvsqzotclhblveagddbihjqosnnufprnjeakaphhgetwwekggnenhnphzizrhtbgmrrll",
+                                    "type": "text",
+                                    "description": "Must not be greater than 255 characters."
+                                },
+                                {
+                                    "key": "units[0][unit_id]",
+                                    "value": 2,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "units[0][ratio]",
+                                    "value": 12,
+                                    "type": "text",
+                                    "description": ""
+                                },
+                                {
+                                    "key": "type",
+                                    "value": "goods",
+                                    "type": "text",
+                                    "description": "optional The product type: `goods`, `service` or `assembly`."
+                                },
+                                {
+                                    "key": "reference_number",
+                                    "value": "MED0001",
+                                    "type": "text",
+                                    "description": "optional The product code."
+                                },
+                                {
+                                    "key": "attachments[]",
+                                    "src": [],
+                                    "type": "file"
+                                },
+                                {
+                                    "key": "_method",
+                                    "value": "PUT",
+                                    "type": "text"
+                                }
+                            ]
+                        },
+                        "description": "Updates a product and replaces its other units when `units` is provided.\nBatch and serial tracking cannot be changed once the product has transactions."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"message\": \"Product updated successfully.\",\n   \"data\": {\n      \"id\": 1,\n      \"name\": \"Laptop\",\n      \"reference_number\": \"MED0001\"\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 422,
+                            "body": "{\n   \"message\": \"The given data was invalid.\",\n   \"errors\": {\n      \"name\": [\n         \"The product name field is required.\"\n      ]\n   },\n   \"status\": 422\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 404,
+                            "body": "{\n   \"message\": \"Product not found.\",\n   \"status\": 404\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 409,
+                            "body": "{\n   \"message\": \"The units used by this product in transactions cannot be removed.\",\n   \"status\": 409\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Delete a product.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/products/:product",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/products/:product",
+                            "variable": [
+                                {
+                                    "id": "product",
+                                    "key": "product",
+                                    "value": "1",
+                                    "description": "The product id."
+                                }
+                            ]
+                        },
+                        "method": "DELETE",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Permanently deletes a product. Products that are referenced by transactions, opening\nstocks, orders, bills, invoices, inventory adjustments, transfers or assemblies cannot\nbe deleted."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"message\": \"Product deleted successfully.\"\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 409,
+                            "body": "{\n   \"message\": \"Product cannot be deleted because it is referenced by: inventory transactions, opening stocks.\",\n   \"status\": 409\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 404,
+                            "body": "{\n   \"message\": \"Product not found.\",\n   \"status\": 404\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 401,
+                            "body": "{\n   \"message\": \"Unauthorized\",\n   \"status\": 401\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 403,
+                            "body": "{\n   \"message\": \"Forbidden\",\n   \"status\": 403\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 500,
+                            "body": "{\n   \"message\": \"Whoops, looks like something went wrong\",\n   \"status\": 500\n}",
+                            "name": ""
+                        }
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "Voucher",
+            "description": "\nAPIs for reading voucher type data.",
+            "item": [
+                {
+                    "name": "List voucher types.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/voucher-types",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/voucher-types"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns the list of active voucher types, useful for discovering the `voucher_type_id` values\naccepted by the voucher create and voucher list endpoints."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "[\n   {\n      \"id\": 1,\n      \"name\": \"Journal Voucher\",\n      \"code\": \"JV\",\n      \"description\": \"Manages Journal Vouchers\"\n   },\n   {\n      \"id\": 2,\n      \"name\": \"Payment Voucher\",\n      \"code\": \"PV\",\n      \"description\": \"Manages Payment Vouchers\"\n   },\n   {\n      \"id\": 3,\n      \"name\": \"Receipt Voucher\",\n      \"code\": \"RV\",\n      \"description\": \"Manages Receipt Vouchers\"\n   },\n   {\n      \"id\": 4,\n      \"name\": \"Purchase Voucher\",\n      \"code\": \"PUV\",\n      \"description\": \"Manages Purchase Vouchers\"\n   },\n   {\n      \"id\": 5,\n      \"name\": \"Sales Voucher\",\n      \"code\": \"SV\",\n      \"description\": \"Manages Purchase Vouchers\"\n   },\n   {\n      \"id\": 6,\n      \"name\": \"COGS Voucher\",\n      \"code\": \"COGS\",\n      \"description\": \"Manages Cost Of Goods Sold Vouchers\"\n   },\n   {\n      \"id\": 7,\n      \"name\": \"Allocation Voucher\",\n      \"code\": \"AV\",\n      \"description\": \"Manages Allocation Vouchers\"\n   }\n]",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Get voucher create form data.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/voucher-form-data",
+                            "query": [
+                                {
+                                    "key": "project_id",
+                                    "value": "1",
+                                    "description": "The project to scope the reference data to.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "voucher_type_id",
+                                    "value": "1",
+                                    "description": "Reserved for future use.",
+                                    "disabled": false
+                                }
+                            ],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/voucher-form-data?project_id=1&voucher_type_id=1"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns all reference data needed to build a valid create voucher request, mirroring\nthe data the web create voucher form uses. Pass `project_id` to scope projects, chart of\naccounts, budgets and date constraints to a project."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"fiscal_year\": {\n      \"id\": 11,\n      \"name\": \"FY-2083/84\",\n      \"start_date\": \"2026-07-17\",\n      \"end_date\": \"2027-07-17\"\n   },\n   \"date_constraints\": {\n      \"after_or_equal\": \"2026-07-17\",\n      \"before_or_equal\": \"2026-10-14\"\n   },\n   \"default_currency_id\": 81,\n   \"currencies\": [\n      {\n         \"id\": 81,\n         \"name\": \"NPR\",\n         \"code\": \"NPR\",\n         \"symbol\": \"Rs\"\n      }\n   ],\n   \"projects\": [\n      {\n         \"id\": 1,\n         \"name\": \"Project 1\",\n         \"project_code\": \"207002\",\n         \"project_budget_enable\": 1\n      }\n   ],\n   \"voucher_types\": [\n      {\n         \"id\": 1,\n         \"name\": \"Journal Voucher\",\n         \"code\": \"JV\"\n      }\n   ],\n   \"chart_of_accounts\": [\n      {\n         \"id\": 73,\n         \"name\": \"Journal Voucher\",\n         \"code\": \"JV\",\n         \"account_type_name\": \"General\",\n         \"is_a\": \"journal\",\n         \"contact_type\": null,\n         \"account_category\": \"General\"\n      }\n   ],\n   \"bank_account_ids\": [ 1 ],\n   \"contacts\": {\n      \"Suppliers\": { \"1\": \"Supplier 1\" },\n      \"Employees\": {},\n      \"Clients\": {},\n      \"Donors\": { \"193\": \"Donor 3\" }\n   },\n   \"budget\": {\n      \"budget_time_lines\": [\n         {\n            \"id\": 11,\n            \"name\": \"FY-2083/84\",\n            \"project_id\": 1,\n            \"partition_type\": \"monthly\",\n            \"is_current\": 1\n         }\n      ],\n      \"budget_time_line_partition_type\": { \"11\": \"monthly\" },\n      \"budgets\": [\n         {\n            \"id\": 120,\n            \"name\": \"Program Budget\",\n            \"budget_time_line_id\": 11,\n            \"amount\": 100000\n         }\n      ]\n   },\n   \"approvers\": {\n      \"checkers\": [ { \"id\": 1, \"name\": \"Sudeep Byanju\" } ],\n      \"recommenders\": [ { \"id\": 1, \"name\": \"Sudeep Byanju\" } ],\n      \"approvers\": [ { \"id\": 1, \"name\": \"Sudeep Byanju\" } ]\n   },\n   \"trackers\": {\n      \"Department\": {\n         \"form_name\": \"department_id\",\n         \"required\": false,\n         \"table\": \"departments\",\n         \"options\": { \"1\": \"Department 1\" }\n      }\n   },\n   \"settings\": {\n      \"voucher_code\": \"Automatic\",\n      \"voucher_file_required\": 0,\n      \"file_size\": 5,\n      \"file_types\": \"jpg,jpeg,png,pdf\",\n      \"voucher_description_required\": 0,\n      \"budget_enable\": 0,\n      \"cheque_automatic\": 0,\n      \"voucher_on_negative_bank_balance\": 0,\n      \"voucher_future_date\": 0,\n      \"opening_balance_date\": null,\n      \"voucher_previous_date_disable\": 0,\n      \"voucher_tracker_expenses\": 0,\n      \"voucher_tracker_fixed_asset\": 0,\n      \"checking_enabled\": 1,\n      \"recommending_enabled\": 1,\n      \"manual_approval\": 0\n   }\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "Create a voucher.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/voucher",
+                            "query": [],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/voucher"
+                        },
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\"checker_id\":1,\"approver_id\":2,\"recommender_id\":3,\"code\":\"JV005-2083\\/84\",\"date\":\"2026-08-11\",\"voucher_type_id\":1,\"attachments\":[\"rkazkglflymfoeuedyyqhmgpcaqzajciplcnypuwcpzazbsyuoluupcbpurerxlwtdhgjjtssmiqmoffmhmjpxcvzsjfprcfpcmwscnohxbyuriypjdrovpsykmrgilndrkeixdhhozfkwtzebicfgujgwvlalntafjxmeehtreoxlvntefhvuvfzyvmyqxpeijpdxjjicmtppivsjujptxcnuxsbenpyfkkakuxstpbzozhcgj\"],\"actual_debit\":[0.717],\"notes\":\"Office supplies for the training workshop\",\"chart_of_account_id\":[73,74],\"actual_credit\":[4883161.74504031],\"description\":[\"Workshop stationery\",\"Paid from cash\"],\"cheque_no\":[\"0001\",null],\"debit_amount\":[50000,0],\"credit_amount\":[0,50000],\"donor_id\":[8,8],\"budget_id\":[120,120],\"remarks\":[\"Budget reallocation approved\"],\"project_id\":3,\"reference_code\":\"AP-AUG-011\",\"currency_id\":81,\"exchange_rate\":1,\"contra_project_id\":12}"
+                        },
+                        "description": "Creates a new voucher (journal entry) with its transactions, attachments and optional contra entries,\nand returns the created voucher together with its transactions.\n\nThe `debit_amount` and `credit_amount` arrays are parallel to `chart_of_account_id`: each index across\nthe three arrays represents a single transaction line. The totals of `debit_amount` and `credit_amount`\nmust be equal."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"message\": \"Voucher created successfully.\",\n   \"voucher\": {\n      \"id\": 543,\n      \"voucher_type_id\": 1,\n      \"project_id\": 3,\n      \"fiscal_year_id\": 11,\n      \"date\": \"2026-08-11\",\n      \"code\": \"JV005-2083/84\",\n      \"reference_code\": \"AP-AUG-011\",\n      \"notes\": \"Office supplies for the training workshop\",\n      \"is_automatic\": 0,\n      \"is_bulk\": 0,\n      \"checker_id\": 1,\n      \"approver_id\": 2,\n      \"recommender_id\": 3,\n      \"cheque_id\": null,\n      \"currency_id\": 81,\n      \"exchange_rate\": 1,\n      \"amount\": 50000,\n      \"created_by\": 66,\n      \"created_at\": \"2026-08-11T10:15:00.000000Z\",\n      \"updated_at\": \"2026-08-11T10:15:00.000000Z\",\n      \"transactions\": [\n         {\n            \"id\": 2780,\n            \"chart_of_account_id\": 85,\n            \"donor_id\": 8,\n            \"budget_id\": 120,\n            \"debit_amount\": \"50000.0000\",\n            \"credit_amount\": \"0.0000\",\n            \"cheque_no\": null,\n            \"description\": \"Workshop stationery\"\n         },\n         {\n            \"id\": 2781,\n            \"chart_of_account_id\": 14,\n            \"donor_id\": 8,\n            \"budget_id\": null,\n            \"debit_amount\": \"0.0000\",\n            \"credit_amount\": \"50000.0000\",\n            \"cheque_no\": null,\n            \"description\": \"Paid from cash\"\n         }\n      ]\n   }\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 422,
+                            "body": "{\n   \"message\": \"The given data was invalid.\",\n   \"errors\": {\n      \"date\": [\n         \"The date field is required.\"\n      ],\n      \"chart_of_account_id\": [\n         \"The chart of account field is required.\"\n      ]\n   }\n}",
+                            "name": ""
+                        }
+                    ]
+                },
+                {
+                    "name": "View all vouchers.",
+                    "request": {
+                        "url": {
+                            "host": "{{baseUrl}}",
+                            "path": "api/v2026.1.0/account/vouchers",
+                            "query": [
+                                {
+                                    "key": "voucher_type_id",
+                                    "value": "1",
+                                    "description": "The id of the voucher type to list.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "fiscal_year_id",
+                                    "value": "11",
+                                    "description": "The fiscal year to filter by.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "project%5B0%5D",
+                                    "value": "core",
+                                    "description": "Filter by project code(s).",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "voucher_type",
+                                    "value": "manual",
+                                    "description": "Filter by origin: `manual` or `automatic`.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "voucherable_type",
+                                    "value": "App%5CModels%5CProject",
+                                    "description": "Filter by the related entity type.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "status",
+                                    "value": "Pending",
+                                    "description": "Filter by voucher status.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "month",
+                                    "value": "8",
+                                    "description": "Filter by month (1-12).",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "start",
+                                    "value": "",
+                                    "description": "Offset for server-side pagination.",
+                                    "disabled": true
+                                },
+                                {
+                                    "key": "length",
+                                    "value": "10",
+                                    "description": "Number of records to return.",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "order%5B0%5D%5Bcolumn%5D",
+                                    "value": "1",
+                                    "description": "Column index to sort by (0-7).",
+                                    "disabled": false
+                                },
+                                {
+                                    "key": "order%5B0%5D%5Bdir%5D",
+                                    "value": "desc",
+                                    "description": "Sort direction: `asc` or `desc`.",
+                                    "disabled": false
+                                }
+                            ],
+                            "raw": "{{baseUrl}}/api/v2026.1.0/account/vouchers?voucher_type_id=1&fiscal_year_id=11&project%5B0%5D=core&voucher_type=manual&voucherable_type=App%5CModels%5CProject&status=Pending&month=8&start=&length=10&order%5B0%5D%5Bcolumn%5D=1&order%5B0%5D%5Bdir%5D=desc"
+                        },
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            },
+                            {
+                                "key": "Accept",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": null,
+                        "description": "Returns a list of vouchers of the given voucher type, with support for filtering, searching, sorting\nand server-side pagination. All parameters are optional except `voucher_type_id`."
+                    },
+                    "response": [
+                        {
+                            "header": [],
+                            "code": 200,
+                            "body": "{\n   \"recordsTotal\": 2,\n   \"recordsFiltered\": 2,\n   \"data\": [\n      {\n         \"id\": 523,\n         \"formatted_date\": \"August 11 2026\",\n         \"date\": \"2026-08-11\",\n         \"project_code\": \"core\",\n         \"code\": \"JV001-2083/84\",\n         \"status\": \"Pending\",\n         \"reference_code\": null,\n         \"amount\": 1000\n      }\n   ]\n}",
+                            "name": ""
+                        },
+                        {
+                            "header": [],
+                            "code": 422,
+                            "body": "{\n   \"message\": \"The given data was invalid.\",\n   \"errors\": {\n      \"voucher_type_id\": [\n         \"The voucher type id field is required.\"\n      ]\n   }\n}",
+                            "name": ""
+                        }
+                    ]
+                }
+            ]
+        }
+    ],
+    "auth": {
+        "type": "bearer"
+    }
+}

@@ -1,0 +1,4803 @@
+openapi: 3.0.3
+info:
+  title: 'ERP API Documentation'
+  description: 'REST API for the ERP. All endpoints (except obtaining an access token) must be called with an `Authorization: Bearer <access_token>` header. Obtain an access token from the **Obtain an access token** endpoint, using an OAuth client (password grant) created in the Developer section.'
+  version: 1.0.0
+servers:
+  -
+    url: 'https://saralbooks.com'
+paths:
+  /oauth/token:
+    post:
+      summary: 'Obtain an access token'
+      description: "Exchange your user credentials for an access token using the OAuth2 `password` grant. Use the returned `access_token` as a `Bearer` token in the `Authorization` header of all other API requests.\n\n### Prerequisite - get your Client ID and Client Secret\nThe Client ID and Client Secret are **not** shown in these docs. Obtain them from the **Developer** section of the application:\n\n1. Log in with a user account that has the **Developer** permission (`developer-option-view`).\n2. Open **Settings > Developers** from the sidebar (for example `/setting/developers`).\n3. Under **OAuth Clients**, click **Create Client**.\n4. Leave **Password grant** checked (it is checked by default). Uncheck it only if you need a client-credentials client.\n5. Copy the generated **Client ID** and **Client Secret** from the client list. The secret is displayed in the list.\n\nUse those values as `client_id` and `client_secret` in the request below."
+      parameters:
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: 'Successfully authenticated. Copy the full `access_token` and use it as `Bearer <access_token>` (with the `Bearer` prefix) in the **Authorization** header / field when calling the account endpoints.'
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  token_type: Bearer
+                  expires_in: 604800
+                  access_token: eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9...
+                  refresh_token: def50200...
+                properties:
+                  token_type:
+                    type: string
+                    example: Bearer
+                  expires_in:
+                    type: integer
+                    example: 604800
+                  access_token:
+                    type: string
+                    example: eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9...
+                  refresh_token:
+                    type: string
+                    example: def50200...
+        401:
+          description: 'Invalid credentials or client.'
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  error: invalid_credentials
+                  error_description: 'The user credentials were incorrect.'
+                  message: 'The user credentials were incorrect.'
+                properties:
+                  error:
+                    type: string
+                    example: invalid_credentials
+                  error_description:
+                    type: string
+                    example: 'The user credentials were incorrect.'
+                  message:
+                    type: string
+                    example: 'The user credentials were incorrect.'
+      tags:
+        - Authentication
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                grant_type:
+                  type: string
+                  description: 'The OAuth 2.0 grant type. Use `password`.'
+                  example: password
+                client_id:
+                  type: string
+                  description: 'The Client ID obtained from the Developer section (see the prerequisite steps above).'
+                  example: '{{client_id}}'
+                client_secret:
+                  type: string
+                  description: 'The Client Secret obtained from the Developer section (see the prerequisite steps above).'
+                  example: '{{client_secret}}'
+                username:
+                  type: string
+                  description: 'The user''s email address.'
+                  example: user@example.com
+                password:
+                  type: string
+                  description: 'The user''s password.'
+                  example: password
+                scope:
+                  type: string
+                  description: 'Comma-separated list of requested scopes. Leave empty to use the client''s default scope.'
+                  example: ''
+              required:
+                - grant_type
+                - client_id
+                - client_secret
+                - username
+                - password
+      security: []
+  /api/v2026.1.0/account/coa:
+    get:
+      summary: 'List chart of accounts.'
+      description: "Returns a paginated list of active chart of accounts with their account type and account type category.\nPagination is fixed at 10 records per page."
+      parameters:
+        -
+          in: query
+          name: page
+          description: 'The page number. Defaults to 1.'
+          example: 2
+          required: false
+          schema:
+            type: integer
+            description: 'The page number. Defaults to 1.'
+            example: 2
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  current_page: 1
+                  data:
+                    -
+                      id: 73
+                      name: 'Petty Cash'
+                      account_type_id: 1
+                      code: 1.1.3
+                      is_active: 1
+                      account_type:
+                        id: 1
+                        name: Cash
+                        code: '1.1'
+                        account_type_category_id: 1
+                        account_type_category:
+                          id: 1
+                          name: Asset
+                          code: '1'
+                  first_page_url: 'http://localhost/api/v2026.1.0/account/coa?page=1'
+                  from: 1
+                  last_page: 5
+                  last_page_url: 'http://localhost/api/v2026.1.0/account/coa?page=5'
+                  links: []
+                  next_page_url: null
+                  path: 'http://localhost/api/v2026.1.0/account/coa'
+                  per_page: 10
+                  prev_page_url: null
+                  to: 10
+                  total: 42
+                properties:
+                  current_page:
+                    type: integer
+                    example: 1
+                  data:
+                    type: array
+                    example:
+                      -
+                        id: 73
+                        name: 'Petty Cash'
+                        account_type_id: 1
+                        code: 1.1.3
+                        is_active: 1
+                        account_type:
+                          id: 1
+                          name: Cash
+                          code: '1.1'
+                          account_type_category_id: 1
+                          account_type_category:
+                            id: 1
+                            name: Asset
+                            code: '1'
+                    items:
+                      type: object
+                  first_page_url:
+                    type: string
+                    example: 'http://localhost/api/v2026.1.0/account/coa?page=1'
+                  from:
+                    type: integer
+                    example: 1
+                  last_page:
+                    type: integer
+                    example: 5
+                  last_page_url:
+                    type: string
+                    example: 'http://localhost/api/v2026.1.0/account/coa?page=5'
+                  links:
+                    type: array
+                    example: []
+                  next_page_url:
+                    type: string
+                    example: null
+                  path:
+                    type: string
+                    example: 'http://localhost/api/v2026.1.0/account/coa'
+                  per_page:
+                    type: integer
+                    example: 10
+                  prev_page_url:
+                    type: string
+                    example: null
+                  to:
+                    type: integer
+                    example: 10
+                  total:
+                    type: integer
+                    example: 42
+      tags:
+        - 'Chart of Account'
+  /api/v2026.1.0/account/contacts:
+    get:
+      summary: 'List contacts.'
+      description: 'Returns a paginated list of contacts with support for filtering.'
+      parameters:
+        -
+          in: query
+          name: type
+          description: 'Filter by contact type: `client`, `vendor`, `employee`, `donor`, or `doctor`.'
+          example: null
+          required: false
+          schema:
+            type: string
+            description: 'Filter by contact type: `client`, `vendor`, `employee`, `donor`, or `doctor`.'
+            example: null
+        -
+          in: query
+          name: status
+          description: 'Filter by status.'
+          example: null
+          required: false
+          schema:
+            type: boolean
+            description: 'Filter by status.'
+            example: null
+        -
+          in: query
+          name: page
+          description: 'Page number.'
+          example: 1
+          required: false
+          schema:
+            type: integer
+            description: 'Page number.'
+            example: 1
+        -
+          in: query
+          name: per_page
+          description: 'Records per page (max 200).'
+          example: 10
+          required: false
+          schema:
+            type: integer
+            description: 'Records per page (max 200).'
+            example: 10
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    -
+                      id: 12
+                      display_name: 'ABC Traders'
+                      company_name: 'ABC Traders Pvt. Ltd.'
+                      code: C-0012
+                      email: abc@example.com
+                      phone: '9800000000'
+                      contact_type:
+                        - client
+                      status: true
+                      currency:
+                        id: 81
+                        name: 'Nepalese Rupee'
+                        code: NPR
+                        symbol: Rs
+                  links:
+                    first: 'http://localhost/api/v2026.1.0/account/contacts?page=1'
+                    last: 'http://localhost/api/v2026.1.0/account/contacts?page=1'
+                    prev: ''
+                    next: ''
+                  meta:
+                    current_page: 1
+                    from: 1
+                    last_page: 1
+                    path: 'http://localhost/api/v2026.1.0/account/contacts'
+                    per_page: 10
+                    to: 1
+                    total: 1
+                properties:
+                  data:
+                    type: array
+                    example:
+                      -
+                        id: 12
+                        display_name: 'ABC Traders'
+                        company_name: 'ABC Traders Pvt. Ltd.'
+                        code: C-0012
+                        email: abc@example.com
+                        phone: '9800000000'
+                        contact_type:
+                          - client
+                        status: true
+                        currency:
+                          id: 81
+                          name: 'Nepalese Rupee'
+                          code: NPR
+                          symbol: Rs
+                    items:
+                      type: object
+                  links:
+                    type: object
+                    example:
+                      first: 'http://localhost/api/v2026.1.0/account/contacts?page=1'
+                      last: 'http://localhost/api/v2026.1.0/account/contacts?page=1'
+                      prev: ''
+                      next: ''
+                  meta:
+                    type: object
+                    example:
+                      current_page: 1
+                      from: 1
+                      last_page: 1
+                      path: 'http://localhost/api/v2026.1.0/account/contacts'
+                      per_page: 10
+                      to: 1
+                      total: 1
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+      tags:
+        - Contact
+  '/api/v2026.1.0/account/contacts/{contact}':
+    get:
+      summary: 'Show a contact.'
+      description: 'Returns a single contact by id.'
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    id: 12
+                    display_name: 'ABC Traders'
+                    company_name: 'ABC Traders Pvt. Ltd.'
+                    code: C-0012
+                    email: abc@example.com
+                    phone: '9800000000'
+                    contact_type:
+                      - client
+                    status: true
+                    currency:
+                      id: 81
+                      name: 'Nepalese Rupee'
+                      code: NPR
+                      symbol: Rs
+                properties:
+                  data:
+                    type: object
+                    example:
+                      id: 12
+                      display_name: 'ABC Traders'
+                      company_name: 'ABC Traders Pvt. Ltd.'
+                      code: C-0012
+                      email: abc@example.com
+                      phone: '9800000000'
+                      contact_type:
+                        - client
+                      status: true
+                      currency:
+                        id: 81
+                        name: 'Nepalese Rupee'
+                        code: NPR
+                        symbol: Rs
+        404:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Contact not found.'
+                  status: 404
+                properties:
+                  message:
+                    type: string
+                    example: 'Contact not found.'
+                  status:
+                    type: integer
+                    example: 404
+      tags:
+        - Contact
+    parameters:
+      -
+        in: path
+        name: contact
+        description: 'The contact id.'
+        example: 12
+        required: true
+        schema:
+          type: integer
+  /api/v2026.1.0/account/clients:
+    get:
+      summary: 'List clients.'
+      description: 'Returns a paginated list of client contacts.'
+      parameters:
+        -
+          in: query
+          name: status
+          description: 'Filter by status.'
+          example: null
+          required: false
+          schema:
+            type: boolean
+            description: 'Filter by status.'
+            example: null
+        -
+          in: query
+          name: page
+          description: 'Page number.'
+          example: 1
+          required: false
+          schema:
+            type: integer
+            description: 'Page number.'
+            example: 1
+        -
+          in: query
+          name: per_page
+          description: 'Records per page (max 200).'
+          example: 10
+          required: false
+          schema:
+            type: integer
+            description: 'Records per page (max 200).'
+            example: 10
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    -
+                      id: 12
+                      display_name: 'ABC Traders'
+                      company_name: 'ABC Traders Pvt. Ltd.'
+                      code: C-0012
+                      email: abc@example.com
+                      phone: '9800000000'
+                      contact_type:
+                        - client
+                      status: true
+                      currency:
+                        id: 81
+                        name: 'Nepalese Rupee'
+                        code: NPR
+                        symbol: Rs
+                properties:
+                  data:
+                    type: array
+                    example:
+                      -
+                        id: 12
+                        display_name: 'ABC Traders'
+                        company_name: 'ABC Traders Pvt. Ltd.'
+                        code: C-0012
+                        email: abc@example.com
+                        phone: '9800000000'
+                        contact_type:
+                          - client
+                        status: true
+                        currency:
+                          id: 81
+                          name: 'Nepalese Rupee'
+                          code: NPR
+                          symbol: Rs
+                    items:
+                      type: object
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+      tags:
+        - Contact
+  '/api/v2026.1.0/account/clients/{contact}':
+    get:
+      summary: 'Show a client.'
+      description: 'Returns a single client contact by id. Returns 404 if the contact is not a client.'
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    id: 12
+                    display_name: 'ABC Traders'
+                    company_name: 'ABC Traders Pvt. Ltd.'
+                    code: C-0012
+                    email: abc@example.com
+                    phone: '9800000000'
+                    contact_type:
+                      - client
+                    status: true
+                    currency:
+                      id: 81
+                      name: 'Nepalese Rupee'
+                      code: NPR
+                      symbol: Rs
+                properties:
+                  data:
+                    type: object
+                    example:
+                      id: 12
+                      display_name: 'ABC Traders'
+                      company_name: 'ABC Traders Pvt. Ltd.'
+                      code: C-0012
+                      email: abc@example.com
+                      phone: '9800000000'
+                      contact_type:
+                        - client
+                      status: true
+                      currency:
+                        id: 81
+                        name: 'Nepalese Rupee'
+                        code: NPR
+                        symbol: Rs
+        404:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Client not found.'
+                  status: 404
+                properties:
+                  message:
+                    type: string
+                    example: 'Client not found.'
+                  status:
+                    type: integer
+                    example: 404
+      tags:
+        - Contact
+    parameters:
+      -
+        in: path
+        name: contact
+        description: 'The client contact id.'
+        example: 12
+        required: true
+        schema:
+          type: integer
+  /api/v2026.1.0/account/invoices:
+    get:
+      summary: 'List invoices.'
+      description: 'Returns a paginated list of invoices with support for filtering.'
+      parameters:
+        -
+          in: query
+          name: contact_id
+          description: 'Filter by client.'
+          example: null
+          required: false
+          schema:
+            type: integer
+            description: 'Filter by client.'
+            example: null
+        -
+          in: query
+          name: status
+          description: 'Filter by invoice status: `Pending`, `Approved` or `Canceled`.'
+          example: null
+          required: false
+          schema:
+            type: string
+            description: 'Filter by invoice status: `Pending`, `Approved` or `Canceled`.'
+            example: null
+        -
+          in: query
+          name: payment_status
+          description: 'Filter by payment status: `Draft`, `Sent`, `Paid`, `UnPaid` or `Partially Paid`.'
+          example: null
+          required: false
+          schema:
+            type: string
+            description: 'Filter by payment status: `Draft`, `Sent`, `Paid`, `UnPaid` or `Partially Paid`.'
+            example: null
+        -
+          in: query
+          name: sales_order_id
+          description: 'Filter by sales order.'
+          example: null
+          required: false
+          schema:
+            type: integer
+            description: 'Filter by sales order.'
+            example: null
+        -
+          in: query
+          name: project_id
+          description: 'Filter by project.'
+          example: null
+          required: false
+          schema:
+            type: integer
+            description: 'Filter by project.'
+            example: null
+        -
+          in: query
+          name: fiscal_year_id
+          description: 'Filter by fiscal year.'
+          example: null
+          required: false
+          schema:
+            type: integer
+            description: 'Filter by fiscal year.'
+            example: null
+        -
+          in: query
+          name: external_reference
+          description: 'Filter by external/TQMS reference.'
+          example: null
+          required: false
+          schema:
+            type: string
+            description: 'Filter by external/TQMS reference.'
+            example: null
+        -
+          in: query
+          name: date_from
+          description: 'date Filter invoices on or after this date.'
+          example: null
+          required: false
+          schema:
+            type: string
+            description: 'date Filter invoices on or after this date.'
+            example: null
+        -
+          in: query
+          name: date_to
+          description: 'date Filter invoices on or before this date.'
+          example: null
+          required: false
+          schema:
+            type: string
+            description: 'date Filter invoices on or before this date.'
+            example: null
+        -
+          in: query
+          name: page
+          description: 'Page number.'
+          example: 1
+          required: false
+          schema:
+            type: integer
+            description: 'Page number.'
+            example: 1
+        -
+          in: query
+          name: per_page
+          description: 'Records per page (max 200).'
+          example: 10
+          required: false
+          schema:
+            type: integer
+            description: 'Records per page (max 200).'
+            example: 10
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    -
+                      id: 1
+                      invoice_number: IN0001
+                      date: '2026-11-16'
+                      due_date: '2026-11-30'
+                      order_number: PO-1
+                      status: Approved
+                      payment_status: UnPaid
+                      contact:
+                        id: 12
+                        display_name: 'ABC Traders'
+                      currency:
+                        id: 81
+                        name: 'Nepalese Rupee'
+                        code: NPR
+                        symbol: Rs
+                      sales_order: null
+                      total: 236.0
+                      paid_amount: 0
+                      remaining_amount: 236.0
+                      created_at: '2026-11-16T10:00:00.000000Z'
+                      updated_at: '2026-11-16T10:00:00.000000Z'
+                  links:
+                    first: 'http://localhost/api/v2026.1.0/account/invoices?page=1'
+                    last: 'http://localhost/api/v2026.1.0/account/invoices?page=1'
+                    prev: ''
+                    next: ''
+                  meta:
+                    current_page: 1
+                    from: 1
+                    last_page: 1
+                    path: 'http://localhost/api/v2026.1.0/account/invoices'
+                    per_page: 20
+                    to: 1
+                    total: 1
+                properties:
+                  data:
+                    type: array
+                    example:
+                      -
+                        id: 1
+                        invoice_number: IN0001
+                        date: '2026-11-16'
+                        due_date: '2026-11-30'
+                        order_number: PO-1
+                        status: Approved
+                        payment_status: UnPaid
+                        contact:
+                          id: 12
+                          display_name: 'ABC Traders'
+                        currency:
+                          id: 81
+                          name: 'Nepalese Rupee'
+                          code: NPR
+                          symbol: Rs
+                        sales_order: null
+                        total: 236.0
+                        paid_amount: 0
+                        remaining_amount: 236.0
+                        created_at: '2026-11-16T10:00:00.000000Z'
+                        updated_at: '2026-11-16T10:00:00.000000Z'
+                    items:
+                      type: object
+                  links:
+                    type: object
+                    example:
+                      first: 'http://localhost/api/v2026.1.0/account/invoices?page=1'
+                      last: 'http://localhost/api/v2026.1.0/account/invoices?page=1'
+                      prev: ''
+                      next: ''
+                  meta:
+                    type: object
+                    example:
+                      current_page: 1
+                      from: 1
+                      last_page: 1
+                      path: 'http://localhost/api/v2026.1.0/account/invoices'
+                      per_page: 20
+                      to: 1
+                      total: 1
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Invoice
+    post:
+      summary: 'Create an invoice.'
+      description: "Creates a pending invoice with its line items and charges. When the invoice code setting\nis `Automatic`, the invoice number is generated. When it is `Manual`, `invoice_number` is\nrequired and must be unique.\n\n## Idempotency (TQMS-safe retries)\n\nTo avoid duplicate invoices after retries/timeouts, send an `Idempotency-Key` header.\nOptionally also send `external_reference` with a stable TQMS/source invoice ID.\n\n**How to create an `Idempotency-Key`:**\n- Use a unique opaque string per logical invoice create request.\n- Recommended: UUID v4, e.g. `550e8400-e29b-41d4-a716-446655440000`.\n- Deterministic alternative when TQMS has a stable source ID: `tqms:invoice:<source-invoice-id>`.\n- Reuse the same key only when retrying the same request payload. Use a new key for a different invoice.\n\n**Behavior:**\n- Same `Idempotency-Key` + same payload + same authenticated API user + same endpoint: returns the original stored response.\n- Same `Idempotency-Key` + different payload: returns `409`.\n- `external_reference`, when provided, must be unique; duplicates return `409`."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Idempotency-Key
+          description: ''
+          example: 'string optional Unique key for safely retrying invoice creation. Reuse the same key only for the same request payload. No-example'
+          schema:
+            type: string
+      responses:
+        201:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invoice created successfully.'
+                  data:
+                    id: 1
+                    invoice_number: IN0001
+                    date: '2026-11-16'
+                    status: Pending
+                    payment_status: UnPaid
+                    total: 236.0
+                    total_with_charges: 286.0
+                properties:
+                  message:
+                    type: string
+                    example: 'Invoice created successfully.'
+                  data:
+                    type: object
+                    example:
+                      id: 1
+                      invoice_number: IN0001
+                      date: '2026-11-16'
+                      status: Pending
+                      payment_status: UnPaid
+                      total: 236.0
+                      total_with_charges: 286.0
+        422:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'The given data was invalid.'
+                  errors:
+                    transactions:
+                      - 'At least one invoice line is required.'
+                  status: 422
+                properties:
+                  message:
+                    type: string
+                    example: 'The given data was invalid.'
+                  errors:
+                    type: object
+                    example:
+                      transactions:
+                        - 'At least one invoice line is required.'
+                  status:
+                    type: integer
+                    example: 422
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        409:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Idempotency-Key has already been used with a different request payload.'
+                  status: 409
+                properties:
+                  message:
+                    type: string
+                    example: 'Idempotency-Key has already been used with a different request payload.'
+                  status:
+                    type: integer
+                    example: 409
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Invoice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                date:
+                  type: date
+                  description: 'The invoice date.'
+                  example: null
+                due_date:
+                  type: date
+                  description: 'optional The invoice due date.'
+                  example: null
+                contact_id:
+                  type: integer
+                  description: 'The client contact id.'
+                  example: null
+                client_name:
+                  type: string
+                  description: 'The client name.'
+                  example: null
+                client_address:
+                  type: string
+                  description: 'optional The client address.'
+                  example: null
+                client_vat_number:
+                  type: string
+                  description: 'optional The client VAT number (9 digits).'
+                  example: null
+                order_number:
+                  type: string
+                  description: 'optional The order number.'
+                  example: null
+                notes:
+                  type: string
+                  description: 'optional Invoice notes.'
+                  example: null
+                discount:
+                  type: number
+                  description: 'optional The invoice level discount.'
+                  example: null
+                discount_type:
+                  type: string
+                  description: 'optional The discount type: `percent` or `amount`.'
+                  example: null
+                tax:
+                  type: number
+                  description: 'optional The invoice level tax.'
+                  example: null
+                sales_order_id:
+                  type: integer
+                  description: 'optional The sales order id.'
+                  example: null
+                go_reference:
+                  type: string
+                  description: 'optional The goods out reference.'
+                  example: null
+                external_reference:
+                  type: string
+                  description: 'optional External/TQMS source reference for lookup and duplicate protection. Recommended when creating invoices from TQMS. Must be unique when provided.'
+                  example: null
+                currency_id:
+                  type: integer
+                  description: 'optional The currency id.'
+                  example: null
+                exchange_rate:
+                  type: number
+                  description: 'optional The exchange rate.'
+                  example: null
+                project_id:
+                  type: integer
+                  description: 'optional The project id.'
+                  example: null
+                product_discount_type:
+                  type: string
+                  description: 'optional Discount level: `consolidate` or `product_level`.'
+                  example: null
+                transactions:
+                  type: array
+                  description: 'Invoice line items.'
+                  example:
+                    - []
+                  items:
+                    type: object
+                    properties:
+                      product_id:
+                        type: integer
+                        description: 'The product id.'
+                        example: null
+                      product_name:
+                        type: string
+                        description: 'optional The product name.'
+                        example: null
+                      description:
+                        type: string
+                        description: 'optional The line description.'
+                        example: null
+                      quantity:
+                        type: number
+                        description: 'The quantity.'
+                        example: null
+                      wastage:
+                        type: number
+                        description: 'optional The wastage quantity.'
+                        example: null
+                      unit_id:
+                        type: integer
+                        description: 'The measurement unit id.'
+                        example: null
+                      price:
+                        type: number
+                        description: 'The unit price.'
+                        example: null
+                      tax_id:
+                        type: integer
+                        description: 'optional The tax id.'
+                        example: null
+                      product_discount:
+                        type: number
+                        description: 'optional The line discount.'
+                        example: null
+                      product_discount_type:
+                        type: string
+                        description: 'optional The line discount type: `percent` or `amount`.'
+                        example: null
+                      product_discount_id:
+                        type: integer
+                        description: 'optional The configured discount id.'
+                        example: null
+                      coa_id:
+                        type: integer
+                        description: 'optional The chart of account id.'
+                        example: null
+                      batch_no:
+                        type: string
+                        description: 'optional The batch number.'
+                        example: null
+                      expiry_date:
+                        type: date
+                        description: 'optional The batch expiry date.'
+                        example: null
+                    required:
+                      - product_id
+                      - quantity
+                      - unit_id
+                      - price
+                charges:
+                  type: array
+                  description: 'optional Additional invoice charges.'
+                  example:
+                    - []
+                  items:
+                    type: object
+                    properties:
+                      charge_id:
+                        type: integer
+                        description: 'The charge id.'
+                        example: null
+                      amount:
+                        type: number
+                        description: 'The charge amount.'
+                        example: null
+                      tax_id:
+                        type: integer
+                        description: 'optional The charge tax id.'
+                        example: null
+                      tax_amount:
+                        type: number
+                        description: 'optional The charge tax amount.'
+                        example: null
+                    required:
+                      - charge_id
+                      - amount
+                invoice_number:
+                  type: string
+                  description: 'optional The invoice number. Required when invoice_code is Manual.'
+                  example: null
+              required:
+                - date
+                - contact_id
+                - client_name
+                - transactions
+  '/api/v2026.1.0/account/invoices/{invoice}':
+    get:
+      summary: 'Show an invoice.'
+      description: "Returns a single invoice with its client, sales order, currency, project, fiscal year,\nline items, charges, payments and computed totals."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    id: 1
+                    invoice_number: IN0001
+                    date: '2026-11-16'
+                    due_date: '2026-11-30'
+                    client_name: 'ABC Traders'
+                    client_address: Kathmandu
+                    client_vat_number: '123456789'
+                    notes: 'Deliver before Friday.'
+                    status: Approved
+                    payment_status: UnPaid
+                    contact:
+                      id: 12
+                      display_name: 'ABC Traders'
+                      code: CL0001
+                      tax_number: '123456789'
+                    currency:
+                      id: 81
+                      name: 'Nepalese Rupee'
+                      code: NPR
+                      symbol: Rs
+                    total: 236.0
+                    total_with_charges: 286.0
+                    paid_amount: 0
+                    remaining_amount: 286.0
+                    invoice_products:
+                      -
+                        id: 1
+                        product_id: 15
+                        product_name: Saralbooks
+                        quantity: 2
+                        measurement_unit:
+                          id: 5
+                          name: Pieces
+                          abbreviation: pcs
+                        price: 100
+                        net_price: 100
+                        tax_amount: 26
+                        net_amount: 226
+                    invoice_charges: []
+                    payments_received: []
+                properties:
+                  data:
+                    type: object
+                    example:
+                      id: 1
+                      invoice_number: IN0001
+                      date: '2026-11-16'
+                      due_date: '2026-11-30'
+                      client_name: 'ABC Traders'
+                      client_address: Kathmandu
+                      client_vat_number: '123456789'
+                      notes: 'Deliver before Friday.'
+                      status: Approved
+                      payment_status: UnPaid
+                      contact:
+                        id: 12
+                        display_name: 'ABC Traders'
+                        code: CL0001
+                        tax_number: '123456789'
+                      currency:
+                        id: 81
+                        name: 'Nepalese Rupee'
+                        code: NPR
+                        symbol: Rs
+                      total: 236.0
+                      total_with_charges: 286.0
+                      paid_amount: 0
+                      remaining_amount: 286.0
+                      invoice_products:
+                        -
+                          id: 1
+                          product_id: 15
+                          product_name: Saralbooks
+                          quantity: 2
+                          measurement_unit:
+                            id: 5
+                            name: Pieces
+                            abbreviation: pcs
+                          price: 100
+                          net_price: 100
+                          tax_amount: 26
+                          net_amount: 226
+                      invoice_charges: []
+                      payments_received: []
+        404:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invoice not found.'
+                  status: 404
+                properties:
+                  message:
+                    type: string
+                    example: 'Invoice not found.'
+                  status:
+                    type: integer
+                    example: 404
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Invoice
+    put:
+      summary: 'Update an invoice.'
+      description: "Replaces the invoice line items and charges. The invoice cannot be updated when payments\nhave been received, credit notes exist, or the transaction date is locked."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invoice updated successfully.'
+                  data:
+                    id: 1
+                    invoice_number: IN0001
+                    date: '2026-11-16'
+                    status: Pending
+                    total: 236.0
+                    total_with_charges: 236.0
+                properties:
+                  message:
+                    type: string
+                    example: 'Invoice updated successfully.'
+                  data:
+                    type: object
+                    example:
+                      id: 1
+                      invoice_number: IN0001
+                      date: '2026-11-16'
+                      status: Pending
+                      total: 236.0
+                      total_with_charges: 236.0
+        404:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invoice not found.'
+                  status: 404
+                properties:
+                  message:
+                    type: string
+                    example: 'Invoice not found.'
+                  status:
+                    type: integer
+                    example: 404
+        409:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invoice cannot be updated because payments have already been received.'
+                  status: 409
+                properties:
+                  message:
+                    type: string
+                    example: 'Invoice cannot be updated because payments have already been received.'
+                  status:
+                    type: integer
+                    example: 409
+        422:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'The given data was invalid.'
+                  errors:
+                    date:
+                      - 'The date doesn''t lie in the fiscal year.'
+                  status: 422
+                properties:
+                  message:
+                    type: string
+                    example: 'The given data was invalid.'
+                  errors:
+                    type: object
+                    example:
+                      date:
+                        - 'The date doesn''t lie in the fiscal year.'
+                  status:
+                    type: integer
+                    example: 422
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Invoice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                date:
+                  type: date
+                  description: 'The invoice date.'
+                  example: null
+                due_date:
+                  type: date
+                  description: 'optional The invoice due date.'
+                  example: null
+                contact_id:
+                  type: integer
+                  description: 'The client contact id.'
+                  example: null
+                client_name:
+                  type: string
+                  description: 'The client name.'
+                  example: null
+                client_address:
+                  type: string
+                  description: 'optional The client address.'
+                  example: null
+                client_vat_number:
+                  type: string
+                  description: 'optional The client VAT number (9 digits).'
+                  example: null
+                order_number:
+                  type: string
+                  description: 'optional The order number.'
+                  example: null
+                notes:
+                  type: string
+                  description: 'optional Invoice notes.'
+                  example: null
+                discount:
+                  type: number
+                  description: 'optional The invoice level discount.'
+                  example: null
+                discount_type:
+                  type: string
+                  description: 'optional The discount type: `percent` or `amount`.'
+                  example: null
+                tax:
+                  type: number
+                  description: 'optional The invoice level tax.'
+                  example: null
+                sales_order_id:
+                  type: integer
+                  description: 'optional The sales order id.'
+                  example: null
+                go_reference:
+                  type: string
+                  description: 'optional The goods out reference.'
+                  example: null
+                external_reference:
+                  type: string
+                  description: 'optional External/TQMS source reference for lookup and duplicate protection. Recommended when creating invoices from TQMS. Must be unique when provided.'
+                  example: null
+                currency_id:
+                  type: integer
+                  description: 'optional The currency id.'
+                  example: null
+                exchange_rate:
+                  type: number
+                  description: 'optional The exchange rate.'
+                  example: null
+                project_id:
+                  type: integer
+                  description: 'optional The project id.'
+                  example: null
+                product_discount_type:
+                  type: string
+                  description: 'optional Discount level: `consolidate` or `product_level`.'
+                  example: null
+                transactions:
+                  type: array
+                  description: 'Invoice line items.'
+                  example:
+                    - []
+                  items:
+                    type: object
+                    properties:
+                      product_id:
+                        type: integer
+                        description: 'The product id.'
+                        example: null
+                      product_name:
+                        type: string
+                        description: 'optional The product name.'
+                        example: null
+                      description:
+                        type: string
+                        description: 'optional The line description.'
+                        example: null
+                      quantity:
+                        type: number
+                        description: 'The quantity.'
+                        example: null
+                      wastage:
+                        type: number
+                        description: 'optional The wastage quantity.'
+                        example: null
+                      unit_id:
+                        type: integer
+                        description: 'The measurement unit id.'
+                        example: null
+                      price:
+                        type: number
+                        description: 'The unit price.'
+                        example: null
+                      tax_id:
+                        type: integer
+                        description: 'optional The tax id.'
+                        example: null
+                      product_discount:
+                        type: number
+                        description: 'optional The line discount.'
+                        example: null
+                      product_discount_type:
+                        type: string
+                        description: 'optional The line discount type: `percent` or `amount`.'
+                        example: null
+                      product_discount_id:
+                        type: integer
+                        description: 'optional The configured discount id.'
+                        example: null
+                      coa_id:
+                        type: integer
+                        description: 'optional The chart of account id.'
+                        example: null
+                      batch_no:
+                        type: string
+                        description: 'optional The batch number.'
+                        example: null
+                      expiry_date:
+                        type: date
+                        description: 'optional The batch expiry date.'
+                        example: null
+                    required:
+                      - product_id
+                      - quantity
+                      - unit_id
+                      - price
+                charges:
+                  type: array
+                  description: 'optional Additional invoice charges.'
+                  example:
+                    - []
+                  items:
+                    type: object
+                    properties:
+                      charge_id:
+                        type: integer
+                        description: 'The charge id.'
+                        example: null
+                      amount:
+                        type: number
+                        description: 'The charge amount.'
+                        example: null
+                      tax_id:
+                        type: integer
+                        description: 'optional The charge tax id.'
+                        example: null
+                      tax_amount:
+                        type: number
+                        description: 'optional The charge tax amount.'
+                        example: null
+                    required:
+                      - charge_id
+                      - amount
+                invoice_number:
+                  type: string
+                  description: 'optional The invoice number. Required when invoice_code is Manual.'
+                  example: null
+              required:
+                - date
+                - contact_id
+                - client_name
+                - transactions
+    delete:
+      summary: 'Delete an invoice.'
+      description: "Deletes the invoice with its line items, charges and vouchers. Invoices with\npayments received or credit notes cannot be deleted."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invoice deleted successfully.'
+                properties:
+                  message:
+                    type: string
+                    example: 'Invoice deleted successfully.'
+        404:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invoice not found.'
+                  status: 404
+                properties:
+                  message:
+                    type: string
+                    example: 'Invoice not found.'
+                  status:
+                    type: integer
+                    example: 404
+        409:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invoice cannot be deleted because payments have already been received.'
+                  status: 409
+                properties:
+                  message:
+                    type: string
+                    example: 'Invoice cannot be deleted because payments have already been received.'
+                  status:
+                    type: integer
+                    example: 409
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Invoice
+    parameters:
+      -
+        in: path
+        name: invoice
+        description: 'The invoice id.'
+        example: 1
+        required: true
+        schema:
+          type: integer
+  '/api/v2026.1.0/account/invoices/{invoice}/pdf':
+    get:
+      summary: 'Download invoice PDF.'
+      description: 'Returns the invoice as a downloadable PDF file.'
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        404:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invoice not found.'
+                  status: 404
+                properties:
+                  message:
+                    type: string
+                    example: 'Invoice not found.'
+                  status:
+                    type: integer
+                    example: 404
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Invoice
+    parameters:
+      -
+        in: path
+        name: invoice
+        description: 'The invoice id.'
+        example: 1
+        required: true
+        schema:
+          type: integer
+  '/api/v2026.1.0/account/invoices/{invoice}/status':
+    patch:
+      summary: 'Update the invoice status.'
+      description: "Updates the invoice status. Supported transitions: `Pending -> Approved` and `Pending -> Canceled`.\nThe transaction date of the invoice must not be locked."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    id: 1
+                    invoice_number: IN0001
+                    status: Approved
+                    payment_status: UnPaid
+                properties:
+                  data:
+                    type: object
+                    example:
+                      id: 1
+                      invoice_number: IN0001
+                      status: Approved
+                      payment_status: UnPaid
+        404:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invoice not found.'
+                  status: 404
+                properties:
+                  message:
+                    type: string
+                    example: 'Invoice not found.'
+                  status:
+                    type: integer
+                    example: 404
+        409:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Invalid status transition from Approved to Canceled.'
+                  status: 409
+                properties:
+                  message:
+                    type: string
+                    example: 'Invalid status transition from Approved to Canceled.'
+                  status:
+                    type: integer
+                    example: 409
+        422:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'The given data was invalid.'
+                  errors:
+                    status:
+                      - 'The selected status is invalid.'
+                  status: 422
+                properties:
+                  message:
+                    type: string
+                    example: 'The given data was invalid.'
+                  errors:
+                    type: object
+                    example:
+                      status:
+                        - 'The selected status is invalid.'
+                  status:
+                    type: integer
+                    example: 422
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Invoice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  description: 'The new status: `Pending`, `Approved`, or `Canceled`.'
+                  example: Approved
+                reason:
+                  type: string
+                  description: 'optional The reason for the status change.'
+                  example: null
+              required:
+                - status
+    parameters:
+      -
+        in: path
+        name: invoice
+        description: 'The invoice id.'
+        example: 1
+        required: true
+        schema:
+          type: integer
+  /api/v2026.1.0/account/product-categories:
+    get:
+      summary: 'List product categories.'
+      description: "Returns a flat list of product categories with their parent category, useful for\nbuilding the product category dropdown."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    -
+                      id: 1
+                      name: Electronics
+                      abbreviation: ELEC
+                      parent_id: null
+                      parent_name: null
+                    -
+                      id: 2
+                      name: Laptops
+                      abbreviation: LAP
+                      parent_id: 1
+                      parent_name: Electronics
+                properties:
+                  data:
+                    type: array
+                    example:
+                      -
+                        id: 1
+                        name: Electronics
+                        abbreviation: ELEC
+                        parent_id: null
+                        parent_name: null
+                      -
+                        id: 2
+                        name: Laptops
+                        abbreviation: LAP
+                        parent_id: 1
+                        parent_name: Electronics
+                    items:
+                      type: object
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Product
+  /api/v2026.1.0/account/measurement-units:
+    get:
+      summary: 'List measurement units.'
+      description: "Returns the list of units that can be used as the product measurement unit\n(`unit_id`) and as other units (`units[]`) with a conversion ratio."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    -
+                      id: 1
+                      name: Pieces
+                      abbreviation: pcs
+                    -
+                      id: 2
+                      name: Box
+                      abbreviation: box
+                properties:
+                  data:
+                    type: array
+                    example:
+                      -
+                        id: 1
+                        name: Pieces
+                        abbreviation: pcs
+                      -
+                        id: 2
+                        name: Box
+                        abbreviation: box
+                    items:
+                      type: object
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Product
+  /api/v2026.1.0/account/taxes:
+    get:
+      summary: 'List taxes.'
+      description: "Returns the taxes that can be assigned to a product (`tax_id`). Grouped taxes\ninclude their individual group rates under `groups`."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    -
+                      id: 3
+                      name: 'VAT 13%'
+                      rate: 13
+                      rate_type: percent
+                      is_compound: false
+                      is_grouped: false
+                      is_returnable: false
+                      groups: []
+                properties:
+                  data:
+                    type: array
+                    example:
+                      -
+                        id: 3
+                        name: 'VAT 13%'
+                        rate: 13
+                        rate_type: percent
+                        is_compound: false
+                        is_grouped: false
+                        is_returnable: false
+                        groups: []
+                    items:
+                      type: object
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Product
+  /api/v2026.1.0/account/product-form-data:
+    get:
+      summary: 'Get product create form data.'
+      description: "Returns all reference data needed to build a valid create product request: product\ncategories, measurement units, other units, taxes, suppliers, chart of accounts,\nexpiry duration types and the current product code settings."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    product_categories:
+                      -
+                        id: 1
+                        name: Electronics
+                        abbreviation: ELEC
+                        parent_id: null
+                        parent_name: null
+                    measurement_units:
+                      -
+                        id: 1
+                        name: Pieces
+                        abbreviation: pcs
+                    other_units:
+                      -
+                        id: 1
+                        name: Pieces
+                        abbreviation: pcs
+                    taxes:
+                      -
+                        id: 3
+                        name: 'VAT 13%'
+                        rate: 13
+                        rate_type: percent
+                        is_compound: false
+                        is_grouped: false
+                        is_returnable: false
+                        groups: []
+                    suppliers:
+                      -
+                        id: 12
+                        display_name: 'ABC Suppliers'
+                    chart_of_accounts:
+                      -
+                        id: 10
+                        name: Purchase
+                        code: PUR
+                    expiry_duration_types:
+                      -
+                        value: 'Y'
+                        label: Year
+                    product_code:
+                      mode: Automatic
+                      prefix: MED
+                      digits: 4
+                      next: MED0001
+                    types:
+                      -
+                        value: goods
+                        label: Goods
+                      -
+                        value: service
+                        label: Service
+                properties:
+                  data:
+                    type: object
+                    example:
+                      product_categories:
+                        -
+                          id: 1
+                          name: Electronics
+                          abbreviation: ELEC
+                          parent_id: null
+                          parent_name: null
+                      measurement_units:
+                        -
+                          id: 1
+                          name: Pieces
+                          abbreviation: pcs
+                      other_units:
+                        -
+                          id: 1
+                          name: Pieces
+                          abbreviation: pcs
+                      taxes:
+                        -
+                          id: 3
+                          name: 'VAT 13%'
+                          rate: 13
+                          rate_type: percent
+                          is_compound: false
+                          is_grouped: false
+                          is_returnable: false
+                          groups: []
+                      suppliers:
+                        -
+                          id: 12
+                          display_name: 'ABC Suppliers'
+                      chart_of_accounts:
+                        -
+                          id: 10
+                          name: Purchase
+                          code: PUR
+                      expiry_duration_types:
+                        -
+                          value: 'Y'
+                          label: Year
+                      product_code:
+                        mode: Automatic
+                        prefix: MED
+                        digits: 4
+                        next: MED0001
+                      types:
+                        -
+                          value: goods
+                          label: Goods
+                        -
+                          value: service
+                          label: Service
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Product
+  /api/v2026.1.0/account/products:
+    get:
+      summary: 'List products.'
+      description: 'Returns a paginated list of products with support for filtering.'
+      parameters:
+        -
+          in: query
+          name: product_category_id
+          description: 'Filter by product category.'
+          example: null
+          required: false
+          schema:
+            type: integer
+            description: 'Filter by product category.'
+            example: null
+        -
+          in: query
+          name: contact_id
+          description: 'Filter by supplier/vendor.'
+          example: null
+          required: false
+          schema:
+            type: integer
+            description: 'Filter by supplier/vendor.'
+            example: null
+        -
+          in: query
+          name: type
+          description: 'Filter by product type.'
+          example: null
+          required: false
+          schema:
+            type: string
+            description: 'Filter by product type.'
+            example: null
+        -
+          in: query
+          name: status
+          description: 'Filter by status.'
+          example: null
+          required: false
+          schema:
+            type: boolean
+            description: 'Filter by status.'
+            example: null
+        -
+          in: query
+          name: page
+          description: 'Page number.'
+          example: 1
+          required: false
+          schema:
+            type: integer
+            description: 'Page number.'
+            example: 1
+        -
+          in: query
+          name: per_page
+          description: 'Records per page (max 200).'
+          example: 10
+          required: false
+          schema:
+            type: integer
+            description: 'Records per page (max 200).'
+            example: 10
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    -
+                      id: 1
+                      name: Laptop
+                      reference_number: MED0001
+                      type: goods
+                      status: true
+                      purchase_price: '75000.0000'
+                      selling_price: '85000.0000'
+                      reorder: 5
+                      product_category:
+                        id: 1
+                        name: Electronics
+                        abbreviation: ELEC
+                      measurement_unit:
+                        id: 1
+                        name: Pieces
+                        abbreviation: pcs
+                      contact:
+                        id: 12
+                        display_name: 'ABC Suppliers'
+                      created_at: '2026-11-13T10:00:00.000000Z'
+                      updated_at: '2026-11-13T10:00:00.000000Z'
+                  links:
+                    first: 'http://localhost/api/v2026.1.0/account/products?page=1'
+                    last: 'http://localhost/api/v2026.1.0/account/products?page=1'
+                    prev: ''
+                    next: ''
+                  meta:
+                    current_page: 1
+                    from: 1
+                    last_page: 1
+                    path: 'http://localhost/api/v2026.1.0/account/products'
+                    per_page: 20
+                    to: 1
+                    total: 1
+                properties:
+                  data:
+                    type: array
+                    example:
+                      -
+                        id: 1
+                        name: Laptop
+                        reference_number: MED0001
+                        type: goods
+                        status: true
+                        purchase_price: '75000.0000'
+                        selling_price: '85000.0000'
+                        reorder: 5
+                        product_category:
+                          id: 1
+                          name: Electronics
+                          abbreviation: ELEC
+                        measurement_unit:
+                          id: 1
+                          name: Pieces
+                          abbreviation: pcs
+                        contact:
+                          id: 12
+                          display_name: 'ABC Suppliers'
+                        created_at: '2026-11-13T10:00:00.000000Z'
+                        updated_at: '2026-11-13T10:00:00.000000Z'
+                    items:
+                      type: object
+                  links:
+                    type: object
+                    example:
+                      first: 'http://localhost/api/v2026.1.0/account/products?page=1'
+                      last: 'http://localhost/api/v2026.1.0/account/products?page=1'
+                      prev: ''
+                      next: ''
+                  meta:
+                    type: object
+                    example:
+                      current_page: 1
+                      from: 1
+                      last_page: 1
+                      path: 'http://localhost/api/v2026.1.0/account/products'
+                      per_page: 20
+                      to: 1
+                      total: 1
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Product
+    post:
+      summary: 'Create a product.'
+      description: "Creates a product with optional other units and attachments. When the product code\nsetting is `Automatic`, the `reference_number` is generated automatically. When it is\n`Manual`, `reference_number` is required and must be unique."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: multipart/form-data
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        201:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Product created successfully.'
+                  data:
+                    id: 1
+                    name: Laptop
+                    reference_number: MED0001
+                    type: goods
+                    status: true
+                properties:
+                  message:
+                    type: string
+                    example: 'Product created successfully.'
+                  data:
+                    type: object
+                    example:
+                      id: 1
+                      name: Laptop
+                      reference_number: MED0001
+                      type: goods
+                      status: true
+        422:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'The given data was invalid.'
+                  errors:
+                    name:
+                      - 'The product name field is required.'
+                  status: 422
+                properties:
+                  message:
+                    type: string
+                    example: 'The given data was invalid.'
+                  errors:
+                    type: object
+                    example:
+                      name:
+                        - 'The product name field is required.'
+                  status:
+                    type: integer
+                    example: 422
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Product
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                product_category_id:
+                  type: integer
+                  description: 'The product category id.'
+                  example: null
+                name:
+                  type: string
+                  description: 'The product name.'
+                  example: null
+                description:
+                  type: string
+                  description: 'optional The product description.'
+                  example: null
+                unit_id:
+                  type: integer
+                  description: 'The measurement unit id.'
+                  example: null
+                contact_id:
+                  type: integer
+                  description: 'optional The supplier/vendor contact id.'
+                  example: null
+                reorder:
+                  type: number
+                  description: 'optional The reorder level.'
+                  example: null
+                serial_number_tracking:
+                  type: boolean
+                  description: 'optional Whether serial numbers are tracked.'
+                  example: null
+                batch_tracking:
+                  type: boolean
+                  description: 'optional Whether batches are tracked.'
+                  example: null
+                status:
+                  type: boolean
+                  description: 'optional The product status. Defaults to 1.'
+                  example: null
+                harmonized_code:
+                  type: string
+                  description: 'optional The harmonized code.'
+                  example: null
+                purchase_price:
+                  type: number
+                  description: 'optional The purchase price.'
+                  example: null
+                selling_price:
+                  type: number
+                  description: 'optional The selling price.'
+                  example: null
+                opening_price:
+                  type: number
+                  description: 'optional The opening price.'
+                  example: null
+                opening_quantity:
+                  type: number
+                  description: 'optional The opening quantity.'
+                  example: null
+                tax_id:
+                  type: integer
+                  description: 'optional The tax id.'
+                  example: null
+                expiry_duration:
+                  type: number
+                  description: 'optional The expiry duration.'
+                  example: null
+                purchase:
+                  type: boolean
+                  description: 'optional Whether the product is purchased.'
+                  example: null
+                sales:
+                  type: boolean
+                  description: 'optional Whether the product is sold.'
+                  example: null
+                make:
+                  type: boolean
+                  description: 'optional Whether the product is manufactured.'
+                  example: null
+                buy:
+                  type: boolean
+                  description: 'optional Whether the product is bought.'
+                  example: null
+                purchase_coa_id:
+                  type: integer
+                  description: 'optional The purchase chart of account id.'
+                  example: null
+                sales_coa_id:
+                  type: integer
+                  description: 'optional The sales chart of account id.'
+                  example: null
+                tags:
+                  type: string
+                  description: 'optional Comma separated tags.'
+                  example: null
+                comment:
+                  type: string
+                  description: 'optional A comment.'
+                  example: null
+                manufacturing_company:
+                  type: string
+                  description: 'optional The manufacturing company.'
+                  example: null
+                units:
+                  type: array
+                  description: 'optional Other units. Each item requires `unit_id` and `ratio`.'
+                  example:
+                    - []
+                  items:
+                    type: object
+                    properties:
+                      unit_id:
+                        type: integer
+                        description: 'The other unit id.'
+                        example: null
+                      ratio:
+                        type: number
+                        description: 'The conversion ratio to the measurement unit.'
+                        example: null
+                    required:
+                      - unit_id
+                      - ratio
+                attachments:
+                  type: array
+                  description: 'optional Product image or document attachments.'
+                  items:
+                    type: string
+                    format: binary
+                type:
+                  type: string
+                  description: 'The product type: `goods` or `service`.'
+                  example: null
+                reference_number:
+                  type: string
+                  description: 'optional The product code. Required when product_code is Manual.'
+                  example: null
+              required:
+                - product_category_id
+                - name
+                - unit_id
+                - type
+  '/api/v2026.1.0/account/products/{product}':
+    get:
+      summary: 'Show a product.'
+      description: "Returns a single product with its category, measurement unit, other units, tax,\nsupplier, chart of accounts and attachments."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  data:
+                    id: 1
+                    name: Laptop
+                    description: '14 inch business laptop'
+                    reference_number: MED0001
+                    type: goods
+                    status: true
+                    reorder: 5
+                    serial_number_tracking: false
+                    batch_tracking: false
+                    purchase: true
+                    sales: true
+                    make: false
+                    buy: true
+                    purchase_price: '75000.0000'
+                    selling_price: '85000.0000'
+                    product_category:
+                      id: 1
+                      name: Electronics
+                      abbreviation: ELEC
+                    measurement_unit:
+                      id: 1
+                      name: Pieces
+                      abbreviation: pcs
+                    other_units:
+                      -
+                        id: 1
+                        unit_id: 2
+                        name: Box
+                        abbreviation: box
+                        ratio: 12
+                    attachments: []
+                properties:
+                  data:
+                    type: object
+                    example:
+                      id: 1
+                      name: Laptop
+                      description: '14 inch business laptop'
+                      reference_number: MED0001
+                      type: goods
+                      status: true
+                      reorder: 5
+                      serial_number_tracking: false
+                      batch_tracking: false
+                      purchase: true
+                      sales: true
+                      make: false
+                      buy: true
+                      purchase_price: '75000.0000'
+                      selling_price: '85000.0000'
+                      product_category:
+                        id: 1
+                        name: Electronics
+                        abbreviation: ELEC
+                      measurement_unit:
+                        id: 1
+                        name: Pieces
+                        abbreviation: pcs
+                      other_units:
+                        -
+                          id: 1
+                          unit_id: 2
+                          name: Box
+                          abbreviation: box
+                          ratio: 12
+                      attachments: []
+        404:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Product not found.'
+                  status: 404
+                properties:
+                  message:
+                    type: string
+                    example: 'Product not found.'
+                  status:
+                    type: integer
+                    example: 404
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Product
+    put:
+      summary: 'Update a product.'
+      description: "Updates a product and replaces its other units when `units` is provided.\nBatch and serial tracking cannot be changed once the product has transactions."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: multipart/form-data
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Product updated successfully.'
+                  data:
+                    id: 1
+                    name: Laptop
+                    reference_number: MED0001
+                properties:
+                  message:
+                    type: string
+                    example: 'Product updated successfully.'
+                  data:
+                    type: object
+                    example:
+                      id: 1
+                      name: Laptop
+                      reference_number: MED0001
+        422:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'The given data was invalid.'
+                  errors:
+                    name:
+                      - 'The product name field is required.'
+                  status: 422
+                properties:
+                  message:
+                    type: string
+                    example: 'The given data was invalid.'
+                  errors:
+                    type: object
+                    example:
+                      name:
+                        - 'The product name field is required.'
+                  status:
+                    type: integer
+                    example: 422
+        404:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Product not found.'
+                  status: 404
+                properties:
+                  message:
+                    type: string
+                    example: 'Product not found.'
+                  status:
+                    type: integer
+                    example: 404
+        409:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'The units used by this product in transactions cannot be removed.'
+                  status: 409
+                properties:
+                  message:
+                    type: string
+                    example: 'The units used by this product in transactions cannot be removed.'
+                  status:
+                    type: integer
+                    example: 409
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Product
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                product_category_id:
+                  type: integer
+                  description: 'The product category id.'
+                  example: 1
+                name:
+                  type: string
+                  description: 'The product name.'
+                  example: Laptop
+                description:
+                  type: string
+                  description: ''
+                  example: cum
+                unit_id:
+                  type: integer
+                  description: 'The measurement unit id.'
+                  example: 1
+                contact_id:
+                  type: integer
+                  description: ''
+                  example: 5
+                reorder:
+                  type: number
+                  description: 'Must be at least 0.'
+                  example: 0
+                serial_number_tracking:
+                  type: boolean
+                  description: ''
+                  example: true
+                batch_tracking:
+                  type: boolean
+                  description: ''
+                  example: false
+                status:
+                  type: boolean
+                  description: ''
+                  example: true
+                harmonized_code:
+                  type: string
+                  description: 'Must be at least 4 characters. Must not be greater than 255 characters.'
+                  example: jzrzayhmiid
+                purchase_price:
+                  type: number
+                  description: 'Must be at least 0.'
+                  example: 0
+                selling_price:
+                  type: number
+                  description: 'Must be at least 0.'
+                  example: 0
+                opening_price:
+                  type: number
+                  description: 'Must be at least 0.'
+                  example: 0
+                opening_quantity:
+                  type: number
+                  description: 'Must be at least 0.'
+                  example: 0
+                tax_id:
+                  type: integer
+                  description: ''
+                  example: 16
+                expiry_duration:
+                  type: number
+                  description: 'Must be at least 0.'
+                  example: 0
+                purchase:
+                  type: boolean
+                  description: ''
+                  example: true
+                sales:
+                  type: boolean
+                  description: ''
+                  example: false
+                make:
+                  type: boolean
+                  description: ''
+                  example: false
+                buy:
+                  type: boolean
+                  description: ''
+                  example: true
+                purchase_coa_id:
+                  type: integer
+                  description: ''
+                  example: 16
+                sales_coa_id:
+                  type: integer
+                  description: ''
+                  example: 20
+                tags:
+                  type: string
+                  description: ''
+                  example: dolorem
+                comment:
+                  type: string
+                  description: ''
+                  example: vitae
+                manufacturing_company:
+                  type: string
+                  description: 'Must not be greater than 255 characters.'
+                  example: pcpvsntycmhjoccjbfeaqfbbimarkgwfnpkbxivdxtaylaffxuitfzftteyoifnijmngnfevshgpgtyhomaptcxcekwdytwwkvxuuygpfowquvkganlcimnirrhekjviwhxlscxejjpvzzwkoplbvgvsqzotclhblveagddbihjqosnnufprnjeakaphhgetwwekggnenhnphzizrhtbgmrrll
+                units:
+                  type: array
+                  description: 'optional Other units. Replaces the existing other units when provided.'
+                  example:
+                    - []
+                  items:
+                    type: object
+                    properties:
+                      unit_id:
+                        type: integer
+                        description: 'The other unit id.'
+                        example: 2
+                      ratio:
+                        type: number
+                        description: 'The conversion ratio to the measurement unit.'
+                        example: 12.0
+                    required:
+                      - unit_id
+                      - ratio
+                attachments:
+                  type: array
+                  description: 'optional Additional product attachments.'
+                  items:
+                    type: string
+                    format: binary
+                type:
+                  type: string
+                  description: 'optional The product type: `goods`, `service` or `assembly`.'
+                  example: goods
+                reference_number:
+                  type: string
+                  description: 'optional The product code.'
+                  example: MED0001
+              required:
+                - product_category_id
+                - name
+                - unit_id
+    delete:
+      summary: 'Delete a product.'
+      description: "Permanently deletes a product. Products that are referenced by transactions, opening\nstocks, orders, bills, invoices, inventory adjustments, transfers or assemblies cannot\nbe deleted."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Product deleted successfully.'
+                properties:
+                  message:
+                    type: string
+                    example: 'Product deleted successfully.'
+        409:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Product cannot be deleted because it is referenced by: inventory transactions, opening stocks.'
+                  status: 409
+                properties:
+                  message:
+                    type: string
+                    example: 'Product cannot be deleted because it is referenced by: inventory transactions, opening stocks.'
+                  status:
+                    type: integer
+                    example: 409
+        404:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Product not found.'
+                  status: 404
+                properties:
+                  message:
+                    type: string
+                    example: 'Product not found.'
+                  status:
+                    type: integer
+                    example: 404
+        401:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Unauthorized
+                  status: 401
+                properties:
+                  message:
+                    type: string
+                    example: Unauthorized
+                  status:
+                    type: integer
+                    example: 401
+        403:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: Forbidden
+                  status: 403
+                properties:
+                  message:
+                    type: string
+                    example: Forbidden
+                  status:
+                    type: integer
+                    example: 403
+        500:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Whoops, looks like something went wrong'
+                  status: 500
+                properties:
+                  message:
+                    type: string
+                    example: 'Whoops, looks like something went wrong'
+                  status:
+                    type: integer
+                    example: 500
+      tags:
+        - Product
+    parameters:
+      -
+        in: path
+        name: product
+        description: 'The product id.'
+        example: 1
+        required: true
+        schema:
+          type: integer
+  /api/v2026.1.0/account/voucher-types:
+    get:
+      summary: 'List voucher types.'
+      description: "Returns the list of active voucher types, useful for discovering the `voucher_type_id` values\naccepted by the voucher create and voucher list endpoints."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                example:
+                  -
+                    id: 1
+                    name: 'Journal Voucher'
+                    code: JV
+                    description: 'Manages Journal Vouchers'
+                  -
+                    id: 2
+                    name: 'Payment Voucher'
+                    code: PV
+                    description: 'Manages Payment Vouchers'
+                  -
+                    id: 3
+                    name: 'Receipt Voucher'
+                    code: RV
+                    description: 'Manages Receipt Vouchers'
+                  -
+                    id: 4
+                    name: 'Purchase Voucher'
+                    code: PUV
+                    description: 'Manages Purchase Vouchers'
+                  -
+                    id: 5
+                    name: 'Sales Voucher'
+                    code: SV
+                    description: 'Manages Purchase Vouchers'
+                  -
+                    id: 6
+                    name: 'COGS Voucher'
+                    code: COGS
+                    description: 'Manages Cost Of Goods Sold Vouchers'
+                  -
+                    id: 7
+                    name: 'Allocation Voucher'
+                    code: AV
+                    description: 'Manages Allocation Vouchers'
+      tags:
+        - Voucher
+  /api/v2026.1.0/account/voucher-form-data:
+    get:
+      summary: 'Get voucher create form data.'
+      description: "Returns all reference data needed to build a valid create voucher request, mirroring\nthe data the web create voucher form uses. Pass `project_id` to scope projects, chart of\naccounts, budgets and date constraints to a project."
+      parameters:
+        -
+          in: query
+          name: project_id
+          description: 'The project to scope the reference data to.'
+          example: 1
+          required: false
+          schema:
+            type: integer
+            description: 'The project to scope the reference data to.'
+            example: 1
+        -
+          in: query
+          name: voucher_type_id
+          description: 'Reserved for future use.'
+          example: 1
+          required: false
+          schema:
+            type: integer
+            description: 'Reserved for future use.'
+            example: 1
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  fiscal_year:
+                    id: 11
+                    name: FY-2083/84
+                    start_date: '2026-07-17'
+                    end_date: '2027-07-17'
+                  date_constraints:
+                    after_or_equal: '2026-07-17'
+                    before_or_equal: '2026-10-14'
+                  default_currency_id: 81
+                  currencies:
+                    -
+                      id: 81
+                      name: NPR
+                      code: NPR
+                      symbol: Rs
+                  projects:
+                    -
+                      id: 1
+                      name: 'Project 1'
+                      project_code: '207002'
+                      project_budget_enable: 1
+                  voucher_types:
+                    -
+                      id: 1
+                      name: 'Journal Voucher'
+                      code: JV
+                  chart_of_accounts:
+                    -
+                      id: 73
+                      name: 'Journal Voucher'
+                      code: JV
+                      account_type_name: General
+                      is_a: journal
+                      contact_type: null
+                      account_category: General
+                  bank_account_ids:
+                    - 1
+                  contacts:
+                    Suppliers:
+                      '1': 'Supplier 1'
+                    Employees: {  }
+                    Clients: {  }
+                    Donors:
+                      '193': 'Donor 3'
+                  budget:
+                    budget_time_lines:
+                      -
+                        id: 11
+                        name: FY-2083/84
+                        project_id: 1
+                        partition_type: monthly
+                        is_current: 1
+                    budget_time_line_partition_type:
+                      '11': monthly
+                    budgets:
+                      -
+                        id: 120
+                        name: 'Program Budget'
+                        budget_time_line_id: 11
+                        amount: 100000
+                  approvers:
+                    checkers:
+                      -
+                        id: 1
+                        name: 'Sudeep Byanju'
+                    recommenders:
+                      -
+                        id: 1
+                        name: 'Sudeep Byanju'
+                    approvers:
+                      -
+                        id: 1
+                        name: 'Sudeep Byanju'
+                  trackers:
+                    Department:
+                      form_name: department_id
+                      required: false
+                      table: departments
+                      options:
+                        '1': 'Department 1'
+                  settings:
+                    voucher_code: Automatic
+                    voucher_file_required: 0
+                    file_size: 5
+                    file_types: 'jpg,jpeg,png,pdf'
+                    voucher_description_required: 0
+                    budget_enable: 0
+                    cheque_automatic: 0
+                    voucher_on_negative_bank_balance: 0
+                    voucher_future_date: 0
+                    opening_balance_date: null
+                    voucher_previous_date_disable: 0
+                    voucher_tracker_expenses: 0
+                    voucher_tracker_fixed_asset: 0
+                    checking_enabled: 1
+                    recommending_enabled: 1
+                    manual_approval: 0
+                properties:
+                  fiscal_year:
+                    type: object
+                    example:
+                      id: 11
+                      name: FY-2083/84
+                      start_date: '2026-07-17'
+                      end_date: '2027-07-17'
+                  date_constraints:
+                    type: object
+                    example:
+                      after_or_equal: '2026-07-17'
+                      before_or_equal: '2026-10-14'
+                  default_currency_id:
+                    type: integer
+                    example: 81
+                  currencies:
+                    type: array
+                    example:
+                      -
+                        id: 81
+                        name: NPR
+                        code: NPR
+                        symbol: Rs
+                    items:
+                      type: object
+                  projects:
+                    type: array
+                    example:
+                      -
+                        id: 1
+                        name: 'Project 1'
+                        project_code: '207002'
+                        project_budget_enable: 1
+                    items:
+                      type: object
+                  voucher_types:
+                    type: array
+                    example:
+                      -
+                        id: 1
+                        name: 'Journal Voucher'
+                        code: JV
+                    items:
+                      type: object
+                  chart_of_accounts:
+                    type: array
+                    example:
+                      -
+                        id: 73
+                        name: 'Journal Voucher'
+                        code: JV
+                        account_type_name: General
+                        is_a: journal
+                        contact_type: null
+                        account_category: General
+                    items:
+                      type: object
+                  bank_account_ids:
+                    type: array
+                    example:
+                      - 1
+                    items:
+                      type: integer
+                  contacts:
+                    type: object
+                    example:
+                      Suppliers:
+                        '1': 'Supplier 1'
+                      Employees: {  }
+                      Clients: {  }
+                      Donors:
+                        '193': 'Donor 3'
+                  budget:
+                    type: object
+                    example:
+                      budget_time_lines:
+                        -
+                          id: 11
+                          name: FY-2083/84
+                          project_id: 1
+                          partition_type: monthly
+                          is_current: 1
+                      budget_time_line_partition_type:
+                        '11': monthly
+                      budgets:
+                        -
+                          id: 120
+                          name: 'Program Budget'
+                          budget_time_line_id: 11
+                          amount: 100000
+                  approvers:
+                    type: object
+                    example:
+                      checkers:
+                        -
+                          id: 1
+                          name: 'Sudeep Byanju'
+                      recommenders:
+                        -
+                          id: 1
+                          name: 'Sudeep Byanju'
+                      approvers:
+                        -
+                          id: 1
+                          name: 'Sudeep Byanju'
+                  trackers:
+                    type: object
+                    example:
+                      Department:
+                        form_name: department_id
+                        required: false
+                        table: departments
+                        options:
+                          '1': 'Department 1'
+                  settings:
+                    type: object
+                    example:
+                      voucher_code: Automatic
+                      voucher_file_required: 0
+                      file_size: 5
+                      file_types: 'jpg,jpeg,png,pdf'
+                      voucher_description_required: 0
+                      budget_enable: 0
+                      cheque_automatic: 0
+                      voucher_on_negative_bank_balance: 0
+                      voucher_future_date: 0
+                      opening_balance_date: null
+                      voucher_previous_date_disable: 0
+                      voucher_tracker_expenses: 0
+                      voucher_tracker_fixed_asset: 0
+                      checking_enabled: 1
+                      recommending_enabled: 1
+                      manual_approval: 0
+      tags:
+        - Voucher
+  /api/v2026.1.0/account/voucher:
+    post:
+      summary: 'Create a voucher.'
+      description: "Creates a new voucher (journal entry) with its transactions, attachments and optional contra entries,\nand returns the created voucher together with its transactions.\n\nThe `debit_amount` and `credit_amount` arrays are parallel to `chart_of_account_id`: each index across\nthe three arrays represents a single transaction line. The totals of `debit_amount` and `credit_amount`\nmust be equal."
+      parameters:
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'Voucher created successfully.'
+                  voucher:
+                    id: 543
+                    voucher_type_id: 1
+                    project_id: 3
+                    fiscal_year_id: 11
+                    date: '2026-08-11'
+                    code: JV005-2083/84
+                    reference_code: AP-AUG-011
+                    notes: 'Office supplies for the training workshop'
+                    is_automatic: 0
+                    is_bulk: 0
+                    checker_id: 1
+                    approver_id: 2
+                    recommender_id: 3
+                    cheque_id: null
+                    currency_id: 81
+                    exchange_rate: 1
+                    amount: 50000
+                    created_by: 66
+                    created_at: '2026-08-11T10:15:00.000000Z'
+                    updated_at: '2026-08-11T10:15:00.000000Z'
+                    transactions:
+                      -
+                        id: 2780
+                        chart_of_account_id: 85
+                        donor_id: 8
+                        budget_id: 120
+                        debit_amount: '50000.0000'
+                        credit_amount: '0.0000'
+                        cheque_no: null
+                        description: 'Workshop stationery'
+                      -
+                        id: 2781
+                        chart_of_account_id: 14
+                        donor_id: 8
+                        budget_id: null
+                        debit_amount: '0.0000'
+                        credit_amount: '50000.0000'
+                        cheque_no: null
+                        description: 'Paid from cash'
+                properties:
+                  message:
+                    type: string
+                    example: 'Voucher created successfully.'
+                  voucher:
+                    type: object
+                    example:
+                      id: 543
+                      voucher_type_id: 1
+                      project_id: 3
+                      fiscal_year_id: 11
+                      date: '2026-08-11'
+                      code: JV005-2083/84
+                      reference_code: AP-AUG-011
+                      notes: 'Office supplies for the training workshop'
+                      is_automatic: 0
+                      is_bulk: 0
+                      checker_id: 1
+                      approver_id: 2
+                      recommender_id: 3
+                      cheque_id: null
+                      currency_id: 81
+                      exchange_rate: 1
+                      amount: 50000
+                      created_by: 66
+                      created_at: '2026-08-11T10:15:00.000000Z'
+                      updated_at: '2026-08-11T10:15:00.000000Z'
+                      transactions:
+                        -
+                          id: 2780
+                          chart_of_account_id: 85
+                          donor_id: 8
+                          budget_id: 120
+                          debit_amount: '50000.0000'
+                          credit_amount: '0.0000'
+                          cheque_no: null
+                          description: 'Workshop stationery'
+                        -
+                          id: 2781
+                          chart_of_account_id: 14
+                          donor_id: 8
+                          budget_id: null
+                          debit_amount: '0.0000'
+                          credit_amount: '50000.0000'
+                          cheque_no: null
+                          description: 'Paid from cash'
+        422:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'The given data was invalid.'
+                  errors:
+                    date:
+                      - 'The date field is required.'
+                    chart_of_account_id:
+                      - 'The chart of account field is required.'
+                properties:
+                  message:
+                    type: string
+                    example: 'The given data was invalid.'
+                  errors:
+                    type: object
+                    example:
+                      date:
+                        - 'The date field is required.'
+                      chart_of_account_id:
+                        - 'The chart of account field is required.'
+      tags:
+        - Voucher
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                checker_id:
+                  type: integer
+                  description: 'optional The id of the checking officer (user). Required when the checking approval step is enabled.'
+                  example: 1
+                approver_id:
+                  type: integer
+                  description: 'The id of the approving officer (user).'
+                  example: 2
+                recommender_id:
+                  type: integer
+                  description: 'optional The id of the recommending officer (user). Required when the recommending approval step is enabled.'
+                  example: 3
+                code:
+                  type: string
+                  description: 'optional The manual voucher code, when manual voucher codes are enabled.'
+                  example: JV005-2083/84
+                date:
+                  type: string
+                  description: 'The voucher date, within the current fiscal year.'
+                  example: '2026-08-11'
+                voucher_type_id:
+                  type: integer
+                  description: 'The voucher type id from voucher_types.'
+                  example: 1
+                total_debit:
+                  type: string
+                  description: 'The value and <code>total_credit</code> must match.'
+                  example: null
+                attachments:
+                  type: array
+                  description: 'Must not be greater than 1024 characters.'
+                  example:
+                    - rkazkglflymfoeuedyyqhmgpcaqzajciplcnypuwcpzazbsyuoluupcbpurerxlwtdhgjjtssmiqmoffmhmjpxcvzsjfprcfpcmwscnohxbyuriypjdrovpsykmrgilndrkeixdhhozfkwtzebicfgujgwvlalntafjxmeehtreoxlvntefhvuvfzyvmyqxpeijpdxjjicmtppivsjujptxcnuxsbenpyfkkakuxstpbzozhcgj
+                  items:
+                    type: string
+                actual_debit:
+                  type: array
+                  description: 'This field is required when none of <code>actual_credit.*</code> are present.'
+                  example:
+                    - 0.717
+                  items:
+                    type: number
+                notes:
+                  type: string
+                  description: 'optional Additional notes for the voucher.'
+                  example: 'Office supplies for the training workshop'
+                chart_of_account_id:
+                  type: array
+                  description: 'The chart of account ids, one per debit/credit line.'
+                  example:
+                    - 73
+                    - 74
+                  items:
+                    type: integer
+                actual_credit:
+                  type: array
+                  description: 'This field is required when none of <code>actual_debit.*</code> are present.'
+                  example:
+                    - 4883161.7450403
+                  items:
+                    type: number
+                description:
+                  type: array
+                  description: 'A description for each line.'
+                  example:
+                    - 'Workshop stationery'
+                    - 'Paid from cash'
+                  items:
+                    type: string
+                cheque_no:
+                  type: array
+                  description: 'optional A cheque number for each line (bank transactions only).'
+                  example:
+                    - '0001'
+                    - null
+                  items:
+                    type: string
+                debit_amount:
+                  type: array
+                  description: 'The debit amounts per line. Must total the same as credit_amount.'
+                  example:
+                    - 50000
+                    - 0
+                  items:
+                    type: number
+                credit_amount:
+                  type: array
+                  description: 'The credit amounts per line. Must total the same as debit_amount.'
+                  example:
+                    - 0
+                    - 50000
+                  items:
+                    type: number
+                donor_id:
+                  type: array
+                  description: 'optional The contact/donor for each line. Required when the chart of account requires a contact.'
+                  example:
+                    - 8
+                    - 8
+                  items:
+                    type: integer
+                budget_id:
+                  type: array
+                  description: 'optional The budget for each line. Required when budget tracking is enabled for the project.'
+                  example:
+                    - 120
+                    - 120
+                  items:
+                    type: integer
+                remarks:
+                  type: array
+                  description: 'optional Remarks for each line. Required when a budget is exceeded.'
+                  example:
+                    - 'Budget reallocation approved'
+                  items:
+                    type: string
+                project_id:
+                  type: integer
+                  description: 'optional The project the voucher belongs to. When omitted, the voucher is recorded against the core project.'
+                  example: 3
+                reference_code:
+                  type: string
+                  description: 'optional A reference code for the voucher.'
+                  example: AP-AUG-011
+                currency_id:
+                  type: integer
+                  description: 'optional The currency id. Defaults to the default currency.'
+                  example: 81
+                exchange_rate:
+                  type: number
+                  description: 'optional The exchange rate. Defaults to 1.'
+                  example: 1.0
+                contra_project_id:
+                  type: integer
+                  description: 'optional When set, a contra voucher is also created for this project.'
+                  example: 12
+              required:
+                - approver_id
+                - date
+                - voucher_type_id
+                - chart_of_account_id
+                - description
+                - debit_amount
+                - credit_amount
+  /api/v2026.1.0/account/vouchers:
+    get:
+      summary: 'View all vouchers.'
+      description: "Returns a list of vouchers of the given voucher type, with support for filtering, searching, sorting\nand server-side pagination. All parameters are optional except `voucher_type_id`."
+      parameters:
+        -
+          in: query
+          name: voucher_type_id
+          description: 'The id of the voucher type to list.'
+          example: 1
+          required: true
+          schema:
+            type: integer
+            description: 'The id of the voucher type to list.'
+            example: 1
+        -
+          in: query
+          name: fiscal_year_id
+          description: 'The fiscal year to filter by.'
+          example: 11
+          required: false
+          schema:
+            type: integer
+            description: 'The fiscal year to filter by.'
+            example: 11
+        -
+          in: query
+          name: project
+          description: 'Filter by project code(s).'
+          example:
+            - core
+          required: false
+          schema:
+            type: array
+            description: 'Filter by project code(s).'
+            example:
+              - core
+            items:
+              type: string
+        -
+          in: query
+          name: voucher_type
+          description: 'Filter by origin: `manual` or `automatic`.'
+          example: manual
+          required: false
+          schema:
+            type: string
+            description: 'Filter by origin: `manual` or `automatic`.'
+            example: manual
+        -
+          in: query
+          name: voucherable_type
+          description: 'Filter by the related entity type.'
+          example: App\Models\Project
+          required: false
+          schema:
+            type: string
+            description: 'Filter by the related entity type.'
+            example: App\Models\Project
+        -
+          in: query
+          name: status
+          description: 'Filter by voucher status.'
+          example: Pending
+          required: false
+          schema:
+            type: string
+            description: 'Filter by voucher status.'
+            example: Pending
+        -
+          in: query
+          name: month
+          description: 'Filter by month (1-12).'
+          example: 8
+          required: false
+          schema:
+            type: integer
+            description: 'Filter by month (1-12).'
+            example: 8
+        -
+          in: query
+          name: start
+          description: 'Offset for server-side pagination.'
+          example: 0
+          required: false
+          schema:
+            type: integer
+            description: 'Offset for server-side pagination.'
+            example: 0
+        -
+          in: query
+          name: length
+          description: 'Number of records to return.'
+          example: 10
+          required: false
+          schema:
+            type: integer
+            description: 'Number of records to return.'
+            example: 10
+        -
+          in: query
+          name: 'order[0][column]'
+          description: 'Column index to sort by (0-7).'
+          example: 1
+          required: false
+          schema:
+            type: integer
+            description: 'Column index to sort by (0-7).'
+            example: 1
+        -
+          in: query
+          name: 'order[0][dir]'
+          description: 'Sort direction: `asc` or `desc`.'
+          example: desc
+          required: false
+          schema:
+            type: string
+            description: 'Sort direction: `asc` or `desc`.'
+            example: desc
+        -
+          in: header
+          name: Authorization
+          description: ''
+          example: 'Bearer {YOUR_ACCESS_TOKEN}'
+          schema:
+            type: string
+        -
+          in: header
+          name: Content-Type
+          description: ''
+          example: application/json
+          schema:
+            type: string
+        -
+          in: header
+          name: Accept
+          description: ''
+          example: application/json
+          schema:
+            type: string
+      responses:
+        200:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  recordsTotal: 2
+                  recordsFiltered: 2
+                  data:
+                    -
+                      id: 523
+                      formatted_date: 'August 11 2026'
+                      date: '2026-08-11'
+                      project_code: core
+                      code: JV001-2083/84
+                      status: Pending
+                      reference_code: null
+                      amount: 1000
+                properties:
+                  recordsTotal:
+                    type: integer
+                    example: 2
+                  recordsFiltered:
+                    type: integer
+                    example: 2
+                  data:
+                    type: array
+                    example:
+                      -
+                        id: 523
+                        formatted_date: 'August 11 2026'
+                        date: '2026-08-11'
+                        project_code: core
+                        code: JV001-2083/84
+                        status: Pending
+                        reference_code: null
+                        amount: 1000
+                    items:
+                      type: object
+        422:
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+                example:
+                  message: 'The given data was invalid.'
+                  errors:
+                    voucher_type_id:
+                      - 'The voucher type id field is required.'
+                properties:
+                  message:
+                    type: string
+                    example: 'The given data was invalid.'
+                  errors:
+                    type: object
+                    example:
+                      voucher_type_id:
+                        - 'The voucher type id field is required.'
+      tags:
+        - Voucher
+tags:
+  -
+    name: Authentication
+    description: 'Endpoints related to authentication and obtaining access tokens.'
+  -
+    name: 'Chart of Account'
+    description: "\nAPIs for viewing chart of accounts."
+  -
+    name: Contact
+    description: "\nAPIs for viewing contacts and clients in the Account module."
+  -
+    name: Invoice
+    description: "\nAPIs for managing invoices in the Account module."
+  -
+    name: Product
+    description: "\nAPIs for reading the reference data required to create a product."
+  -
+    name: Voucher
+    description: "\nAPIs for reading voucher type data."
+components:
+  securitySchemes:
+    default:
+      type: http
+      scheme: bearer
+      description: ''
+security:
+  -
+    default: []
