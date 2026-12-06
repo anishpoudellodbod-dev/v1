@@ -1714,6 +1714,58 @@ fn is_vehicle_displaced(inner: &Value) -> bool {
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"))
 }
 
+fn build_vehicle_category_lookup(
+    cache: &crate::cache::Cache,
+    tenant_ctx: &TenantContext,
+) -> HashMap<String, String> {
+    let mut cats: Vec<&DatabaseResource> = cache
+        .read_all_scoped(ResourceName::VehicleCategoryResource, tenant_ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| is_non_null_tombstone(c))
+        .collect();
+    cats.sort_by_key(|c| c.id.unwrap_or(0));
+
+    let mut map: HashMap<String, String> = HashMap::new();
+    for cat in cats {
+        let Some(inner) = cat.inner_content.as_ref() else {
+            continue;
+        };
+        let category_name = s_field(
+            inner,
+            &["category_name", "categoryName", "category", "name"],
+        );
+        if category_name.is_empty() {
+            continue;
+        }
+        let Some(arr) = inner
+            .get("vehicle_types")
+            .or_else(|| inner.get("vehicleTypes"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for vt_val in arr {
+            let vt_name = match vt_val {
+                Value::String(s) => s.trim().to_string(),
+                Value::Object(_) => s_field(
+                    vt_val,
+                    &["name", "title", "vehicleType", "VehicleType"],
+                ),
+                _ => String::new(),
+            };
+            if vt_name.is_empty() {
+                continue;
+            }
+            let key = normalize_key(&vt_name);
+            if !key.is_empty() {
+                map.insert(key, category_name.clone());
+            }
+        }
+    }
+    map
+}
+
 pub async fn members_list_handler(
     req: HttpRequest,
     query: web::Query<MembersListQuery>,
@@ -1728,6 +1780,7 @@ pub async fn members_list_handler(
             ResourceName::VehicleResource,
             ResourceName::MemberResource,
             ResourceName::VehicleHistoryResource,
+            ResourceName::VehicleCategoryResource,
         ],
     )
     .await;
@@ -1750,9 +1803,10 @@ pub async fn members_list_handler(
         ResourceName::VehicleResource,
         ResourceName::MemberResource,
         ResourceName::VehicleHistoryResource,
+        ResourceName::VehicleCategoryResource,
     ]);
     let etag = make_etag(&[
-        "members/list/v3",
+        "members/list/v4",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -1874,6 +1928,7 @@ pub async fn members_list_handler(
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
     let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs);
+    let category_by_vehicle_type = build_vehicle_category_lookup(&cache, &tenant_ctx);
 
     let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let search_lower = search_raw.map(str::to_ascii_lowercase);
@@ -1966,6 +2021,17 @@ pub async fn members_list_handler(
         .map(|lr| lr.period_end.clone())
         .unwrap_or_default();
 
+        let tqms_vt = vf.vehicle_type.clone();
+        let mapped_vehicle_type = if vf.vehicle_type.is_empty() {
+            String::new()
+        } else {
+            let vt_key = normalize_key(&vf.vehicle_type);
+            category_by_vehicle_type
+                .get(&vt_key)
+                .cloned()
+                .unwrap_or_else(|| vf.vehicle_type.clone())
+        };
+
         if let Some(ref sl) = search_lower {
             let mut hit = display_vehicle_number.to_ascii_lowercase().contains(sl)
                 || vf.vehicle_number.to_ascii_lowercase().contains(sl)
@@ -1977,7 +2043,8 @@ pub async fn members_list_handler(
                     hit = normalize_key(&vf.owner_name).contains(sn)
                         || normalize_key(&vf.operator_name).contains(sn)
                         || normalize_key(&vf.address).contains(sn)
-                        || normalize_key(&vf.vehicle_type).contains(sn);
+                        || normalize_key(&mapped_vehicle_type).contains(sn)
+                        || normalize_key(&tqms_vt).contains(sn);
                 }
             }
             if !hit {
@@ -1991,13 +2058,12 @@ pub async fn members_list_handler(
             }
         }
 
-        let tqms_vt = vf.vehicle_type.clone();
         rows.push(MemberRowDto {
             id: vf.id,
             member_number,
             vehicle_id: vf.vehicle_id,
             vehicle_number: display_vehicle_number,
-            vehicle_type: vf.vehicle_type,
+            vehicle_type: mapped_vehicle_type,
             tqms_vehicle_type: tqms_vt,
             owner_name: vf.owner_name,
             sanchalak_name: vf.operator_name,
@@ -2022,6 +2088,10 @@ pub async fn members_list_handler(
             s if s.eq_ignore_ascii_case("vehicleNumber") => {
                 a.vehicle_number.cmp(&b.vehicle_number)
             }
+            s if s.eq_ignore_ascii_case("vehicleType") => a
+                .vehicle_type
+                .to_ascii_lowercase()
+                .cmp(&b.vehicle_type.to_ascii_lowercase()),
             s if s.eq_ignore_ascii_case("memberNumber") => a.member_number.cmp(&b.member_number),
             s if s.eq_ignore_ascii_case("status") => a.status.cmp(&b.status),
             s if s.eq_ignore_ascii_case("validUntil") => a.valid_until.cmp(&b.valid_until),
@@ -5243,5 +5313,431 @@ mod tests {
         for row in disp_rows {
             assert_eq!(row["isDisplaced"], true);
         }
+    }
+
+    #[actix_web::test]
+    async fn test_members_list_maps_vehicle_type_from_vehicle_category_resource_across_tabs() {
+        let (s_data, _super_tok, lb_admin_tok, _ots_op_tok) = setup_full_test_server().await;
+
+        {
+            let mut cache = s_data.cache.write().await;
+
+            // Seed tenant-scoped VehicleCategoryResource entries
+            cache.write(
+                ResourceName::VehicleCategoryResource,
+                7,
+                DatabaseResource {
+                    id: Some(7),
+                    resource_name: Some(ResourceName::VehicleCategoryResource),
+                    inner_content: Some(json!({
+                        "sanghBranch": "Loadboard sthaniya",
+                        "category_name": "Bus",
+                        "vehicle_types": ["20 chakkey truck malbahak"]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleCategoryResource,
+                11,
+                DatabaseResource {
+                    id: Some(11),
+                    resource_name: Some(ResourceName::VehicleCategoryResource),
+                    inner_content: Some(json!({
+                        "sanghBranch": "Loadboard sthaniya",
+                        "category_name": "Bus",
+                        "vehicle_types": ["Container 10 Wheeler 17 Ton"]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleCategoryResource,
+                12,
+                DatabaseResource {
+                    id: Some(12),
+                    resource_name: Some(ResourceName::VehicleCategoryResource),
+                    inner_content: Some(json!({
+                        "sanghBranch": "Loadboard sthaniya",
+                        "category_name": "Heavy",
+                        "vehicle_types": ["FLEXIBLE"]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleCategoryResource,
+                10,
+                DatabaseResource {
+                    id: Some(10),
+                    resource_name: Some(ResourceName::VehicleCategoryResource),
+                    inner_content: Some(json!({
+                        "sanghBranch": "Loadboard sthaniya",
+                        "category": "tooo",
+                        "vehicle_types": ["jkdfrejfjref"]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            // Different tenant's category must NOT apply to Loadboard sthaniya rows
+            cache.write(
+                ResourceName::VehicleCategoryResource,
+                99,
+                DatabaseResource {
+                    id: Some(99),
+                    resource_name: Some(ResourceName::VehicleCategoryResource),
+                    inner_content: Some(json!({
+                        "sanghBranch": "One Time Sthaniya",
+                        "category_name": "WrongTenant",
+                        "vehicle_types": ["Unmapped Type"]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("One Time Sthaniya".into()),
+                },
+            );
+
+            // Active member with mapped category "Bus"
+            cache.write(
+                ResourceName::VehicleResource,
+                11675,
+                DatabaseResource {
+                    id: Some(11675),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "36062",
+                        "VehicleNumber": "State-4-E-AA-5699",
+                        "VehicleType": "Container 10 Wheeler 17 Ton",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Active Mapped Owner", "Phone": "9800000011" }]
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-11-28T10:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                401,
+                DatabaseResource {
+                    id: Some(401),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "MAIN.401",
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "paymentMethod": "नगद",
+                        "billingDate": "2026-11-28",
+                        "paidAt": "2026-11-28T10:00:00Z",
+                        "total": 500.0,
+                        "vehicle": { "id": "36062", "vehicleNumber": "State-4-E-AA-5699", "vehicleType": "Container 10 Wheeler 17 Ton" },
+                        "items": [{ "feeHeadId": "3", "title": "सदस्यता नविकरण शूल्क", "amount": 500.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+
+            // Displaced member with mapped category "Heavy"
+            cache.write(
+                ResourceName::VehicleResource,
+                11678,
+                DatabaseResource {
+                    id: Some(11678),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "560",
+                        "VehicleNumber": "NA-6-KHA-5702",
+                        "VehicleType": "FLEXIBLE",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "akash shrestha", "Phone": "9860838724" }],
+                        "metadata": {
+                            "tags": ["displaced"],
+                            "isDisplaced": true
+                        }
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-11-28T10:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                402,
+                DatabaseResource {
+                    id: Some(402),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "MAIN.402",
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "paymentMethod": "नगद",
+                        "billingDate": "2026-11-28",
+                        "paidAt": "2026-11-28T10:00:00Z",
+                        "total": 500.0,
+                        "vehicle": { "id": "560", "vehicleNumber": "NA-6-KHA-5702", "vehicleType": "FLEXIBLE" },
+                        "items": [{ "feeHeadId": "3", "title": "सदस्यता नविकरण शूल्क", "amount": 500.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+
+            // Blacklisted member mapped via "20 chakkey truck malbahak" -> "Bus"
+            cache.write(
+                ResourceName::VehicleResource,
+                10957,
+                DatabaseResource {
+                    id: Some(10957),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "36099",
+                        "VehicleNumber": "State-2-H1-OO-4545",
+                        "VehicleType": "20 chakkey truck malbahak",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "DEREGISTERED" },
+                        "isBlacklisted": true,
+                        "Owners": [{ "Name": "aashika dhakal", "Phone": "9826680398" }]
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-11-28T10:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                403,
+                DatabaseResource {
+                    id: Some(403),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "MAIN.403",
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "paymentMethod": "नगद",
+                        "billingDate": "2026-11-28",
+                        "paidAt": "2026-11-28T10:00:00Z",
+                        "total": 500.0,
+                        "vehicle": { "id": "36099", "vehicleNumber": "State-2-H1-OO-4545", "vehicleType": "20 chakkey truck malbahak" },
+                        "items": [{ "feeHeadId": "3", "title": "सदस्यता नविकरण शूल्क", "amount": 500.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+
+            // Legacy `category` field ("tooo") and unmapped type fallback (ignores other-tenant category)
+            cache.write(
+                ResourceName::VehicleResource,
+                11680,
+                DatabaseResource {
+                    id: Some(11680),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "36070",
+                        "VehicleNumber": "BA-10-KA-1111",
+                        "VehicleType": "jkdfrejfjref",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Legacy Cat Owner", "Phone": "9800000022" }]
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-11-28T10:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                404,
+                DatabaseResource {
+                    id: Some(404),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "MAIN.404",
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "paymentMethod": "नगद",
+                        "billingDate": "2026-11-28",
+                        "paidAt": "2026-11-28T10:00:00Z",
+                        "total": 500.0,
+                        "vehicle": { "id": "36070", "vehicleNumber": "BA-10-KA-1111", "vehicleType": "jkdfrejfjref" },
+                        "items": [{ "feeHeadId": "3", "title": "सदस्यता नविकरण शूल्क", "amount": 500.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                11681,
+                DatabaseResource {
+                    id: Some(11681),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "36071",
+                        "VehicleNumber": "BA-10-KA-2222",
+                        "VehicleType": "Unmapped Type",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Unmapped Owner", "Phone": "9800000033" }]
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-11-28T10:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                405,
+                DatabaseResource {
+                    id: Some(405),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "MAIN.405",
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "paymentMethod": "नगद",
+                        "billingDate": "2026-11-28",
+                        "paidAt": "2026-11-28T10:00:00Z",
+                        "total": 500.0,
+                        "vehicle": { "id": "36071", "vehicleNumber": "BA-10-KA-2222", "vehicleType": "Unmapped Type" },
+                        "items": [{ "feeHeadId": "3", "title": "सदस्यता नविकरण शूल्क", "amount": 500.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/members")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .configure(members::configure_routes),
+                ),
+        )
+        .await;
+
+        let find_row = |body: &Value, vid: &str| -> Value {
+            body["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["vehicleId"] == vid)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing row for vehicleId={vid}"))
+        };
+
+        // 1. tab=all maps category names and preserves raw tqmsVehicleType
+        let all_body: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/members/list?fiscalYear=2083-84&pageSize=50")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        let r_active = find_row(&all_body, "36062");
+        assert_eq!(r_active["vehicleType"], "Bus");
+        assert_eq!(r_active["tqmsVehicleType"], "Container 10 Wheeler 17 Ton");
+        let r_disp = find_row(&all_body, "560");
+        assert_eq!(r_disp["vehicleType"], "Heavy");
+        assert_eq!(r_disp["tqmsVehicleType"], "FLEXIBLE");
+        let r_blk = find_row(&all_body, "36099");
+        assert_eq!(r_blk["vehicleType"], "Bus");
+        assert_eq!(r_blk["tqmsVehicleType"], "20 chakkey truck malbahak");
+        let r_legacy = find_row(&all_body, "36070");
+        assert_eq!(r_legacy["vehicleType"], "tooo");
+        assert_eq!(r_legacy["tqmsVehicleType"], "jkdfrejfjref");
+        let r_unmapped = find_row(&all_body, "36071");
+        assert_eq!(r_unmapped["vehicleType"], "Unmapped Type");
+        assert_eq!(r_unmapped["tqmsVehicleType"], "Unmapped Type");
+
+        // 2. Verify across tab=active, tab=displaced, tab=blacklisted
+        let active_body: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/members/list?tab=active&fiscalYear=2083-84&pageSize=50")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(find_row(&active_body, "36062")["vehicleType"], "Bus");
+
+        let disp_body: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/members/list?tab=displaced&fiscalYear=2083-84&pageSize=50")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(find_row(&disp_body, "560")["vehicleType"], "Heavy");
+
+        let blk_body: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/members/list?tab=blacklisted&fiscalYear=2083-84&pageSize=50")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(find_row(&blk_body, "36099")["vehicleType"], "Bus");
+
+        // 3. Search works on both mapped category name ("Bus") and raw TQMS type ("FLEXIBLE")
+        let search_cat: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/members/list?fiscalYear=2083-84&search=Bus")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(find_row(&search_cat, "36062")["vehicleType"], "Bus");
+
+        let search_raw: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/members/list?fiscalYear=2083-84&search=FLEXIBLE")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(find_row(&search_raw, "560")["vehicleType"], "Heavy");
     }
 }
