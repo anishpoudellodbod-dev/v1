@@ -13,8 +13,8 @@ use tokio::sync::Mutex;
 
 pub const DEFAULT_SMS_BASE_URL: &str = "https://samayasms.com.np/smsapi/index.php";
 pub const DEFAULT_SMS_API_KEY: &str = "366979AD75A35B";
-pub const DEFAULT_SMS_CAMPAIGN_ID: &str = "8572";
-pub const DEFAULT_SMS_ROUTE_ID: &str = "10244";
+pub const DEFAULT_SMS_CAMPAIGN_ID: &str = "9571";
+pub const DEFAULT_SMS_ROUTE_ID: &str = "116";
 pub const MAX_SMS_CHAR_LEN: usize = 720;
 /// SamayaSMS rate limit: 2 requests per second per user (500ms minimum spacing).
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
