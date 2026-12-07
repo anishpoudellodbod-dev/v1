@@ -197,27 +197,41 @@ fn vehicle_matches_non_number_filters(inner: &Value, params: &VehicleSearchParam
         .sangh_branch
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !narayani_core::is_all_branches_token(s))
     {
-        let top_branch = inner
+        if let Some(top) = inner
             .get("SanghBranch")
             .or_else(|| inner.get("sanghBranch"))
+            .or_else(|| inner.get("sangh_branch"))
             .and_then(Value::as_str)
-            .is_some_and(|b| contains_case_insensitive(b, q_branch));
-        let owner_branch = inner
-            .get("Owners")
-            .or_else(|| inner.get("owners"))
-            .and_then(Value::as_array)
-            .is_some_and(|owners| {
-                owners.iter().any(|o| {
-                    o.get("SanghBranch")
-                        .or_else(|| o.get("sanghBranch"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|b| contains_case_insensitive(b, q_branch))
-                })
-            });
-        if !top_branch && !owner_branch {
-            return false;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !narayani_core::sangh_branch_list_matches(top, q_branch)
+                && !contains_case_insensitive(top, q_branch)
+            {
+                return false;
+            }
+        } else {
+            let owner_branch = inner
+                .get("Owners")
+                .or_else(|| inner.get("owners"))
+                .and_then(Value::as_array)
+                .is_some_and(|owners| {
+                    owners.iter().any(|o| {
+                        o.get("SanghBranch")
+                            .or_else(|| o.get("sanghBranch"))
+                            .or_else(|| o.get("sangh_branch"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|b| {
+                                narayani_core::sangh_branch_list_matches(b, q_branch)
+                                    || contains_case_insensitive(b, q_branch)
+                            })
+                    })
+                });
+            if !owner_branch {
+                return false;
+            }
         }
     }
 
@@ -1021,6 +1035,67 @@ fn cache_match_rank(item: &Value, q_raw: &str, q_norm: &str) -> (u8, i32) {
     (1, cid)
 }
 
+fn filter_sangh_branch_value_for_tenant(
+    raw: &str,
+    tenant: &narayani_core::TenantContext,
+) -> String {
+    narayani_core::split_sangh_branches(raw)
+        .into_iter()
+        .filter(|tok| tenant.allows_branch(Some(tok)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn scope_sangh_branch_fields_on_obj(
+    obj: &mut serde_json::Map<String, Value>,
+    tenant: &narayani_core::TenantContext,
+) {
+    for (k, v) in obj.iter_mut() {
+        if k.eq_ignore_ascii_case("sanghbranch")
+            || k.eq_ignore_ascii_case("sangh_branch")
+            || k.eq_ignore_ascii_case("sthaniyabranch")
+            || k.eq_ignore_ascii_case("sthaniya_branch")
+        {
+            if let Some(raw) = v.as_str() {
+                if !raw.trim().is_empty() {
+                    let filtered = filter_sangh_branch_value_for_tenant(raw, tenant);
+                    *v = Value::String(filtered);
+                }
+            }
+        }
+    }
+}
+
+fn scope_vehicle_sangh_branches_for_tenant(
+    item: &mut Value,
+    tenant: &narayani_core::TenantContext,
+) {
+    if tenant.is_unrestricted_all_branches() {
+        return;
+    }
+    let Some(map) = item.as_object_mut() else {
+        return;
+    };
+    scope_sangh_branch_fields_on_obj(map, tenant);
+    for (k, v) in map.iter_mut() {
+        if k.eq_ignore_ascii_case("owners") {
+            if let Some(arr) = v.as_array_mut() {
+                for owner in arr {
+                    if let Some(owner_obj) = owner.as_object_mut() {
+                        scope_sangh_branch_fields_on_obj(owner_obj, tenant);
+                    }
+                }
+            } else if let Some(owner_obj) = v.as_object_mut() {
+                scope_sangh_branch_fields_on_obj(owner_obj, tenant);
+            }
+        } else if k.eq_ignore_ascii_case("owner") {
+            if let Some(owner_obj) = v.as_object_mut() {
+                scope_sangh_branch_fields_on_obj(owner_obj, tenant);
+            }
+        }
+    }
+}
+
 fn merge_and_annotate_vehicle_results_scoped(
     cache: &crate::cache::Cache,
     params: &VehicleSearchParameters,
@@ -1215,6 +1290,10 @@ fn merge_and_annotate_vehicle_results_scoped(
             .or_else(|| canon_opt.as_ref().and_then(|c| tqms_type_id_by_norm.get(c)));
         annotate_vehicle_type_and_category(&mut item, &type_lookups, peer_tid);
 
+        if let Some(ctx) = tenant {
+            scope_vehicle_sangh_branches_for_tenant(&mut item, ctx);
+        }
+
         if in_tqms {
             cache_in_tqms_items.push(item);
         } else {
@@ -1271,6 +1350,10 @@ fn merge_and_annotate_vehicle_results_scoped(
             .or_else(|| canon_opt.as_ref().and_then(|c| cache_type_id_by_norm.get(c)));
         annotate_vehicle_type_and_category(&mut item, &type_lookups, peer_tid);
 
+        if let Some(ctx) = tenant {
+            scope_vehicle_sangh_branches_for_tenant(&mut item, ctx);
+        }
+
         tqms_results.push(item);
     }
 
@@ -1319,14 +1402,24 @@ pub async fn search_vehicles(
         return HttpResponse::BadRequest().body("At least one search parameter must be provided");
     }
 
+    params.sangh_branch = params
+        .sangh_branch
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !narayani_core::is_all_branches_token(s));
+
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
-    if !tenant_ctx.is_super_admin() {
-        if let Some(sb) = tenant_ctx
-            .sangh_branch()
-            .and_then(narayani_core::primary_sangh_branch)
-        {
-            params.sangh_branch = Some(sb);
-        }
+    if !tenant_ctx.is_unrestricted_all_branches() {
+        let allowed_requested = params
+            .sangh_branch
+            .as_deref()
+            .filter(|req_b| tenant_ctx.allows_branch(Some(req_b)))
+            .map(str::to_string);
+        params.sangh_branch = allowed_requested.or_else(|| {
+            tenant_ctx
+                .sangh_branch()
+                .and_then(narayani_core::primary_sangh_branch)
+        });
     }
 
     let tqms_result = s_data.tqms_client.search_vehicles(params.clone()).await;
@@ -5756,5 +5849,216 @@ mod tests {
         )
         .await;
         assert_eq!(vt_304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[actix_web::test]
+    async fn test_tqms_search_multi_branch_sangh_branch_projection_for_all_platforms_vs_platform_user() {
+        let mut cache = Cache::new();
+        cache.write(
+            VehicleResource,
+            13686,
+            DatabaseResource {
+                id: Some(13686),
+                resource_name: Some(VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": 36141,
+                    "VehicleType": "ASDFGH",
+                    "sanghBranch": "One Truck Sthaniya",
+                    "Registration": { "Status": "ACTIVE" },
+                    "VehicleNumber": "BHE-02-TA-0220",
+                    "NormalizedVehicleNumber": "BHE-02-TA-0220",
+                    "metadata": {},
+                    "Owners": [{
+                        "Name": "bhandari  nabina",
+                        "Type": "Bank & Finance(Bluebook)",
+                        "Phone": "9899898988",
+                        "Address": "Gandaki Province (P4), Mustang, ,",
+                        "OwnerId": 14591,
+                        "SanghBranch": " One Truck Sthaniya, Loadboard sthaniya",
+                        "IsIndividual": false,
+                        "IsDummyPhoneUsed": false,
+                        "CitizenshipNumber": null,
+                        "VerificationStatus": false,
+                        "LinkedVehicleOwnerId": 0
+                    }]
+                })),
+                external_content: None,
+                sangh_branch: Some("One Truck Sthaniya".to_string()),
+            },
+        );
+        cache.write(
+            VehicleResource,
+            13681,
+            DatabaseResource {
+                id: Some(13681),
+                resource_name: Some(VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": 36141,
+                    "VehicleType": "ASDFGH",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Registration": { "Status": "ACTIVE" },
+                    "VehicleNumber": "BHE-02-TA-0220",
+                    "NormalizedVehicleNumber": "BHE-02-TA-0220",
+                    "metadata": {},
+                    "Owners": [{
+                        "Name": "bhandari  nabina",
+                        "Type": "Bank & Finance(Bluebook)",
+                        "Phone": "9899898988",
+                        "Address": "Gandaki Province (P4), Mustang, ,",
+                        "OwnerId": 14591,
+                        "SanghBranch": " One Truck Sthaniya, Loadboard sthaniya",
+                        "IsIndividual": false,
+                        "IsDummyPhoneUsed": false,
+                        "CitizenshipNumber": null,
+                        "VerificationStatus": false,
+                        "LinkedVehicleOwnerId": 0
+                    }]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        cache.write(
+            ResourceName::VehicleCategoryResource,
+            4,
+            DatabaseResource {
+                id: Some(4),
+                resource_name: Some(ResourceName::VehicleCategoryResource),
+                inner_content: Some(json!({
+                    "sanghBranch": "Loadboard sthaniya",
+                    "category_name": "Test",
+                    "vehicle_types": ["ASDFGH"]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+
+        let make_tqms_response = || {
+            json!({
+                "Code": 200,
+                "Message": "Success",
+                "Data": {
+                    "Paging": { "Page": 1, "PageSize": 20, "TotalItems": 1, "TotalPages": 1 },
+                    "Data": [{
+                        "VehicleId": 36141,
+                        "VehicleNumber": "BHE-02-TA-0220",
+                        "NormalizedVehicleNumber": "BHE-02-TA-0220",
+                        "VehicleType": "ASDFGH",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{
+                            "Name": "bhandari  nabina",
+                            "Phone": "9899898988",
+                            "Address": "Gandaki Province (P4), Mustang, ,",
+                            "CitizenshipNumber": null,
+                            "SanghBranch": " One Truck Sthaniya, Loadboard sthaniya",
+                            "OwnerId": 14591,
+                            "Type": "Bank & Finance(Bluebook)",
+                            "VerificationStatus": false,
+                            "IsIndividual": false,
+                            "IsDummyPhoneUsed": false,
+                            "LinkedVehicleOwnerId": 0
+                        }]
+                    }]
+                }
+            })
+        };
+
+        // 1. All-platforms caller (SuperAdmin, optional sangh_branch omitted): returns BOTH 13686 & 13681 and full multi-platform Owners[0].SanghBranch
+        let params_all = VehicleSearchParameters {
+            page: Some(1),
+            page_size: Some(20),
+            vehicle_number: Some("BHE-02-TA-0220".to_string()),
+            owner_name: None,
+            sangh_branch: None,
+            status: Some(Status::ACTIVE),
+        };
+        let all_merged = merge_and_annotate_vehicle_results_scoped(
+            &cache,
+            &params_all,
+            Ok(make_tqms_response()),
+            Some(&narayani_core::TenantContext::SuperAdmin),
+        )
+        .unwrap();
+        let all_cache = all_merged.pointer("/Data/cache_results").and_then(Value::as_array).unwrap();
+        let all_tqms = all_merged.pointer("/Data/tqms_results").and_then(Value::as_array).unwrap();
+        assert_eq!(all_cache.len(), 2);
+        assert!(all_cache.iter().any(|c| c["cache_id"] == 13686 && c["sanghBranch"] == "One Truck Sthaniya"));
+        assert!(all_cache.iter().any(|c| c["cache_id"] == 13681 && c["sanghBranch"] == "Loadboard sthaniya"));
+        for item in all_cache.iter().chain(all_tqms.iter()) {
+            assert_eq!(item["Owners"][0]["SanghBranch"], " One Truck Sthaniya, Loadboard sthaniya");
+        }
+
+        // 2. All-platforms caller with optional sangh_branch="Loadboard sthaniya": returns only 13681 in cache_results while keeping full Owners[0].SanghBranch
+        let params_filtered = VehicleSearchParameters {
+            page: Some(1),
+            page_size: Some(20),
+            vehicle_number: Some("BHE-02-TA-0220".to_string()),
+            owner_name: None,
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+            status: Some(Status::ACTIVE),
+        };
+        let filtered_merged = merge_and_annotate_vehicle_results_scoped(
+            &cache,
+            &params_filtered,
+            Ok(make_tqms_response()),
+            Some(&narayani_core::TenantContext::SuperAdmin),
+        )
+        .unwrap();
+        let filtered_cache = filtered_merged.pointer("/Data/cache_results").and_then(Value::as_array).unwrap();
+        let filtered_tqms = filtered_merged.pointer("/Data/tqms_results").and_then(Value::as_array).unwrap();
+        assert_eq!(filtered_cache.len(), 1);
+        assert_eq!(filtered_cache[0]["cache_id"], 13681);
+        assert_eq!(filtered_cache[0]["sanghBranch"], "Loadboard sthaniya");
+        assert_eq!(filtered_cache[0]["Owners"][0]["SanghBranch"], " One Truck Sthaniya, Loadboard sthaniya");
+        assert_eq!(filtered_tqms.len(), 1);
+        assert_eq!(filtered_tqms[0]["Owners"][0]["SanghBranch"], " One Truck Sthaniya, Loadboard sthaniya");
+
+        // 3. Platform-specific user (Loadboard sthaniya): returns only 13681, and Owners[0].SanghBranch is scoped to "Loadboard sthaniya" in BOTH cache_results & tqms_results
+        for p in [&params_all, &params_filtered] {
+            let tenant_merged = merge_and_annotate_vehicle_results_scoped(
+                &cache,
+                p,
+                Ok(make_tqms_response()),
+                Some(&narayani_core::TenantContext::tenant("Loadboard sthaniya")),
+            )
+            .unwrap();
+            let t_cache = tenant_merged.pointer("/Data/cache_results").and_then(Value::as_array).unwrap();
+            let t_tqms = tenant_merged.pointer("/Data/tqms_results").and_then(Value::as_array).unwrap();
+            assert_eq!(t_cache.len(), 1);
+            assert_eq!(t_cache[0]["cache_id"], 13681);
+            assert_eq!(t_cache[0]["sanghBranch"], "Loadboard sthaniya");
+            assert_eq!(t_cache[0]["Owners"][0]["SanghBranch"], "Loadboard sthaniya");
+            assert_eq!(t_cache[0]["is_in_tqms"], true);
+            assert_eq!(t_cache[0]["is_in_billing"], true);
+            assert_eq!(t_cache[0]["VehicleTypeId"], 4);
+            assert_eq!(t_cache[0]["vehicleCategoryId"], 4);
+            assert_eq!(t_cache[0]["vehicleCategoryName"], "Test");
+            assert_eq!(t_tqms.len(), 1);
+            assert_eq!(t_tqms[0]["is_in_billing"], true);
+            assert_eq!(t_tqms[0]["is_in_tqms"], true);
+            assert_eq!(t_tqms[0]["Owners"][0]["SanghBranch"], "Loadboard sthaniya");
+            assert_eq!(t_tqms[0]["VehicleTypeId"], 4);
+            assert_eq!(t_tqms[0]["vehicleCategoryId"], 4);
+            assert_eq!(t_tqms[0]["vehicleCategoryName"], "Test");
+        }
+
+        // 4. Stored cache record still preserves the full multi-platform Owners[0].SanghBranch
+        let stored = cache.read(VehicleResource, 13681).unwrap();
+        assert_eq!(
+            stored.inner_content.as_ref().unwrap()["Owners"][0]["SanghBranch"],
+            " One Truck Sthaniya, Loadboard sthaniya"
+        );
+
+        // 5. Unrelated tenant sees neither cache nor tqms results
+        let other_merged = merge_and_annotate_vehicle_results_scoped(
+            &cache,
+            &params_all,
+            Ok(make_tqms_response()),
+            Some(&narayani_core::TenantContext::tenant("Pokhara")),
+        )
+        .unwrap();
+        assert!(other_merged.pointer("/Data/cache_results").and_then(Value::as_array).unwrap().is_empty());
+        assert!(other_merged.pointer("/Data/tqms_results").and_then(Value::as_array).unwrap().is_empty());
     }
 }

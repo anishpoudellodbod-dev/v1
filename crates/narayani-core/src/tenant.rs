@@ -503,8 +503,9 @@ impl TenantContext {
         if self.is_unrestricted_all_branches() {
             return true;
         }
-        let branch = extract_sangh_branch_from_value(value);
-        self.allows_branch(branch.as_deref())
+        extract_sangh_branches_from_value(value)
+            .iter()
+            .any(|b| self.allows_branch(Some(b)))
     }
 
     /// Determine whether a `DatabaseResource` is visible under this tenant context.
@@ -781,5 +782,13 @@ mod tests {
 
         assert_eq!(TenantContext::super_admin(Some("all")), TenantContext::SuperAdmin);
         assert_eq!(TenantContext::all_branches(Some("allBranches")), TenantContext::AllBranches);
+
+        let multi_branch_vehicle = json!({
+            "VehicleId": 36141,
+            "Owners": [{ "Name": "bhandari nabina", "SanghBranch": " One Truck Sthaniya, Loadboard sthaniya" }]
+        });
+        assert!(TenantContext::tenant("Loadboard sthaniya").allows_value(&multi_branch_vehicle));
+        assert!(TenantContext::tenant("One Truck Sthaniya").allows_value(&multi_branch_vehicle));
+        assert!(!TenantContext::tenant("Pokhara").allows_value(&multi_branch_vehicle));
     }
 }
