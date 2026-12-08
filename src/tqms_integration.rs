@@ -316,12 +316,17 @@ fn search_cache_vehicles_with_id_lookup_scoped(
         .map(normalize_vehicle_num)
         .unwrap_or_default();
 
+    let histories_list = cache
+        .read_all(ResourceName::VehicleHistoryResource)
+        .unwrap_or_default();
     let expansion = params
         .vehicle_number
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|q| crate::vehicle_history::expand_vehicle_search_from_cache(cache, q));
+        .map(|q| narayani_vehicle_history::VehicleSearchExpansion::from_histories(histories_list.iter().copied(), q));
+    let latest_plate_index =
+        crate::vehicle_history::VehicleHistoryLatestNumberIndex::build(histories_list);
     let query_parsed = expansion.as_ref().and_then(|e| e.query_parsed.as_ref());
 
     let mut matched_resources: Vec<DatabaseResource> = Vec::new();
@@ -356,8 +361,29 @@ fn search_cache_vehicles_with_id_lookup_scoped(
             .as_ref()
             .is_some_and(|exp| exp.matches_vehicle_inner(res.id, inner))
             && vehicle_matches_non_number_filters(inner, params);
+        let latest_plate_match = params
+            .vehicle_number
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|q_raw| {
+                let vid = extract_vehicle_id_str(inner);
+                let raw_num = extract_raw_vehicle_num(inner);
+                latest_plate_index
+                    .resolve_latest_vehicle_number(res.id, vid.as_deref(), raw_num)
+                    .is_some_and(|latest| {
+                        let latest_val = Value::String(latest.to_string());
+                        matches_vehicle_number_field(
+                            Some(&latest_val),
+                            q_raw,
+                            &query_norm_num,
+                            query_parsed,
+                        )
+                    })
+            })
+            && vehicle_matches_non_number_filters(inner, params);
 
-        if direct_match || expanded_match {
+        if direct_match || expanded_match || latest_plate_match {
             if let Some(id_str) = extract_vehicle_id_str(inner) {
                 target_vehicle_ids.insert(id_str);
             }
@@ -1188,45 +1214,48 @@ fn merge_and_annotate_vehicle_results_scoped(
     // Broaden billing <-> TQMS cross-matching across cached VehicleHistoryResource links
     let mut hist_vid_aliases: HashMap<String, HashSet<String>> = HashMap::new();
     let mut hist_norm_aliases: HashMap<String, HashSet<String>> = HashMap::new();
-    if let Ok(histories) = cache.read_all(crate::resource::ResourceName::VehicleHistoryResource) {
-        for hist in histories {
-            let Some(inner) = hist.inner_content.as_ref() else {
-                continue;
-            };
-            let (_, h_vids, h_norms) =
-                crate::vehicle_history::extract_all_identifiers_from_history(inner);
-            if h_vids.iter().any(|id| tqms_ids.contains(id))
-                || h_norms.iter().any(|n| tqms_norms.contains(n))
-            {
-                tqms_ids.extend(h_vids.iter().cloned());
-                tqms_norms.extend(h_norms.iter().cloned());
-            }
-            if h_vids.iter().any(|id| cache_ids.contains(id))
-                || h_norms.iter().any(|n| cache_norms.contains(n))
-            {
-                cache_ids.extend(h_vids.iter().cloned());
-                cache_norms.extend(h_norms.iter().cloned());
-            }
-            for vid in &h_vids {
-                hist_vid_aliases
-                    .entry(vid.clone())
-                    .or_default()
-                    .extend(h_vids.iter().cloned());
-                hist_norm_aliases
-                    .entry(vid.clone())
-                    .or_default()
-                    .extend(h_norms.iter().cloned());
-            }
-            for n in &h_norms {
-                hist_vid_aliases
-                    .entry(n.clone())
-                    .or_default()
-                    .extend(h_vids.iter().cloned());
-                hist_norm_aliases
-                    .entry(n.clone())
-                    .or_default()
-                    .extend(h_norms.iter().cloned());
-            }
+    let histories = cache
+        .read_all(crate::resource::ResourceName::VehicleHistoryResource)
+        .unwrap_or_default();
+    let latest_plate_index =
+        crate::vehicle_history::VehicleHistoryLatestNumberIndex::build(histories.iter().copied());
+    for hist in histories {
+        let Some(inner) = hist.inner_content.as_ref() else {
+            continue;
+        };
+        let (_, h_vids, h_norms) =
+            crate::vehicle_history::extract_all_identifiers_from_history(inner);
+        if h_vids.iter().any(|id| tqms_ids.contains(id))
+            || h_norms.iter().any(|n| tqms_norms.contains(n))
+        {
+            tqms_ids.extend(h_vids.iter().cloned());
+            tqms_norms.extend(h_norms.iter().cloned());
+        }
+        if h_vids.iter().any(|id| cache_ids.contains(id))
+            || h_norms.iter().any(|n| cache_norms.contains(n))
+        {
+            cache_ids.extend(h_vids.iter().cloned());
+            cache_norms.extend(h_norms.iter().cloned());
+        }
+        for vid in &h_vids {
+            hist_vid_aliases
+                .entry(vid.clone())
+                .or_default()
+                .extend(h_vids.iter().cloned());
+            hist_norm_aliases
+                .entry(vid.clone())
+                .or_default()
+                .extend(h_norms.iter().cloned());
+        }
+        for n in &h_norms {
+            hist_vid_aliases
+                .entry(n.clone())
+                .or_default()
+                .extend(h_vids.iter().cloned());
+            hist_norm_aliases
+                .entry(n.clone())
+                .or_default()
+                .extend(h_norms.iter().cloned());
         }
     }
 
@@ -1294,6 +1323,13 @@ fn merge_and_annotate_vehicle_results_scoped(
             scope_vehicle_sangh_branches_for_tenant(&mut item, ctx);
         }
 
+        crate::vehicle_history::apply_latest_vehicle_number_to_vehicle_value(
+            &mut item,
+            cache_id,
+            false,
+            &latest_plate_index,
+        );
+
         if in_tqms {
             cache_in_tqms_items.push(item);
         } else {
@@ -1353,6 +1389,13 @@ fn merge_and_annotate_vehicle_results_scoped(
         if let Some(ctx) = tenant {
             scope_vehicle_sangh_branches_for_tenant(&mut item, ctx);
         }
+
+        crate::vehicle_history::apply_latest_vehicle_number_to_vehicle_value(
+            &mut item,
+            None,
+            false,
+            &latest_plate_index,
+        );
 
         tqms_results.push(item);
     }
@@ -6060,5 +6103,97 @@ mod tests {
         .unwrap();
         assert!(other_merged.pointer("/Data/cache_results").and_then(Value::as_array).unwrap().is_empty());
         assert!(other_merged.pointer("/Data/tqms_results").and_then(Value::as_array).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_tqms_search_displays_latest_history_plate_on_cache_and_tqms_without_mutating_cache() {
+        let mut cache = Cache::new();
+        cache.write(
+            VehicleResource,
+            8001,
+            make_cached_vehicle(8001, 51001, "OLD-TQMS-100", "History Test Owner"),
+        );
+
+        let before = json!({
+            "VehicleId": 51001,
+            "VehicleNumber": "OLD-TQMS-100",
+            "Registration": { "Status": "ACTIVE" },
+            "Owners": [{ "Name": "History Test Owner" }]
+        });
+        let after = json!({
+            "VehicleId": 51001,
+            "VehicleNumber": "Province-3-01-KHA-1000",
+            "Registration": { "Status": "ACTIVE" },
+            "Owners": [{ "Name": "History Test Owner" }]
+        });
+        let mut chain =
+            crate::vehicle_history::VehicleHistoryChain::new("VHIST-TQMS-8001".to_string());
+        chain.prepend_node(
+            crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+            Some(8001),
+            Some(&before),
+            Some(&after),
+            None,
+            None,
+        );
+        cache.write(
+            crate::resource::ResourceName::VehicleHistoryResource,
+            10,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(crate::resource::ResourceName::VehicleHistoryResource),
+                inner_content: Some(chain.to_json_value()),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        let make_tqms_resp = || {
+            json!({
+                "Code": 200,
+                "Message": "Success",
+                "Data": {
+                    "Data": [{
+                        "VehicleId": 51001,
+                        "VehicleNumber": "OLD-TQMS-100",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "History Test Owner" }]
+                    }],
+                    "Paging": { "Page": 1, "TotalItems": 1 }
+                }
+            })
+        };
+
+        for q in ["OLD-TQMS-100", "KHA-1000", "Province-3-01-KHA-1000"] {
+            let params = VehicleSearchParameters {
+                page: Some(1),
+                page_size: Some(20),
+                vehicle_number: Some(q.to_string()),
+                owner_name: None,
+                sangh_branch: None,
+                status: Some(Status::ACTIVE),
+            };
+            let merged = merge_and_annotate_vehicle_results(&cache, &params, Ok(make_tqms_resp()))
+                .expect("merge succeeds");
+            let cache_items = merged
+                .pointer("/Data/cache_results")
+                .and_then(Value::as_array)
+                .unwrap();
+            let tqms_items = merged
+                .pointer("/Data/tqms_results")
+                .and_then(Value::as_array)
+                .unwrap();
+            assert_eq!(cache_items.len(), 1, "query={q}");
+            assert_eq!(cache_items[0]["VehicleNumber"], "Province-3-01-KHA-1000");
+            assert_eq!(tqms_items.len(), 1, "query={q}");
+            assert_eq!(tqms_items[0]["VehicleNumber"], "Province-3-01-KHA-1000");
+        }
+
+        // Stored VehicleResource in cache remains unmutated
+        let stored = cache.read(VehicleResource, 8001).unwrap();
+        assert_eq!(
+            stored.inner_content.as_ref().unwrap()["VehicleNumber"],
+            "OLD-TQMS-100"
+        );
     }
 }

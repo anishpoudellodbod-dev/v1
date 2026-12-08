@@ -1,6 +1,7 @@
 use chrono::NaiveDate;
 use narayani_date::parse_naive_date_converting_bs_to_ad;
 use narayani_storage::ProjectedReceipt;
+use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -218,6 +219,22 @@ pub fn format_owner_operator_lines(owner: &str, operator: &str) -> String {
     } else {
         o.to_string()
     }
+}
+
+pub(crate) fn resolve_receipt_display_vehicle_number(
+    r: &ProjectedReceipt,
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+) -> String {
+    latest_plates
+        .and_then(|idx| {
+            idx.resolve_latest_vehicle_number(
+                None,
+                (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
+                (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
+            )
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| r.vehicle_number.clone())
 }
 
 pub fn sanitize_csv_cell(raw: &str) -> String {

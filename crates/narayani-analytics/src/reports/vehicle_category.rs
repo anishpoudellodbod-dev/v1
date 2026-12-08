@@ -1,6 +1,6 @@
 use super::common::{
-    matches_payment_method_filter, matches_status_filter, paginate, round2, DateBasis,
-    DateRangeFilter, PaginationMeta,
+    matches_payment_method_filter, matches_status_filter, paginate,
+    resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::income::receipt_matches_fee_head;
@@ -8,7 +8,7 @@ use super::rbac::CallerBranchContext;
 use narayani_core::normalize_key;
 use narayani_date::canonical_fiscal_year_short;
 use narayani_storage::{ProjectedReceipt, ReportIndex};
-use narayani_vehicle_history::VehicleAliasMap;
+use narayani_vehicle_history::{VehicleAliasMap, VehicleHistoryLatestNumberIndex};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -84,6 +84,16 @@ pub fn build_vehicle_category_rows(
     caller: &CallerBranchContext,
     index: &ReportIndex,
     aliases: &VehicleAliasMap,
+) -> (Vec<VehicleCategoryRow>, VehicleCategoryTotals, bool) {
+    build_vehicle_category_rows_with_latest_plates(query, caller, index, aliases, None)
+}
+
+pub fn build_vehicle_category_rows_with_latest_plates(
+    query: &VehicleCategoryQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> (Vec<VehicleCategoryRow>, VehicleCategoryTotals, bool) {
     let dr = DateRangeFilter::parse(query.date_from.as_deref(), query.date_to.as_deref());
     if dr.invalid_range {
@@ -179,7 +189,7 @@ pub fn build_vehicle_category_rows(
         rows.push(VehicleCategoryRow {
             receipt_id: r.receipt_id.to_string(),
             receipt_number: r.receipt_number.clone(),
-            vehicle_number: r.vehicle_number.clone(),
+            vehicle_number: resolve_receipt_display_vehicle_number(r, latest_plates),
             category,
             vehicle_type: effective_vt,
             route: r.route.clone(),
@@ -212,10 +222,20 @@ pub fn compute_vehicle_category_report(
     index: &ReportIndex,
     aliases: &VehicleAliasMap,
 ) -> VehicleCategoryResponse {
+    compute_vehicle_category_report_with_latest_plates(query, caller, index, aliases, None)
+}
+
+pub fn compute_vehicle_category_report_with_latest_plates(
+    query: &VehicleCategoryQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+) -> VehicleCategoryResponse {
     let page = query.page.unwrap_or(1);
     let page_size = allowed_page_size(query.page_size);
     let (all_rows, filtered_totals, invalid) =
-        build_vehicle_category_rows(query, caller, index, aliases);
+        build_vehicle_category_rows_with_latest_plates(query, caller, index, aliases, latest_plates);
     if invalid {
         return VehicleCategoryResponse {
             rows: Vec::new(),

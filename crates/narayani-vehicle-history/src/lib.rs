@@ -1818,7 +1818,7 @@ pub fn apply_latest_vehicle_number_to_vehicle_value(
         resolved
     };
 
-    let Some(Value::Object(map)) = inner.as_object_mut() else {
+    let Some(map) = inner.as_object_mut() else {
         return false;
     };
     write_latest_vehicle_number_fields(map, latest, true);

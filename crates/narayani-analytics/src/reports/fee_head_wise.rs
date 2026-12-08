@@ -1,6 +1,6 @@
 use super::common::{
-    matches_payment_method_filter, matches_status_filter, paginate, round2, DateBasis,
-    DateRangeFilter, PaginationMeta,
+    matches_payment_method_filter, matches_status_filter, paginate,
+    resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::income::receipt_matches_fee_head;
@@ -8,6 +8,7 @@ use super::rbac::CallerBranchContext;
 use narayani_core::{normalize_key, DatabaseResource};
 use narayani_date::canonical_fiscal_year_short;
 use narayani_storage::{ProjectedReceipt, ReportIndex};
+use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -77,6 +78,16 @@ pub fn compute_fee_head_wise_report(
     caller: &CallerBranchContext,
     index: &ReportIndex,
     extra_users: &[DatabaseResource],
+) -> FeeHeadWiseResponse {
+    compute_fee_head_wise_report_with_latest_plates(query, caller, index, extra_users, None)
+}
+
+pub fn compute_fee_head_wise_report_with_latest_plates(
+    query: &FeeHeadWiseQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    extra_users: &[DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> FeeHeadWiseResponse {
     let page = query.page.unwrap_or(1);
     let page_size = query.page_size.unwrap_or(15).clamp(1, 200);
@@ -221,7 +232,7 @@ pub fn compute_fee_head_wise_report(
             receipt_id: r.receipt_id.to_string(),
             receipt_number: r.receipt_number.clone(),
             billing_date: r.billing_date_str.clone(),
-            vehicle_number: r.vehicle_number.clone(),
+            vehicle_number: resolve_receipt_display_vehicle_number(r, latest_plates),
             vehicle_type: r.vehicle_type.clone(),
             customer_name: r.customer_name.clone(),
             operator_name: r.operator_name.clone(),
@@ -294,13 +305,35 @@ pub fn compute_fee_head_wise_all_rows(
     index: &ReportIndex,
     extra_users: &[DatabaseResource],
 ) -> FeeHeadWiseResponse {
+    compute_fee_head_wise_all_rows_with_latest_plates(query, caller, index, extra_users, None)
+}
+
+pub fn compute_fee_head_wise_all_rows_with_latest_plates(
+    query: &FeeHeadWiseQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    extra_users: &[DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+) -> FeeHeadWiseResponse {
     let mut full_q = query.clone();
     full_q.page = Some(1);
     full_q.page_size = Some(200_000);
-    let page_resp = compute_fee_head_wise_report(&full_q, caller, index, extra_users);
+    let page_resp = compute_fee_head_wise_report_with_latest_plates(
+        &full_q,
+        caller,
+        index,
+        extra_users,
+        latest_plates,
+    );
     // Note paginate caps to max_page_size 200; for export fetch unpaginated rows cleanly:
     let _ = page_resp;
-    compute_fee_head_wise_unpaginated(query, caller, index, extra_users)
+    compute_fee_head_wise_unpaginated_with_latest_plates(
+        query,
+        caller,
+        index,
+        extra_users,
+        latest_plates,
+    )
 }
 
 pub fn compute_fee_head_wise_unpaginated(
@@ -309,7 +342,23 @@ pub fn compute_fee_head_wise_unpaginated(
     index: &ReportIndex,
     extra_users: &[DatabaseResource],
 ) -> FeeHeadWiseResponse {
-    let mut res = compute_fee_head_wise_report(query, caller, index, extra_users);
+    compute_fee_head_wise_unpaginated_with_latest_plates(query, caller, index, extra_users, None)
+}
+
+pub fn compute_fee_head_wise_unpaginated_with_latest_plates(
+    query: &FeeHeadWiseQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    extra_users: &[DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+) -> FeeHeadWiseResponse {
+    let mut res = compute_fee_head_wise_report_with_latest_plates(
+        query,
+        caller,
+        index,
+        extra_users,
+        latest_plates,
+    );
     if res.pagination.total > res.rows.len() {
         // Re-collect unpaginated rows when total exceeds 200
         let dr = DateRangeFilter::parse(query.date_from.as_deref(), query.date_to.as_deref());
@@ -367,7 +416,7 @@ pub fn compute_fee_head_wise_unpaginated(
                         receipt_id: r.receipt_id.to_string(),
                         receipt_number: r.receipt_number.clone(),
                         billing_date: r.billing_date_str.clone(),
-                        vehicle_number: r.vehicle_number.clone(),
+                        vehicle_number: resolve_receipt_display_vehicle_number(r, latest_plates),
                         vehicle_type: r.vehicle_type.clone(),
                         customer_name: r.customer_name.clone(),
                         operator_name: r.operator_name.clone(),

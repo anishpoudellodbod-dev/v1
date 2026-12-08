@@ -1,12 +1,13 @@
 use super::common::{
     format_owner_operator_lines, matches_payment_method_filter, matches_status_filter, paginate,
-    round2, DateBasis, DateRangeFilter, PaginationMeta,
+    resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
 use narayani_core::{normalize_key, DatabaseResource};
 use narayani_date::canonical_fiscal_year_short;
 use narayani_storage::{ProjectedReceipt, ReportIndex};
+use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -188,7 +189,10 @@ pub(crate) fn filter_and_sort_income<'a>(
     (matched, false)
 }
 
-fn to_income_row(r: &ProjectedReceipt) -> IncomeReportRow {
+fn to_income_row(
+    r: &ProjectedReceipt,
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+) -> IncomeReportRow {
     let first = r.items.first();
     let paid_val = if r.is_paid { r.total_amount } else { 0.0 };
     let is_general = r.billing_type.eq_ignore_ascii_case("GENERAL");
@@ -211,7 +215,7 @@ fn to_income_row(r: &ProjectedReceipt) -> IncomeReportRow {
         billing_months: r.billing_months,
         customer_name: r.customer_name.clone(),
         operator_name: r.operator_name.clone(),
-        vehicle_number: r.vehicle_number.clone(),
+        vehicle_number: resolve_receipt_display_vehicle_number(r, latest_plates),
         vehicle_type: r.vehicle_type.clone(),
         branch_name: r.branch_name.clone(),
         user_name,
@@ -241,6 +245,16 @@ pub fn compute_income_report(
     index: &ReportIndex,
     extra_users: &[DatabaseResource],
 ) -> IncomeReportResponse {
+    compute_income_report_with_latest_plates(query, caller, index, extra_users, None)
+}
+
+pub fn compute_income_report_with_latest_plates(
+    query: &IncomeReportQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    extra_users: &[DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+) -> IncomeReportResponse {
     let page = query.page.unwrap_or(1);
     let page_size = query.page_size.unwrap_or(15).clamp(1, 200);
     let (matched, invalid) = filter_and_sort_income(query, caller, index, extra_users);
@@ -269,7 +283,10 @@ pub fn compute_income_report(
         }
     }
 
-    let all_rows: Vec<IncomeReportRow> = matched.iter().map(|r| to_income_row(r)).collect();
+    let all_rows: Vec<IncomeReportRow> = matched
+        .iter()
+        .map(|r| to_income_row(r, latest_plates))
+        .collect();
     let (rows, pagination) = paginate(&all_rows, page, page_size, 200);
 
     IncomeReportResponse {
@@ -287,6 +304,16 @@ pub fn build_amdani_export_rows(
     caller: &CallerBranchContext,
     index: &ReportIndex,
     extra_users: &[DatabaseResource],
+) -> (Vec<AmdaniExportRow>, f64, f64, f64) {
+    build_amdani_export_rows_with_latest_plates(query, caller, index, extra_users, None)
+}
+
+pub fn build_amdani_export_rows_with_latest_plates(
+    query: &IncomeReportQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    extra_users: &[DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> (Vec<AmdaniExportRow>, f64, f64, f64) {
     let (matched, invalid) = filter_and_sort_income(query, caller, index, extra_users);
     if invalid {
@@ -319,7 +346,7 @@ pub fn build_amdani_export_rows(
             sn: idx + 1,
             date,
             receipt_number: r.receipt_number.clone(),
-            vehicle_number: r.vehicle_number.clone(),
+            vehicle_number: resolve_receipt_display_vehicle_number(r, latest_plates),
             vehicle_type: r.vehicle_type.clone(),
             owner_operator_display: format_owner_operator_lines(
                 &r.customer_name,

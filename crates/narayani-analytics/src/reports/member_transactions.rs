@@ -5,7 +5,10 @@ use narayani_core::{
     DatabaseResource,
 };
 use narayani_storage::{ProjectedReceipt, ReportIndex};
-use narayani_vehicle_history::VehicleAliasMap;
+use narayani_vehicle_history::{
+    extract_current_vehicle_number_field, pick_preferred_display_vehicle_number, VehicleAliasMap,
+    VehicleHistoryLatestNumberIndex, VehicleSearchExpansion,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -184,6 +187,16 @@ fn extract_member_number_and_dates(
     (vid, norm, member_no, bdate, pstart, exp)
 }
 
+fn push_unique_plate(plates: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !plates.iter().any(|existing| existing == trimmed) {
+        plates.push(trimmed.to_string());
+    }
+}
+
 pub fn search_member_transactions(
     query: &MemberSearchQuery,
     caller: &CallerBranchContext,
@@ -192,14 +205,31 @@ pub fn search_member_transactions(
     members: &[&DatabaseResource],
     vehicles: &[&DatabaseResource],
 ) -> Vec<MemberSearchCandidate> {
+    search_member_transactions_with_latest_plates(
+        query, caller, index, aliases, members, vehicles, None, &[],
+    )
+}
+
+pub fn search_member_transactions_with_latest_plates(
+    query: &MemberSearchQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    members: &[&DatabaseResource],
+    vehicles: &[&DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    histories: &[&DatabaseResource],
+) -> Vec<MemberSearchCandidate> {
     let q_raw = query.q.as_deref().map(str::trim).unwrap_or("");
     if q_raw.is_empty() {
         return Vec::new();
     }
     let q_key = normalize_key(q_raw);
     let q_plate = normalize_vehicle_search(q_raw);
+    let search_expansion = VehicleSearchExpansion::from_histories(histories.iter().copied(), q_raw);
 
     struct GroupAcc<'a> {
+        db_id: Option<i32>,
         vehicle_key: String,
         vehicle_number: String,
         vehicle_id: String,
@@ -211,7 +241,41 @@ pub fn search_member_transactions(
         branch_name: String,
         branch_lower: String,
         branch_id: String,
+        searchable_plates: Vec<String>,
         receipts: Vec<&'a ProjectedReceipt>,
+    }
+
+    let mut current_plate_by_db_id: HashMap<i32, String> = HashMap::new();
+    let mut current_plate_by_vid: HashMap<String, String> = HashMap::new();
+    let mut current_plate_by_norm: HashMap<String, String> = HashMap::new();
+    for v in vehicles {
+        let Some(inner) = v.inner_content.as_ref() else {
+            continue;
+        };
+        let Some(curr_plate) = extract_current_vehicle_number_field(inner) else {
+            continue;
+        };
+        if let Some(id) = v.id {
+            current_plate_by_db_id
+                .entry(id)
+                .or_insert_with(|| curr_plate.clone());
+        }
+        if let Some(vid) = extract_string_or_int(inner.get("VehicleId"))
+            .or_else(|| extract_string_or_int(inner.get("vehicleId")))
+        {
+            current_plate_by_vid
+                .entry(vid.to_ascii_lowercase())
+                .or_insert_with(|| curr_plate.clone());
+        }
+        let vnum = s_opt(inner.get("VehicleNumber").or_else(|| inner.get("vehicleNumber")));
+        if let Some(n) = normalize_vehicle_number(&vnum) {
+            current_plate_by_norm
+                .entry(n)
+                .or_insert_with(|| curr_plate.clone());
+        }
+        if let Some(n) = normalize_vehicle_number(&curr_plate) {
+            current_plate_by_norm.entry(n).or_insert(curr_plate);
+        }
     }
 
     let mut member_by_norm: HashMap<String, String> = HashMap::new();
@@ -238,31 +302,10 @@ pub fn search_member_transactions(
             continue;
         }
         let resolved = aliases.resolve(Some(&r.vehicle_id), Some(&r.vehicle_number));
-        let gkey: std::borrow::Cow<'_, str> = if let Some(res) = resolved {
-            let t = res.target;
-            if !t.norm_vehicle_number.is_empty() {
-                std::borrow::Cow::Borrowed(t.norm_vehicle_number.as_str())
-            } else if !t.vehicle_id.is_empty() {
-                std::borrow::Cow::Owned(format!("vid:{}", t.vehicle_id.to_ascii_lowercase()))
-            } else {
-                std::borrow::Cow::Borrowed(r.vehicle_number_norm.as_str())
-            }
-        } else if !r.vehicle_number_norm.is_empty() {
-            std::borrow::Cow::Borrowed(r.vehicle_number_norm.as_str())
-        } else if !r.vehicle_id.is_empty() {
-            std::borrow::Cow::Owned(format!("vid:{}", r.vehicle_id.to_ascii_lowercase()))
-        } else {
-            std::borrow::Cow::Owned(format!("rcp:{}", r.receipt_id))
-        };
-
-        if let Some(entry) = groups.get_mut(gkey.as_ref()) {
-            entry.receipts.push(r.as_ref());
-            continue;
-        }
-
-        let (vnum, vid, vtype, owner) = if let Some(res) = resolved {
+        let (target_db_id, raw_vnum, vid, vtype, owner) = if let Some(res) = resolved {
             let t = res.target;
             (
+                t.db_id,
                 if !t.vehicle_number.is_empty() {
                     t.vehicle_number.clone()
                 } else {
@@ -286,6 +329,7 @@ pub fn search_member_transactions(
             )
         } else {
             (
+                None,
                 r.vehicle_number.clone(),
                 r.vehicle_id.clone(),
                 r.vehicle_type.clone(),
@@ -293,17 +337,99 @@ pub fn search_member_transactions(
             )
         };
 
-        let mno = normalize_vehicle_number(&vnum)
+        let from_history = latest_plates.and_then(|idx| {
+            idx.resolve_latest_vehicle_number(
+                target_db_id,
+                (!vid.is_empty()).then_some(vid.as_str()),
+                (!raw_vnum.is_empty()).then_some(raw_vnum.as_str()),
+            )
+            .or_else(|| {
+                (!r.vehicle_number.is_empty() && r.vehicle_number != raw_vnum)
+                    .then(|| {
+                        idx.resolve_latest_vehicle_number(
+                            target_db_id,
+                            (!vid.is_empty()).then_some(vid.as_str()),
+                            Some(r.vehicle_number.as_str()),
+                        )
+                    })
+                    .flatten()
+            })
+        });
+        let from_current = target_db_id
+            .and_then(|id| current_plate_by_db_id.get(&id))
+            .or_else(|| {
+                (!vid.is_empty())
+                    .then(|| current_plate_by_vid.get(&vid.to_ascii_lowercase()))
+                    .flatten()
+            })
+            .or_else(|| {
+                normalize_vehicle_number(&raw_vnum)
+                    .and_then(|n| current_plate_by_norm.get(&n))
+            })
+            .map(String::as_str);
+        let display_vnum = pick_preferred_display_vehicle_number(
+            from_history,
+            from_current,
+            (!raw_vnum.is_empty()).then_some(raw_vnum.as_str()),
+        )
+        .unwrap_or_else(|| raw_vnum.clone());
+
+        let gkey: String = if let Some(norm) = normalize_vehicle_number(&display_vnum) {
+            norm
+        } else if let Some(res) = resolved {
+            let t = res.target;
+            if !t.norm_vehicle_number.is_empty() {
+                t.norm_vehicle_number.clone()
+            } else if !t.vehicle_id.is_empty() {
+                format!("vid:{}", t.vehicle_id.to_ascii_lowercase())
+            } else {
+                r.vehicle_number_norm.clone()
+            }
+        } else if !r.vehicle_number_norm.is_empty() {
+            r.vehicle_number_norm.clone()
+        } else if !r.vehicle_id.is_empty() {
+            format!("vid:{}", r.vehicle_id.to_ascii_lowercase())
+        } else {
+            format!("rcp:{}", r.receipt_id)
+        };
+
+        if let Some(entry) = groups.get_mut(gkey.as_str()) {
+            entry.receipts.push(r.as_ref());
+            push_unique_plate(&mut entry.searchable_plates, &display_vnum);
+            push_unique_plate(&mut entry.searchable_plates, &raw_vnum);
+            push_unique_plate(&mut entry.searchable_plates, &r.vehicle_number);
+            if let Some(res) = resolved {
+                for prev in &res.target.previous_vehicle_numbers {
+                    push_unique_plate(&mut entry.searchable_plates, prev);
+                }
+            }
+            continue;
+        }
+
+        let mno = normalize_vehicle_number(&display_vnum)
             .and_then(|n| member_by_norm.get(&n).cloned())
+            .or_else(|| {
+                normalize_vehicle_number(&raw_vnum).and_then(|n| member_by_norm.get(&n).cloned())
+            })
             .or_else(|| member_by_vid.get(&vid.to_ascii_lowercase()).cloned())
             .unwrap_or_default();
 
-        let key_owned = gkey.into_owned();
+        let mut searchable_plates = Vec::new();
+        push_unique_plate(&mut searchable_plates, &display_vnum);
+        push_unique_plate(&mut searchable_plates, &raw_vnum);
+        push_unique_plate(&mut searchable_plates, &r.vehicle_number);
+        if let Some(res) = resolved {
+            for prev in &res.target.previous_vehicle_numbers {
+                push_unique_plate(&mut searchable_plates, prev);
+            }
+        }
+
         groups.insert(
-            key_owned.clone(),
+            gkey.clone(),
             GroupAcc {
-                vehicle_key: key_owned,
-                vehicle_number: vnum,
+                db_id: target_db_id,
+                vehicle_key: gkey,
+                vehicle_number: display_vnum,
                 vehicle_id: vid,
                 member_number: mno,
                 owner_name: owner,
@@ -313,6 +439,7 @@ pub fn search_member_transactions(
                 branch_name: r.branch_name.clone(),
                 branch_lower: r.branch_name_lower.clone(),
                 branch_id: r.branch_id.clone(),
+                searchable_plates,
                 receipts: vec![r.as_ref()],
             },
         );
@@ -323,15 +450,30 @@ pub fn search_member_transactions(
         let Some(inner) = v.inner_content.as_ref() else {
             continue;
         };
-        let vnum = s_opt(
+        let raw_vnum = s_opt(
             inner
                 .get("VehicleNumber")
                 .or_else(|| inner.get("vehicleNumber")),
         );
-        let norm = normalize_vehicle_number(&vnum).unwrap_or_default();
         let vid = extract_string_or_int(inner.get("VehicleId"))
             .or_else(|| extract_string_or_int(inner.get("vehicleId")))
             .unwrap_or_default();
+        let from_history = latest_plates.and_then(|idx| {
+            idx.resolve_latest_vehicle_number(
+                v.id,
+                (!vid.is_empty()).then_some(vid.as_str()),
+                (!raw_vnum.is_empty()).then_some(raw_vnum.as_str()),
+            )
+        });
+        let from_current = extract_current_vehicle_number_field(inner);
+        let vnum = pick_preferred_display_vehicle_number(
+            from_history,
+            from_current.as_deref(),
+            (!raw_vnum.is_empty()).then_some(raw_vnum.as_str()),
+        )
+        .unwrap_or_else(|| raw_vnum.clone());
+
+        let norm = normalize_vehicle_number(&vnum).unwrap_or_default();
         let gkey = if !norm.is_empty() {
             norm.clone()
         } else if !vid.is_empty() {
@@ -339,7 +481,14 @@ pub fn search_member_transactions(
         } else {
             continue;
         };
-        if groups.contains_key(&gkey) {
+        if let Some(entry) = groups.get_mut(&gkey) {
+            if entry.db_id.is_none() {
+                entry.db_id = v.id;
+            }
+            push_unique_plate(&mut entry.searchable_plates, &raw_vnum);
+            if let Some(ref curr) = from_current {
+                push_unique_plate(&mut entry.searchable_plates, curr);
+            }
             continue;
         }
         let branch = s_opt(
@@ -372,11 +521,21 @@ pub fn search_member_transactions(
         let mno = member_by_norm
             .get(&norm)
             .cloned()
+            .or_else(|| {
+                normalize_vehicle_number(&raw_vnum).and_then(|n| member_by_norm.get(&n).cloned())
+            })
             .or_else(|| member_by_vid.get(&vid.to_ascii_lowercase()).cloned())
             .unwrap_or_default();
+        let mut searchable_plates = Vec::new();
+        push_unique_plate(&mut searchable_plates, &vnum);
+        push_unique_plate(&mut searchable_plates, &raw_vnum);
+        if let Some(ref curr) = from_current {
+            push_unique_plate(&mut searchable_plates, curr);
+        }
         groups.insert(
             gkey.clone(),
             GroupAcc {
+                db_id: v.id,
                 vehicle_key: gkey,
                 vehicle_number: vnum,
                 vehicle_id: vid,
@@ -388,6 +547,7 @@ pub fn search_member_transactions(
                 branch_name: branch,
                 branch_lower,
                 branch_id: String::new(),
+                searchable_plates,
                 receipts: Vec::new(),
             },
         );
@@ -395,10 +555,16 @@ pub fn search_member_transactions(
 
     let mut out = Vec::new();
     for g in groups.into_values() {
-        let _ = (&g.branch_lower, &g.branch_id, &g.vehicle_id);
-        let field_match = (!q_plate.is_empty()
-            && normalize_vehicle_search(&g.vehicle_number).contains(&q_plate))
-            || normalize_key(&g.vehicle_number).contains(&q_key)
+        let _ = (&g.branch_lower, &g.branch_id);
+        let plate_hit = g.searchable_plates.iter().any(|plate| {
+            (!q_plate.is_empty() && normalize_vehicle_search(plate).contains(&q_plate))
+                || normalize_key(plate).contains(&q_key)
+        }) || search_expansion.matches_identifiers(
+            g.db_id,
+            (!g.vehicle_id.is_empty()).then_some(g.vehicle_id.as_str()),
+            (!g.vehicle_number.is_empty()).then_some(g.vehicle_number.as_str()),
+        );
+        let field_match = plate_hit
             || normalize_key(&g.member_number).contains(&q_key)
             || normalize_key(&g.owner_name).contains(&q_key)
             || normalize_key(&g.phone).contains(&q_key)
@@ -451,6 +617,30 @@ pub fn compute_member_transactions(
     members: &[&DatabaseResource],
     vehicles: &[&DatabaseResource],
 ) -> MemberTransactionsResponse {
+    compute_member_transactions_with_latest_plates(
+        vehicle_key,
+        query,
+        caller,
+        index,
+        aliases,
+        members,
+        vehicles,
+        None,
+        &[],
+    )
+}
+
+pub fn compute_member_transactions_with_latest_plates(
+    vehicle_key: &str,
+    query: &MemberTransactionsQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    members: &[&DatabaseResource],
+    vehicles: &[&DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    histories: &[&DatabaseResource],
+) -> MemberTransactionsResponse {
     let page = query.page.unwrap_or(1);
     let page_size = query.page_size.unwrap_or(100).clamp(1, 200);
     let vk_trimmed = vehicle_key.trim();
@@ -465,6 +655,18 @@ pub fn compute_member_transactions(
     if !vk_norm.is_empty() {
         match_norms.insert(vk_norm);
     }
+    let search_expansion =
+        VehicleSearchExpansion::from_histories(histories.iter().copied(), vk_trimmed);
+    for id in &search_expansion.matched_vehicle_ids {
+        match_ids.insert(id.to_ascii_lowercase());
+    }
+    for n in &search_expansion.matched_norm_numbers {
+        match_norms.insert(n.clone());
+    }
+    for c in &search_expansion.matched_canonical_norms {
+        match_norms.insert(c.clone());
+    }
+
     let mut resolved_vid = String::new();
     let mut resolved_vnum = vk_trimmed.to_string();
     let mut resolved_vtype = String::new();
@@ -498,27 +700,48 @@ pub fn compute_member_transactions(
         resolved_branch = t.sangh_branch.clone();
     }
 
-    let matched_vehicle_inner = vehicles
-        .iter()
-        .find(|v| {
-            if matched_vehicle_db_id.is_some_and(|did| v.id == Some(did)) {
-                return true;
-            }
-            v.inner_content.as_ref().is_some_and(|inner| {
-                let vid = extract_string_or_int(inner.get("VehicleId"))
-                    .or_else(|| extract_string_or_int(inner.get("vehicleId")))
-                    .map(|s| s.to_ascii_lowercase());
-                let norm = s_opt(
-                    inner
-                        .get("VehicleNumber")
-                        .or_else(|| inner.get("vehicleNumber")),
-                );
-                let pnorm = normalize_vehicle_number(&norm).unwrap_or_default();
-                vid.is_some_and(|id| match_ids.contains(&id))
-                    || (!pnorm.is_empty() && match_norms.contains(&pnorm))
-            })
+    let matched_vehicle_res = vehicles.iter().copied().find(|v| {
+        if matched_vehicle_db_id.is_some_and(|did| v.id == Some(did)) {
+            return true;
+        }
+        if search_expansion.matches_vehicle_resource(v) {
+            return true;
+        }
+        v.inner_content.as_ref().is_some_and(|inner| {
+            let vid = extract_string_or_int(inner.get("VehicleId"))
+                .or_else(|| extract_string_or_int(inner.get("vehicleId")))
+                .map(|s| s.to_ascii_lowercase());
+            let norm = s_opt(
+                inner
+                    .get("VehicleNumber")
+                    .or_else(|| inner.get("vehicleNumber")),
+            );
+            let pnorm = normalize_vehicle_number(&norm).unwrap_or_default();
+            vid.is_some_and(|id| match_ids.contains(&id))
+                || (!pnorm.is_empty() && match_norms.contains(&pnorm))
         })
-        .and_then(|v| v.inner_content.as_ref());
+    });
+    let matched_vehicle_inner = matched_vehicle_res.and_then(|v| v.inner_content.as_ref());
+    if matched_vehicle_db_id.is_none() {
+        matched_vehicle_db_id = matched_vehicle_res.and_then(|v| v.id);
+    }
+    if resolved_vid.is_empty() {
+        if let Some(vi) = matched_vehicle_inner {
+            if let Some(vid) = extract_string_or_int(vi.get("VehicleId"))
+                .or_else(|| extract_string_or_int(vi.get("vehicleId")))
+            {
+                resolved_vid = vid;
+            }
+        }
+    }
+    if resolved_vnum == vk_trimmed {
+        if let Some(vi) = matched_vehicle_inner {
+            let vnum = s_opt(vi.get("VehicleNumber").or_else(|| vi.get("vehicleNumber")));
+            if !vnum.is_empty() {
+                resolved_vnum = vnum;
+            }
+        }
+    }
 
     let mut matched_receipts: Vec<&ProjectedReceipt> = index
         .receipts
@@ -667,13 +890,33 @@ pub fn compute_member_transactions(
         }
     }
 
+    let from_history = latest_plates.and_then(|idx| {
+        idx.resolve_latest_vehicle_number(
+            matched_vehicle_db_id,
+            (!resolved_vid.is_empty()).then_some(resolved_vid.as_str()),
+            (!resolved_vnum.is_empty()).then_some(resolved_vnum.as_str()),
+        )
+        .or_else(|| {
+            (!vk_trimmed.is_empty() && vk_trimmed != resolved_vnum)
+                .then(|| idx.resolve_latest_vehicle_number(None, None, Some(vk_trimmed)))
+                .flatten()
+        })
+    });
+    let from_current = matched_vehicle_inner.and_then(extract_current_vehicle_number_field);
+    let display_vnum = pick_preferred_display_vehicle_number(
+        from_history,
+        from_current.as_deref(),
+        (!resolved_vnum.is_empty()).then_some(resolved_vnum.as_str()),
+    )
+    .unwrap_or(resolved_vnum);
+
     let category = index.resolve_category(&resolved_vtype);
     let compliance = extract_compliance(matched_vehicle_inner);
     let (rows, pagination) = paginate(&all_rows, page, page_size, 200);
 
     MemberTransactionsResponse {
         profile: MemberProfileDto {
-            vehicle_number: resolved_vnum,
+            vehicle_number: display_vnum,
             vehicle_id: resolved_vid,
             member_number,
             billing_date: last_billing_date,
