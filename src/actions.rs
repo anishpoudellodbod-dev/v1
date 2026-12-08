@@ -1863,9 +1863,17 @@ async fn write_inner(
         match s_data.db.create_resource(resource_name, &db_resource).await {
             Ok(id) => id,
             Err(err) => {
-                let msg = format!("Failed to write resource: {:?}", err);
+                let msg = err.to_string();
+                let resp = if err.is_conflict() {
+                    HttpResponse::Conflict().json(serde_json::json!({
+                        "error": "CONFLICT",
+                        "message": msg,
+                    }))
+                } else {
+                    HttpResponse::InternalServerError().body(format!("Failed to write resource: {msg}"))
+                };
                 return (
-                    HttpResponse::InternalServerError().body(msg.clone()),
+                    resp,
                     None,
                     Some(msg),
                     None,
@@ -2043,15 +2051,48 @@ async fn write_inner(
                 audit_required,
             );
         }
+        if resource_name == ResourceName::BranchResource {
+            if let Some(conflict) = s_data
+                .cache
+                .read()
+                .await
+                .find_branch_conflict(&db_resource, None)
+            {
+                let msg = conflict.to_string();
+                return (
+                    HttpResponse::Conflict().json(serde_json::json!({
+                        "error": "CONFLICT",
+                        "message": msg,
+                        "existingId": conflict.existing_id,
+                        "matchedCode": conflict.matched_code,
+                        "matchedName": conflict.matched_name,
+                    })),
+                    None,
+                    Some(msg),
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+        }
         match s_data
             .db
-            .create_resource_scoped(resource_name, &db_resource, &tenant_ctx)
+            .create_resource_scoped_db(resource_name, &db_resource, &tenant_ctx)
             .await
         {
             Ok(id) => id,
-            Err(msg) => {
+            Err(err) => {
+                let msg = err.to_string();
+                let resp = if err.is_conflict() {
+                    HttpResponse::Conflict().json(serde_json::json!({
+                        "error": "CONFLICT",
+                        "message": msg,
+                    }))
+                } else {
+                    HttpResponse::InternalServerError().body(format!("Database error: {msg}"))
+                };
                 return (
-                    HttpResponse::InternalServerError().body(msg.clone()),
+                    resp,
                     None,
                     Some(msg),
                     None,
@@ -2116,7 +2157,7 @@ async fn write_inner(
 
     if !is_uncached_resource(resource_name) {
         let mut cache = s_data.cache.write().await;
-        cache.write(resource_name, id, created_res);
+        let _ = cache.try_write(resource_name, id, created_res);
     }
     crate::reports::sync_report_projection(&s_data, resource_name, id, false).await;
 
@@ -5101,6 +5142,284 @@ mod tests {
         assert_eq!(
             single_304.status(),
             actix_web::http::StatusCode::NOT_MODIFIED
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_branch_resource_rejects_duplicate_code_or_name_at_all_layers() {
+        let state = crate::access::test_helpers::MockDbState::default();
+        let (s_data, db_guard) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+        let super_req = make_req_with_role(Some(crate::roles::Roles::SuperAdmin));
+
+        let sample_payload = |code: &str, name: &str| DatabaseResource {
+            id: None,
+            resource_name: Some(ResourceName::BranchResource),
+            inner_content: Some(serde_json::json!({
+                "code": code,
+                "name": name,
+                "phone": "",
+                "status": "ACTIVE",
+                "address": "",
+                "sanghBranch": "Loadboard sthaniya",
+                "contactPerson": "",
+                "billingEntityIds": [10],
+                "allowManualReceiptAmountOverride": true
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+
+        // 1. First insert succeeds (200 OK) and writes to DB and cache
+        let resp_ok = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(sample_payload("LB-01", "Mukhya sakha")),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_ok.status(), actix_web::http::StatusCode::OK);
+        let created: DatabaseResource = parse_http_json(resp_ok).await;
+        let created_id = created.id.expect("created branch id");
+
+        // 2. Duplicate code (different name, case/whitespace variation) -> 409 Conflict, no DB/cache insert
+        let resp_dup_code = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(sample_payload(" lb-01 ", "Another Sakha")),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(
+            resp_dup_code.status(),
+            actix_web::http::StatusCode::CONFLICT
+        );
+
+        // 3. Duplicate name (different code, case variation) -> 409 Conflict, no DB/cache insert
+        let resp_dup_name = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(sample_payload("LB-99", "MUKHYA SAKHA")),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(
+            resp_dup_name.status(),
+            actix_web::http::StatusCode::CONFLICT
+        );
+
+        // 4. Remove from cache to simulate cold cache (DB-only existing row) -> DB layer stops it with 409 Conflict
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.remove(ResourceName::BranchResource, created_id);
+        }
+        let resp_cold_dup = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(sample_payload("LB-01", "Another Name")),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(
+            resp_cold_dup.status(),
+            actix_web::http::StatusCode::CONFLICT
+        );
+
+        // 5. Direct DB layer check blocks duplicate code or name
+        let db_err = s_data
+            .db
+            .create_resource(
+                ResourceName::BranchResource,
+                sample_payload("LB-02", "mukhya sakha"),
+            )
+            .await
+            .expect_err("direct DB create must reject duplicate name");
+        assert!(db_err.is_conflict());
+
+        // 6. Distinct code and name succeeds (200 OK)
+        let resp_distinct = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(sample_payload("LB-02", "Dosro sakha")),
+            super_req,
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_distinct.status(), actix_web::http::StatusCode::OK);
+
+        // 7. Direct Cache layer check blocks duplicate code or name
+        {
+            let mut cache = s_data.cache.write().await;
+            let cache_err = cache
+                .try_write(
+                    ResourceName::BranchResource,
+                    999,
+                    sample_payload("LB-02", "Unrelated Name"),
+                )
+                .expect_err("cache try_write must reject duplicate code");
+            assert_eq!(cache_err.matched_code.as_deref(), Some("LB-02"));
+            cache.write(
+                ResourceName::BranchResource,
+                999,
+                sample_payload("LB-03", "Dosro sakha"),
+            );
+            assert!(cache.read(ResourceName::BranchResource, 999).is_none());
+        }
+
+        // Only the 2 valid branches exist in DB
+        assert_eq!(
+            db_guard
+                .lock()
+                .await
+                .tables
+                .get("branchresource")
+                .map(|r| r.len())
+                .unwrap_or(0),
+            2
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_user_resource_rejects_duplicate_email_within_same_tenant_but_allows_across_tenants() {
+        let state = crate::access::test_helpers::MockDbState::default();
+        let (s_data, db_guard) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+        let super_req = actix_web::test::TestRequest::default().to_http_request();
+        super_req.extensions_mut().insert(crate::auth::Claims {
+            sub: "platform-super@test.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::SuperAdmin,
+            user_id: Some(999),
+            jti: None,
+            role_name: Some("SuperAdmin".to_string()),
+            tenant_id: None,
+            sangh_branch: None,
+            allowed_routes: None,
+        });
+
+        let make_user_payload = |email: &str, role: &str, branch: Option<&str>| DatabaseResource {
+            id: None,
+            resource_name: Some(ResourceName::UserResource),
+            inner_content: Some(match branch {
+                Some(b) => serde_json::json!({
+                    "name": "Test User",
+                    "email": email,
+                    "password": "Password123!",
+                    "role": role,
+                    "sanghBranch": b
+                }),
+                None => serde_json::json!({
+                    "name": "Super User",
+                    "email": email,
+                    "password": "Password123!",
+                    "role": role
+                }),
+            }),
+            external_content: None,
+            sangh_branch: branch.map(str::to_string),
+        };
+
+        // 1. Create alice@test.com in Loadboard sthaniya -> 200 OK
+        let resp_lb_1 = write(
+            web::Path::from(ResourceName::UserResource),
+            web::Json(make_user_payload(
+                "alice@test.com",
+                "User",
+                Some("Loadboard sthaniya"),
+            )),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_lb_1.status(), actix_web::http::StatusCode::OK);
+
+        // 2. Duplicate email (case/whitespace variation + slug alias) in same tenant -> 409 Conflict
+        for (dup_email, dup_branch) in [
+            (" ALICE@test.com ", "Loadboard sthaniya"),
+            ("alice@test.com", "loadboard-sthaniya"),
+        ] {
+            let resp_dup = write(
+                web::Path::from(ResourceName::UserResource),
+                web::Json(make_user_payload(dup_email, "Admin", Some(dup_branch))),
+                super_req.clone(),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(
+                resp_dup.status(),
+                actix_web::http::StatusCode::CONFLICT,
+                "expected conflict for ({dup_email}, {dup_branch})"
+            );
+        }
+
+        // 3. Same email in a DIFFERENT tenant ("One Truck Sthaniya") -> 200 OK
+        let resp_ots = write(
+            web::Path::from(ResourceName::UserResource),
+            web::Json(make_user_payload(
+                "alice@test.com",
+                "User",
+                Some("One Truck Sthaniya"),
+            )),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_ots.status(), actix_web::http::StatusCode::OK);
+
+        // 4. Duplicate email in "One Truck Sthaniya" -> 409 Conflict
+        let resp_ots_dup = write(
+            web::Path::from(ResourceName::UserResource),
+            web::Json(make_user_payload(
+                "Alice@Test.Com",
+                "Operator",
+                Some("One Truck Sthaniya"),
+            )),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_ots_dup.status(), actix_web::http::StatusCode::CONFLICT);
+
+        // 5. Direct DB create_resource in same tenant -> Err(DbError::Conflict)
+        let db_err = s_data
+            .db
+            .create_resource(
+                ResourceName::UserResource,
+                make_user_payload("alice@test.com", "Operator", Some("Loadboard sthaniya")),
+            )
+            .await
+            .expect_err("DB create_resource must reject same-tenant duplicate email");
+        assert!(db_err.is_conflict());
+
+        // 6. SuperAdmin duplicate email -> 409 Conflict
+        let resp_sa_1 = write(
+            web::Path::from(ResourceName::UserResource),
+            web::Json(make_user_payload("root@test.com", "SuperAdmin", None)),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_sa_1.status(), actix_web::http::StatusCode::OK);
+
+        let resp_sa_dup = write(
+            web::Path::from(ResourceName::UserResource),
+            web::Json(make_user_payload(" ROOT@TEST.COM ", "SuperAdmin", None)),
+            super_req,
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_sa_dup.status(), actix_web::http::StatusCode::CONFLICT);
+
+        // Only 3 users & 3 permissions created (LB alice, OTS alice, root)
+        let guard = db_guard.lock().await;
+        assert_eq!(guard.tables.get("userresource").map(|r| r.len()).unwrap_or(0), 3);
+        assert_eq!(
+            guard
+                .tables
+                .get("permissionresource")
+                .map(|r| r.len())
+                .unwrap_or(0),
+            3
         );
     }
 }

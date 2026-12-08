@@ -159,6 +159,202 @@ pub struct DatabaseResource {
     pub sangh_branch: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchConflict {
+    pub existing_id: Option<i32>,
+    pub matched_code: Option<String>,
+    pub matched_name: Option<String>,
+}
+
+impl std::fmt::Display for BranchConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.matched_code, &self.matched_name) {
+            (Some(c), Some(n)) => write!(
+                f,
+                "BranchResource conflict: code '{c}' and name '{n}' already exist"
+            ),
+            (Some(c), None) => write!(f, "BranchResource conflict: code '{c}' already exists"),
+            (None, Some(n)) => write!(f, "BranchResource conflict: name '{n}' already exists"),
+            (None, None) => write!(f, "BranchResource conflict: duplicate branch"),
+        }?;
+        if let Some(id) = self.existing_id {
+            write!(f, " (existing id {id})")?;
+        }
+        Ok(())
+    }
+}
+
+fn extract_trimmed_non_empty_str(inner: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = inner.get(*key).and_then(serde_json::Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_branch_code(inner: &serde_json::Value) -> Option<String> {
+    extract_trimmed_non_empty_str(inner, &["code", "Code", "branchCode", "BranchCode"])
+}
+
+pub fn extract_branch_name(inner: &serde_json::Value) -> Option<String> {
+    extract_trimmed_non_empty_str(inner, &["name", "Name", "branchName", "BranchName"])
+}
+
+pub fn find_branch_resource_conflict<'a, I>(
+    candidate: &DatabaseResource,
+    exclude_id: Option<i32>,
+    existing: I,
+) -> Option<BranchConflict>
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    let inner = candidate
+        .inner_content
+        .as_ref()
+        .filter(|v| !v.is_null())?;
+    let cand_code = extract_branch_code(inner);
+    let cand_name = extract_branch_name(inner);
+    if cand_code.is_none() && cand_name.is_none() {
+        return None;
+    }
+    let cand_code_l = cand_code.as_deref().map(str::to_lowercase);
+    let cand_name_l = cand_name.as_deref().map(str::to_lowercase);
+
+    for other in existing {
+        if exclude_id.is_some() && other.id == exclude_id {
+            continue;
+        }
+        let Some(other_inner) = other.inner_content.as_ref().filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let other_code_l = extract_branch_code(other_inner).map(|s| s.to_lowercase());
+        let other_name_l = extract_branch_name(other_inner).map(|s| s.to_lowercase());
+
+        let matched_code = match (&cand_code, &cand_code_l, &other_code_l) {
+            (Some(raw), Some(cl), Some(ol)) if cl == ol => Some(raw.clone()),
+            _ => None,
+        };
+        let matched_name = match (&cand_name, &cand_name_l, &other_name_l) {
+            (Some(raw), Some(nl), Some(ol)) if nl == ol => Some(raw.clone()),
+            _ => None,
+        };
+
+        if matched_code.is_some() || matched_name.is_some() {
+            return Some(BranchConflict {
+                existing_id: other.id,
+                matched_code,
+                matched_name,
+            });
+        }
+    }
+
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserEmailConflict {
+    pub existing_id: Option<i32>,
+    pub email: String,
+    pub sangh_branch: Option<String>,
+}
+
+impl std::fmt::Display for UserEmailConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "UserResource conflict: email '{}' already exists",
+            self.email
+        )?;
+        if let Some(ref branch) = self.sangh_branch {
+            write!(f, " in tenant '{}'", branch)?;
+        }
+        if let Some(id) = self.existing_id {
+            write!(f, " (existing id {id})")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn extract_user_email(inner: &serde_json::Value) -> Option<String> {
+    extract_trimmed_non_empty_str(inner, &["email", "Email"])
+}
+
+fn user_scopes_overlap(
+    cand_branches: &[String],
+    cand_all: bool,
+    other_branches: &[String],
+    other_all: bool,
+) -> Option<Option<String>> {
+    if cand_all || other_all {
+        let label = cand_branches
+            .first()
+            .or_else(|| other_branches.first())
+            .cloned()
+            .or_else(|| Some("allBranches".to_string()));
+        return Some(label);
+    }
+    if cand_branches.is_empty() && other_branches.is_empty() {
+        return Some(None);
+    }
+    for cb in cand_branches {
+        if other_branches
+            .iter()
+            .any(|ob| crate::tenant::sangh_branch_token_matches(cb, ob))
+        {
+            return Some(Some(cb.clone()));
+        }
+    }
+    None
+}
+
+pub fn find_user_email_conflict<'a, I>(
+    candidate: &DatabaseResource,
+    exclude_id: Option<i32>,
+    existing: I,
+) -> Option<UserEmailConflict>
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    let cand_inner = candidate
+        .inner_content
+        .as_ref()
+        .filter(|v| !v.is_null())?;
+    let cand_email = extract_user_email(cand_inner)?;
+    let cand_email_l = cand_email.to_lowercase();
+    let (cand_branches, cand_all) = crate::tenant::extract_user_sthaniya_branches(candidate);
+
+    for other in existing {
+        if exclude_id.is_some() && other.id == exclude_id {
+            continue;
+        }
+        let Some(other_inner) = other.inner_content.as_ref().filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(other_email_l) = extract_user_email(other_inner).map(|s| s.to_lowercase()) else {
+            continue;
+        };
+        if other_email_l != cand_email_l {
+            continue;
+        }
+        let (other_branches, other_all) = crate::tenant::extract_user_sthaniya_branches(other);
+        if let Some(matched_branch) =
+            user_scopes_overlap(&cand_branches, cand_all, &other_branches, other_all)
+        {
+            return Some(UserEmailConflict {
+                existing_id: other.id,
+                email: cand_email,
+                sangh_branch: matched_branch,
+            });
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

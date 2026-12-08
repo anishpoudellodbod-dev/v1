@@ -508,7 +508,50 @@ impl Cache {
         (Self::extract_created_time(resource), resource.id.or(fallback_id))
     }
 
+    pub fn find_branch_conflict(
+        &self,
+        candidate: &DatabaseResource,
+        exclude_id: Option<i32>,
+    ) -> Option<narayani_core::BranchConflict> {
+        let branches = self.cache.get(&ResourceName::BranchResource)?;
+        narayani_core::find_branch_resource_conflict(candidate, exclude_id, branches.values())
+    }
+
+    pub fn find_user_email_conflict(
+        &self,
+        candidate: &DatabaseResource,
+        exclude_id: Option<i32>,
+    ) -> Option<narayani_core::UserEmailConflict> {
+        let users = self.cache.get(&ResourceName::UserResource)?;
+        narayani_core::find_user_email_conflict(candidate, exclude_id, users.values())
+    }
+
+    pub fn try_write(
+        &mut self,
+        resource_name: ResourceName,
+        id: i32,
+        resource: DatabaseResource,
+    ) -> Result<(), narayani_core::BranchConflict> {
+        if resource_name == ResourceName::BranchResource {
+            if let Some(conflict) = self.find_branch_conflict(&resource, Some(id)) {
+                return Err(conflict);
+            }
+        }
+        self.write(resource_name, id, resource);
+        Ok(())
+    }
+
     pub fn write(&mut self, resource_name: ResourceName, id: i32, mut resource: DatabaseResource) {
+        if resource_name == ResourceName::BranchResource
+            && self.find_branch_conflict(&resource, Some(id)).is_some()
+        {
+            return;
+        }
+        if resource_name == ResourceName::UserResource
+            && self.find_user_email_conflict(&resource, Some(id)).is_some()
+        {
+            return;
+        }
         self.bump_version(Some(resource_name));
         if resource.id.is_none() {
             resource.id = Some(id);
@@ -1673,5 +1716,125 @@ mod tests {
         );
         assert_eq!(total, 0);
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn test_branch_resource_uniqueness_enforced_in_cache() {
+        let mut cache = Cache::new();
+        let make_branch = |id: Option<i32>, inner: serde_json::Value| DatabaseResource {
+            id,
+            resource_name: Some(ResourceName::BranchResource),
+            inner_content: Some(inner),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+
+        // Initial insert succeeds
+        assert!(cache
+            .try_write(
+                ResourceName::BranchResource,
+                13,
+                make_branch(
+                    Some(13),
+                    serde_json::json!({
+                        "code": "LB-01",
+                        "name": "Mukhya sakha",
+                        "status": "ACTIVE",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })
+                ),
+            )
+            .is_ok());
+        let ver_after_insert = cache.resource_version(ResourceName::BranchResource);
+
+        // Null tombstone with id=14 should be ignored for matching
+        assert!(cache
+            .try_write(
+                ResourceName::BranchResource,
+                14,
+                DatabaseResource {
+                    id: Some(14),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: None,
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            )
+            .is_ok());
+
+        // Duplicate code (case-insensitive + whitespace) blocked by try_write and write
+        let dup_code = make_branch(
+            Some(15),
+            serde_json::json!({
+                "code": " lb-01 ",
+                "name": "Completely Different Name",
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+        );
+        let ver_before_dup = cache.resource_version(ResourceName::BranchResource);
+        let err = cache
+            .try_write(ResourceName::BranchResource, 15, dup_code.clone())
+            .expect_err("duplicate code must fail");
+        assert_eq!(err.existing_id, Some(13));
+        assert_eq!(err.matched_code.as_deref(), Some("lb-01"));
+        assert!(err.matched_name.is_none());
+        assert_eq!(
+            cache.resource_version(ResourceName::BranchResource),
+            ver_before_dup
+        );
+        assert!(cache.read(ResourceName::BranchResource, 15).is_none());
+
+        cache.write(ResourceName::BranchResource, 15, dup_code);
+        assert!(cache.read(ResourceName::BranchResource, 15).is_none());
+
+        // Duplicate name blocked
+        let dup_name = make_branch(
+            Some(16),
+            serde_json::json!({
+                "code": "LB-99",
+                "name": "MUKHYA SAKHA",
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+        );
+        let err_name = cache
+            .try_write(ResourceName::BranchResource, 16, dup_name)
+            .expect_err("duplicate name must fail");
+        assert_eq!(err_name.existing_id, Some(13));
+        assert_eq!(err_name.matched_name.as_deref(), Some("MUKHYA SAKHA"));
+        assert!(cache.read(ResourceName::BranchResource, 16).is_none());
+
+        // Same ID update succeeds
+        assert!(cache
+            .try_write(
+                ResourceName::BranchResource,
+                13,
+                make_branch(
+                    Some(13),
+                    serde_json::json!({
+                        "code": "LB-01",
+                        "name": "Mukhya sakha",
+                        "phone": "9800000000",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })
+                ),
+            )
+            .is_ok());
+
+        // Distinct code and name succeeds
+        assert!(cache
+            .try_write(
+                ResourceName::BranchResource,
+                17,
+                make_branch(
+                    Some(17),
+                    serde_json::json!({
+                        "code": "LB-02",
+                        "name": "Dosro sakha",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })
+                ),
+            )
+            .is_ok());
+        assert!(cache.resource_version(ResourceName::BranchResource) > ver_after_insert);
     }
 }

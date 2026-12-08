@@ -10,6 +10,19 @@ use tokio_postgres::{self, NoTls};
 pub enum DbError {
     Postgres(tokio_postgres::Error),
     Pool(String),
+    Conflict(String),
+}
+
+impl DbError {
+    pub fn is_conflict(&self) -> bool {
+        match self {
+            Self::Conflict(_) => true,
+            Self::Postgres(err) => {
+                err.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+            }
+            Self::Pool(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for DbError {
@@ -17,6 +30,7 @@ impl fmt::Display for DbError {
         match self {
             Self::Postgres(err) => write!(f, "{err}"),
             Self::Pool(msg) => write!(f, "PostgreSQL pool error: {msg}"),
+            Self::Conflict(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -25,7 +39,7 @@ impl std::error::Error for DbError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Postgres(err) => Some(err),
-            Self::Pool(_) => None,
+            Self::Pool(_) | Self::Conflict(_) => None,
         }
     }
 }
@@ -245,6 +259,33 @@ pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String
          ON permissionresource ((COALESCE(inner_content->>'userId', inner_content->>'user_id'))) \
          WHERE inner_content IS NOT NULL;"
             .to_string(),
+    );
+    statements.push(
+        "DO $$ BEGIN \
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_branchresource_code_unique \
+             ON branchresource ((lower(btrim(COALESCE(inner_content->>'code', inner_content->>'Code', inner_content->>'branchCode', inner_content->>'BranchCode'))))) \
+             WHERE inner_content IS NOT NULL \
+               AND btrim(COALESCE(inner_content->>'code', inner_content->>'Code', inner_content->>'branchCode', inner_content->>'BranchCode', '')) <> ''; \
+         EXCEPTION WHEN unique_violation THEN NULL; \
+         END $$;".to_string(),
+    );
+    statements.push(
+        "DO $$ BEGIN \
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_branchresource_name_unique \
+             ON branchresource ((lower(btrim(COALESCE(inner_content->>'name', inner_content->>'Name', inner_content->>'branchName', inner_content->>'BranchName'))))) \
+             WHERE inner_content IS NOT NULL \
+               AND btrim(COALESCE(inner_content->>'name', inner_content->>'Name', inner_content->>'branchName', inner_content->>'BranchName', '')) <> ''; \
+         EXCEPTION WHEN unique_violation THEN NULL; \
+         END $$;".to_string(),
+    );
+    statements.push(
+        "DO $$ BEGIN \
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_userresource_tenant_email_unique \
+             ON userresource ((lower(btrim(COALESCE(sangh_branch, '')))), (lower(btrim(COALESCE(inner_content->>'email', inner_content->>'Email'))))) \
+             WHERE inner_content IS NOT NULL \
+               AND btrim(COALESCE(inner_content->>'email', inner_content->>'Email', '')) <> ''; \
+         EXCEPTION WHEN unique_violation THEN NULL; \
+         END $$;".to_string(),
     );
     statements
 }
@@ -550,12 +591,44 @@ impl Database {
             .await
     }
 
+    fn check_insert_conflict(
+        resource_name: ResourceName,
+        candidate: &DatabaseResource,
+        existing: &[DatabaseResource],
+    ) -> Result<(), DbError> {
+        match resource_name {
+            ResourceName::BranchResource => {
+                if let Some(conflict) =
+                    narayani_core::find_branch_resource_conflict(candidate, None, existing.iter())
+                {
+                    return Err(DbError::Conflict(conflict.to_string()));
+                }
+            }
+            ResourceName::UserResource => {
+                if let Some(conflict) =
+                    narayani_core::find_user_email_conflict(candidate, None, existing.iter())
+                {
+                    return Err(DbError::Conflict(conflict.to_string()));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     async fn create_resource_with_ctx(
         &self,
         resource_name: ResourceName,
         resource: &DatabaseResource,
         ctx: &TenantContext,
     ) -> Result<i32, DbError> {
+        if matches!(
+            resource_name,
+            ResourceName::BranchResource | ResourceName::UserResource
+        ) {
+            let existing = self.read_all_resource(resource_name).await?;
+            Self::check_insert_conflict(resource_name, resource, &existing)?;
+        }
         let query = format!(
             "INSERT INTO {} (inner_content, external_content, sangh_branch) VALUES ($1, $2, $3) RETURNING id;",
             resource_name.table_name()
@@ -570,9 +643,28 @@ impl Database {
                 &[&resource.inner_content, &external_content, &sangh_branch],
             )
             .await;
-        let rows = conn.finish(rows_res).await?;
+        let rows = conn.finish(rows_res).await.map_err(|err| {
+            if err.is_conflict() {
+                DbError::Conflict(format!("{resource_name:?} conflict: {err}"))
+            } else {
+                err
+            }
+        })?;
         let id: i32 = rows[0].get(0);
         Ok(id)
+    }
+
+    pub async fn create_resource_scoped_db(
+        &self,
+        resource_name: ResourceName,
+        resource: &DatabaseResource,
+        ctx: &TenantContext,
+    ) -> Result<i32, DbError> {
+        let mut scoped = resource.clone();
+        ctx.enforce_write_on_resource(&mut scoped)
+            .map_err(DbError::Pool)?;
+        self.create_resource_with_ctx(resource_name, &scoped, ctx)
+            .await
     }
 
     pub async fn create_resource_scoped(
@@ -581,9 +673,7 @@ impl Database {
         resource: &DatabaseResource,
         ctx: &TenantContext,
     ) -> Result<i32, String> {
-        let mut scoped = resource.clone();
-        ctx.enforce_write_on_resource(&mut scoped)?;
-        self.create_resource_with_ctx(resource_name, &scoped, ctx)
+        self.create_resource_scoped_db(resource_name, resource, ctx)
             .await
             .map_err(|e| format!("Database error: {}", e))
     }
@@ -609,6 +699,17 @@ impl Database {
     ) -> Result<(Vec<i32>, Vec<String>), DbError> {
         if resources.is_empty() {
             return Ok((Vec::new(), Vec::new()));
+        }
+
+        if matches!(
+            resource_name,
+            ResourceName::BranchResource | ResourceName::UserResource
+        ) {
+            let mut seen = self.read_all_resource(resource_name).await?;
+            for res in resources {
+                Self::check_insert_conflict(resource_name, res, &seen)?;
+                seen.push(res.clone());
+            }
         }
 
         let query = format!(
@@ -1177,12 +1278,16 @@ mod tests {
         let stmts = create_tables_ddl_for_resources(&[
             ResourceName::UserResource,
             ResourceName::PermissionResource,
+            ResourceName::BranchResource,
         ]);
         let joined = stmts.join("\n");
         assert!(joined.contains("idx_userresource_email_lower"));
         assert!(joined.contains("idx_permissionresource_tenant_role"));
         assert!(joined.contains("idx_permissionresource_user_id"));
         assert!(joined.contains("idx_userresource_nonnull_inner"));
+        assert!(joined.contains("idx_branchresource_code_unique"));
+        assert!(joined.contains("idx_branchresource_name_unique"));
+        assert!(joined.contains("idx_userresource_tenant_email_unique"));
     }
 
     #[test]
