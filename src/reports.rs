@@ -169,12 +169,21 @@ pub async fn get_filter_options_handler(
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let etag = report_etag(&cache, &caller, "reports/filter-options", &req);
+    let etag_tag = format!("reports/filter-options/v2|{tenant_ctx:?}");
+    let etag = report_etag(&cache, &caller, &etag_tag, &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
     }
-    let settings = cache.cached_settings_ref();
+    let scoped_settings_rows: Vec<&DatabaseResource> = cache
+        .read_all_scoped(ResourceName::SettingResource, &tenant_ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| crate::http_cache::is_non_null_tombstone(s))
+        .collect();
+    let settings = narayani_settings::load_settings_from_resources(scoped_settings_rows)
+        .unwrap_or_else(|| (*cache.cached_settings_ref()).clone());
     let vehicles = cache
         .read_all(ResourceName::VehicleResource)
         .unwrap_or_default();
@@ -801,5 +810,126 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let xlsx_bytes = actix_test::read_body(resp).await;
         assert!(xlsx_bytes.starts_with(b"PK"));
+    }
+
+    #[actix_web::test]
+    async fn test_filter_options_returns_singular_setting_fee_head_with_value_and_label_and_dedups_fallback() {
+        let (s_data, admin_tok, _staff_tok) = seeded_report_server().await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::BillingRuleResource,
+                148,
+                DatabaseResource {
+                    id: Some(148),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(json!({
+                        "resourceType": "FEE_HEAD",
+                        "feeHeadId": "148",
+                        "feeHead": "मासिक शुल्क",
+                        "fiscalYear": "2083/84",
+                        "displayOrder": 2
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+            // Duplicate label under a second ID to check fallback deduplication
+            cache.write(
+                ResourceName::BillingRuleResource,
+                216,
+                DatabaseResource {
+                    id: Some(216),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(json!({
+                        "resourceType": "FEE_HEAD",
+                        "feeHeadId": "216",
+                        "feeHead": "सदस्यता शुल्क",
+                        "fiscalYear": "2082/2083",
+                        "displayOrder": 3
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+            cache.ensure_reports_fresh();
+        }
+
+        let app = actix_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1/reports")
+                    .wrap(AuthMiddleware::with_roles(&[
+                        Roles::User,
+                        Roles::Admin,
+                        Roles::Operator,
+                    ]))
+                    .configure(configure_routes),
+            ),
+        )
+        .await;
+
+        // 1. Without SettingResource.billing.arrears.monthlyPaid.feeHeadId: fallback deduplicates by label & ID
+        let resp_fallback = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/reports/filter-options")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_fallback.status(), StatusCode::OK);
+        let fallback_body: serde_json::Value = actix_test::read_body_json(resp_fallback).await;
+        let fallback_heads = fallback_body["feeHeads"].as_array().unwrap();
+        assert_eq!(fallback_heads.len(), 2);
+        for item in fallback_heads {
+            let obj = item.as_object().unwrap();
+            assert_eq!(obj.len(), 2);
+            assert!(obj.contains_key("value") && obj.contains_key("label"));
+        }
+
+        // 2. With SettingResource.billing.arrears.monthlyPaid.feeHeadId = "148": returns single { value, label }
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::SettingResource,
+                1,
+                DatabaseResource {
+                    id: Some(1),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(json!({
+                        "billing": {
+                            "arrears": {
+                                "monthlyPaid": {
+                                    "enabled": true,
+                                    "fiscalYear": "2083/84",
+                                    "feeHeadId": "148"
+                                },
+                                "paidExpired": {
+                                    "enabled": true,
+                                    "billingRuleId": "12"
+                                }
+                            }
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+        }
+
+        let resp_single = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/reports/filter-options")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_single.status(), StatusCode::OK);
+        let single_body: serde_json::Value = actix_test::read_body_json(resp_single).await;
+        assert_eq!(
+            single_body["feeHeads"],
+            json!([{ "value": "148", "label": "मासिक शुल्क" }])
+        );
     }
 }

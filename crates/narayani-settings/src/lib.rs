@@ -142,8 +142,16 @@ pub struct MonthlyPaidArrearsSettings {
     )]
     pub fiscal_year: Option<String>,
     #[serde(
+        rename = "feeHeadId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_id"
+    )]
+    pub fee_head_id: Option<String>,
+    #[serde(
         rename = "billingRuleId",
         default,
+        skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_opt_string_id"
     )]
     pub billing_rule_id: Option<String>,
@@ -894,7 +902,11 @@ pub fn evaluate_vehicle_arrears(
     // 1. monthlyPaid
     let monthly_paid = if arrears.monthly_paid.enabled {
         let rule_id = arrears.monthly_paid.billing_rule_id.as_deref();
-        let fee_head_id = rule_id.and_then(|rid| resolve_fee_head_id_for_billing_rule(rid, billing_rules));
+        let fee_head_id = arrears
+            .monthly_paid
+            .fee_head_id
+            .clone()
+            .or_else(|| rule_id.and_then(|rid| resolve_fee_head_id_for_billing_rule(rid, billing_rules)));
         let mut paid_months = 0usize;
         let mut matching_bill_ids = Vec::new();
 
@@ -912,8 +924,8 @@ pub fn evaluate_vehicle_arrears(
                 }
             }
 
-            let rule_matches = match rule_id {
-                Some(rid) => inner
+            let rule_matches = match (rule_id, fee_head_id.as_deref()) {
+                (Some(rid), _) => inner
                     .get("items")
                     .and_then(Value::as_array)
                     .is_some_and(|items| {
@@ -921,7 +933,26 @@ pub fn evaluate_vehicle_arrears(
                             .iter()
                             .any(|item| bill_item_matches_rule(item, rid, fee_head_id.as_deref()))
                     }),
-                None => true,
+                (None, Some(fid)) => inner
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items.iter().any(|item| {
+                            let item_fid = extract_string_or_int(
+                                item.get("feeHeadId").or_else(|| item.get("fee_head_id")),
+                            );
+                            if item_fid.as_deref() == Some(fid.trim()) {
+                                return true;
+                            }
+                            extract_string_or_int(
+                                item.get("ruleId").or_else(|| item.get("billingRuleId")),
+                            )
+                            .and_then(|rid| resolve_fee_head_id_for_billing_rule(&rid, billing_rules))
+                            .as_deref()
+                                == Some(fid.trim())
+                        })
+                    }),
+                (None, None) => true,
             };
 
             if !rule_matches {

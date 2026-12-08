@@ -2014,4 +2014,150 @@ mod tests {
         assert_eq!(super_beta_stats.total_users_year, 2);
         assert_eq!(super_beta_stats.total_active_users_year, 2);
     }
+
+    #[actix_web::test]
+    async fn test_dashboard_statistics_counts_displaced_vehicle_resources_within_tenant_without_duplicates() {
+        let mut cache = Cache::new();
+        cache.write(
+            ResourceName::SettingResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "displacedTagging": { "enabled": true }
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        // 1. Displaced VehicleResource (tags + metadata.isDisplaced) WITH matching MemberResource -> must count once
+        cache.write(
+            ResourceName::VehicleResource,
+            10957,
+            DatabaseResource {
+                id: Some(10957),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": 36099,
+                    "VehicleNumber": "State-2-H1-OO-4545",
+                    "sanghBranch": "Branch Alpha",
+                    "Registration": { "Status": "DEREGISTERED" },
+                    "isBlacklisted": true,
+                    "metadata": {
+                        "tags": ["blacklisted", "displaced"],
+                        "isDisplaced": true
+                    }
+                })),
+                external_content: Some(json!({ "createdTime": "2026-12-01T00:00:00Z" })),
+                sangh_branch: Some("Branch Alpha".to_string()),
+            },
+        );
+        cache.write(
+            ResourceName::MemberResource,
+            2001,
+            DatabaseResource {
+                id: Some(2001),
+                resource_name: Some(ResourceName::MemberResource),
+                inner_content: Some(json!({
+                    "vehicleId": "36099",
+                    "vehicleNumber": "State-2-H1-OO-4545",
+                    "isDisplaced": true,
+                    "status": "DISPLACED",
+                    "sanghBranch": "Branch Alpha"
+                })),
+                external_content: Some(json!({ "createdTime": "2026-12-05T00:00:00Z" })),
+                sangh_branch: Some("Branch Alpha".to_string()),
+            },
+        );
+
+        // 2. Non-member displaced VehicleResource (only tags / metadata.isDisplaced, no MemberResource)
+        cache.write(
+            ResourceName::VehicleResource,
+            8785,
+            DatabaseResource {
+                id: Some(8785),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": 36064,
+                    "VehicleNumber": "Ga Pra-12-12-GHA-1223",
+                    "sanghBranch": "Branch Alpha",
+                    "Registration": { "Status": "ACTIVE" },
+                    "metadata": {
+                        "tags": ["displaced"],
+                        "isDisplaced": true
+                    }
+                })),
+                external_content: Some(json!({ "createdTime": "2026-12-01T00:00:00Z" })),
+                sangh_branch: Some("Branch Alpha".to_string()),
+            },
+        );
+
+        // 3. Displaced VehicleResource in a DIFFERENT tenant -> excluded for Branch Alpha
+        cache.write(
+            ResourceName::VehicleResource,
+            99901,
+            DatabaseResource {
+                id: Some(99901),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": 99901,
+                    "VehicleNumber": "BA-99-KA-9901",
+                    "sanghBranch": "Branch Beta",
+                    "Registration": { "Status": "ACTIVE" },
+                    "metadata": {
+                        "tags": ["displaced"],
+                        "isDisplaced": true
+                    }
+                })),
+                external_content: Some(json!({ "createdTime": "2026-12-01T00:00:00Z" })),
+                sangh_branch: Some("Branch Beta".to_string()),
+            },
+        );
+
+        let alpha_stats = compute_statistics_with_query_and_tenant(
+            &DashboardQuery {
+                fiscal_year: Some("2083/84".to_string()),
+                ..Default::default()
+            },
+            &cache,
+            &[],
+            test_date(),
+            &narayani_core::TenantContext::tenant("Branch Alpha"),
+        );
+        assert_eq!(alpha_stats.displaced_users_year, 2);
+
+        let s_data = create_mock_server_data_for_tests(cache).await;
+        use actix_web::HttpMessage;
+        let alpha_req = actix_web::test::TestRequest::default().to_http_request();
+        alpha_req.extensions_mut().insert(crate::auth::Claims {
+            sub: "admin@alpha.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::Admin,
+            user_id: Some(10),
+            jti: None,
+            role_name: Some("Admin".to_string()),
+            tenant_id: Some("branch-alpha".to_string()),
+            sangh_branch: Some("Branch Alpha".to_string()),
+            allowed_routes: None,
+        });
+
+        let http_resp = get_dashboard_statistics(
+            web::Query(DashboardQuery {
+                fiscal_year: Some("2083/84".to_string()),
+                ..Default::default()
+            }),
+            alpha_req,
+            s_data,
+        )
+        .await;
+        assert_eq!(http_resp.status(), StatusCode::OK);
+        let http_stats: DashBoardStatistics = serde_json::from_slice(
+            &actix_web::body::to_bytes(http_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(http_stats.displaced_users_year, 2);
+    }
 }

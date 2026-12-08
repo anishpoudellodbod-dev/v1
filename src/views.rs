@@ -9,7 +9,7 @@ use crate::roles::Roles;
 use crate::ServerData;
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use chrono::NaiveDate;
-use narayani_analytics::dashboard::compute_member_bucket_refs_with_tenant;
+use narayani_analytics::dashboard::{compute_member_bucket_refs_with_tenant, is_vehicle_displaced};
 use narayani_analytics::reports::common::{
     is_receipt_cancelled_status, matches_payment_method_filter, matches_status_filter, paginate,
     round2, DateBasis, DateRangeFilter,
@@ -412,7 +412,7 @@ pub async fn bootstrap_handler(
         .map(Claims::effective_role_name)
         .unwrap_or_else(|| "User".to_string());
     let etag = make_etag(&[
-        "bootstrap/v2",
+        "bootstrap/v3",
         &cache_ver,
         caller_sub,
         &caller_uid,
@@ -535,7 +535,14 @@ pub async fn bootstrap_handler(
     // 4. Branches (deduplicated & enriched) + BillingEntities + Settings + Fiscal Years
     let (branches, billing_entities, mut app_settings, collapsed_branch_id_map) = {
         let cache = s_data.cache.read().await;
-        let settings = (*cache.cached_settings_ref()).clone();
+        let scoped_settings_rows: Vec<&DatabaseResource> = cache
+            .read_all_scoped(ResourceName::SettingResource, &tenant_ctx)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| is_non_null_tombstone(s))
+            .collect();
+        let settings = load_settings_from_resources(scoped_settings_rows)
+            .unwrap_or_else(|| (*cache.cached_settings_ref()).clone());
         let mut branch_rows: Vec<&DatabaseResource> = cache
             .read_all_scoped(ResourceName::BranchResource, &tenant_ctx)
             .unwrap_or_default()
@@ -764,7 +771,7 @@ pub async fn dashboard_overview_handler(
         ResourceName::BranchResource,
     ]);
     let etag = make_etag(&[
-        "dashboard/overview",
+        "dashboard/overview/v2",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         caller.assigned_branch_name.as_deref().unwrap_or(""),
@@ -790,7 +797,8 @@ pub async fn dashboard_overview_handler(
     let total_members = buckets.total_users.len();
     let active_members = buckets.total_active_users.len();
     let new_members = buckets.new_users.len();
-    let displaced_members = buckets.displaced_users.len();
+    let displaced_members =
+        collect_scoped_displaced_members(&cache, &tenant_ctx, &buckets.displaced_users).len();
     let inactive_members = buckets.inactive_year.len();
     let blacklisted_members = buckets
         .total_users
@@ -1666,54 +1674,6 @@ impl MemberRowDto {
             "isBlacklisted": self.is_blacklisted,
         })
     }
-}
-
-fn is_vehicle_displaced(inner: &Value) -> bool {
-    if inner.get("isDisplaced").and_then(Value::as_bool) == Some(true)
-        || inner.get("is_displaced").and_then(Value::as_bool) == Some(true)
-    {
-        return true;
-    }
-
-    if let Some(meta) = inner.get("metadata") {
-        if meta
-            .get("isDisplaced")
-            .or_else(|| meta.get("is_displaced"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            return true;
-        }
-        if meta
-            .get("tags")
-            .and_then(Value::as_array)
-            .is_some_and(|tags| {
-                tags.iter()
-                    .filter_map(Value::as_str)
-                    .any(|t| t.trim().eq_ignore_ascii_case("displaced"))
-            })
-        {
-            return true;
-        }
-    }
-
-    if inner
-        .get("tags")
-        .and_then(Value::as_array)
-        .is_some_and(|tags| {
-            tags.iter()
-                .filter_map(Value::as_str)
-                .any(|t| t.trim().eq_ignore_ascii_case("displaced"))
-        })
-    {
-        return true;
-    }
-
-    inner
-        .get("status")
-        .or_else(|| inner.get("Registration").and_then(|r| r.get("Status")))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"))
 }
 
 fn collect_scoped_displaced_members<'a>(
@@ -5455,6 +5415,16 @@ mod tests {
                             Roles::SuperAdmin,
                         ]))
                         .configure(members::configure_routes),
+                )
+                .service(
+                    web::scope("/api/v1/dashboard")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/overview", web::get().to(dashboard_overview_handler)),
                 ),
         )
         .await;
@@ -5512,6 +5482,20 @@ mod tests {
         let counts_body: Value = actix_test::read_body_json(counts_resp).await;
         assert_eq!(counts_body["counts"]["displaced"], disp_body["total"]);
         assert_eq!(counts_body["counts"]["displaced"], 2);
+
+        // 4. /api/v1/dashboard/overview?fiscalYear=2083-2084 matches counts.displaced and tab=displaced total
+        let overview_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/dashboard/overview?fiscalYear=2083-2084")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(overview_resp.status(), StatusCode::OK);
+        let overview_body: Value = actix_test::read_body_json(overview_resp).await;
+        assert_eq!(overview_body["kpis"]["displacedMembers"], disp_body["total"]);
+        assert_eq!(overview_body["kpis"]["displacedMembers"], 2);
     }
 
     #[actix_web::test]
@@ -5830,6 +5814,16 @@ mod tests {
                             Roles::SuperAdmin,
                         ]))
                         .configure(members::configure_routes),
+                )
+                .service(
+                    web::scope("/api/v1/dashboard")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/overview", web::get().to(dashboard_overview_handler)),
                 ),
         )
         .await;
@@ -6142,6 +6136,16 @@ mod tests {
                             Roles::SuperAdmin,
                         ]))
                         .configure(members::configure_routes),
+                )
+                .service(
+                    web::scope("/api/v1/dashboard")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/overview", web::get().to(dashboard_overview_handler)),
                 ),
         )
         .await;
@@ -6181,5 +6185,114 @@ mod tests {
         )
         .await;
         assert_eq!(find_vid(&disp_body, "55002")["vehicleNumber"], "ORIG-UNBILLED-55002");
+    }
+
+    #[actix_web::test]
+    async fn test_bootstrap_resolves_tenant_setting_arrears_with_fee_head_id() {
+        let (s_data, _super_tok, lb_admin_tok, _ots_op_tok) = setup_full_test_server().await;
+
+        {
+            let mut cache = s_data.cache.write().await;
+            // Tenant-scoped SettingResource with monthlyPaid.feeHeadId = "148"
+            cache.write(
+                ResourceName::SettingResource,
+                201,
+                DatabaseResource {
+                    id: Some(201),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(json!({
+                        "sanghBranch": "Loadboard sthaniya",
+                        "billing": {
+                            "arrears": {
+                                "monthlyPaid": {
+                                    "enabled": true,
+                                    "fiscalYear": "2083/84",
+                                    "feeHeadId": "148"
+                                },
+                                "paidExpired": {
+                                    "enabled": true,
+                                    "billingRuleId": "12"
+                                }
+                            }
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            // Higher-id SettingResource for a DIFFERENT tenant must NOT override caller's SettingResource
+            cache.write(
+                ResourceName::SettingResource,
+                999,
+                DatabaseResource {
+                    id: Some(999),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(json!({
+                        "sanghBranch": "One Time Sthaniya",
+                        "billing": {
+                            "arrears": {
+                                "monthlyPaid": {
+                                    "enabled": false,
+                                    "fiscalYear": "2081/82",
+                                    "billingRuleId": "999"
+                                },
+                                "paidExpired": {
+                                    "enabled": false,
+                                    "billingRuleId": "888"
+                                }
+                            }
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("One Time Sthaniya".into()),
+                },
+            );
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/bootstrap")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("", web::get().to(bootstrap_handler)),
+                ),
+        )
+        .await;
+
+        let boot: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/bootstrap")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(
+            boot["settingsResolved"]["billing"]["arrears"],
+            json!({
+                "monthlyPaid": {
+                    "enabled": true,
+                    "fiscalYear": "2083/84",
+                    "feeHeadId": "148"
+                },
+                "paidExpired": {
+                    "enabled": true,
+                    "billingRuleId": "12"
+                }
+            })
+        );
+        assert!(boot["settingsResolved"]["billing"]["arrears"]["monthlyPaid"]
+            .get("billingRuleId")
+            .is_none());
     }
 }

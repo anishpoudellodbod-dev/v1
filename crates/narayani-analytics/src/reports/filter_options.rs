@@ -172,7 +172,7 @@ pub fn compute_filter_options(
         out_b
     };
 
-    // 2. feeHeads (scoped by fiscalYear)
+    // 2. feeHeads (single SettingResource feeHeadId if configured; otherwise deduplicated by ID & label)
     let fy_req = query
         .fiscal_year
         .as_deref()
@@ -180,52 +180,100 @@ pub fn compute_filter_options(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(canonical_fiscal_year_short);
 
-    let mut fh_map: HashMap<String, String> = HashMap::new();
-    let add_fh = |map: &mut HashMap<String, String>, id: &str, label: &str| {
-        let tid = id.trim();
-        let tlab = label.trim();
-        let key = if !tid.is_empty() {
-            tid.to_string()
-        } else {
-            normalize_key(tlab)
-        };
-        if key.is_empty() || tlab.is_empty() {
-            return;
-        }
-        map.entry(key).or_insert_with(|| tlab.to_string());
-    };
+    let configured_fee_head_id = settings
+        .billing
+        .arrears
+        .monthly_paid
+        .fee_head_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    if let Some(ref fy) = fy_req {
-        if let Some(list) = index.fee_heads_by_fy.get(fy.as_str()) {
-            for fh in list {
-                add_fh(&mut fh_map, &fh.id, &fh.name);
-            }
+    let fee_heads: Vec<FeeHeadOption> = if let Some(fid) = configured_fee_head_id {
+        let mut resolved_label = fy_req
+            .as_deref()
+            .and_then(|fy| index.fee_heads_by_fy.get(fy))
+            .and_then(|list| {
+                list.iter()
+                    .find(|fh| fh.id.trim() == fid && !fh.name.trim().is_empty())
+                    .map(|fh| fh.name.trim().to_string())
+            })
+            .or_else(|| {
+                index
+                    .all_fee_heads
+                    .iter()
+                    .find(|fh| fh.id.trim() == fid && !fh.name.trim().is_empty())
+                    .map(|fh| fh.name.trim().to_string())
+            })
+            .or_else(|| {
+                index.receipts.values().find_map(|r| {
+                    r.items.iter().find_map(|item| {
+                        (item.fee_head_id.trim() == fid && !item.fee_title.trim().is_empty())
+                            .then(|| item.fee_title.trim().to_string())
+                    })
+                })
+            })
+            .unwrap_or_else(|| fid.to_string());
+        if resolved_label.is_empty() {
+            resolved_label = fid.to_string();
         }
-        if let Some(receipt_ids) = index.by_fiscal_year.get(fy.as_str()) {
-            for rid in receipt_ids {
-                if let Some(r) = index.receipts.get(rid) {
-                    for item in &r.items {
-                        add_fh(&mut fh_map, &item.fee_head_id, &item.fee_title);
+        vec![FeeHeadOption {
+            value: fid.to_string(),
+            label: resolved_label,
+        }]
+    } else {
+        let mut fh_map: HashMap<String, String> = HashMap::new();
+        let mut seen_labels: HashSet<String> = HashSet::new();
+        let mut add_fh = |id: &str, label: &str| {
+            let tid = id.trim();
+            let tlab = label.trim();
+            let key = if !tid.is_empty() {
+                tid.to_string()
+            } else {
+                normalize_key(tlab)
+            };
+            let norm_lab = normalize_key(tlab);
+            if key.is_empty() || tlab.is_empty() || norm_lab.is_empty() {
+                return;
+            }
+            if !fh_map.contains_key(&key) && seen_labels.insert(norm_lab) {
+                fh_map.insert(key, tlab.to_string());
+            }
+        };
+
+        if let Some(ref fy) = fy_req {
+            if let Some(list) = index.fee_heads_by_fy.get(fy.as_str()) {
+                for fh in list {
+                    add_fh(&fh.id, &fh.name);
+                }
+            }
+            if let Some(receipt_ids) = index.by_fiscal_year.get(fy.as_str()) {
+                for rid in receipt_ids {
+                    if let Some(r) = index.receipts.get(rid) {
+                        for item in &r.items {
+                            add_fh(&item.fee_head_id, &item.fee_title);
+                        }
                     }
                 }
             }
-        }
-    } else {
-        for fh in &index.all_fee_heads {
-            add_fh(&mut fh_map, &fh.id, &fh.name);
-        }
-        for r in index.receipts.values() {
-            for item in &r.items {
-                add_fh(&mut fh_map, &item.fee_head_id, &item.fee_title);
+        } else {
+            for fh in &index.all_fee_heads {
+                add_fh(&fh.id, &fh.name);
+            }
+            for r in index.receipts.values() {
+                for item in &r.items {
+                    add_fh(&item.fee_head_id, &item.fee_title);
+                }
             }
         }
-    }
 
-    let mut fee_heads: Vec<FeeHeadOption> = fh_map
-        .into_iter()
-        .map(|(value, label)| FeeHeadOption { value, label })
-        .collect();
-    fee_heads.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.value.cmp(&b.value)));
+        let mut list: Vec<FeeHeadOption> = fh_map
+            .into_iter()
+            .map(|(value, label)| FeeHeadOption { value, label })
+            .collect();
+        list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.value.cmp(&b.value)));
+        list
+    };
 
     // 3. users (scoped by effective branch; deduplicated name vs email alias)
     let effective_branch_lower = caller.effective_branch_lower(query.branch.as_deref());

@@ -699,6 +699,124 @@ pub fn extract_member_timestamp(resource: &DatabaseResource) -> Option<DateTime<
 }
 
 #[inline]
+pub fn is_vehicle_displaced(inner: &Value) -> bool {
+    if inner.get("isDisplaced").and_then(Value::as_bool) == Some(true)
+        || inner.get("is_displaced").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+
+    if let Some(meta) = inner.get("metadata") {
+        if meta
+            .get("isDisplaced")
+            .or_else(|| meta.get("is_displaced"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+        if meta
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| {
+                tags.iter()
+                    .filter_map(Value::as_str)
+                    .any(|t| t.trim().eq_ignore_ascii_case("displaced"))
+            })
+        {
+            return true;
+        }
+    }
+
+    if inner
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter()
+                .filter_map(Value::as_str)
+                .any(|t| t.trim().eq_ignore_ascii_case("displaced"))
+        })
+    {
+        return true;
+    }
+
+    inner
+        .get("status")
+        .or_else(|| inner.get("Registration").and_then(|r| r.get("Status")))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"))
+}
+
+fn collect_displaced_identity_sets(
+    resources: &[&DatabaseResource],
+) -> (HashSet<i32>, HashSet<String>, HashSet<String>) {
+    let mut ids = HashSet::new();
+    let mut vids = HashSet::new();
+    let mut plates = HashSet::new();
+    for res in resources {
+        if let Some(id) = res.id {
+            ids.insert(id);
+        }
+        let Some(inner) = res.inner_content.as_ref() else {
+            continue;
+        };
+        if let Some(vid) = extract_string_or_int(inner.get("VehicleId"))
+            .or_else(|| extract_string_or_int(inner.get("vehicleId")))
+        {
+            vids.insert(vid);
+        }
+        if let Some(vnum) = inner
+            .get("VehicleNumber")
+            .or_else(|| inner.get("NormalizedVehicleNumber"))
+            .or_else(|| inner.get("vehicleNumber"))
+            .and_then(Value::as_str)
+        {
+            if let Some(norm) = normalize_vehicle_number(vnum) {
+                plates.insert(norm);
+            }
+            if let Some(canon) = canonical_normalized_key(vnum) {
+                plates.insert(canon);
+            }
+        }
+    }
+    (ids, vids, plates)
+}
+
+fn resource_matches_displaced_identity(
+    res: &DatabaseResource,
+    ids: &HashSet<i32>,
+    vids: &HashSet<String>,
+    plates: &HashSet<String>,
+) -> bool {
+    if res.id.is_some_and(|id| ids.contains(&id)) {
+        return true;
+    }
+    let Some(inner) = res.inner_content.as_ref() else {
+        return false;
+    };
+    if extract_string_or_int(inner.get("VehicleId"))
+        .or_else(|| extract_string_or_int(inner.get("vehicleId")))
+        .is_some_and(|v| vids.contains(&v))
+    {
+        return true;
+    }
+    if let Some(vnum) = inner
+        .get("VehicleNumber")
+        .or_else(|| inner.get("NormalizedVehicleNumber"))
+        .or_else(|| inner.get("vehicleNumber"))
+        .and_then(Value::as_str)
+    {
+        if normalize_vehicle_number(vnum).is_some_and(|n| plates.contains(&n)) {
+            return true;
+        }
+        if canonical_normalized_key(vnum).is_some_and(|c| plates.contains(&c)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
 pub fn is_member_displaced(inner: &Value) -> bool {
     inner
         .get("isDisplaced")
@@ -1022,7 +1140,7 @@ fn compute_member_key_buckets<'a>(
     let members: Vec<&DatabaseResource> = cache
         .read_all_scoped(ResourceName::MemberResource, tenant)
         .unwrap_or_default();
-    let displaced = if is_displaced_tagging_enabled_in_resources(settings.iter().copied()) {
+    let member_displaced = if is_displaced_tagging_enabled_in_resources(settings.iter().copied()) {
         collect_displaced_refs(
             members,
             &index,
@@ -1034,6 +1152,30 @@ fn compute_member_key_buckets<'a>(
     } else {
         Vec::new()
     };
+
+    let mut scoped_displaced_vehicles: Vec<&'a DatabaseResource> = cached_vehicles
+        .iter()
+        .copied()
+        .filter(|v| {
+            v.resource_name.is_some()
+                && v.inner_content
+                    .as_ref()
+                    .is_some_and(|i| !i.is_null() && is_vehicle_displaced(i))
+        })
+        .collect();
+    scoped_displaced_vehicles.sort_by_key(|v| v.id.unwrap_or(0));
+    let (disp_ids, disp_vids, disp_plates) =
+        collect_displaced_identity_sets(&scoped_displaced_vehicles);
+
+    let mut displaced: Vec<(VehicleKey, &'a DatabaseResource)> = scoped_displaced_vehicles
+        .into_iter()
+        .map(|v| (VehicleKey::External(format!("veh:{}", v.id.unwrap_or(0))), v))
+        .collect();
+    for (key, res) in member_displaced {
+        if !resource_matches_displaced_identity(res, &disp_ids, &disp_vids, &disp_plates) {
+            displaced.push((key, res));
+        }
+    }
 
     ComputedKeyBuckets {
         fiscal_year: target_fiscal_year,
