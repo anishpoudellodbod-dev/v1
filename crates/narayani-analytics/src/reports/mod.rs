@@ -317,13 +317,66 @@ mod tests {
             &aliases,
             &settings,
         );
-        // Includes PAID 201, PAID 202, and CANCELLED 203 (with 0 money)
-        assert_eq!(m_resp.summary.total_bills, 3);
+        // Excludes CANCELLED 203 by default; keeps PAID 201 and PAID 202
+        assert_eq!(m_resp.summary.total_bills, 2);
+        assert_eq!(m_resp.rows.len(), 2);
         assert_eq!(m_resp.summary.total_membership, 2500.0);
         assert_eq!(m_resp.summary.total_other, 500.0);
         let row201 = m_resp.rows.iter().find(|r| r.id == "201").unwrap();
         assert_eq!(row201.vehicle_number, "Province-3-01-23-KHA-5555");
         assert_eq!(row201.previous_vehicle_number, "Na-1-KA-1111");
+
+        // Multiple bills on the same vehicle (old alias + current alias) collapse into one row with summed amounts
+        let mut idx_multi = idx.clone();
+        let mut fy_multi = FiscalYearConfig::from_settings(&[]);
+        idx_multi.upsert_bill(
+            &DatabaseResource {
+                id: Some(204),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "paidAt": "2026-11-18T10:00:00Z",
+                    "billingDate": "2026-11-18",
+                    "periodStart": "2026-11-18",
+                    "periodEnd": "2026-12-20",
+                    "billingMonths": 2,
+                    "status": "PAID",
+                    "billingType": "GENERAL",
+                    "branch": { "id": "3", "name": "चितवन", "BranchCode": "CIT" },
+                    "vehicle": { "id": "V-CURR", "vehicleNumber": "Province-3-01-23-KHA-5555", "vehicleType": "10 pangree" },
+                    "fiscalYear": "2082/2083",
+                    "total": 400,
+                    "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 400 }]
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+            &mut fy_multi,
+        );
+        let m_dedup = mahasang::compute_mahasang_report(
+            &mahasang::MahasangReportRequest {
+                date_basis: Some("billingDate".into()),
+                date_from: Some("2026-11-20".into()),
+                date_to: Some("2026-11-25".into()),
+                vehicle_types: Some(vec![]),
+                ..Default::default()
+            },
+            &admin,
+            &idx_multi,
+            &aliases,
+            &settings,
+        );
+        assert_eq!(m_dedup.summary.total_bills, 3);
+        assert_eq!(m_dedup.rows.len(), 2);
+        let merged_v = m_dedup
+            .rows
+            .iter()
+            .find(|r| r.vehicle_number == "Province-3-01-23-KHA-5555")
+            .unwrap();
+        assert_eq!(merged_v.membership_income, 2500.0);
+        assert_eq!(merged_v.other_income, 400.0);
+        assert_eq!(merged_v.total, 2900.0);
+        assert_eq!(merged_v.period_months, 2);
+        assert_eq!(merged_v.period_end, "2026-12-20");
 
         // Member transactions extraAmount calculation (2500 total - 2000 items = 500 extra)
         let mt = member_transactions::compute_member_transactions(

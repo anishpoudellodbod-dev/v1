@@ -7,6 +7,7 @@
 .env
 *.pem
 code_deploy.bash
+deploy.sh
 code_deploy.log
 logrotate-billing-narayani.conf
 haproxy-billingtestapi.cfg

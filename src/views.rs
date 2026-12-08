@@ -1425,7 +1425,9 @@ fn vehicle_matches_member_key_set(
     false
 }
 
-fn collect_member_identity_sets<'a, I>(members: I) -> (HashSet<i32>, HashSet<String>, HashSet<String>)
+pub(crate) fn collect_member_identity_sets<'a, I>(
+    members: I,
+) -> (HashSet<i32>, HashSet<String>, HashSet<String>)
 where
     I: IntoIterator<Item = &'a DatabaseResource>,
 {
@@ -1757,10 +1759,10 @@ fn build_vehicle_category_lookup(
     map
 }
 
-struct ValidBillCachePlateIndex {
-    by_db_id: HashMap<i32, String>,
-    by_vid: HashMap<String, String>,
-    by_plate: HashMap<String, String>,
+pub(crate) struct ValidBillCachePlateIndex {
+    pub(crate) by_db_id: HashMap<i32, String>,
+    pub(crate) by_vid: HashMap<String, String>,
+    pub(crate) by_plate: HashMap<String, String>,
 }
 
 impl ValidBillCachePlateIndex {
@@ -1801,7 +1803,7 @@ fn parse_vehicle_cache_ts(res: &DatabaseResource) -> Option<chrono::DateTime<chr
         .map(|dt| dt.with_timezone(&chrono::Utc))
 }
 
-fn build_valid_bill_cache_plate_index(
+pub(crate) fn build_valid_bill_cache_plate_index(
     cache: &crate::cache::Cache,
     tenant_ctx: &TenantContext,
     history_refs: &[&DatabaseResource],

@@ -12,7 +12,10 @@ use narayani_analytics::reports::{
     },
     filter_options::{compute_filter_options, FilterOptionsQuery},
     income::{build_amdani_export_rows, compute_income_report, IncomeReportQuery},
-    mahasang::{build_mahasang_rows, compute_mahasang_report, MahasangReportRequest},
+    mahasang::{
+        build_mahasang_rows_with_context, compute_mahasang_report_with_context,
+        MahasangActiveContext, MahasangReportRequest,
+    },
     member_transactions::{
         compute_member_transactions, search_member_transactions, MemberSearchQuery,
         MemberTransactionsQuery,
@@ -322,25 +325,121 @@ pub async fn export_vehicle_category_handler(
     export_result_to_response(export_vehicle_category(fmt, &rows, &totals))
 }
 
+async fn run_mahasang_with_active_context<T>(
+    req: &HttpRequest,
+    s_data: &Arc<ServerData>,
+    filter_req: &MahasangReportRequest,
+    f: impl FnOnce(
+        &narayani_analytics::reports::CallerBranchContext,
+        &narayani_storage::ReportIndex,
+        &narayani_vehicle_history::VehicleAliasMap,
+        &narayani_settings::AppSettings,
+        &MahasangActiveContext<'_>,
+    ) -> T,
+) -> T {
+    let claims = req.extensions().get::<Claims>().cloned();
+    let users = load_users_for_reports(s_data).await;
+    ensure_reports_fresh_if_dirty(s_data).await;
+    let db_vehicles = crate::dashboard_statistics::get_cached_db_vehicles(s_data).await;
+    let cache = s_data.cache.read().await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(req, &cache, None);
+    let scoped_settings_rows: Vec<&DatabaseResource> = cache
+        .read_all_scoped(ResourceName::SettingResource, &tenant_ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| crate::http_cache::is_non_null_tombstone(s))
+        .collect();
+    let settings = narayani_settings::load_settings_from_resources(scoped_settings_rows)
+        .unwrap_or_else(|| (*cache.cached_settings_ref()).clone());
+    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
+    let history_refs: Vec<&DatabaseResource> = cache
+        .read_all(ResourceName::VehicleHistoryResource)
+        .unwrap_or_default();
+    let latest_plate_index =
+        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(history_refs.clone());
+    let valid_bill_cache =
+        crate::views::build_valid_bill_cache_plate_index(&cache, &tenant_ctx, &history_refs);
+
+    let explicit_all_fy = filter_req
+        .fiscal_year
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("all"));
+    let has_explicit_dates = filter_req
+        .date_from
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || filter_req
+            .date_to
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let status_allows_active_scope = filter_req
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|s| s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("paid"));
+
+    let (active_db_ids, active_vehicle_ids, active_plates, effective_fiscal_year) =
+        if status_allows_active_scope
+            && !explicit_all_fy
+            && !(filter_req.fiscal_year.is_none() && has_explicit_dates)
+        {
+            let dash_query = crate::dashboard_statistics::DashboardQuery {
+                fiscal_year: filter_req.fiscal_year.clone(),
+                ..Default::default()
+            };
+            let buckets = narayani_analytics::dashboard::compute_member_bucket_refs_with_tenant(
+                &dash_query,
+                &cache,
+                &db_vehicles,
+                crate::dashboard_statistics::current_date(),
+                &tenant_ctx,
+            );
+            let (ids, vids, plates) = crate::views::collect_member_identity_sets(
+                buckets.total_active_users.iter().map(|c| c.as_ref()),
+            );
+            let eff_fy = if filter_req.fiscal_year.is_none() {
+                Some(narayani_date::canonical_fiscal_year_short(
+                    &buckets.fiscal_year,
+                ))
+            } else {
+                None
+            };
+            (Some(ids), Some(vids), Some(plates), eff_fy)
+        } else {
+            (None, None, None, None)
+        };
+
+    let active_ctx = MahasangActiveContext {
+        tenant: Some(&tenant_ctx),
+        active_db_ids,
+        active_vehicle_ids,
+        active_plates,
+        effective_fiscal_year,
+        latest_plate_index: Some(&latest_plate_index),
+        valid_bill_cache_by_db_id: Some(&valid_bill_cache.by_db_id),
+        valid_bill_cache_by_vid: Some(&valid_bill_cache.by_vid),
+        valid_bill_cache_by_plate: Some(&valid_bill_cache.by_plate),
+    };
+    f(
+        &caller,
+        &cache.report_index,
+        &cache.vehicle_aliases,
+        &settings,
+        &active_ctx,
+    )
+}
+
 pub async fn post_mahasang_handler(
     req: HttpRequest,
     body: Option<web::Json<MahasangReportRequest>>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let filter_req = body.map(|b| b.into_inner()).unwrap_or_default();
-    let claims = req.extensions().get::<Claims>().cloned();
-    let users = load_users_for_reports(&s_data).await;
-    ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let settings = cache.cached_settings_ref();
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let resp = compute_mahasang_report(
-        &filter_req,
-        &caller,
-        &cache.report_index,
-        &cache.vehicle_aliases,
-        &settings,
-    );
+    let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, |caller, index, aliases, settings, active_ctx| {
+        compute_mahasang_report_with_context(&filter_req, caller, index, aliases, settings, active_ctx)
+    })
+    .await;
     HttpResponse::Ok().json(resp)
 }
 
@@ -353,20 +452,26 @@ pub async fn get_mahasang_handler(
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let etag = report_etag(&cache, &caller, "reports/mahasang", &req);
-    if crate::http_cache::if_none_match_matches(&req, &etag) {
-        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
-    }
-    let settings = cache.cached_settings_ref();
-    let resp = compute_mahasang_report(
-        &filter_req,
-        &caller,
-        &cache.report_index,
-        &cache.vehicle_aliases,
-        &settings,
-    );
+    let etag = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
+        let etag_tag = format!("reports/mahasang/v2|{tenant_ctx:?}");
+        let etag = report_etag(&cache, &caller, &etag_tag, &req);
+        if crate::http_cache::if_none_match_matches(&req, &etag) {
+            return crate::http_cache::json_response_with_etag(
+                &req,
+                &etag,
+                &serde_json::Value::Null,
+            );
+        }
+        etag
+    };
+    let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, |caller, index, aliases, settings, active_ctx| {
+        compute_mahasang_report_with_context(&filter_req, caller, index, aliases, settings, active_ctx)
+    })
+    .await;
     crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
 
@@ -384,19 +489,10 @@ pub async fn post_mahasang_export_handler(
         Ok(f) => f,
         Err(e) => return export_result_to_response(Err(e)),
     };
-    let claims = req.extensions().get::<Claims>().cloned();
-    let users = load_users_for_reports(&s_data).await;
-    ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let settings = cache.cached_settings_ref();
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let (rows, summary, _) = build_mahasang_rows(
-        &payload.filters,
-        &caller,
-        &cache.report_index,
-        &cache.vehicle_aliases,
-        &settings,
-    );
+    let (rows, summary, _) = run_mahasang_with_active_context(&req, &s_data, &payload.filters, |caller, index, aliases, settings, active_ctx| {
+        build_mahasang_rows_with_context(&payload.filters, caller, index, aliases, settings, active_ctx)
+    })
+    .await;
     export_result_to_response(export_mahasang(
         fmt,
         &rows,
@@ -931,5 +1027,367 @@ mod tests {
             single_body["feeHeads"],
             json!([{ "value": "148", "label": "मासिक शुल्क" }])
         );
+    }
+
+    #[actix_web::test]
+    async fn test_mahasang_deduplicates_multiple_bills_per_vehicle_and_applies_active_member_logic() {
+        let mut mock_db = MockDbState::default();
+        mock_db.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "integrations": { "tqms": { "SanghBranch": "Loadboard sthaniya" } },
+                    "reports": { "mahasang": { "defaultVehicleTypes": [] } }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({ "id": "1", "name": "Main Branch", "BranchCode": "MAIN", "sanghBranch": "Loadboard sthaniya" })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": "1",
+                    "name": "LB Admin",
+                    "email": "admin@lb.com",
+                    "branchId": "1",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        // Vehicle 1: active in 2083/84 with 3 valid bills (2 MEMBERSHIP + 1 GENERAL) and history plate update
+        mock_db.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(501),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "7001",
+                    "VehicleNumber": "OLD-7001",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Owners": [{ "Name": "Multi Bill Owner", "Phone": "9800007001" }]
+                })),
+                external_content: Some(json!({ "createdTime": "2026-11-01T00:00:00Z" })),
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        let mut chain = crate::vehicle_history::VehicleHistoryChain::new("VHIST-7001".to_string());
+        let h_old = json!({ "VehicleId": "7001", "VehicleNumber": "OLD-7001" });
+        let h_new = json!({ "VehicleId": "7001", "VehicleNumber": "LATEST-HIST-7001" });
+        chain.prepend_node(
+            crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+            Some(501),
+            Some(&h_old),
+            Some(&h_new),
+            None,
+            None,
+        );
+        mock_db.seed(
+            ResourceName::VehicleHistoryResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::VehicleHistoryResource),
+                inner_content: Some(chain.to_json_value()),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(701),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.701",
+                    "billingType": "MEMBERSHIP",
+                    "fiscalYear": "2083/84",
+                    "status": "PAID",
+                    "paymentMethod": "CASH",
+                    "billingDate": "2026-11-01",
+                    "periodStart": "2026-11-01",
+                    "periodEnd": "2026-11-30",
+                    "billingMonths": 1,
+                    "total": 1000.0,
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "7001", "vehicleNumber": "OLD-7001", "vehicleType": "Truck" },
+                    "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 1000.0 }],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(702),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.702",
+                    "billingType": "MEMBERSHIP",
+                    "fiscalYear": "2083/84",
+                    "status": "PAID",
+                    "paymentMethod": "ONLINE",
+                    "billingDate": "2026-11-10",
+                    "periodStart": "2026-12-01",
+                    "periodEnd": "2027-01-31",
+                    "billingMonths": 2,
+                    "total": 2000.0,
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "7001", "vehicleNumber": "OLD-7001", "vehicleType": "Truck" },
+                    "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 2000.0 }],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(703),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.703",
+                    "billingType": "GENERAL",
+                    "fiscalYear": "2083/84",
+                    "status": "PAID",
+                    "paymentMethod": "CASH",
+                    "billingDate": "2026-11-15",
+                    "periodStart": "2026-11-15",
+                    "periodEnd": "2026-11-15",
+                    "billingMonths": 1,
+                    "total": 500.0,
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "7001", "vehicleNumber": "OLD-7001", "vehicleType": "Truck" },
+                    "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 500.0 }],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        // Vehicle 2: only billed in inactive FY 2081/82 -> excluded when viewing active FY 2083/84
+        mock_db.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(502),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "7002",
+                    "VehicleNumber": "INACTIVE-7002",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Owners": [{ "Name": "Old FY Owner", "Phone": "9800007002" }]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(704),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.704",
+                    "billingType": "MEMBERSHIP",
+                    "fiscalYear": "2081/82",
+                    "status": "PAID",
+                    "billingDate": "2024-11-01",
+                    "total": 1000.0,
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "7002", "vehicleNumber": "INACTIVE-7002", "vehicleType": "Truck" },
+                    "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 1000.0 }],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        // Vehicle 3: only CANCELLED bill in 2083/84 -> excluded by default
+        mock_db.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(503),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "7003",
+                    "VehicleNumber": "CANCELLED-7003",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Owners": [{ "Name": "Cancelled Owner", "Phone": "9800007003" }]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(705),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.705",
+                    "billingType": "MEMBERSHIP",
+                    "fiscalYear": "2083/84",
+                    "status": "CANCELLED",
+                    "billingDate": "2026-11-12",
+                    "total": 1000.0,
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "7003", "vehicleNumber": "CANCELLED-7003", "vehicleType": "Truck" },
+                    "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 1000.0 }],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        // Vehicle 4: active in another tenant ("One Time Sthaniya") -> excluded for Loadboard sthaniya
+        mock_db.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(504),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "7004",
+                    "VehicleNumber": "OTHER-TENANT-7004",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "One Time Sthaniya",
+                    "Owners": [{ "Name": "Other Tenant Owner", "Phone": "9800007004" }]
+                })),
+                external_content: None,
+                sangh_branch: Some("One Time Sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(706),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.706",
+                    "billingType": "MEMBERSHIP",
+                    "fiscalYear": "2083/84",
+                    "status": "PAID",
+                    "billingDate": "2026-11-12",
+                    "total": 1000.0,
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "7004", "vehicleNumber": "OTHER-TENANT-7004", "vehicleType": "Truck" },
+                    "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 1000.0 }],
+                    "sanghBranch": "One Time Sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("One Time Sthaniya".into()),
+            },
+        );
+
+        let (s_data, _state) = create_mock_server_data_with_state(mock_db).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+        }
+        let lb_tok = create_jwt_with_context(
+            "admin@lb.com",
+            &Roles::Admin,
+            Some(1),
+            Some("Admin".into()),
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1/reports")
+                    .wrap(AuthMiddleware::with_roles(&[
+                        Roles::User,
+                        Roles::Admin,
+                        Roles::Operator,
+                    ]))
+                    .configure(configure_routes),
+            ),
+        )
+        .await;
+
+        // 1. POST /api/v1/reports/mahasang returns ONLY 1 deduplicated active vehicle row in 2083/84
+        let post_body: serde_json::Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::post()
+                    .uri("/api/v1/reports/mahasang")
+                    .insert_header(("Authorization", format!("Bearer {lb_tok}")))
+                    .set_json(json!({ "fiscalYear": "2083/84" }))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(post_body["summary"]["totalBills"], 3);
+        assert_eq!(post_body["summary"]["totalMembership"], 3000.0);
+        assert_eq!(post_body["summary"]["totalOther"], 500.0);
+        assert_eq!(post_body["pagination"]["total"], 1);
+        let rows = post_body["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["vehicleNumber"], "LATEST-HIST-7001");
+        assert_eq!(rows[0]["previousVehicleNumber"], "OLD-7001");
+        assert_eq!(rows[0]["membershipIncome"], 3000.0);
+        assert_eq!(rows[0]["otherIncome"], 500.0);
+        assert_eq!(rows[0]["total"], 3500.0);
+        assert_eq!(rows[0]["periodMonths"], 4);
+        assert_eq!(rows[0]["periodStart"], "2026-11-01");
+        assert_eq!(rows[0]["periodEnd"], "2027-01-31");
+        assert_eq!(rows[0]["receiptNumber"], "MAIN.702");
+
+        // 2. GET /api/v1/reports/mahasang matches POST
+        let get_body: serde_json::Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/reports/mahasang?fiscalYear=2083/84")
+                    .insert_header(("Authorization", format!("Bearer {lb_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(get_body, post_body);
+
+        // 3. POST /api/v1/reports/mahasang/export exports the single deduplicated vehicle row
+        let exp_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/reports/mahasang/export?format=csv")
+                .insert_header(("Authorization", format!("Bearer {lb_tok}")))
+                .set_json(json!({ "filters": { "fiscalYear": "2083/84" }, "format": "csv" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(exp_resp.status(), StatusCode::OK);
+        let csv_str = String::from_utf8(actix_test::read_body(exp_resp).await.to_vec()).unwrap();
+        assert!(csv_str.contains("LATEST-HIST-7001"));
+        assert!(!csv_str.contains("INACTIVE-7002"));
+        assert!(!csv_str.contains("CANCELLED-7003"));
+        assert!(!csv_str.contains("OTHER-TENANT-7004"));
     }
 }
