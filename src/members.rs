@@ -438,7 +438,7 @@ mod tests {
             let _ = server_io.flush().await;
             while server_io.read(&mut buf).await.unwrap_or(0) > 0 {
                 let _ = server_io
-                    .write_all(b"E\x00\x00\x00\x16SERROR\x00Mmock\x00\x00Z\x00\x00\x00\x05I")
+                    .write_all(b"E\x00\x00\x00\x12SERROR\x00Mmock\x00\x00Z\x00\x00\x00\x05I")
                     .await;
                 let _ = server_io.flush().await;
             }
