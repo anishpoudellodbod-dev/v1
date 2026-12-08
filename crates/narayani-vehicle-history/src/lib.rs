@@ -1004,7 +1004,12 @@ impl VehicleSearchExpansion {
         }
     }
 
-    pub fn matches_vehicle_inner(&self, db_id: Option<i32>, inner: &Value) -> bool {
+    pub fn matches_identifiers(
+        &self,
+        db_id: Option<i32>,
+        vehicle_id: Option<&str>,
+        vehicle_number: Option<&str>,
+    ) -> bool {
         if self.query_raw.is_empty() {
             return false;
         }
@@ -1015,9 +1020,7 @@ impl VehicleSearchExpansion {
             }
         }
 
-        let (vid, vnum, vnorm) = extract_vehicle_identifiers(inner);
-
-        if let Some(vid_str) = vid.as_deref() {
+        if let Some(vid_str) = vehicle_id.map(str::trim).filter(|s| !s.is_empty()) {
             if self
                 .matched_vehicle_ids
                 .iter()
@@ -1027,6 +1030,37 @@ impl VehicleSearchExpansion {
             }
         }
 
+        if let Some(raw) = vehicle_number.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(q_vn) = self.query_parsed.as_ref() {
+                if narayani_plate::parse_vehicle_number(raw).as_ref() == Some(q_vn) {
+                    return true;
+                }
+            }
+            if let Some(norm) = normalize_vehicle_number(raw) {
+                if self.matched_norm_numbers.contains(&norm)
+                    || self.matched_canonical_norms.contains(&norm)
+                {
+                    return true;
+                }
+            }
+            if let Some(canon_norm) = narayani_plate::canonical_normalized_key(raw) {
+                if self.matched_canonical_norms.contains(&canon_norm)
+                    || self.matched_norm_numbers.contains(&canon_norm)
+                {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    pub fn matches_vehicle_inner(&self, db_id: Option<i32>, inner: &Value) -> bool {
+        if self.query_raw.is_empty() {
+            return false;
+        }
+
+        let (vid, vnum, vnorm) = extract_vehicle_identifiers(inner);
         let raw_num = vnum
             .as_deref()
             .or_else(|| {
@@ -1036,24 +1070,13 @@ impl VehicleSearchExpansion {
                     .and_then(Value::as_str)
             });
 
-        if let (Some(q_vn), Some(raw)) = (self.query_parsed.as_ref(), raw_num) {
-            if narayani_plate::parse_vehicle_number(raw).as_ref() == Some(q_vn) {
-                return true;
-            }
+        if self.matches_identifiers(db_id, vid.as_deref(), raw_num) {
+            return true;
         }
 
         if let Some(norm) = vnorm.as_deref() {
             if self.matched_norm_numbers.contains(norm)
                 || self.matched_canonical_norms.contains(norm)
-            {
-                return true;
-            }
-        }
-
-        if let Some(canon_norm) = raw_num.and_then(narayani_plate::canonical_normalized_key)
-        {
-            if self.matched_canonical_norms.contains(&canon_norm)
-                || self.matched_norm_numbers.contains(&canon_norm)
             {
                 return true;
             }
@@ -1724,18 +1747,50 @@ impl VehicleHistoryLatestNumberIndex {
     }
 }
 
-pub fn apply_latest_vehicle_number_to_resource(
-    res: &mut DatabaseResource,
+fn write_latest_vehicle_number_fields(
+    map: &mut serde_json::Map<String, Value>,
+    latest: String,
+    insert_if_missing: bool,
+) {
+    let has_pascal = map.contains_key("VehicleNumber");
+    let has_camel = map.contains_key("vehicleNumber");
+    if has_pascal {
+        map.insert("VehicleNumber".to_string(), Value::String(latest.clone()));
+    }
+    if has_camel {
+        map.insert("vehicleNumber".to_string(), Value::String(latest.clone()));
+    }
+    if insert_if_missing && !has_pascal && !has_camel {
+        let key = if map.contains_key("VehicleId") || map.contains_key("NormalizedVehicleNumber") {
+            "VehicleNumber"
+        } else {
+            "vehicleNumber"
+        };
+        map.insert(key.to_string(), Value::String(latest.clone()));
+    }
+
+    let norm_val = normalize_vehicle_number(&latest).unwrap_or(latest);
+    if map.contains_key("NormalizedVehicleNumber") {
+        map.insert(
+            "NormalizedVehicleNumber".to_string(),
+            Value::String(norm_val.clone()),
+        );
+    }
+    if map.contains_key("normalizedVehicleNumber") {
+        map.insert(
+            "normalizedVehicleNumber".to_string(),
+            Value::String(norm_val),
+        );
+    }
+}
+
+pub fn apply_latest_vehicle_number_to_vehicle_value(
+    inner: &mut Value,
+    db_id: Option<i32>,
+    is_member: bool,
     index: &VehicleHistoryLatestNumberIndex,
 ) -> bool {
     let latest = {
-        let Some(inner) = res.inner_content.as_ref() else {
-            return false;
-        };
-        let is_member = res.resource_name == Some(ResourceName::MemberResource);
-        let db_id = (res.resource_name == Some(ResourceName::VehicleResource))
-            .then_some(res.id)
-            .flatten();
         let vehicle_id = extract_string_or_int(inner.get("VehicleId"))
             .or_else(|| extract_string_or_int(inner.get("vehicleId")))
             .or_else(|| {
@@ -1763,41 +1818,59 @@ pub fn apply_latest_vehicle_number_to_resource(
         resolved
     };
 
+    let Some(Value::Object(map)) = inner.as_object_mut() else {
+        return false;
+    };
+    write_latest_vehicle_number_fields(map, latest, true);
+    true
+}
+
+pub fn apply_latest_vehicle_number_to_resource(
+    res: &mut DatabaseResource,
+    index: &VehicleHistoryLatestNumberIndex,
+) -> bool {
+    let is_member = res.resource_name == Some(ResourceName::MemberResource);
+    let db_id = (res.resource_name == Some(ResourceName::VehicleResource))
+        .then_some(res.id)
+        .flatten();
+    let Some(inner) = res.inner_content.as_mut() else {
+        return false;
+    };
+    apply_latest_vehicle_number_to_vehicle_value(inner, db_id, is_member, index)
+}
+
+pub fn apply_latest_vehicle_number_to_bill_resource(
+    res: &mut DatabaseResource,
+    index: &VehicleHistoryLatestNumberIndex,
+) -> bool {
+    let latest = {
+        let Some(inner) = res.inner_content.as_ref() else {
+            return false;
+        };
+        let (vid_opt, vnum_opt) = narayani_core::extract_bill_vehicle(inner);
+        let tqms_vid = if vid_opt.is_none() {
+            extract_string_or_int(inner.pointer("/vehicle/tqmsVehicleId"))
+        } else {
+            None
+        };
+        let lookup_vid = vid_opt.as_deref().or(tqms_vid.as_deref());
+        let Some(resolved) = index.resolve_latest_vehicle_number(None, lookup_vid, vnum_opt) else {
+            return false;
+        };
+        let trimmed = resolved.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        trimmed.to_string()
+    };
+
     let Some(Value::Object(map)) = res.inner_content.as_mut() else {
         return false;
     };
-
-    let has_pascal = map.contains_key("VehicleNumber");
-    let has_camel = map.contains_key("vehicleNumber");
-    if has_pascal {
-        map.insert("VehicleNumber".to_string(), Value::String(latest.clone()));
+    write_latest_vehicle_number_fields(map, latest.clone(), false);
+    if let Some(Value::Object(veh_map)) = map.get_mut("vehicle") {
+        write_latest_vehicle_number_fields(veh_map, latest, false);
     }
-    if has_camel {
-        map.insert("vehicleNumber".to_string(), Value::String(latest.clone()));
-    }
-    if !has_pascal && !has_camel {
-        let key = if map.contains_key("VehicleId") || map.contains_key("NormalizedVehicleNumber") {
-            "VehicleNumber"
-        } else {
-            "vehicleNumber"
-        };
-        map.insert(key.to_string(), Value::String(latest.clone()));
-    }
-
-    let norm_val = normalize_vehicle_number(&latest).unwrap_or(latest);
-    if map.contains_key("NormalizedVehicleNumber") {
-        map.insert(
-            "NormalizedVehicleNumber".to_string(),
-            Value::String(norm_val.clone()),
-        );
-    }
-    if map.contains_key("normalizedVehicleNumber") {
-        map.insert(
-            "normalizedVehicleNumber".to_string(),
-            Value::String(norm_val),
-        );
-    }
-
     true
 }
 

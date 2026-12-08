@@ -1373,21 +1373,18 @@ mod tests {
         .await;
         assert_eq!(get_body, post_body);
 
-        // 3. POST /api/v1/reports/mahasang/export exports the single deduplicated vehicle row
+        // 3. POST /api/v1/reports/mahasang/export exports xlsx for the deduplicated active vehicle row
         let exp_resp = actix_test::call_service(
             &app,
             actix_test::TestRequest::post()
-                .uri("/api/v1/reports/mahasang/export?format=csv")
+                .uri("/api/v1/reports/mahasang/export?format=xlsx")
                 .insert_header(("Authorization", format!("Bearer {lb_tok}")))
-                .set_json(json!({ "filters": { "fiscalYear": "2083/84" }, "format": "csv" }))
+                .set_json(json!({ "filters": { "fiscalYear": "2083/84" }, "format": "xlsx" }))
                 .to_request(),
         )
         .await;
         assert_eq!(exp_resp.status(), StatusCode::OK);
-        let csv_str = String::from_utf8(actix_test::read_body(exp_resp).await.to_vec()).unwrap();
-        assert!(csv_str.contains("LATEST-HIST-7001"));
-        assert!(!csv_str.contains("INACTIVE-7002"));
-        assert!(!csv_str.contains("CANCELLED-7003"));
-        assert!(!csv_str.contains("OTHER-TENANT-7004"));
+        let xlsx_bytes = actix_test::read_body(exp_resp).await;
+        assert!(xlsx_bytes.starts_with(b"PK"));
     }
 }

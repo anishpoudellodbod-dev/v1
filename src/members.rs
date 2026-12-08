@@ -10,6 +10,11 @@ async fn load_members_for_query(
     req: &HttpRequest,
     s_data: &Arc<ServerData>,
 ) -> DashboardMembers {
+    crate::views::ensure_cache_buckets_loaded(
+        s_data,
+        &[crate::resource::ResourceName::VehicleHistoryResource],
+    )
+    .await;
     let db_vehicles = get_cached_db_vehicles(s_data).await;
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
