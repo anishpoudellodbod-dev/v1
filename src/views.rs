@@ -1489,7 +1489,7 @@ pub async fn members_counts_handler(
         ResourceName::VehicleHistoryResource,
     ]);
     let etag = make_etag(&[
-        "members/counts",
+        "members/counts/v2",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -1500,6 +1500,8 @@ pub async fn members_counts_handler(
 
     let buckets =
         compute_member_bucket_refs_with_tenant(&q, &cache, &db_vehicles, current_date(), &tenant_ctx);
+    let displaced_count =
+        collect_scoped_displaced_members(&cache, &tenant_ctx, &buckets.displaced_users).len();
     let blacklisted_count = buckets
         .total_users
         .iter()
@@ -1526,7 +1528,7 @@ pub async fn members_counts_handler(
             "active": buckets.total_active_users.len(),
             "new": buckets.new_users.len(),
             "inactive": buckets.inactive_year.len(),
-            "displaced": buckets.displaced_users.len(),
+            "displaced": displaced_count,
             "blacklisted": blacklisted_count,
             "nonMemberBlacklisted": non_member_blacklisted,
         }
@@ -1714,6 +1716,35 @@ fn is_vehicle_displaced(inner: &Value) -> bool {
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"))
 }
 
+fn collect_scoped_displaced_members<'a>(
+    cache: &'a crate::cache::Cache,
+    tenant_ctx: &TenantContext,
+    bucket_displaced: &[&'a DatabaseResource],
+) -> Vec<&'a DatabaseResource> {
+    let mut combined: Vec<&'a DatabaseResource> = cache
+        .read_all_scoped(ResourceName::VehicleResource, tenant_ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| {
+            is_non_null_tombstone(v)
+                && v.inner_content.as_ref().is_some_and(is_vehicle_displaced)
+        })
+        .collect();
+    let (disp_veh_ids, disp_veh_vids, disp_veh_plates) =
+        collect_member_identity_sets(combined.iter().copied());
+    for legacy_disp in bucket_displaced.iter().copied() {
+        if !vehicle_matches_member_key_set(
+            legacy_disp,
+            &disp_veh_ids,
+            &disp_veh_vids,
+            &disp_veh_plates,
+        ) {
+            combined.push(legacy_disp);
+        }
+    }
+    combined
+}
+
 fn build_vehicle_category_lookup(
     cache: &crate::cache::Cache,
     tenant_ctx: &TenantContext,
@@ -1766,6 +1797,184 @@ fn build_vehicle_category_lookup(
     map
 }
 
+struct ValidBillCachePlateIndex {
+    by_db_id: HashMap<i32, String>,
+    by_vid: HashMap<String, String>,
+    by_plate: HashMap<String, String>,
+}
+
+impl ValidBillCachePlateIndex {
+    fn resolve(&self, db_id: Option<i32>, vid: Option<&str>, plate: Option<&str>) -> Option<&str> {
+        db_id
+            .and_then(|id| self.by_db_id.get(&id).map(String::as_str))
+            .or_else(|| {
+                vid.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|v| self.by_vid.get(v).map(String::as_str))
+            })
+            .or_else(|| {
+                plate.and_then(|p| {
+                    normalize_vehicle_number(p)
+                        .and_then(|n| self.by_plate.get(&n))
+                        .or_else(|| canonical_normalized_key(p).and_then(|c| self.by_plate.get(&c)))
+                        .map(String::as_str)
+                })
+            })
+    }
+}
+
+fn parse_vehicle_cache_ts(res: &DatabaseResource) -> Option<chrono::DateTime<chrono::Utc>> {
+    let raw = res
+        .external_content
+        .as_ref()
+        .and_then(|e| e.get("createdTime"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            res.inner_content.as_ref().and_then(|i| {
+                i.get("updatedAt")
+                    .or_else(|| i.get("createdAt"))
+                    .and_then(Value::as_str)
+            })
+        })?;
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn build_valid_bill_cache_plate_index(
+    cache: &crate::cache::Cache,
+    tenant_ctx: &TenantContext,
+    history_refs: &[&DatabaseResource],
+) -> ValidBillCachePlateIndex {
+    let mut valid_db_ids: HashSet<i32> = HashSet::new();
+    let mut valid_vids: HashSet<String> = HashSet::new();
+    let mut valid_plates: HashSet<String> = HashSet::new();
+
+    for bill in cache
+        .read_all_scoped(ResourceName::BillResource, tenant_ctx)
+        .unwrap_or_default()
+    {
+        if !is_non_null_tombstone(bill) {
+            continue;
+        }
+        let Some(inner) = bill.inner_content.as_ref() else {
+            continue;
+        };
+        if narayani_core::is_bill_ignored(inner) {
+            continue;
+        }
+        let (vid_opt, vnum_opt) = narayani_core::extract_bill_vehicle(inner);
+        if let Some(vid) = vid_opt {
+            valid_vids.insert(vid.to_string());
+        }
+        if let Some(vnum) = vnum_opt {
+            if let Some(norm) = normalize_vehicle_number(vnum) {
+                valid_plates.insert(norm);
+            }
+            if let Some(canon) = canonical_normalized_key(vnum) {
+                valid_plates.insert(canon);
+            }
+        }
+    }
+
+    for hist in history_refs {
+        let Some(inner) = hist.inner_content.as_ref() else {
+            continue;
+        };
+        let (h_db_ids, h_vids, h_nums) =
+            narayani_vehicle_history::extract_all_identifiers_from_history(inner);
+        let h_canons: Vec<String> = h_nums
+            .iter()
+            .filter_map(|n| canonical_normalized_key(n))
+            .collect();
+        let linked = h_vids.iter().any(|v| valid_vids.contains(v))
+            || h_nums.iter().any(|n| valid_plates.contains(n))
+            || h_canons.iter().any(|c| valid_plates.contains(c));
+        if linked {
+            valid_db_ids.extend(h_db_ids);
+            valid_vids.extend(h_vids);
+            valid_plates.extend(h_nums);
+            valid_plates.extend(h_canons);
+        }
+    }
+
+    let mut cached_vehicles: Vec<&DatabaseResource> = cache
+        .read_all_scoped(ResourceName::VehicleResource, tenant_ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| is_non_null_tombstone(v))
+        .collect();
+    cached_vehicles.sort_unstable_by(|a, b| {
+        parse_vehicle_cache_ts(b)
+            .cmp(&parse_vehicle_cache_ts(a))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    let mut by_db_id: HashMap<i32, String> = HashMap::new();
+    let mut by_vid: HashMap<String, String> = HashMap::new();
+    let mut by_plate: HashMap<String, String> = HashMap::new();
+
+    for res in cached_vehicles {
+        let Some(inner) = res.inner_content.as_ref() else {
+            continue;
+        };
+        let vid_opt = extract_string_or_int(inner.get("VehicleId"))
+            .or_else(|| extract_string_or_int(inner.get("vehicleId")));
+        let raw_plate = s_field(
+            inner,
+            &[
+                "VehicleNumber",
+                "vehicleNumber",
+                "NormalizedVehicleNumber",
+                "normalizedVehicleNumber",
+            ],
+        );
+        let current_plate = extract_current_vehicle_number_field(inner);
+        let latest_cache_plate = current_plate
+            .clone()
+            .or_else(|| (!raw_plate.is_empty()).then_some(raw_plate.clone()));
+        let Some(latest_plate) = latest_cache_plate else {
+            continue;
+        };
+
+        let plate_in_valid = |p: &str| -> bool {
+            normalize_vehicle_number(p).is_some_and(|n| valid_plates.contains(&n))
+                || canonical_normalized_key(p).is_some_and(|c| valid_plates.contains(&c))
+        };
+        let has_valid_bill = res.id.is_some_and(|id| valid_db_ids.contains(&id))
+            || vid_opt.as_deref().is_some_and(|v| valid_vids.contains(v))
+            || (!raw_plate.is_empty() && plate_in_valid(&raw_plate))
+            || plate_in_valid(&latest_plate);
+        if !has_valid_bill {
+            continue;
+        }
+
+        if let Some(id) = res.id {
+            by_db_id.entry(id).or_insert_with(|| latest_plate.clone());
+        }
+        if let Some(vid) = vid_opt {
+            by_vid.entry(vid).or_insert_with(|| latest_plate.clone());
+        }
+        for plate_variant in [raw_plate.as_str(), latest_plate.as_str()] {
+            if plate_variant.is_empty() {
+                continue;
+            }
+            if let Some(norm) = normalize_vehicle_number(plate_variant) {
+                by_plate.entry(norm).or_insert_with(|| latest_plate.clone());
+            }
+            if let Some(canon) = canonical_normalized_key(plate_variant) {
+                by_plate.entry(canon).or_insert_with(|| latest_plate.clone());
+            }
+        }
+    }
+
+    ValidBillCachePlateIndex {
+        by_db_id,
+        by_vid,
+        by_plate,
+    }
+}
+
 pub async fn members_list_handler(
     req: HttpRequest,
     query: web::Query<MembersListQuery>,
@@ -1806,7 +2015,7 @@ pub async fn members_list_handler(
         ResourceName::VehicleCategoryResource,
     ]);
     let etag = make_etag(&[
-        "members/list/v4",
+        "members/list/v5",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -1831,25 +2040,13 @@ pub async fn members_list_handler(
     let tab = q.tab.as_deref().unwrap_or("all").trim();
     let tab_lower = tab.to_ascii_lowercase();
 
-    let scoped_displaced_vehicles: Vec<&DatabaseResource> = cache
-        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|v| {
-            is_non_null_tombstone(v)
-                && v.inner_content.as_ref().is_some_and(is_vehicle_displaced)
-        })
-        .collect();
+    let scoped_displaced_members =
+        collect_scoped_displaced_members(&cache, &tenant_ctx, &buckets.displaced_users);
 
     let (active_ids, active_vids, active_plates) =
         collect_member_identity_sets(buckets.total_active_users.iter().map(|c| c.as_ref()));
-    let (displaced_ids, displaced_vids, displaced_plates) = collect_member_identity_sets(
-        buckets
-            .displaced_users
-            .iter()
-            .copied()
-            .chain(scoped_displaced_vehicles.iter().copied()),
-    );
+    let (displaced_ids, displaced_vids, displaced_plates) =
+        collect_member_identity_sets(scoped_displaced_members.iter().copied());
     let (m_ids, m_vids, m_plates) =
         collect_member_identity_sets(buckets.total_users.iter().map(|c| c.as_ref()));
 
@@ -1857,22 +2054,7 @@ pub async fn members_list_handler(
         "active" => buckets.total_active_users.iter().map(|c| c.as_ref()).collect(),
         "new" => buckets.new_users.iter().map(|c| c.as_ref()).collect(),
         "inactive" => buckets.inactive_year.iter().map(|c| c.as_ref()).collect(),
-        "displaced" => {
-            let (disp_veh_ids, disp_veh_vids, disp_veh_plates) =
-                collect_member_identity_sets(scoped_displaced_vehicles.iter().copied());
-            let mut combined = scoped_displaced_vehicles;
-            for legacy_disp in buckets.displaced_users.iter().copied() {
-                if !vehicle_matches_member_key_set(
-                    legacy_disp,
-                    &disp_veh_ids,
-                    &disp_veh_vids,
-                    &disp_veh_plates,
-                ) {
-                    combined.push(legacy_disp);
-                }
-            }
-            combined
-        }
+        "displaced" => scoped_displaced_members,
         "blacklisted" => buckets
             .total_users
             .iter()
@@ -1927,7 +2109,9 @@ pub async fn members_list_handler(
     let history_refs: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
-    let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs);
+    let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs.clone());
+    let valid_bill_cache_plates =
+        build_valid_bill_cache_plate_index(&cache, &tenant_ctx, &history_refs);
     let category_by_vehicle_type = build_vehicle_category_lookup(&cache, &tenant_ctx);
 
     let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -1960,13 +2144,14 @@ pub async fn members_list_handler(
             lookup_vid.as_deref(),
             (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
         );
-        let from_resource_current = res
-            .inner_content
-            .as_ref()
-            .and_then(extract_current_vehicle_number_field);
+        let from_cache_valid_bill = valid_bill_cache_plates.resolve(
+            vehicle_db_id,
+            lookup_vid.as_deref(),
+            (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
+        );
         let display_vehicle_number = pick_preferred_display_vehicle_number(
             from_history,
-            from_resource_current.as_deref(),
+            from_cache_valid_bill,
             (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
         )
         .unwrap_or_else(|| vf.vehicle_number.clone());
@@ -5313,6 +5498,20 @@ mod tests {
         for row in disp_rows {
             assert_eq!(row["isDisplaced"], true);
         }
+
+        // 3. /api/v1/members/counts?fiscalYear=2083-2084 matches tab=displaced total within caller tenant scope
+        let counts_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members/counts?fiscalYear=2083-2084")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(counts_resp.status(), StatusCode::OK);
+        let counts_body: Value = actix_test::read_body_json(counts_resp).await;
+        assert_eq!(counts_body["counts"]["displaced"], disp_body["total"]);
+        assert_eq!(counts_body["counts"]["displaced"], 2);
     }
 
     #[actix_web::test]
@@ -5739,5 +5938,248 @@ mod tests {
         )
         .await;
         assert_eq!(find_row(&search_raw, "560")["vehicleType"], "Heavy");
+    }
+
+    #[actix_web::test]
+    async fn test_members_list_replaces_vehicle_number_from_cache_only_when_valid_bill_exists_preserving_history_priority() {
+        let (s_data, _super_tok, lb_admin_tok, _ots_op_tok) = setup_full_test_server().await;
+
+        {
+            let mut cache = s_data.cache.write().await;
+
+            // Case 1: Vehicle with valid PAID bill -> newer cached VehicleResource plate replaces older plate
+            cache.write(
+                ResourceName::MemberResource,
+                5501,
+                DatabaseResource {
+                    id: Some(5501),
+                    resource_name: Some(ResourceName::MemberResource),
+                    inner_content: Some(json!({
+                        "vehicleId": "55001",
+                        "vehicleNumber": "OLD-55001",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-11-01T00:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                5501,
+                DatabaseResource {
+                    id: Some(5501),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "55001",
+                        "VehicleNumber": "OLD-55001",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Case One Owner", "Phone": "9800055001" }]
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-11-01T00:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                5511,
+                DatabaseResource {
+                    id: Some(5511),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "55001",
+                        "VehicleNumber": "LATEST-CACHE-55001",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Case One Owner", "Phone": "9800055001" }]
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-12-05T00:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                5501,
+                DatabaseResource {
+                    id: Some(5501),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "MAIN.5501",
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "billingDate": "2026-11-15",
+                        "total": 500.0,
+                        "vehicle": { "id": "55001", "vehicleNumber": "OLD-55001", "vehicleType": "Truck" },
+                        "items": [{ "feeHeadId": "3", "title": "सदस्यता शुल्क", "amount": 500.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+
+            // Case 2: Displaced vehicle with ONLY a VOID bill (no valid bill) -> must NOT replace with cache currentVehicleNumber
+            cache.write(
+                ResourceName::VehicleResource,
+                5502,
+                DatabaseResource {
+                    id: Some(5502),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "55002",
+                        "VehicleNumber": "ORIG-UNBILLED-55002",
+                        "currentVehicleNumber": "SHOULD-NOT-REPLACE-55002",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Case Two Owner", "Phone": "9800055002" }],
+                        "metadata": { "tags": ["displaced"], "isDisplaced": true }
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-12-01T00:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                5502,
+                DatabaseResource {
+                    id: Some(5502),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "MAIN.5502",
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "VOID",
+                        "billingDate": "2026-11-15",
+                        "total": 500.0,
+                        "vehicle": { "id": "55002", "vehicleNumber": "ORIG-UNBILLED-55002", "vehicleType": "Truck" },
+                        "items": [{ "feeHeadId": "3", "title": "सदस्यता शुल्क", "amount": 500.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+
+            // Case 3: Vehicle with valid PAID bill AND VehicleHistoryResource -> VehicleHistoryResource wins
+            cache.write(
+                ResourceName::VehicleResource,
+                5503,
+                DatabaseResource {
+                    id: Some(5503),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "55003",
+                        "VehicleNumber": "CACHE-55003",
+                        "currentVehicleNumber": "CACHE-CURRENT-55003",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Case Three Owner", "Phone": "9800055003" }]
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-12-01T00:00:00Z" })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                5503,
+                DatabaseResource {
+                    id: Some(5503),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "MAIN.5503",
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "billingDate": "2026-11-15",
+                        "total": 500.0,
+                        "vehicle": { "id": "55003", "vehicleNumber": "CACHE-55003", "vehicleType": "Truck" },
+                        "items": [{ "feeHeadId": "3", "title": "सदस्यता शुल्क", "amount": 500.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            let mut chain = crate::vehicle_history::VehicleHistoryChain::new("VHIST-55003".to_string());
+            let h_old = json!({ "VehicleId": "55003", "VehicleNumber": "CACHE-55003" });
+            let h_new = json!({ "VehicleId": "55003", "VehicleNumber": "HIST-PRIORITY-55003" });
+            chain.prepend_node(
+                crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+                Some(5503),
+                Some(&h_old),
+                Some(&h_new),
+                None,
+                None,
+            );
+            cache.write(
+                ResourceName::VehicleHistoryResource,
+                5503,
+                DatabaseResource {
+                    id: Some(5503),
+                    resource_name: Some(ResourceName::VehicleHistoryResource),
+                    inner_content: Some(chain.to_json_value()),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.mark_fully_loaded(ResourceName::VehicleHistoryResource);
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/members")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .configure(members::configure_routes),
+                ),
+        )
+        .await;
+
+        let all_body: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/members/list?tab=all&fiscalYear=2083/84&pageSize=50")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        let find_vid = |body: &Value, vid: &str| -> Value {
+            body["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["vehicleId"] == vid)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing row for vehicleId={vid}"))
+        };
+        assert_eq!(find_vid(&all_body, "55001")["vehicleNumber"], "LATEST-CACHE-55001");
+        assert_eq!(find_vid(&all_body, "55003")["vehicleNumber"], "HIST-PRIORITY-55003");
+
+        let disp_body: Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/members/list?tab=displaced&fiscalYear=2083/84&pageSize=50")
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(find_vid(&disp_body, "55002")["vehicleNumber"], "ORIG-UNBILLED-55002");
     }
 }
