@@ -1000,12 +1000,6 @@ pub async fn dashboard_overview_handler(
             .collect()
     };
 
-    let latest_plate_index = VehicleHistoryLatestNumberIndex::build(
-        cache
-            .read_all(ResourceName::VehicleHistoryResource)
-            .unwrap_or_default(),
-    );
-
     matching_receipts.sort_by(|a, b| {
         b.payment_date
             .cmp(&a.payment_date)
@@ -1016,11 +1010,10 @@ pub async fn dashboard_overview_handler(
         .into_iter()
         .take(10)
         .map(|r| {
-            let display_vehicle_number = resolve_receipt_display_vehicle_number(r, &latest_plate_index);
             json!({
                 "id": r.receipt_id.to_string(),
                 "receiptNumber": r.receipt_number,
-                "vehicleNumber": display_vehicle_number,
+                "vehicleNumber": r.vehicle_number,
                 "customerName": r.customer_name,
                 "totalAmount": round2(r.total_amount),
                 "billingDate": r.billing_date_str,
@@ -1104,20 +1097,6 @@ fn printed_copy_count_for_bill(bill_res: Option<&DatabaseResource>) -> usize {
         .unwrap_or(0)
 }
 
-fn resolve_receipt_display_vehicle_number(
-    r: &ProjectedReceipt,
-    latest_plate_index: &VehicleHistoryLatestNumberIndex,
-) -> String {
-    latest_plate_index
-        .resolve_latest_vehicle_number(
-            None,
-            (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
-            (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
-        )
-        .map(str::to_string)
-        .unwrap_or_else(|| r.vehicle_number.clone())
-}
-
 fn resolve_vehicle_display_number(
     res: &DatabaseResource,
     vf: &VehicleProjectedFields,
@@ -1183,7 +1162,7 @@ pub async fn bills_list_handler(
         ResourceName::VehicleHistoryResource,
     ]);
     let etag = make_etag(&[
-        "bills/list/v2",
+        "bills/list/v3",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         caller.assigned_branch_name.as_deref().unwrap_or(""),
@@ -1291,11 +1270,16 @@ pub async fn bills_list_handler(
         if !dr.matches_receipt(r, basis, false) {
             continue;
         }
-        let display_vehicle_number =
-            resolve_receipt_display_vehicle_number(r, &latest_plate_index);
         if let Some(ref sl) = search_lower {
+            let latest_plate = latest_plate_index
+                .resolve_latest_vehicle_number(
+                    None,
+                    (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
+                    (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
+                )
+                .unwrap_or(r.vehicle_number.as_str());
             let mut hit = r.receipt_number.to_ascii_lowercase().contains(sl)
-                || display_vehicle_number.to_ascii_lowercase().contains(sl)
+                || latest_plate.to_ascii_lowercase().contains(sl)
                 || r.vehicle_number.to_ascii_lowercase().contains(sl)
                 || r.customer_phone.to_ascii_lowercase().contains(sl)
                 || r.branch_name.to_ascii_lowercase().contains(sl);
@@ -1308,7 +1292,7 @@ pub async fn bills_list_handler(
             }
             if !hit {
                 if let Some(ref sp) = search_plate {
-                    hit = normalize_vehicle_search(&display_vehicle_number).contains(sp)
+                    hit = normalize_vehicle_search(latest_plate).contains(sp)
                         || r.vehicle_number_norm.contains(sp)
                         || normalize_vehicle_search(&r.vehicle_number).contains(sp);
                 }
@@ -1327,7 +1311,7 @@ pub async fn bills_list_handler(
             }
         }
 
-        matched.push((r.as_ref(), display_vehicle_number));
+        matched.push((r.as_ref(), r.vehicle_number.clone()));
     }
 
     let sort_desc = !q
@@ -3432,7 +3416,7 @@ pub async fn bills_by_vehicle_handler(
         ResourceName::VehicleHistoryResource,
     ]);
     let etag = make_etag(&[
-        "bills/by-vehicle/v3",
+        "bills/by-vehicle/v4",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -3640,14 +3624,6 @@ pub async fn bills_by_vehicle_handler(
     let total = matched.len();
     if let Some(lim) = q.limit {
         matched.truncate(lim.max(1));
-    }
-
-    let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
-    for bill in &mut matched {
-        narayani_vehicle_history::apply_latest_vehicle_number_to_bill_resource(
-            bill,
-            &latest_plate_index,
-        );
     }
 
     let payload = json!({
@@ -5186,8 +5162,8 @@ mod tests {
             .iter()
             .filter_map(|r| r["vehicleNumber"].as_str().map(String::from))
             .collect();
-        assert!(blist_nums.contains(&"Province-5-01-GA-9990".to_string()));
-        assert!(!blist_nums.contains(&"RA-9-GA-9990".to_string()));
+        assert!(blist_nums.contains(&"RA-9-GA-9990".to_string()));
+        assert!(!blist_nums.contains(&"Province-5-01-GA-9990".to_string()));
 
         let blist_search: Value = actix_test::read_body_json(
             actix_test::call_service(
@@ -5205,7 +5181,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .all(|r| r["vehicleNumber"] == "Province-5-01-GA-9990"));
+            .all(|r| r["vehicleNumber"] == "RA-9-GA-9990"));
 
         let by_vehicle: Value = actix_test::read_body_json(
             actix_test::call_service(
@@ -5220,7 +5196,7 @@ mod tests {
         .await;
         assert_eq!(
             by_vehicle["items"][0]["inner_content"]["vehicle"]["vehicleNumber"],
-            "Province-5-01-GA-9990"
+            "RA-9-GA-9990"
         );
 
         let ov: Value = actix_test::read_body_json(
@@ -5240,8 +5216,8 @@ mod tests {
             .iter()
             .filter_map(|r| r["vehicleNumber"].as_str().map(String::from))
             .collect();
-        assert!(ov_plates.contains(&"Province-5-01-GA-9990".to_string()));
-        assert!(!ov_plates.contains(&"RA-9-GA-9990".to_string()));
+        assert!(ov_plates.contains(&"RA-9-GA-9990".to_string()));
+        assert!(!ov_plates.contains(&"Province-5-01-GA-9990".to_string()));
 
         // Generic /api/v1/read/VehicleResource/all STILL returns raw unchanged stored data
         let req_read = actix_test::TestRequest::get()
@@ -7206,13 +7182,21 @@ mod tests {
                 .map(|b| b["inner_content"]["receiptNumber"].as_str().unwrap().to_string())
                 .collect();
             assert_eq!(receipts, expected_receipts);
-            for item in items {
-                if let Some(vn) = item["inner_content"]["vehicle"]["vehicleNumber"].as_str() {
-                    if !vn.is_empty() {
-                        assert_eq!(vn, "Province-3-01-001-KHA-2222");
-                    }
-                }
-            }
+            let plates: Vec<Option<&str>> = items
+                .iter()
+                .map(|b| b["inner_content"]["vehicle"]["vehicleNumber"].as_str())
+                .collect();
+            assert_eq!(
+                plates,
+                vec![
+                    Some("Province-3-01-001-KHA-2222"),
+                    Some("BA-1-KHA-1111"),
+                    Some(""),
+                    None,
+                    Some("BA-१-KHA-११११"),
+                    Some("BA-1-KHA-1111"),
+                ]
+            );
         }
 
         let limited_resp = actix_test::call_service(
