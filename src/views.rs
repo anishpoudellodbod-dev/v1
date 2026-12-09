@@ -2916,8 +2916,8 @@ pub async fn vehicles_compliance_arrears_handler(
         ResourceName::VehicleHistoryResource,
     ]);
     let comp_ver = crate::tqms_integration::compliance_cache_version().to_string();
-    let etag = make_etag(&[
-        "vehicles/compliance/arrears/v2",
+    let mut etag = make_etag(&[
+        "vehicles/compliance/arrears/v3",
         &ver_fp,
         &comp_ver,
         &format!("{tenant_ctx:?}"),
@@ -3000,17 +3000,20 @@ pub async fn vehicles_compliance_arrears_handler(
             )
         });
 
-        let ttl_comp = if is_doc_view {
-            crate::tqms_integration::get_cached_compliance_for_plate(
-                &s_data,
-                &display_vehicle_number,
-            )
-            .or_else(|| {
-                crate::tqms_integration::get_cached_compliance_for_plate(&s_data, &vf.vehicle_number)
-            })
-        } else {
-            None
-        };
+        let ttl_comp = crate::tqms_integration::get_cached_compliance_for_plate(
+            &s_data,
+            &display_vehicle_number,
+        )
+        .or_else(|| {
+            crate::tqms_integration::get_cached_compliance_for_plate(&s_data, &vf.vehicle_number)
+        });
+        let ttl_docs = crate::tqms_integration::get_cached_documents_for_plate(
+            &s_data,
+            &display_vehicle_number,
+        )
+        .or_else(|| {
+            crate::tqms_integration::get_cached_documents_for_plate(&s_data, &vf.vehicle_number)
+        });
         let local_comp =
             crate::tqms_integration::extract_normalized_compliance_from_vehicle(inner);
         let effective_comp = if let Some(ref c) = ttl_comp {
@@ -3024,7 +3027,7 @@ pub async fn vehicles_compliance_arrears_handler(
             local_comp
         };
         let row_hydrated = !is_doc_view
-            || ttl_comp.is_some()
+            || ttl_docs.is_some()
             || crate::tqms_integration::has_sufficient_document_compliance(
                 &effective_comp,
                 &view_lower,
@@ -3141,6 +3144,7 @@ pub async fn vehicles_compliance_arrears_handler(
             "complianceStatus": comp_status,
             "complianceHydrated": row_hydrated,
             "compliance": effective_comp,
+            "vehicleDocuments": ttl_docs.unwrap_or_else(|| json!([])),
             "overdueDays": overdue_days.unwrap_or(0),
         }));
     }
@@ -3202,34 +3206,38 @@ pub async fn vehicles_compliance_arrears_handler(
     let mut rows: Vec<Value> = rows_slice.to_vec();
     drop(cache);
 
-    if is_doc_view && hydrate_compliance {
+    if hydrate_compliance && s_data.tqms_client.base_url_key().is_some() {
         let missing_plates: Vec<String> = rows
             .iter()
-            .filter(|r| {
-                !r["complianceHydrated"].as_bool().unwrap_or(false)
-                    && !crate::tqms_integration::has_sufficient_document_compliance(
-                        &r["compliance"],
-                        &view_lower,
-                    )
-            })
             .filter_map(|r| non_empty_opt(r["vehicleNumber"].as_str()).map(String::from))
+            .filter(|plate| {
+                crate::tqms_integration::get_cached_documents_for_plate(&s_data, plate).is_none()
+            })
             .collect();
 
         if !missing_plates.is_empty() {
             let hydrated_map =
-                crate::tqms_integration::hydrate_vehicle_compliance_batch(&s_data, &missing_plates)
-                    .await;
+                crate::tqms_integration::hydrate_vehicle_compliance_and_documents_batch(
+                    &s_data,
+                    &missing_plates,
+                )
+                .await;
             if !hydrated_map.is_empty() {
                 for row in &mut rows {
                     let plate = row["vehicleNumber"].as_str().unwrap_or("").to_string();
-                    if let Some(fresh_comp) = hydrated_map.get(&plate) {
-                        let merged = row["compliance"].clone().pipe_merge_sections(fresh_comp);
-                        let (exp_str, exp_date, comp_st) =
+                    if let Some(fresh) = hydrated_map.get(&plate) {
+                        let merged = row["compliance"]
+                            .clone()
+                            .pipe_merge_sections(&fresh.compliance);
+                        let (exp_str, exp_date, comp_st) = if is_doc_view {
                             crate::tqms_integration::extract_compliance_expiry_and_status(
                                 &merged,
                                 &view_lower,
                                 today,
-                            );
+                            )
+                        } else {
+                            (String::new(), None, "unknown")
+                        };
                         let ov = exp_date
                             .and_then(|exp| {
                                 let d = today.signed_duration_since(exp).num_days();
@@ -3238,11 +3246,16 @@ pub async fn vehicles_compliance_arrears_handler(
                             .unwrap_or(0);
                         if let Some(obj) = row.as_object_mut() {
                             obj.insert("compliance".to_string(), merged);
+                            if let Some(ref docs) = fresh.documents {
+                                obj.insert("vehicleDocuments".to_string(), docs.clone());
+                            }
                             obj.insert("complianceHydrated".to_string(), Value::Bool(true));
-                            if obj
-                                .get("expiryDate")
-                                .and_then(Value::as_str)
-                                .is_none_or(|s| s.is_empty())
+                            if is_doc_view
+                                && (!exp_str.is_empty()
+                                    || obj
+                                        .get("expiryDate")
+                                        .and_then(Value::as_str)
+                                        .is_none_or(|s| s.is_empty()))
                             {
                                 obj.insert("expiryDate".to_string(), Value::String(exp_str));
                                 obj.insert(
@@ -3254,6 +3267,14 @@ pub async fn vehicles_compliance_arrears_handler(
                         }
                     }
                 }
+                let updated_comp_ver = crate::tqms_integration::compliance_cache_version().to_string();
+                etag = make_etag(&[
+                    "vehicles/compliance/arrears/v3",
+                    &ver_fp,
+                    &updated_comp_ver,
+                    &format!("{tenant_ctx:?}"),
+                    &qfp,
+                ]);
             }
         }
     }
@@ -6612,5 +6633,209 @@ mod tests {
         assert!(boot["settingsResolved"]["billing"]["arrears"]["monthlyPaid"]
             .get("billingRuleId")
             .is_none());
+    }
+
+    #[actix_web::test]
+    async fn test_vehicles_compliance_arrears_includes_tqms_vehicle_documents() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock TQMS listener");
+        let addr = listener.local_addr().unwrap();
+
+        let docs_body = json!({
+            "Code": 200,
+            "Message": "Success",
+            "Data": [
+                {
+                    "DocumentType": "Insurance",
+                    "StartBs": "2082-01-01",
+                    "ExpiryBs": "2083-01-01",
+                    "Company": "Himalayan General",
+                    "DocumentUrl": "https://tqms.example/ins.pdf"
+                },
+                {
+                    "DocumentType": "BlueBook",
+                    "StartBs": "2082-01-01",
+                    "ExpiryBs": "2084-01-01",
+                    "DocumentUrl": "https://tqms.example/bb.pdf"
+                }
+            ]
+        });
+        let docs_body_str = docs_body.to_string();
+        let details_body_str = json!({
+            "Code": 200,
+            "Data": { "VehicleNumber": "NA-5-KHA-7777" }
+        })
+        .to_string();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let docs_str = docs_body_str.clone();
+                let det_str = details_body_str.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/documents") {
+                        docs_str
+                    } else {
+                        det_str
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (base_data, _super_tok, lb_admin_tok, _ots_op_tok) = setup_full_test_server().await;
+        {
+            let mut cache = base_data.cache.write().await;
+            cache.write(
+                ResourceName::VehicleResource,
+                7777,
+                DatabaseResource {
+                    id: Some(7777),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "7777",
+                        "VehicleNumber": "NA-5-KHA-7777",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Doc Owner", "Type": "Main Owner", "Phone": "9800000001" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                8889,
+                DatabaseResource {
+                    id: Some(8889),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "8889",
+                        "VehicleNumber": "NA-5-KHA-8889",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Unhydrated Owner", "Type": "Main Owner", "Phone": "9800000002" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+
+        let custom_state = web::Data::new(Arc::new(ServerData {
+            db: base_data.db.clone(),
+            tqms_client: Arc::new(crate::tqms_integration::TQMSClient::with_base_url_and_token(
+                format!("http://{addr}"),
+                "test-tqms-token".to_string(),
+            )),
+            cache: base_data.cache.clone(),
+        }));
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(custom_state)
+                .service(
+                    web::scope("/api/v1/vehicles")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route(
+                            "/compliance/arrears",
+                            web::get().to(vehicles_compliance_arrears_handler),
+                        ),
+                ),
+        )
+        .await;
+
+        let ins_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/vehicles/compliance/arrears?view=insurance&search=NA-5-KHA-7777")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(ins_resp.status(), StatusCode::OK);
+        let ins: Value = actix_test::read_body_json(ins_resp).await;
+        assert_eq!(ins["total"], 1);
+        assert_eq!(ins["rows"][0]["vehicleDocuments"].as_array().unwrap().len(), 2);
+        assert_eq!(ins["rows"][0]["vehicleDocuments"], docs_body["Data"]);
+        assert_eq!(
+            ins["rows"][0]["compliance"]["insurance"]["Company"],
+            "Himalayan General"
+        );
+        assert_eq!(
+            ins["rows"][0]["compliance"]["insurance"]["ExpiryBs"],
+            "2083-01-01"
+        );
+        assert_eq!(
+            ins["rows"][0]["compliance"]["insurance"]["DownloadUrl"],
+            "https://tqms.example/ins.pdf"
+        );
+        assert_eq!(
+            ins["rows"][0]["compliance"]["bluebook"]["ExpiryBs"],
+            "2084-01-01"
+        );
+        assert_eq!(ins["rows"][0]["expiryDate"], "2083-01-01");
+        assert_eq!(ins["rows"][0]["complianceHydrated"], true);
+
+        let mem_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/vehicles/compliance/arrears?search=NA-5-KHA-7777")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(mem_resp.status(), StatusCode::OK);
+        let mem: Value = actix_test::read_body_json(mem_resp).await;
+        assert_eq!(mem["total"], 1);
+        assert_eq!(mem["rows"][0]["vehicleDocuments"], docs_body["Data"]);
+        assert_eq!(
+            mem["rows"][0]["compliance"]["insurance"]["Company"],
+            "Himalayan General"
+        );
+        assert_eq!(mem["rows"][0]["expiryDate"], "");
+
+        let unhyd_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/vehicles/compliance/arrears?view=insurance&hydrateCompliance=false&search=NA-5-KHA-8889")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(unhyd_resp.status(), StatusCode::OK);
+        let unhyd: Value = actix_test::read_body_json(unhyd_resp).await;
+        assert_eq!(unhyd["total"], 1);
+        assert_eq!(unhyd["rows"][0]["vehicleDocuments"], json!([]));
+        assert_eq!(unhyd["rows"][0]["complianceHydrated"], false);
+
+        server_task.abort();
     }
 }

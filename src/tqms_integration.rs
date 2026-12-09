@@ -29,7 +29,14 @@ struct CachedTtlPayload {
 #[derive(Clone)]
 struct CachedComplianceEntry {
     compliance: Value,
+    documents: Option<Value>,
     fetched_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct HydratedVehicleCompliance {
+    pub compliance: Value,
+    pub documents: Option<Value>,
 }
 
 static TQMS_DETAILS_CACHE: OnceLock<RwLock<HashMap<(String, String), CachedTtlPayload>>> =
@@ -72,6 +79,20 @@ fn tqms_cache_key(s_data: &ServerData, plate: &str) -> Option<(String, String)> 
     Some((base, norm_key))
 }
 
+pub fn extract_vehicle_documents_data(docs_val: &Value) -> Value {
+    if let Some(data) = docs_val
+        .get("Data")
+        .or_else(|| docs_val.get("data"))
+        .filter(|v| !v.is_null())
+    {
+        return data.clone();
+    }
+    if docs_val.is_array() {
+        return docs_val.clone();
+    }
+    json!([])
+}
+
 pub fn get_cached_compliance_for_plate(s_data: &ServerData, plate: &str) -> Option<Value> {
     let key = tqms_cache_key(s_data, plate)?;
     let guard = tqms_compliance_cache().try_read().ok()?;
@@ -81,6 +102,27 @@ pub fn get_cached_compliance_for_plate(s_data: &ServerData, plate: &str) -> Opti
     } else {
         None
     }
+}
+
+pub fn get_cached_documents_for_plate(s_data: &ServerData, plate: &str) -> Option<Value> {
+    let key = tqms_cache_key(s_data, plate)?;
+    if let Ok(guard) = tqms_compliance_cache().try_read() {
+        if let Some(entry) = guard.get(&key) {
+            if entry.fetched_at.elapsed() <= TQMS_COMPLIANCE_TTL {
+                if let Some(ref docs) = entry.documents {
+                    return Some(docs.clone());
+                }
+            }
+        }
+    }
+    if let Ok(guard) = tqms_documents_cache().try_read() {
+        if let Some(entry) = guard.get(&key) {
+            if entry.fetched_at.elapsed() <= TQMS_COMPLIANCE_TTL {
+                return Some(extract_vehicle_documents_data(&entry.payload));
+            }
+        }
+    }
+    None
 }
 
 fn normalize_vehicle_num(s: &str) -> String {
@@ -2183,10 +2225,40 @@ fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route
     };
     let val = Value::Object(obj.clone());
 
-    if let Some(v) = non_empty_val_str(&val, &["StartBs", "startBs", "StartDateBs", "startDateBs"]) {
+    if let Some(v) = non_empty_val_str(
+        &val,
+        &[
+            "StartBs",
+            "startBs",
+            "StartDateBs",
+            "startDateBs",
+            "IssuedDateBs",
+            "issuedDateBs",
+            "IssueDateBs",
+            "issueDateBs",
+            "ValidFromBs",
+            "validFromBs",
+        ],
+    ) {
         map.insert("StartBs".to_string(), Value::String(v));
     }
-    if let Some(v) = non_empty_val_str(&val, &["StartAd", "startAd", "StartDate", "startDate", "StartDateAd", "startDateAd"]) {
+    if let Some(v) = non_empty_val_str(
+        &val,
+        &[
+            "StartAd",
+            "startAd",
+            "StartDate",
+            "startDate",
+            "StartDateAd",
+            "startDateAd",
+            "IssuedDate",
+            "issuedDate",
+            "IssueDate",
+            "issueDate",
+            "ValidFrom",
+            "validFrom",
+        ],
+    ) {
         map.insert("StartAd".to_string(), Value::String(v));
     }
     if let Some(v) = non_empty_val_str(&val, &["ExpiryBs", "expiryBs", "ExpiryDateBs", "expiryDateBs"]) {
@@ -2217,15 +2289,22 @@ fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route
             map.insert("Route".to_string(), Value::String(v));
         }
     }
-    if let Some(dl) = val
-        .get("DownloadUrl")
-        .or_else(|| val.get("downloadUrl"))
-        .or_else(|| val.get("DocumentUrl"))
-        .or_else(|| val.get("documentUrl"))
-    {
-        if !dl.is_null() {
-            map.insert("DownloadUrl".to_string(), dl.clone());
-        }
+    if let Some(dl) = [
+        "DownloadUrl",
+        "downloadUrl",
+        "DocumentUrl",
+        "documentUrl",
+        "FileUrl",
+        "fileUrl",
+        "Url",
+        "url",
+    ]
+    .iter()
+    .find_map(|k| {
+        val.get(*k)
+            .filter(|v| !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty()))
+    }) {
+        map.insert("DownloadUrl".to_string(), dl.clone());
     }
     Value::Object(map)
 }
@@ -2342,28 +2421,67 @@ pub fn merge_tqms_details_and_documents_to_compliance(
     }
 
     if let Some(docs_val) = docs {
+        for (section_key, keys, inc_comp, inc_route) in [
+            ("insurance", &["Insurance", "insurance", "VehicleInsurance"][..], true, false),
+            ("bluebook", &["Bluebook", "bluebook", "BlueBook"][..], false, false),
+            ("checkPass", &["CheckPass", "checkPass", "JanchPass"][..], false, false),
+            ("routePermit", &["RoutePermit", "routePermit"][..], false, true),
+        ] {
+            if let Some(sec) = find_tqms_doc_section(docs_val, keys) {
+                let norm = normalize_doc_entry(Some(sec), inc_comp, inc_route);
+                if let Some(t) = result.get_mut(section_key) {
+                    merge_doc_section(t, &norm);
+                }
+            }
+        }
+
         let items = docs_val
             .pointer("/Data")
-            .or_else(|| docs_val.pointer("/data"))
             .and_then(Value::as_array)
+            .or_else(|| docs_val.pointer("/data").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/Data/Documents").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/Data/documents").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/Data/Items").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/Data/items").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/data/Documents").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/data/documents").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/data/Items").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/data/items").and_then(Value::as_array))
             .or_else(|| docs_val.as_array());
         if let Some(arr) = items {
             for doc in arr {
-                let dtype = non_empty_val_str(doc, &["DocumentType", "documentType", "Type", "type"])
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .replace([' ', '_', '-'], "");
-                let (section_key, inc_comp, inc_route) = if dtype.contains("insurance") || dtype.contains("bima") {
-                    ("insurance", true, false)
-                } else if dtype.contains("bluebook") {
-                    ("bluebook", false, false)
-                } else if dtype.contains("checkpass") || dtype.contains("janchpass") {
-                    ("checkPass", false, false)
-                } else if dtype.contains("routepermit") || dtype.contains("permit") {
-                    ("routePermit", false, true)
-                } else {
-                    continue;
-                };
+                let dtype = non_empty_val_str(
+                    doc,
+                    &[
+                        "DocumentType",
+                        "documentType",
+                        "Type",
+                        "type",
+                        "DocumentName",
+                        "documentName",
+                        "Title",
+                        "title",
+                        "Name",
+                        "name",
+                        "Category",
+                        "category",
+                    ],
+                )
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .replace([' ', '_', '-'], "");
+                let (section_key, inc_comp, inc_route) =
+                    if dtype.contains("insurance") || dtype.contains("bima") {
+                        ("insurance", true, false)
+                    } else if dtype.contains("bluebook") {
+                        ("bluebook", false, false)
+                    } else if dtype.contains("checkpass") || dtype.contains("janchpass") {
+                        ("checkPass", false, false)
+                    } else if dtype.contains("routepermit") || dtype.contains("permit") {
+                        ("routePermit", false, true)
+                    } else {
+                        continue;
+                    };
                 let norm = normalize_doc_entry(Some(doc), inc_comp, inc_route);
                 if let Some(t) = result.get_mut(section_key) {
                     merge_doc_section(t, &norm);
@@ -2432,28 +2550,41 @@ pub fn extract_compliance_expiry_and_status(
     (display, parsed, status)
 }
 
-async fn store_compliance_entry(s_data: &ServerData, plate: &str, compliance: Value) {
+async fn store_compliance_entry(
+    s_data: &ServerData,
+    plate: &str,
+    compliance: Value,
+    documents: Option<Value>,
+) {
     let Some(key) = tqms_cache_key(s_data, plate) else {
         return;
     };
     let mut guard = tqms_compliance_cache().write().await;
+    let preserved_docs = documents.or_else(|| {
+        guard
+            .get(&key)
+            .filter(|e| e.fetched_at.elapsed() <= TQMS_COMPLIANCE_TTL)
+            .and_then(|e| e.documents.clone())
+    });
     guard.insert(
         key,
         CachedComplianceEntry {
             compliance,
+            documents: preserved_docs,
             fetched_at: Instant::now(),
         },
     );
     COMPLIANCE_CACHE_VERSION.fetch_add(1, Ordering::Relaxed);
 }
 
-pub async fn hydrate_vehicle_compliance_batch(
+pub async fn hydrate_vehicle_compliance_and_documents_batch(
     s_data: &ServerData,
     plates: &[String],
-) -> HashMap<String, Value> {
-    let mut out: HashMap<String, Value> = HashMap::new();
+) -> HashMap<String, HydratedVehicleCompliance> {
+    let mut out: HashMap<String, HydratedVehicleCompliance> = HashMap::new();
     let mut to_fetch: Vec<(String, (String, String))> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut plates_by_norm: HashMap<String, Vec<String>> = HashMap::new();
 
     {
         let guard = tqms_compliance_cache().read().await;
@@ -2464,11 +2595,23 @@ pub async fn hydrate_vehicle_compliance_batch(
             }
             if let Some(key) = tqms_cache_key(s_data, trimmed) {
                 if let Some(entry) = guard.get(&key) {
-                    if entry.fetched_at.elapsed() <= TQMS_COMPLIANCE_TTL {
-                        out.insert(trimmed.to_string(), entry.compliance.clone());
+                    if entry.fetched_at.elapsed() <= TQMS_COMPLIANCE_TTL
+                        && entry.documents.is_some()
+                    {
+                        out.insert(
+                            trimmed.to_string(),
+                            HydratedVehicleCompliance {
+                                compliance: entry.compliance.clone(),
+                                documents: entry.documents.clone(),
+                            },
+                        );
                         continue;
                     }
                 }
+                plates_by_norm
+                    .entry(key.1.clone())
+                    .or_default()
+                    .push(trimmed.to_string());
                 if seen_keys.insert(key.1.clone()) {
                     to_fetch.push((trimmed.to_string(), key));
                 }
@@ -2520,23 +2663,56 @@ pub async fn hydrate_vehicle_compliance_batch(
                 },
             );
         }
+        let existing_entry = comp_cache
+            .get(&key)
+            .filter(|e| e.fetched_at.elapsed() <= TQMS_COMPLIANCE_TTL)
+            .cloned();
+        let existing_comp = existing_entry.as_ref().map(|e| &e.compliance);
+        let docs_data = doc_opt
+            .as_ref()
+            .map(extract_vehicle_documents_data)
+            .or_else(|| existing_entry.as_ref().and_then(|e| e.documents.clone()));
+
         let merged = merge_tqms_details_and_documents_to_compliance(
-            None,
+            existing_comp,
             det_opt.as_ref(),
             doc_opt.as_ref(),
         );
         comp_cache.insert(
-            key,
+            key.clone(),
             CachedComplianceEntry {
                 compliance: merged.clone(),
+                documents: docs_data.clone(),
                 fetched_at: now,
             },
         );
         COMPLIANCE_CACHE_VERSION.fetch_add(1, Ordering::Relaxed);
-        out.insert(plate, merged);
+
+        let hydrated_item = HydratedVehicleCompliance {
+            compliance: merged,
+            documents: docs_data,
+        };
+        if let Some(aliases) = plates_by_norm.get(&key.1) {
+            for alias in aliases {
+                out.insert(alias.clone(), hydrated_item.clone());
+            }
+        } else {
+            out.insert(plate, hydrated_item);
+        }
     }
 
     out
+}
+
+pub async fn hydrate_vehicle_compliance_batch(
+    s_data: &ServerData,
+    plates: &[String],
+) -> HashMap<String, Value> {
+    hydrate_vehicle_compliance_and_documents_batch(s_data, plates)
+        .await
+        .into_iter()
+        .map(|(k, v)| (k, v.compliance))
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2652,6 +2828,7 @@ pub async fn batch_vehicle_compliance(
             json!({
                 "vehicleNumber": plate,
                 "compliance": comp,
+                "vehicleDocuments": get_cached_documents_for_plate(&s_data, plate).unwrap_or_else(|| json!([])),
                 "complianceHydrated": true,
                 "complianceStatus": status,
                 "expiryDate": expiry_date,
@@ -2707,8 +2884,13 @@ pub async fn get_vehicle_details(
                     },
                 );
             }
-            let merged_comp = merge_tqms_details_and_documents_to_compliance(None, Some(&res), None);
-            store_compliance_entry(&s_data, &normalized, merged_comp).await;
+            let existing = get_cached_compliance_for_plate(&s_data, &normalized);
+            let merged_comp = merge_tqms_details_and_documents_to_compliance(
+                existing.as_ref(),
+                Some(&res),
+                None,
+            );
+            store_compliance_entry(&s_data, &normalized, merged_comp, None).await;
 
             let etag = crate::http_cache::json_value_etag(&format!("tqms/details/{normalized}"), &res);
             crate::http_cache::json_response_with_cache_control(
@@ -2768,7 +2950,13 @@ pub async fn get_vehicle_documents(
                 None,
                 Some(&res),
             );
-            store_compliance_entry(&s_data, &normalized, merged_comp).await;
+            store_compliance_entry(
+                &s_data,
+                &normalized,
+                merged_comp,
+                Some(extract_vehicle_documents_data(&res)),
+            )
+            .await;
 
             let etag =
                 crate::http_cache::json_value_etag(&format!("tqms/documents/{normalized}"), &res);
