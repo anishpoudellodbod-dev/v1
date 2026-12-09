@@ -1721,6 +1721,7 @@ struct MemberRowDto {
     registration_date: String,
     is_displaced: bool,
     is_blacklisted: bool,
+    current_tags: Vec<String>,
 }
 
 impl MemberRowDto {
@@ -1742,6 +1743,7 @@ impl MemberRowDto {
             "registrationDate": self.registration_date,
             "isDisplaced": self.is_displaced,
             "isBlacklisted": self.is_blacklisted,
+            "currentTags": self.current_tags,
         })
     }
 }
@@ -2045,7 +2047,7 @@ pub async fn members_list_handler(
         ResourceName::VehicleCategoryResource,
     ]);
     let etag = make_etag(&[
-        "members/list/v5",
+        "members/list/v6",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -2140,6 +2142,8 @@ pub async fn members_list_handler(
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
     let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs.clone());
+    let current_tags_index =
+        narayani_vehicle_history::VehicleHistoryCurrentTagsIndex::build(history_refs.iter().copied());
     let valid_bill_cache_plates =
         build_valid_bill_cache_plate_index(&cache, &tenant_ctx, &history_refs);
     let category_by_vehicle_type = build_vehicle_category_lookup(&cache, &tenant_ctx);
@@ -2288,6 +2292,30 @@ pub async fn members_list_handler(
             }
         }
 
+        let current_tags = current_tags_index
+            .resolve_history_current_tags(
+                vehicle_db_id,
+                lookup_vid.as_deref(),
+                (!display_vehicle_number.is_empty()).then_some(display_vehicle_number.as_str()),
+            )
+            .or_else(|| {
+                if !vf.vehicle_number.is_empty() && vf.vehicle_number != display_vehicle_number {
+                    current_tags_index.resolve_history_current_tags(
+                        vehicle_db_id,
+                        lookup_vid.as_deref(),
+                        Some(vf.vehicle_number.as_str()),
+                    )
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                res.inner_content
+                    .as_ref()
+                    .map(narayani_vehicle_history::extract_vehicle_tags)
+                    .unwrap_or_default()
+            });
+
         rows.push(MemberRowDto {
             id: vf.id,
             member_number,
@@ -2305,6 +2333,7 @@ pub async fn members_list_handler(
             registration_date: vf.reg_date,
             is_displaced: is_disp,
             is_blacklisted: vf.is_blacklisted,
+            current_tags,
         });
     }
 
@@ -7198,5 +7227,209 @@ mod tests {
         let limited: Value = actix_test::read_body_json(limited_resp).await;
         assert_eq!(limited["total"], 6);
         assert_eq!(limited["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[actix_web::test]
+    async fn test_members_list_returns_current_tags_from_vehicle_history() {
+        let (s_data, _super_tok, lb_admin_tok, _ots_op_tok) = setup_full_test_server().await;
+
+        {
+            let mut cache = s_data.cache.write().await;
+
+            // 1. Vehicle with stale tags on VehicleResource, updated tags on VehicleHistoryResource
+            cache.write(
+                ResourceName::VehicleResource,
+                7101,
+                DatabaseResource {
+                    id: Some(7101),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 71001,
+                        "VehicleNumber": "NA-7-KA-7101",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Tag Hist Owner", "Phone": "9800000711" }],
+                        "metadata": { "tags": ["displaced"] }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            let mut c1 = crate::vehicle_history::VehicleHistoryChain::new("VHIST-TAG-1".to_string());
+            let c1_before = json!({
+                "VehicleId": 71001,
+                "VehicleNumber": "NA-7-KA-7101",
+                "metadata": { "tags": ["displaced"] }
+            });
+            let c1_after = json!({
+                "VehicleId": 71001,
+                "VehicleNumber": "Province-3-07-KA-7101",
+                "metadata": { "tags": ["swoyam", "displaced"] }
+            });
+            c1.prepend_node(
+                crate::vehicle_history::VehicleChangeType::Update,
+                Some(7101),
+                Some(&c1_before),
+                Some(&c1_after),
+                None,
+                None,
+            );
+            cache.write(
+                ResourceName::VehicleHistoryResource,
+                7101,
+                DatabaseResource {
+                    id: Some(7101),
+                    resource_name: Some(ResourceName::VehicleHistoryResource),
+                    inner_content: Some(c1.to_json_value()),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+
+            // 2. Vehicle whose tags were explicitly cleared to [] in VehicleHistoryResource
+            cache.write(
+                ResourceName::VehicleResource,
+                7102,
+                DatabaseResource {
+                    id: Some(7102),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 71002,
+                        "VehicleNumber": "NA-7-KA-7102",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Tag Cleared Owner", "Phone": "9800000712" }],
+                        "metadata": { "tags": ["blacklisted"] }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            let mut c2 = crate::vehicle_history::VehicleHistoryChain::new("VHIST-TAG-2".to_string());
+            let c2_before = json!({
+                "VehicleId": 71002,
+                "VehicleNumber": "NA-7-KA-7102",
+                "metadata": { "tags": ["blacklisted"] }
+            });
+            let c2_after = json!({
+                "VehicleId": 71002,
+                "VehicleNumber": "NA-7-KA-7102",
+                "metadata": { "tags": [] }
+            });
+            c2.prepend_node(
+                crate::vehicle_history::VehicleChangeType::Update,
+                Some(7102),
+                Some(&c2_before),
+                Some(&c2_after),
+                None,
+                None,
+            );
+            cache.write(
+                ResourceName::VehicleHistoryResource,
+                7102,
+                DatabaseResource {
+                    id: Some(7102),
+                    resource_name: Some(ResourceName::VehicleHistoryResource),
+                    inner_content: Some(c2.to_json_value()),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+
+            // 3. Vehicle without VehicleHistoryResource falls back to VehicleResource metadata.tags
+            cache.write(
+                ResourceName::VehicleResource,
+                7103,
+                DatabaseResource {
+                    id: Some(7103),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 71003,
+                        "VehicleNumber": "NA-7-KA-7103",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Fallback Tag Owner", "Phone": "9800000713" }],
+                        "metadata": { "tags": ["fallback-tag"] }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+            for (bid, vid, plate) in [
+                (7101, "71001", "NA-7-KA-7101"),
+                (7102, "71002", "NA-7-KA-7102"),
+                (7103, "71003", "NA-7-KA-7103"),
+            ] {
+                cache.write(
+                    ResourceName::BillResource,
+                    bid,
+                    DatabaseResource {
+                        id: Some(bid),
+                        resource_name: Some(ResourceName::BillResource),
+                        inner_content: Some(json!({
+                            "receiptNumber": format!("MAIN.{bid}"),
+                            "billingType": "MEMBERSHIP",
+                            "fiscalYear": "2083/84",
+                            "status": "PAID",
+                            "billingDate": "2026-11-15",
+                            "total": 500.0,
+                            "vehicle": { "id": vid, "vehicleNumber": plate, "vehicleType": "Truck" },
+                            "items": [{ "feeHeadId": "3", "title": "सदस्यता शुल्क", "amount": 500.0 }],
+                            "sanghBranch": "Loadboard sthaniya"
+                        })),
+                        external_content: None,
+                        sangh_branch: Some("Loadboard sthaniya".into()),
+                    },
+                );
+            }
+            cache.mark_fully_loaded(ResourceName::VehicleHistoryResource);
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/members")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/list", web::get().to(members_list_handler)),
+                ),
+        )
+        .await;
+
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members/list?tab=all&fiscalYear=2083/84&pageSize=50")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = actix_test::read_body_json(resp).await;
+        let rows = body["rows"].as_array().unwrap();
+        let row_for = |id: i64| -> &Value {
+            rows.iter()
+                .find(|r| r["id"].as_i64() == Some(id))
+                .expect("expected seeded member row")
+        };
+
+        assert_eq!(
+            row_for(7101)["vehicleNumber"],
+            json!("Province-3-07-KA-7101")
+        );
+        assert_eq!(
+            row_for(7101)["currentTags"],
+            json!(["swoyam", "displaced"])
+        );
+        assert_eq!(row_for(7102)["currentTags"], json!([]));
+        assert_eq!(row_for(7103)["currentTags"], json!(["fallback-tag"]));
     }
 }

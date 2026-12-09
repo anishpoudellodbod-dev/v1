@@ -1280,4 +1280,117 @@ mod tests {
             }
         }
     }
+
+    #[actix_web::test]
+    async fn test_member_routes_return_current_tags_from_vehicle_history() {
+        let mut cache = Cache::new();
+        let mut v1 = make_vehicle(101, 5101, "BA-05-PA-5101", Some("2026-11-01T00:00:00Z"));
+        v1.sangh_branch = Some("Loadboard sthaniya".to_string());
+        v1.inner_content.as_mut().unwrap()["metadata"] = json!({ "tags": ["old-tag"] });
+        cache.write(ResourceName::VehicleResource, 101, v1);
+
+        let mut b1 = make_bill(101, "5101", "BA-05-PA-5101", "2083/84", Some("2026-11-16"), Some("PAID"));
+        b1.sangh_branch = Some("Loadboard sthaniya".to_string());
+        cache.write(ResourceName::BillResource, 101, b1);
+
+        let mut chain = crate::vehicle_history::VehicleHistoryChain::new("VHIST-MEM-TAG".to_string());
+        let before = json!({
+            "VehicleId": "5101",
+            "VehicleNumber": "BA-05-PA-5101",
+            "metadata": { "tags": ["old-tag"] }
+        });
+        let after = json!({
+            "VehicleId": "5101",
+            "VehicleNumber": "Province-3-05-PA-5101",
+            "metadata": { "tags": ["swoyam", "vip"] }
+        });
+        chain.prepend_node(
+            crate::vehicle_history::VehicleChangeType::Update,
+            Some(101),
+            Some(&before),
+            Some(&after),
+            None,
+            None,
+        );
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            5101,
+            DatabaseResource {
+                id: Some(5101),
+                resource_name: Some(ResourceName::VehicleHistoryResource),
+                inner_content: Some(chain.to_json_value()),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        cache.mark_fully_loaded(ResourceName::VehicleHistoryResource);
+
+        let s_data = create_mock_server_data(cache).await;
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data)
+                .service(
+                    web::scope("/api/v1/members")
+                        .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                            crate::roles::Roles::Admin,
+                            crate::roles::Roles::SuperAdmin,
+                        ]))
+                        .configure(configure_routes),
+                )
+                .service(
+                    web::scope("/api/v1/dashboard/members")
+                        .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                            crate::roles::Roles::Admin,
+                            crate::roles::Roles::SuperAdmin,
+                        ]))
+                        .configure(configure_routes),
+                ),
+        )
+        .await;
+
+        let tok = crate::auth::create_jwt_with_tenant_context(
+            "lb-admin@narayani.test",
+            &crate::roles::Roles::Admin,
+            Some(2),
+            Some("Admin".to_string()),
+            Some("Loadboard sthaniya".to_string()),
+            Some("Loadboard sthaniya".to_string()),
+        )
+        .unwrap();
+
+        let resp_all = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members?fiscal_year=2083/84")
+                .insert_header(("Authorization", format!("Bearer {tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_all.status(), StatusCode::OK);
+        let dm: DashboardMembers = actix_test::read_body_json(resp_all).await;
+        assert_eq!(
+            dm.total_users[0].inner_content.as_ref().unwrap()["currentTags"],
+            json!(["swoyam", "vip"])
+        );
+
+        for uri in [
+            "/api/v1/members/total_users?fiscal_year=2083/84",
+            "/api/v1/dashboard/members/total_users?fiscal_year=2083/84",
+        ] {
+            let resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri(uri)
+                    .insert_header(("Authorization", format!("Bearer {tok}")))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let list: Vec<DatabaseResource> = actix_test::read_body_json(resp).await;
+            assert_eq!(
+                list[0].inner_content.as_ref().unwrap()["currentTags"],
+                json!(["swoyam", "vip"])
+            );
+        }
+    }
 }

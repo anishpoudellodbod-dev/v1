@@ -3,7 +3,8 @@ use narayani_core::resource::{DatabaseResource, ResourceName};
 use narayani_date::{Date, FiscalYearDateRange};
 use narayani_storage::Cache;
 use narayani_vehicle_history::{
-    apply_latest_vehicle_number_to_resource, VehicleHistoryLatestNumberIndex,
+    apply_current_tags_to_resource, apply_latest_vehicle_number_to_resource,
+    VehicleHistoryCurrentTagsIndex, VehicleHistoryLatestNumberIndex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,7 +51,8 @@ pub fn compute_members_with_query_and_tenant(
     let histories: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
-    let latest_index = VehicleHistoryLatestNumberIndex::build(histories);
+    let latest_index = VehicleHistoryLatestNumberIndex::build(histories.iter().copied());
+    let current_tags_index = VehicleHistoryCurrentTagsIndex::build(histories);
     for bucket in [
         &mut buckets.total_users,
         &mut buckets.total_active_users,
@@ -61,6 +63,7 @@ pub fn compute_members_with_query_and_tenant(
     ] {
         for res in bucket.iter_mut() {
             apply_latest_vehicle_number_to_resource(res, &latest_index);
+            apply_current_tags_to_resource(res, &current_tags_index);
         }
     }
     DashboardMembers {
