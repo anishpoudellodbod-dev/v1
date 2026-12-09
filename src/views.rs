@@ -3381,7 +3381,11 @@ pub async fn bills_by_vehicle_handler(
 
     ensure_cache_buckets_loaded(
         &s_data,
-        &[ResourceName::BillResource, ResourceName::VehicleHistoryResource],
+        &[
+            ResourceName::BillResource,
+            ResourceName::VehicleResource,
+            ResourceName::VehicleHistoryResource,
+        ],
     )
     .await;
     ensure_reports_fresh_if_needed(&s_data).await;
@@ -3395,10 +3399,11 @@ pub async fn bills_by_vehicle_handler(
     let qfp = query_fingerprint(&req);
     let ver_fp = cache.resources_version_fingerprint(&[
         ResourceName::BillResource,
+        ResourceName::VehicleResource,
         ResourceName::VehicleHistoryResource,
     ]);
     let etag = make_etag(&[
-        "bills/by-vehicle/v2",
+        "bills/by-vehicle/v3",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -3407,40 +3412,148 @@ pub async fn bills_by_vehicle_handler(
         return json_response_with_etag(&req, &etag, &Value::Null);
     }
 
-    let mut target_plates: HashSet<String> = HashSet::new();
-    for num in &vehicle_numbers {
-        let ascii = narayani_core::normalize_ascii_digits(num);
+    let push_vid = |set: &mut HashSet<String>, raw: &str| -> bool {
+        let n = narayani_core::normalize_ascii_digits(raw.trim());
+        !n.is_empty() && set.insert(n)
+    };
+    let push_plate = |set: &mut HashSet<String>, raw: &str| -> bool {
+        let ascii = narayani_core::normalize_ascii_digits(raw.trim());
+        if ascii.is_empty() {
+            return false;
+        }
+        let mut changed = false;
         if let Some(norm) = normalize_vehicle_number(&ascii) {
-            target_plates.insert(norm);
+            changed |= set.insert(norm);
         }
         if let Some(canon) = canonical_normalized_key(&ascii) {
+            changed |= set.insert(canon);
+        }
+        changed
+    };
+
+    let history_refs: Vec<&DatabaseResource> = cache
+        .read_all(ResourceName::VehicleHistoryResource)
+        .unwrap_or_default();
+
+    let mut target_plates: HashSet<String> = HashSet::new();
+    let mut target_vids: HashSet<String> = HashSet::new();
+    for num in &vehicle_numbers {
+        push_plate(&mut target_plates, num);
+    }
+    for vid in &vehicle_ids {
+        push_vid(&mut target_vids, vid);
+    }
+    for token in vehicle_numbers.iter().chain(vehicle_ids.iter()) {
+        let exp = narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+            history_refs.iter().copied(),
+            token,
+        );
+        for id in exp.matched_db_ids {
+            push_vid(&mut target_vids, &id.to_string());
+        }
+        for vid in exp.matched_vehicle_ids {
+            push_vid(&mut target_vids, &vid);
+        }
+        for norm in exp.matched_norm_numbers {
+            push_plate(&mut target_plates, &norm);
+        }
+        for canon in exp.matched_canonical_norms {
             target_plates.insert(canon);
         }
     }
-    let mut target_vids: HashSet<String> = vehicle_ids
-        .iter()
-        .map(|s| narayani_core::normalize_ascii_digits(s))
-        .collect();
 
-    // Expand across VehicleHistoryResource links if available so historical plates/IDs resolve together
-    if let Ok(histories) = cache.read_all(ResourceName::VehicleHistoryResource) {
-        for hist in histories {
-            if !tenant_ctx.allows_resource(hist) {
-                continue;
-            }
-            let Some(inner) = hist.inner_content.as_ref() else {
-                continue;
-            };
-            let (_, h_vids, h_norms) =
-                crate::vehicle_history::extract_all_identifiers_from_history(inner);
-            if h_vids.iter().any(|v| target_vids.contains(v))
-                || h_norms.iter().any(|n| target_plates.contains(n))
-            {
-                target_vids.extend(h_vids);
-                target_plates.extend(h_norms);
+    // Pre-extract identifier groups from all VehicleHistoryResource and scoped VehicleResource rows
+    // so transitive history links resolve in a fixed-point loop.
+    let mut id_groups: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    for hist in &history_refs {
+        let Some(inner) = hist.inner_content.as_ref() else {
+            continue;
+        };
+        let (h_db_ids, h_vids, h_norms) =
+            crate::vehicle_history::extract_all_identifiers_from_history(inner);
+        let mut vids = Vec::new();
+        for id in h_db_ids {
+            vids.push(id.to_string());
+        }
+        for vid in h_vids {
+            let n = narayani_core::normalize_ascii_digits(vid.trim());
+            if !n.is_empty() {
+                vids.push(n);
             }
         }
+        id_groups.push((vids, h_norms));
     }
+    for res in cache
+        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+        .unwrap_or_default()
+    {
+        if !is_non_null_tombstone(res) {
+            continue;
+        }
+        let mut vids = Vec::new();
+        if let Some(id) = res.id {
+            vids.push(id.to_string());
+        }
+        let mut plates = Vec::new();
+        if let Some(inner) = res.inner_content.as_ref() {
+            for k in ["VehicleId", "vehicleId"] {
+                if let Some(v) = extract_string_or_int(inner.get(k)) {
+                    let n = narayani_core::normalize_ascii_digits(v.trim());
+                    if !n.is_empty() {
+                        vids.push(n);
+                    }
+                }
+            }
+            for k in [
+                "VehicleNumber",
+                "vehicleNumber",
+                "NormalizedVehicleNumber",
+                "normalizedVehicleNumber",
+            ] {
+                if let Some(s) = inner.get(k).and_then(Value::as_str) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        plates.push(t.to_string());
+                    }
+                }
+            }
+        }
+        if !vids.is_empty() || !plates.is_empty() {
+            id_groups.push((vids, plates));
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for (vids, plates) in &id_groups {
+            let hit = vids.iter().any(|v| target_vids.contains(v))
+                || plates.iter().any(|p| {
+                    let ascii = narayani_core::normalize_ascii_digits(p.trim());
+                    normalize_vehicle_number(&ascii)
+                        .is_some_and(|n| target_plates.contains(&n))
+                        || canonical_normalized_key(&ascii)
+                            .is_some_and(|c| target_plates.contains(&c))
+                });
+            if hit {
+                for v in vids {
+                    changed |= push_vid(&mut target_vids, v);
+                }
+                for p in plates {
+                    changed |= push_plate(&mut target_plates, p);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let bill_matches_plate = |raw: &str| -> bool {
+        let ascii = narayani_core::normalize_ascii_digits(raw.trim());
+        !ascii.is_empty()
+            && (normalize_vehicle_number(&ascii).is_some_and(|n| target_plates.contains(&n))
+                || canonical_normalized_key(&ascii).is_some_and(|c| target_plates.contains(&c)))
+    };
 
     let mut deduped: HashMap<i32, DatabaseResource> = HashMap::new();
     let mut fallback_unkeyed: Vec<DatabaseResource> = Vec::new();
@@ -3454,20 +3567,35 @@ pub async fn bills_by_vehicle_handler(
         let Some(inner) = bill.inner_content.as_ref() else {
             continue;
         };
+        // Include ALL valid and invalid/cancelled/voided/deleted/amended/rolled-back bills
         let (b_vid_opt, b_vnum_opt) = narayani_core::extract_bill_vehicle(inner);
         let vid_matched = b_vid_opt
             .as_deref()
-            .is_some_and(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(v)));
-        let tqms_vid_matched = inner
-            .pointer("/vehicle/tqmsVehicleId")
-            .and_then(|v| extract_string_or_int(Some(v)))
-            .is_some_and(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(&v)));
-        let num_matched = b_vnum_opt.is_some_and(|vn| {
-            normalize_vehicle_number(vn).is_some_and(|n| target_plates.contains(&n))
-                || canonical_normalized_key(vn).is_some_and(|c| target_plates.contains(&c))
-        });
+            .is_some_and(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(v.trim())))
+            || [
+                "/vehicle/tqmsVehicleId",
+                "/tqmsVehicleId",
+                "/vehicle/dbId",
+                "/vehicleDbId",
+                "/VehicleId",
+            ]
+            .iter()
+            .filter_map(|ptr| extract_string_or_int(inner.pointer(ptr)))
+            .any(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(v.trim())));
 
-        if !(vid_matched || tqms_vid_matched || num_matched) {
+        let num_matched = b_vnum_opt.is_some_and(bill_matches_plate)
+            || [
+                "/vehicle/normalizedVehicleNumber",
+                "/vehicle/NormalizedVehicleNumber",
+                "/normalizedVehicleNumber",
+                "/NormalizedVehicleNumber",
+                "/VehicleNumber",
+            ]
+            .iter()
+            .filter_map(|ptr| inner.pointer(ptr).and_then(Value::as_str))
+            .any(bill_matches_plate);
+
+        if !(vid_matched || num_matched) {
             continue;
         }
         if let Some(bid) = bill.id {
@@ -3480,13 +3608,11 @@ pub async fn bills_by_vehicle_handler(
     let mut matched: Vec<DatabaseResource> = deduped.into_values().chain(fallback_unkeyed).collect();
     matched.sort_by(|a, b| bill_sort_timestamp(b).cmp(&bill_sort_timestamp(a)));
 
-    let limit = q.limit.unwrap_or(50).clamp(1, 100);
     let total = matched.len();
-    matched.truncate(limit);
+    if let Some(lim) = q.limit {
+        matched.truncate(lim.max(1));
+    }
 
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
     let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
     for bill in &mut matched {
         narayani_vehicle_history::apply_latest_vehicle_number_to_bill_resource(
@@ -6837,5 +6963,240 @@ mod tests {
         assert_eq!(unhyd["rows"][0]["complianceHydrated"], false);
 
         server_task.abort();
+    }
+
+    #[actix_web::test]
+    async fn test_bills_by_vehicle_returns_all_valid_and_invalid_bills_across_vehicle_history() {
+        let (s_data, _super_tok, lb_admin_tok, _ots_op_tok) = setup_full_test_server().await;
+
+        {
+            let mut cache = s_data.cache.write().await;
+
+            // Current vehicle resource under new ID and new plate
+            cache.write(
+                ResourceName::VehicleResource,
+                9102,
+                DatabaseResource {
+                    id: Some(9102),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 90002,
+                        "VehicleNumber": "Province-3-01-001-KHA-2222",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "History Owner", "Type": "Main Owner", "Phone": "9800000101" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+
+            // Unbranched VehicleHistoryResource (sangh_branch = None) linking old plate/IDs -> new plate/IDs
+            let mut chain =
+                crate::vehicle_history::VehicleHistoryChain::new("VHIST-BY-VEH-1".to_string());
+            let old_s = json!({ "VehicleId": "90001", "VehicleNumber": "BA-1-KHA-1111" });
+            let new_s = json!({ "VehicleId": "90002", "VehicleNumber": "Province-3-01-001-KHA-2222" });
+            chain.prepend_node(
+                crate::vehicle_history::VehicleChangeType::Create,
+                Some(9101),
+                None,
+                Some(&old_s),
+                None,
+                None,
+            );
+            chain.prepend_node(
+                crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+                Some(9102),
+                Some(&old_s),
+                Some(&new_s),
+                None,
+                None,
+            );
+            cache.write(
+                ResourceName::VehicleHistoryResource,
+                9101,
+                DatabaseResource {
+                    id: Some(9101),
+                    resource_name: Some(ResourceName::VehicleHistoryResource),
+                    inner_content: Some(chain.to_json_value()),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+            cache.mark_fully_loaded(ResourceName::VehicleHistoryResource);
+
+            let bills = [
+                (
+                    8001,
+                    json!({
+                        "receiptNumber": "BV-1-PAID",
+                        "status": "PAID",
+                        "paymentDate": "2026-12-06T10:00:00Z",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicle": { "id": 9102, "vehicleId": 90002, "vehicleNumber": "Province-3-01-001-KHA-2222" }
+                    }),
+                    "Loadboard sthaniya",
+                ),
+                (
+                    8002,
+                    json!({
+                        "receiptNumber": "BV-2-CANCELLED",
+                        "status": "CANCELLED",
+                        "paymentDate": "2026-12-05T10:00:00Z",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicle": { "id": 9101, "vehicleNumber": "BA-1-KHA-1111" }
+                    }),
+                    "Loadboard sthaniya",
+                ),
+                (
+                    8003,
+                    json!({
+                        "receiptNumber": "BV-3-VOID-DBID",
+                        "status": "VOID",
+                        "paymentDate": "2026-12-04T10:00:00Z",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicle": { "id": 9101, "vehicleNumber": "" }
+                    }),
+                    "Loadboard sthaniya",
+                ),
+                (
+                    8004,
+                    json!({
+                        "receiptNumber": "BV-4-AMENDED-TQMSID",
+                        "status": "AMENDED",
+                        "paymentDate": "2026-12-03T10:00:00Z",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicle": { "tqmsVehicleId": 90001 }
+                    }),
+                    "Loadboard sthaniya",
+                ),
+                (
+                    8005,
+                    json!({
+                        "receiptNumber": "BV-5-ROLLED-BACK-NEPALI",
+                        "status": "ROLLED_BACK",
+                        "paymentDate": "2026-12-02T10:00:00Z",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicle": { "vehicleNumber": "BA-१-KHA-११११" }
+                    }),
+                    "Loadboard sthaniya",
+                ),
+                (
+                    8006,
+                    json!({
+                        "receiptNumber": "BV-6-DELETED",
+                        "status": "DELETED",
+                        "paymentDate": "2026-12-01T10:00:00Z",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "auditHistory": [{ "action": "CANCELLED" }],
+                        "vehicle": { "vehicleNumber": "BA-1-KHA-1111" }
+                    }),
+                    "Loadboard sthaniya",
+                ),
+                (
+                    8007,
+                    json!({
+                        "receiptNumber": "BV-OTHER-VEH",
+                        "status": "PAID",
+                        "paymentDate": "2026-12-06T12:00:00Z",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicle": { "id": 9999, "vehicleNumber": "NA-9-KA-9999" }
+                    }),
+                    "Loadboard sthaniya",
+                ),
+                (
+                    8008,
+                    json!({
+                        "receiptNumber": "BV-OTHER-TENANT",
+                        "status": "PAID",
+                        "paymentDate": "2026-12-06T12:00:00Z",
+                        "sanghBranch": "One Time Sthaniya",
+                        "vehicle": { "vehicleNumber": "Province-3-01-001-KHA-2222" }
+                    }),
+                    "One Time Sthaniya",
+                ),
+            ];
+
+            for (bid, inner, branch) in bills {
+                cache.write(
+                    ResourceName::BillResource,
+                    bid,
+                    DatabaseResource {
+                        id: Some(bid),
+                        resource_name: Some(ResourceName::BillResource),
+                        inner_content: Some(inner),
+                        external_content: None,
+                        sangh_branch: Some(branch.to_string()),
+                    },
+                );
+            }
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/bills")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/by-vehicle", web::get().to(bills_by_vehicle_handler)),
+                ),
+        )
+        .await;
+
+        let expected_receipts = vec![
+            "BV-1-PAID",
+            "BV-2-CANCELLED",
+            "BV-3-VOID-DBID",
+            "BV-4-AMENDED-TQMSID",
+            "BV-5-ROLLED-BACK-NEPALI",
+            "BV-6-DELETED",
+        ];
+
+        for query_plate in ["Province-3-01-001-KHA-2222", "BA-1-KHA-1111"] {
+            let resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri(&format!("/api/v1/bills/by-vehicle?vehicleNumber={query_plate}"))
+                    .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value = actix_test::read_body_json(resp).await;
+            assert_eq!(body["total"], 6, "query_plate={query_plate}");
+            let items = body["items"].as_array().unwrap();
+            assert_eq!(items.len(), 6);
+            let receipts: Vec<String> = items
+                .iter()
+                .map(|b| b["inner_content"]["receiptNumber"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(receipts, expected_receipts);
+            for item in items {
+                if let Some(vn) = item["inner_content"]["vehicle"]["vehicleNumber"].as_str() {
+                    if !vn.is_empty() {
+                        assert_eq!(vn, "Province-3-01-001-KHA-2222");
+                    }
+                }
+            }
+        }
+
+        let limited_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/by-vehicle?vehicleNumber=BA-1-KHA-1111&limit=2")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(limited_resp.status(), StatusCode::OK);
+        let limited: Value = actix_test::read_body_json(limited_resp).await;
+        assert_eq!(limited["total"], 6);
+        assert_eq!(limited["items"].as_array().unwrap().len(), 2);
     }
 }

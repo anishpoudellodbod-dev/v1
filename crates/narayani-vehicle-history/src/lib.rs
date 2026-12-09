@@ -1695,21 +1695,23 @@ impl VehicleHistoryLatestNumberIndex {
             pick_higher_rank(&mut best, self.by_db_id.get(&id));
         }
         if let Some(vid) = vehicle_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let vid_key = vid.to_ascii_lowercase();
+            let ascii_vid = narayani_core::normalize_ascii_digits(vid);
+            let vid_key = ascii_vid.to_ascii_lowercase();
             let by_vid = self.by_vehicle_id.get(&vid_key);
             if by_vid.is_some() {
                 pick_higher_rank(&mut best, by_vid);
             } else if db_id.is_none() {
-                if let Ok(parsed_db_id) = vid.parse::<i32>() {
+                if let Ok(parsed_db_id) = ascii_vid.parse::<i32>() {
                     pick_higher_rank(&mut best, self.by_db_id.get(&parsed_db_id));
                 }
             }
         }
         if let Some(raw_num) = vehicle_number.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(norm) = normalize_vehicle_number(raw_num) {
+            let ascii_num = narayani_core::normalize_ascii_digits(raw_num);
+            if let Some(norm) = normalize_vehicle_number(&ascii_num) {
                 pick_higher_rank(&mut best, self.by_norm_number.get(&norm));
             }
-            if let Some(canon) = narayani_plate::canonical_normalized_key(raw_num) {
+            if let Some(canon) = narayani_plate::canonical_normalized_key(&ascii_num) {
                 pick_higher_rank(&mut best, self.by_canonical_number.get(&canon));
             }
         }
@@ -1848,12 +1850,20 @@ pub fn apply_latest_vehicle_number_to_bill_resource(
             return false;
         };
         let (vid_opt, vnum_opt) = narayani_core::extract_bill_vehicle(inner);
-        let tqms_vid = if vid_opt.is_none() {
-            extract_string_or_int(inner.pointer("/vehicle/tqmsVehicleId"))
+        let fallback_vid = if vid_opt.is_none() {
+            [
+                "/vehicle/tqmsVehicleId",
+                "/tqmsVehicleId",
+                "/vehicle/dbId",
+                "/vehicleDbId",
+                "/VehicleId",
+            ]
+            .iter()
+            .find_map(|ptr| extract_string_or_int(inner.pointer(ptr)))
         } else {
             None
         };
-        let lookup_vid = vid_opt.as_deref().or(tqms_vid.as_deref());
+        let lookup_vid = vid_opt.as_deref().or(fallback_vid.as_deref());
         let Some(resolved) = index.resolve_latest_vehicle_number(None, lookup_vid, vnum_opt) else {
             return false;
         };
