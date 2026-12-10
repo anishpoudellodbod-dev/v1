@@ -10,13 +10,157 @@ use narayani_pdf_pubsub::{
     BranchPdfRenderer, FileUploadPdfStorage, PdfPubSubBroker, PdfRenderJob, PdfRenderStatus,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 static IDEMPOTENCY_STORE: OnceLock<narayani_billing::IdempotencyCache<SubmitVehiclePaymentRequest, VehiclePaymentResult>> = OnceLock::new();
 static RECONCILIATION_STORE: OnceLock<RwLock<HashMap<String, Vec<VehiclePaymentResult>>>> = OnceLock::new();
 static RECEIPT_COUNTER: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
 static PDF_BROKER: OnceLock<Arc<PdfPubSubBroker>> = OnceLock::new();
+
+pub fn parse_forced_query_param(req: &HttpRequest) -> Option<bool> {
+    for pair in req.query_string().split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("forced") {
+            let val = v.trim();
+            if val.eq_ignore_ascii_case("true") || val == "1" {
+                return Some(true);
+            }
+            if val.eq_ignore_ascii_case("false") || val == "0" {
+                return Some(false);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn collect_vehicle_history_identities(
+    cache: &crate::cache::Cache,
+    vid: &str,
+    vnum: &str,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut vids: HashSet<String> = HashSet::new();
+    let mut plates: HashSet<String> = HashSet::new();
+    let vid_clean = narayani_core::normalize_ascii_digits(vid.trim()).to_ascii_lowercase();
+    if !vid_clean.is_empty() {
+        vids.insert(vid_clean);
+    }
+    let vnum_ascii = narayani_core::normalize_ascii_digits(vnum.trim());
+    let vnum_norm = normalize_vehicle_number(&vnum_ascii);
+    if !vnum_norm.is_empty() {
+        plates.insert(vnum_norm);
+    }
+    if let Some(canon) = narayani_plate::canonical_normalized_key(&vnum_ascii) {
+        plates.insert(canon);
+    }
+
+    let Ok(histories) = cache.read_all(ResourceName::VehicleHistoryResource) else {
+        return (vids, plates);
+    };
+    let groups: Vec<(Vec<String>, Vec<String>)> = histories
+        .into_iter()
+        .filter_map(|h| h.inner_content.as_ref())
+        .map(|inner| {
+            let (_, h_vids, h_norms) =
+                crate::vehicle_history::extract_all_identifiers_from_history(inner);
+            let h_vids_lc = h_vids
+                .into_iter()
+                .map(|v| narayani_core::normalize_ascii_digits(v.trim()).to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .collect();
+            (h_vids_lc, h_norms)
+        })
+        .collect();
+
+    loop {
+        let mut changed = false;
+        for (hv, hn) in &groups {
+            let hit = hv.iter().any(|v| vids.contains(v))
+                || hn.iter().any(|n| {
+                    plates.contains(n)
+                        || narayani_plate::canonical_normalized_key(n)
+                            .is_some_and(|c| plates.contains(&c))
+                });
+            if hit {
+                for v in hv {
+                    changed |= vids.insert(v.clone());
+                }
+                for n in hn {
+                    changed |= plates.insert(n.clone());
+                    if let Some(c) = narayani_plate::canonical_normalized_key(n) {
+                        changed |= plates.insert(c);
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    (vids, plates)
+}
+
+fn format_sequence_violation_details(violations: &[PaymentSequenceViolation]) -> Vec<String> {
+    violations
+        .iter()
+        .map(|v| {
+            format!(
+                "Fee {}: clear outstanding previous month(s) [{}] before paying [{}]",
+                v.fee_key,
+                v.missing_periods.join(", "),
+                v.requested_periods.join(", ")
+            )
+        })
+        .collect()
+}
+
+fn resolve_period_end_for_selected_fees(selected_fees: &[SelectedFee]) -> Option<String> {
+    let mut best: Option<(BsMonth, String)> = None;
+    for fee in selected_fees {
+        let fy = if fee.fiscal_year.trim().is_empty() {
+            "2083/84"
+        } else {
+            fee.fiscal_year.trim()
+        };
+        let period_due_by_id: HashMap<String, String> = generate_month_periods(fy)
+            .into_iter()
+            .map(|(pid, _label, due)| (pid, due))
+            .collect();
+        for p in &fee.periods {
+            if let Some(bm) = parse_bs_month_period_id(&p.period_id) {
+                if let Some(due) = period_due_by_id.get(&bm.format_period_id()) {
+                    if best.as_ref().is_none_or(|(cur, _)| bm > *cur) {
+                        best = Some((bm, due.clone()));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, due)| due)
+}
+
+async fn dispatch_bill_payment_webhook(
+    s_data: &ServerData,
+    bill: &DatabaseResource,
+    event_type: &str,
+    is_lodbod_origin: bool,
+) {
+    if narayani_integrations::resolve_lodbod_webhook_url().is_none() {
+        return;
+    }
+    let payload = {
+        let cache = s_data.cache.read().await;
+        let settings = cache
+            .read_all(ResourceName::SettingResource)
+            .unwrap_or_default();
+        build_aggregated_lodbod_payment_webhook(bill, event_type, &settings)
+    };
+    narayani_integrations::spawn_lodbod_payment_update(payload, is_lodbod_origin);
+}
 
 fn build_pdf_storage() -> FileUploadPdfStorage {
     #[cfg(test)]
@@ -1582,16 +1726,19 @@ pub async fn submit_vehicle_payment(
         }
     }
 
+    let forced = parse_forced_query_param(&req).unwrap_or(false);
+
     let (
         branch_unavailable,
         resolved_branch,
         resolved_vehicle_meta,
         duplicate_bill_id,
+        sequence_violations,
         esewa_branch_json,
     ) = {
         let cache = s_data.cache.read().await;
         match resolve_and_validate_cached_vehicle_branch(&cache, q_id, &q_norm, req_branch) {
-            Err(_) => (true, None, None, None, Value::Null),
+            Err(_) => (true, None, None, None, None, Value::Null),
             Ok((matched_vehicle, resolved_branch)) => {
                 let resolved_meta = matched_vehicle
                     .and_then(|v_res| v_res.inner_content.as_ref())
@@ -1669,12 +1816,36 @@ pub async fn submit_vehicle_payment(
                     .and_then(|bm| find_duplicate_bill(&probe_bill, bm.values()))
                     .map(|b| b.id.unwrap_or(0));
 
+                let seq_err = if !forced && dup_id.is_none() {
+                    let (hist_vids, hist_norms) =
+                        collect_vehicle_history_identities(&cache, q_id, q_num);
+                    let existing_bills = cache
+                        .read_all(ResourceName::BillResource)
+                        .unwrap_or_default();
+                    validate_monthly_payment_sequence(
+                        &probe_bill,
+                        existing_bills,
+                        &hist_vids,
+                        &hist_norms,
+                    )
+                    .err()
+                } else {
+                    None
+                };
+
                 let esewa_branch_json = resolve_esewa_branch_json(
                     &cache,
                     resolved_branch.as_deref().or(req_branch),
                 );
 
-                (false, resolved_branch, resolved_meta, dup_id, esewa_branch_json)
+                (
+                    false,
+                    resolved_branch,
+                    resolved_meta,
+                    dup_id,
+                    seq_err,
+                    esewa_branch_json,
+                )
             }
         }
     };
@@ -1751,6 +1922,49 @@ pub async fn submit_vehicle_payment(
                 message: "A bill for the same vehicle, date, and payment already exists"
                     .to_string(),
                 details: vec![format!("Duplicate of existing bill ID {}", existing_id)],
+            },
+            request_id: req_id,
+        });
+    }
+
+    if let Some(violations) = sequence_violations {
+        let details = format_sequence_violation_details(&violations);
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Payment,
+            log_action: crate::log::ResourceActionKind::Create,
+            outcome_override: Some(crate::audit::AuditOutcome::Failure),
+            status_code: StatusCode::BAD_REQUEST.as_u16(),
+            started_at,
+            resource_name: "BillResource",
+            resource_id: None,
+            summary: format!(
+                "Lodbod payment {} rejected (OUTSTANDING_PREVIOUS_PERIODS) for vehicle {}",
+                payload.lodbod_payment_reference_id, payload.vehicle_id
+            ),
+            before_state: None,
+            after_state: None,
+            branch_override: resolved_branch.clone().or_else(|| payload.sangh_branch.clone()),
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": "OUTSTANDING_PREVIOUS_PERIODS",
+                "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
+                "esewaTransactionId": payload.esewa_transaction_id,
+                "vehicleId": payload.vehicle_id,
+                "vehicleNumber": payload.vehicle_number,
+                "details": details,
+            })),
+        });
+        return HttpResponse::BadRequest().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "OUTSTANDING_PREVIOUS_PERIODS".to_string(),
+                message: "Previous outstanding monthly payments must be cleared before paying for later months (pass forced=true to override)".to_string(),
+                details,
             },
             request_id: req_id,
         });
@@ -1855,6 +2069,9 @@ pub async fn submit_vehicle_payment(
     });
     if let Some(ref branch) = resolved_branch {
         new_bill_content["sanghBranch"] = Value::String(branch.clone());
+    }
+    if let Some(pe) = resolve_period_end_for_selected_fees(&payload.selected_fees) {
+        new_bill_content["periodEnd"] = Value::String(pe);
     }
 
     let db_res = DatabaseResource {
@@ -1971,9 +2188,16 @@ pub async fn submit_vehicle_payment(
         .cache
         .write()
         .await
-        .write(ResourceName::BillResource, created_id, db_res_with_id);
+        .write(ResourceName::BillResource, created_id, db_res_with_id.clone());
     crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, created_id, false)
         .await;
+    dispatch_bill_payment_webhook(
+        &s_data,
+        &db_res_with_id,
+        LODBOD_EVENT_PAYMENT_RECORDED,
+        true,
+    )
+    .await;
 
     let billing_id = format!("BILL-{}", created_id);
     let generating_result = VehiclePaymentResult {
@@ -2702,10 +2926,12 @@ pub async fn create_bill(
         enum CreateBillRuleError {
             BranchUnavailable,
             DuplicateBill(i32),
+            OutstandingPreviousPeriods(Vec<PaymentSequenceViolation>),
             FiscalYearDenied(crate::settings::FiscalYearBillingAccessResult),
             LinkedFeeDuplicate(Vec<String>),
             LinkedFeeMissing(Vec<crate::settings::MissingLinkedFee>),
         }
+        let forced = parse_forced_query_param(&req).unwrap_or(false);
 
         let validation_err: Option<CreateBillRuleError> = {
             let cache = s_data.cache.read().await;
@@ -2858,6 +3084,24 @@ pub async fn create_bill(
                         }
                     }
 
+                    if rule_err.is_none() && !forced {
+                        let (hist_vids, hist_norms) =
+                            collect_vehicle_history_identities(&cache, &cand_vid, &cand_vnum);
+                        let existing_bills = cache
+                            .read_all(ResourceName::BillResource)
+                            .unwrap_or_default();
+                        if let Err(violations) = validate_monthly_payment_sequence(
+                            candidate_inner,
+                            existing_bills,
+                            &hist_vids,
+                            &hist_norms,
+                        ) {
+                            rule_err = Some(CreateBillRuleError::OutstandingPreviousPeriods(
+                                violations,
+                            ));
+                        }
+                    }
+
                     rule_err
                 }
             }
@@ -2923,6 +3167,18 @@ pub async fn create_bill(
                         request_id: req_id.clone(),
                     })
                 }
+                CreateBillRuleError::OutstandingPreviousPeriods(violations) => {
+                    let details = format_sequence_violation_details(&violations);
+                    HttpResponse::BadRequest().json(ApiErrorResponse {
+                        success: false,
+                        error: ApiErrorDetails {
+                            code: "OUTSTANDING_PREVIOUS_PERIODS".to_string(),
+                            message: "Previous outstanding monthly payments must be cleared before paying for later months (pass forced=true to override)".to_string(),
+                            details,
+                        },
+                        request_id: req_id.clone(),
+                    })
+                }
             };
             let status_code = resp.status().as_u16();
             crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
@@ -2967,6 +3223,7 @@ pub async fn create_bill(
     resource.id = Some(id);
     s_data.cache.write().await.write(ResourceName::BillResource, id, resource.clone());
     crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, id, false).await;
+    dispatch_bill_payment_webhook(&s_data, &resource, LODBOD_EVENT_PAYMENT_RECORDED, false).await;
     println!("Created new bill with id: {}", id);
     println!("Starting audit log for bill id: {}", id);
     // Record audit log
@@ -3191,6 +3448,7 @@ pub async fn modify_bill(
     new_resource.id = Some(new_id);
     s_data.cache.write().await.write(ResourceName::BillResource, new_id, new_resource.clone());
     crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, new_id, false).await;
+    dispatch_bill_payment_webhook(&s_data, &new_resource, LODBOD_EVENT_PAYMENT_CHANGED, false).await;
 
     // Record audit log
     let performed_by = req
@@ -3454,6 +3712,13 @@ pub async fn rollback_bill(
 
     match crate::log::rollback_action(&log_or_bill_id, &admin_user, &s_data).await {
         Ok(restored_resource) => {
+            dispatch_bill_payment_webhook(
+                &s_data,
+                &restored_resource,
+                LODBOD_EVENT_PAYMENT_CHANGED,
+                false,
+            )
+            .await;
             crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
                 req: Some(&req),
                 category: crate::audit::AuditCategory::Billing,
@@ -3735,7 +4000,7 @@ mod tests {
                         "title": "Sadahitkosh Sulka",
                         "amount": 2000.0,
                         "ruleId": "1",
-                        "periodId": "2083-07"
+                        "periodId": "2083-04"
                     }
                 ]
             })),
@@ -3968,13 +4233,13 @@ mod tests {
             event_id: "EVT-1001".to_string(),
             event_type: "BILLING_PAYMENT_RECORDED".to_string(),
             occurred_at: "2026-10-28T11:45:00+05:45".to_string(),
-            organization_code: "NARAYANI".to_string(),
+            sthaniya_branch: "Loadboard sthaniya".to_string(),
             vehicle_id: "VH-101".to_string(),
             vehicle_number: "BA-00-PA-0000".to_string(),
             billing_id: "BILL-501".to_string(),
             fee_id: "FEE-01".to_string(),
             fee_title: "Sadahitkosh Sulka".to_string(),
-            fiscal_year: "2083/84".to_string(),
+            fiscal_year: "2083/2084".to_string(),
             billing_period: "2083-07".to_string(),
             amount: "2000.00".to_string(),
             currency: "NPR".to_string(),
@@ -3990,7 +4255,8 @@ mod tests {
         let json = serde_json::to_string(&payload).expect("serialization failed");
         assert!(json.contains("EVT-1001"));
         assert!(json.contains("BILLING_PAYMENT_RECORDED"));
-        assert!(json.contains("NARAYANI"));
+        assert!(json.contains("\"sthaniyaBranch\":\"Loadboard sthaniya\""));
+        assert!(!json.contains("organizationCode"));
     }
 
     #[actix_web::test]
@@ -5110,7 +5376,7 @@ mod tests {
                         "title": "Sadahitkosh Sulka",
                         "amount": 2000.0,
                         "ruleId": "1",
-                        "periodId": "2083-07"
+                        "periodId": "2083-04"
                     }
                 ]
             })),
@@ -5208,7 +5474,7 @@ mod tests {
                 billing_period_type: "MONTH".to_string(),
                 amount: None,
                 periods: vec![SelectedFeePeriod {
-                    period_id: "2083-07".to_string(),
+                    period_id: "2083-04".to_string(),
                     amount: "2000.00".to_string(),
                 }],
             }],
@@ -5252,7 +5518,7 @@ mod tests {
         let mut payment_req_next_month = payment_req_1;
         payment_req_next_month.lodbod_payment_reference_id = format!("{}-NEXT", unique_ref_1);
         payment_req_next_month.esewa_transaction_id = "ESEWA-TX-8003".to_string();
-        payment_req_next_month.selected_fees[0].periods[0].period_id = "2083-08".to_string();
+        payment_req_next_month.selected_fees[0].periods[0].period_id = "2083-05".to_string();
 
         let http_req_4 = actix_web::test::TestRequest::post()
             .insert_header(("Authorization", "Bearer lodbod-service-secret"))
@@ -5865,7 +6131,7 @@ mod tests {
                     "vehicleNumber": "BA-05-PA-9500"
                 },
                 "items": [
-                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "1", "periodId": "2083-09" }
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "1", "periodId": "2083-04" }
                 ]
             })),
             external_content: None,
@@ -5934,7 +6200,7 @@ mod tests {
                         "title": "Sadahitkosh Sulka",
                         "amount": 2000.0,
                         "ruleId": "1",
-                        "periodId": "2083-07"
+                        "periodId": "2083-04"
                     }
                 ]
             })),
@@ -5965,7 +6231,7 @@ mod tests {
                 billing_period_type: "MONTH".to_string(),
                 amount: None,
                 periods: vec![SelectedFeePeriod {
-                    period_id: "2083-07".to_string(),
+                    period_id: "2083-04".to_string(),
                     amount: "2000.00".to_string(),
                 }],
             }],
@@ -5998,7 +6264,7 @@ mod tests {
                     "vehicleNumber": "BA-06-PA-6000"
                 },
                 "items": [
-                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "1", "periodId": "2083-10" }
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "1", "periodId": "2083-04" }
                 ]
             })),
             external_content: None,
@@ -6026,7 +6292,7 @@ mod tests {
                     "vehicleNumber": "BA-06-PA-6000"
                 },
                 "items": [
-                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "1", "periodId": "2083-11" }
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "1", "periodId": "2083-05" }
                 ]
             })),
             external_content: None,
@@ -6037,11 +6303,13 @@ mod tests {
         assert_eq!(resp_mod.status(), StatusCode::OK);
 
         // 3. Trying to create another bill identical to the new modified bill fails with 409 Conflict
-        let req_dup_mod = actix_web::test::TestRequest::post().to_http_request();
+        let req_dup_mod = actix_web::test::TestRequest::post()
+            .uri("/api/v1/bills/create?forced=true")
+            .to_http_request();
         let resp_dup_mod = create_bill(web::Json(modified_bill), req_dup_mod, s_data.clone()).await;
         assert_eq!(resp_dup_mod.status(), StatusCode::CONFLICT);
 
-        // 4. Since original bill was marked AMENDED, re-creating a bill for the original period (2083-10) is allowed
+        // 4. Since original bill was marked AMENDED, re-creating a bill for the original period (2083-04) is allowed
         let req_recreate_orig = actix_web::test::TestRequest::post().to_http_request();
         let resp_recreate_orig = create_bill(web::Json(orig_bill.clone()), req_recreate_orig, s_data.clone()).await;
         assert_eq!(resp_recreate_orig.status(), StatusCode::CREATED);
@@ -6108,7 +6376,7 @@ mod tests {
                 billing_period_type: "MONTH".to_string(),
                 amount: None,
                 periods: vec![SelectedFeePeriod {
-                    period_id: "2083-07".to_string(),
+                    period_id: "2083-04".to_string(),
                     amount: "2000.00".to_string(),
                 }],
             }],
@@ -6141,7 +6409,7 @@ mod tests {
                 billing_period_type: "MONTH".to_string(),
                 amount: None,
                 periods: vec![SelectedFeePeriod {
-                    period_id: "2083-07".to_string(),
+                    period_id: "2083-04".to_string(),
                     amount: "2000.00".to_string(),
                 }],
             }],
@@ -6493,7 +6761,7 @@ mod tests {
                 billing_period_type: "MONTH".to_string(),
                 amount: None,
                 periods: vec![SelectedFeePeriod {
-                    period_id: "2083-08".to_string(),
+                    period_id: "2083-04".to_string(),
                     amount: "2000.00".to_string(),
                 }],
             }],
@@ -8179,7 +8447,7 @@ mod tests {
                 billing_period_type: "MONTH".to_string(),
                 amount: None,
                 periods: vec![SelectedFeePeriod {
-                    period_id: "2083-08".to_string(),
+                    period_id: "2083-04".to_string(),
                     amount: "2000.00".to_string(),
                 }],
             }],
@@ -8368,13 +8636,18 @@ mod tests {
     async fn test_send_payment_update_to_lodbod_webhook_success_and_error() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        async fn spawn_mock_webhook(status_line: &'static str) -> String {
+        async fn spawn_mock_webhook(
+            status_line: &'static str,
+        ) -> (String, tokio::sync::oneshot::Receiver<String>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
                 if let Ok((mut socket, _)) = listener.accept().await {
-                    let mut buf = [0u8; 2048];
-                    let _ = socket.read(&mut buf).await;
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let _ = tx.send(raw);
                     let response = format!(
                         "{}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
                         status_line
@@ -8383,20 +8656,26 @@ mod tests {
                     let _ = socket.flush().await;
                 }
             });
-            format!("http://{}/webhook", addr)
+            (
+                format!(
+                    "http://{}/_webhooks/lodbod/billing/payment-updates",
+                    addr
+                ),
+                rx,
+            )
         }
 
         let payload = LodbodPaymentUpdatePayload {
             event_id: "EVT-WEBHOOK-1".to_string(),
             event_type: "BILLING_PAYMENT_RECORDED".to_string(),
             occurred_at: "2026-11-17T10:00:00+05:45".to_string(),
-            organization_code: "NARAYANI".to_string(),
+            sthaniya_branch: "Loadboard sthaniya".to_string(),
             vehicle_id: "36017".to_string(),
             vehicle_number: "LU-548-GA-6236".to_string(),
             billing_id: "BILL-100".to_string(),
             fee_id: "FEE-01".to_string(),
             fee_title: "Sadahitkosh Sulka".to_string(),
-            fiscal_year: "2083/84".to_string(),
+            fiscal_year: "2083/2084".to_string(),
             billing_period: "2083-08".to_string(),
             amount: "2000.00".to_string(),
             currency: "NPR".to_string(),
@@ -8409,12 +8688,26 @@ mod tests {
             esewa_transaction_id: Some("ESEWA-WH-1".to_string()),
         };
 
-        let ok_url = spawn_mock_webhook("HTTP/1.1 200 OK").await;
-        assert!(send_payment_update_to_lodbod(&payload, &ok_url)
-            .await
-            .is_ok());
+        let (ok_url, ok_rx) = spawn_mock_webhook("HTTP/1.1 200 OK").await;
+        assert!(narayani_integrations::send_payment_update_to_lodbod_with_token(
+            &payload,
+            &ok_url,
+            Some(narayani_integrations::DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN),
+        )
+        .await
+        .is_ok());
+        let raw_ok = ok_rx.await.unwrap();
+        assert!(raw_ok.starts_with("POST /_webhooks/lodbod/billing/payment-updates "));
+        assert!(raw_ok
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"));
+        assert!(raw_ok.contains(&format!(
+            "Bearer {}",
+            narayani_integrations::DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN
+        )));
+        assert!(raw_ok.contains("\"sthaniyaBranch\":\"Loadboard sthaniya\""));
 
-        let err_url = spawn_mock_webhook("HTTP/1.1 500 Internal Server Error").await;
+        let (err_url, _err_rx) = spawn_mock_webhook("HTTP/1.1 500 Internal Server Error").await;
         assert!(send_payment_update_to_lodbod(&payload, &err_url)
             .await
             .is_err());
@@ -9069,6 +9362,7 @@ mod tests {
         let req_pay: SubmitVehiclePaymentRequest = serde_json::from_value(sample_json).unwrap();
         let pay_resp = submit_vehicle_payment(
             actix_web::test::TestRequest::post()
+                .uri("/api/integrations/lodbod/v1/payments/vehicle-receipts?forced=true")
                 .insert_header(("Authorization", "Bearer lodbod-service-secret"))
                 .to_http_request(),
             web::Json(req_pay),
@@ -9262,6 +9556,7 @@ mod tests {
         };
         let resp_1 = submit_vehicle_payment(
             actix_web::test::TestRequest::post()
+                .uri("/api/integrations/lodbod/v1/payments/vehicle-receipts?forced=true")
                 .insert_header(("Authorization", "Bearer lodbod-service-secret"))
                 .to_http_request(),
             web::Json(req_branch_1.clone()),
@@ -9326,6 +9621,7 @@ mod tests {
         req_branch_1.sangh_branch = Some("Lumbini Truck Yatayat Byawasayi Sangh".to_string());
         let resp_2 = submit_vehicle_payment(
             actix_web::test::TestRequest::post()
+                .uri("/api/integrations/lodbod/v1/payments/vehicle-receipts?forced=true")
                 .insert_header(("Authorization", "Bearer lodbod-service-secret"))
                 .to_http_request(),
             web::Json(req_branch_1.clone()),
@@ -9721,7 +10017,7 @@ mod tests {
                     billing_period_type: "MONTH".to_string(),
                     amount: None,
                     periods: vec![SelectedFeePeriod {
-                        period_id: "2083-07".to_string(),
+                        period_id: "2083-04".to_string(),
                         amount: "2000.00".to_string(),
                     }],
                 }],
@@ -9880,5 +10176,1049 @@ mod tests {
                 && l.bill_id == created_bill_id
                 && l.performed_by.as_deref() == Some("lodbod-integration")
         }));
+    }
+
+    static LODBOD_WEBHOOK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct EnvVarGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvVarGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(vars.len());
+            for (k, v) in vars {
+                saved.push((*k, std::env::var(k).ok()));
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, old) in self.saved.drain(..).rev() {
+                match old {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_lodbod_webhook_database_samples_exhaustive() {
+        // 1. Config & helper edge cases
+        assert_eq!(
+            narayani_integrations::build_lodbod_webhook_url("https://lodbod.example/"),
+            Some("https://lodbod.example/_webhooks/lodbod/billing/payment-updates".to_string())
+        );
+        assert_eq!(
+            narayani_integrations::build_lodbod_webhook_url("https://lodbod.example"),
+            Some("https://lodbod.example/_webhooks/lodbod/billing/payment-updates".to_string())
+        );
+        assert_eq!(
+            narayani_integrations::build_lodbod_webhook_url("   "),
+            None
+        );
+        assert!(narayani_integrations::parse_echo_lodbod_bill_webhook(None));
+        assert!(narayani_integrations::parse_echo_lodbod_bill_webhook(Some("")));
+        assert!(narayani_integrations::parse_echo_lodbod_bill_webhook(Some("true")));
+        assert!(narayani_integrations::parse_echo_lodbod_bill_webhook(Some("1")));
+        assert!(!narayani_integrations::parse_echo_lodbod_bill_webhook(Some("false")));
+        assert!(!narayani_integrations::parse_echo_lodbod_bill_webhook(Some("FALSE")));
+        assert!(!narayani_integrations::parse_echo_lodbod_bill_webhook(Some("0")));
+        assert!(!narayani_integrations::parse_echo_lodbod_bill_webhook(Some("no")));
+        assert!(!narayani_integrations::parse_echo_lodbod_bill_webhook(Some("off")));
+
+        assert_eq!(format_expanded_fiscal_year("2082/83"), "2082/2083");
+        assert_eq!(format_expanded_fiscal_year("2082-83"), "2082/2083");
+        assert_eq!(format_expanded_fiscal_year("2082/2083"), "2082/2083");
+        assert_eq!(format_expanded_fiscal_year("2082"), "2082/2083");
+        assert_eq!(format_expanded_fiscal_year("२०८२/८३"), "2082/2083");
+        assert_eq!(format_expanded_fiscal_year("2099/00"), "2099/2100");
+
+        let setting_fy = DatabaseResource {
+            id: Some(2),
+            resource_name: Some(ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "key": "fiscal-year-management",
+                "fiscalYears": [
+                    {
+                        "id": "15f21721-50e8-41af-9596-9d8cdb8d6a16",
+                        "code": "2082/83",
+                        "name": "2082/83"
+                    }
+                ]
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        let settings = [&setting_fy];
+
+        // 2. Exact canonical counter CASH sample matching specification
+        let bill_canonical = DatabaseResource {
+            id: Some(176),
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: Some(serde_json::json!({
+                "sanghBranch": "Loadboard sthaniya",
+                "billingDate": "2026-10-28",
+                "periodEnd": "2026-10-31",
+                "fiscalYear": "2082/83",
+                "receiptNumber": "MAIN.215",
+                "paymentMethod": "CASH",
+                "status": "PAID",
+                "total": 2000.0,
+                "currency": "NPR",
+                "vehicle": {
+                    "id": "35997",
+                    "vehicleNumber": "Ga Pra-23-45-GA-3320"
+                },
+                "items": [
+                    {
+                        "title": "Sadahitkosh Sulka",
+                        "amount": 2000.0,
+                        "ruleId": "FEE-01",
+                        "periodId": "2082-04"
+                    }
+                ]
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+        let p_canon = build_aggregated_lodbod_payment_webhook(
+            &bill_canonical,
+            LODBOD_EVENT_PAYMENT_RECORDED,
+            &settings,
+        );
+        let p_canon_val = serde_json::to_value(&p_canon).unwrap();
+        assert_eq!(p_canon_val["eventType"], "BILLING_PAYMENT_RECORDED");
+        assert!(p_canon_val["eventId"].as_str().unwrap().starts_with("EVT-"));
+        assert!(p_canon_val["occurredAt"].as_str().unwrap().ends_with("+05:45"));
+        assert_eq!(p_canon_val["sthaniyaBranch"], "Loadboard sthaniya");
+        assert_eq!(p_canon_val["vehicleId"], "35997");
+        assert_eq!(p_canon_val["vehicleNumber"], "Ga Pra-23-45-GA-3320");
+        assert_eq!(p_canon_val["billingId"], "BILL-176");
+        assert_eq!(p_canon_val["feeId"], "FEE-01");
+        assert_eq!(p_canon_val["feeTitle"], "Sadahitkosh Sulka");
+        assert_eq!(p_canon_val["fiscalYear"], "2082/2083");
+        assert_eq!(p_canon_val["billingPeriod"], "2082-04");
+        assert_eq!(p_canon_val["amount"], "2000.00");
+        assert_eq!(p_canon_val["currency"], "NPR");
+        assert_eq!(p_canon_val["paymentStatus"], "PAID");
+        assert_eq!(p_canon_val["paymentMethod"], "CASH");
+        assert_eq!(p_canon_val["paymentDate"], "2026-10-28");
+        assert_eq!(p_canon_val["receiptNumber"], "MAIN.215");
+        assert_eq!(p_canon_val["dueDate"], "2026-10-31");
+        assert_eq!(p_canon_val["lodbodPaymentReferenceId"], Value::Null);
+        assert_eq!(p_canon_val["esewaTransactionId"], Value::Null);
+        assert_eq!(p_canon_val.as_object().unwrap().len(), 20);
+
+        // 3. Multi-item, multi-month, multi-fee aggregated bill -> single webhook
+        let bill_multi = DatabaseResource {
+            id: Some(501),
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: Some(serde_json::json!({
+                "SanghBranch": "Lumbini Truck Yatayat Byawasayi Sangh",
+                "billingDate": "2026-11-15T14:20:00+05:45",
+                "periodEnd": "2026-12-30T23:59:59+05:45",
+                "fiscalYearId": "15f21721-50e8-41af-9596-9d8cdb8d6a16",
+                "receiptNumber": "ONL-501",
+                "paymentMethod": "eSewa",
+                "status": "PAID",
+                "lodbodPaymentReferenceId": "LB-501",
+                "esewaTransactionId": "ESW-501",
+                "vehicle": {
+                    "id": 36001,
+                    "vehicleNumber": "Province-4-56-02-JHA-9922"
+                },
+                "items": [
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "1", "periodId": "2082-06" },
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "1", "periodId": "2082-04" },
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "1", "periodId": "2082-05" },
+                    { "title": "सदस्यता नविकरण शूल्क", "amount": 500.0, "feeHeadId": "2" }
+                ]
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        let p_multi = build_aggregated_lodbod_payment_webhook(
+            &bill_multi,
+            LODBOD_EVENT_PAYMENT_CHANGED,
+            &settings,
+        );
+        assert_eq!(p_multi.event_type, "BILLING_PAYMENT_CHANGED");
+        assert_eq!(p_multi.sthaniya_branch, "Lumbini Truck Yatayat Byawasayi Sangh");
+        assert_eq!(p_multi.vehicle_id, "36001");
+        assert_eq!(p_multi.billing_id, "BILL-501");
+        assert_eq!(p_multi.fee_id, "FEE-01,FEE-02");
+        assert_eq!(
+            p_multi.fee_title,
+            "Sadahitkosh Sulka, सदस्यता नविकरण शूल्क"
+        );
+        assert_eq!(p_multi.fiscal_year, "2082/2083");
+        assert_eq!(p_multi.billing_period, "2082-04, 2082-05, 2082-06");
+        assert_eq!(p_multi.amount, "6500.00");
+        assert_eq!(p_multi.payment_date, "2026-11-15");
+        assert_eq!(p_multi.due_date.as_deref(), Some("2026-12-30"));
+        assert_eq!(p_multi.lodbod_payment_reference_id.as_deref(), Some("LB-501"));
+        assert_eq!(p_multi.esewa_transaction_id.as_deref(), Some("ESW-501"));
+
+        // 4. Minimal sparse DB sample without items/fiscalYear/periodEnd/paymentMethod
+        let bill_minimal = DatabaseResource {
+            id: Some(77),
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: Some(serde_json::json!({
+                "periodStart": "2025-08-01",
+                "paidAt": "2025-08-02T09:15:00+05:45",
+                "total": "1500.5",
+                "vehicleId": "VH-MIN-77",
+                "vehicleNumber": "BA-02-KA-0077"
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        let p_min = build_aggregated_lodbod_payment_webhook(
+            &bill_minimal,
+            LODBOD_EVENT_PAYMENT_RECORDED,
+            &settings,
+        );
+        let p_min_val = serde_json::to_value(&p_min).unwrap();
+        assert_eq!(p_min.sthaniya_branch, "");
+        assert_eq!(p_min.vehicle_id, "VH-MIN-77");
+        assert_eq!(p_min.vehicle_number, "BA-02-KA-0077");
+        assert_eq!(p_min.billing_id, "BILL-77");
+        assert_eq!(p_min.fee_id, "FEE-01");
+        assert_eq!(p_min.fee_title, "Fee");
+        assert_eq!(p_min.fiscal_year, "2082/2083");
+        assert_eq!(p_min.billing_period, "2082-04");
+        assert_eq!(p_min.amount, "1500.50");
+        assert_eq!(p_min.currency, "NPR");
+        assert_eq!(p_min.payment_status, "PAID");
+        assert_eq!(p_min.payment_method, "CASH");
+        assert_eq!(p_min.payment_date, "2025-08-02");
+        assert_eq!(p_min.receipt_number, "BILL-77");
+        assert_eq!(p_min_val["dueDate"], Value::Null);
+        assert_eq!(p_min_val["lodbodPaymentReferenceId"], Value::Null);
+        assert_eq!(p_min_val["esewaTransactionId"], Value::Null);
+
+        // 5. Matrix over allowed payment statuses, payment methods, and branches
+        for status in ["PAID", "ACTIVE", "AMENDED", "ROLLED_BACK", "PENDING"] {
+            for method in ["CASH", "eSewa", "BANK", "CHEQUE", "QR", "CONNECTIPS"] {
+                let sample = DatabaseResource {
+                    id: Some(900),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(serde_json::json!({
+                        "status": status,
+                        "paymentMethod": method,
+                        "billingDate": "2026-10-28",
+                        "periodEnd": "2026-11-16",
+                        "total": 2000.0,
+                        "vehicle": {
+                            "tqmsVehicleId": 9001,
+                            "vehicleNumber": "NA-1-KHA-0900",
+                            "sanghBranch": "One Truck Sthaniya"
+                        },
+                        "items": [
+                            { "title": "Entry Fee", "amount": 2000.0, "ruleId": "12", "periodId": "२०८३-०४" }
+                        ]
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                };
+                let p = build_aggregated_lodbod_payment_webhook(
+                    &sample,
+                    LODBOD_EVENT_PAYMENT_RECORDED,
+                    &settings,
+                );
+                assert_eq!(p.payment_status, status);
+                assert_eq!(p.payment_method, method);
+                assert_eq!(p.sthaniya_branch, "One Truck Sthaniya");
+                assert_eq!(p.vehicle_id, "9001");
+                assert_eq!(p.fee_id, "FEE-12");
+                assert_eq!(p.fiscal_year, "2083/2084");
+                assert_eq!(p.billing_period, "2083-04");
+                assert_eq!(p.due_date.as_deref(), Some("2026-11-16"));
+            }
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_lodbod_webhook_live_lifecycle_and_echo_env_controls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _env_guard = LODBOD_WEBHOOK_ENV_LOCK.lock().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let tx_req = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let mut total = 0usize;
+                    let header_end = loop {
+                        let Ok(n) = socket.read(&mut buf[total..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break total;
+                        }
+                        total += n;
+                        if let Some(pos) = buf[..total]
+                            .windows(4)
+                            .position(|w| w == b"\r\n\r\n")
+                        {
+                            let cl = String::from_utf8_lossy(&buf[..pos])
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            while total < pos + 4 + cl {
+                                let Ok(m) = socket.read(&mut buf[total..]).await else {
+                                    break;
+                                };
+                                if m == 0 {
+                                    break;
+                                }
+                                total += m;
+                            }
+                            break pos;
+                        }
+                    };
+                    let full = String::from_utf8_lossy(&buf[..total]).to_string();
+                    let body_str = full
+                        .split_once("\r\n\r\n")
+                        .map(|(_, b)| b)
+                        .unwrap_or("");
+                    let body_json: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let _ = header_end;
+                    let _ = tx_req.send((full, body_json));
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+
+        let base_url_with_slash = format!("http://{addr}/");
+        let _vars = EnvVarGuard::set(&[
+            ("LODBOD_BASE_URL", Some(base_url_with_slash.as_str())),
+            (
+                "LODBOD_WEBHOOK_SERVICE_TOKEN",
+                Some(narayani_integrations::DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN),
+            ),
+            ("ECHO_LODBOD_BILL_WEBHOOK", None),
+        ]);
+
+        let s_data = create_mock_server_data().await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::SettingResource,
+                1,
+                DatabaseResource {
+                    id: Some(1),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "fiscalYear": {
+                            "billingAccess": {
+                                "previousYear": {
+                                    "fiscalYear": "2082/83",
+                                    "status": "OPEN"
+                                }
+                            }
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+            cache.write(
+                ResourceName::SettingResource,
+                2,
+                DatabaseResource {
+                    id: Some(2),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "key": "fiscal-year-management",
+                        "fiscalYears": [
+                            { "id": "fy-82", "code": "2082/83", "name": "2082/83" }
+                        ]
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                35997,
+                DatabaseResource {
+                    id: Some(35997),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": "35997",
+                        "VehicleNumber": "Ga Pra-23-45-GA-3320",
+                        "VehicleType": "Truck",
+                        "SanghBranch": "Loadboard sthaniya, One Truck Sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Webhook Owner", "Phone": "9800035997" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+        }
+
+        async fn recv_webhook(
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
+        ) -> (String, Value) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let (raw, json) = tokio::time::timeout(remaining, rx.recv())
+                    .await
+                    .expect("timed out waiting for webhook")
+                    .expect("webhook channel closed");
+                if json.get("vehicleId").and_then(Value::as_str) == Some("35997") {
+                    return (raw, json);
+                }
+            }
+        }
+
+        async fn assert_no_test_vehicle_webhook(
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
+            msg: &str,
+        ) {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            while let Ok((_raw, json)) = rx.try_recv() {
+                if json.get("vehicleId").and_then(Value::as_str) == Some("35997") {
+                    panic!("{msg}: unexpected webhook for vehicle 35997: {json}");
+                }
+            }
+        }
+
+        // 1. create_bill -> BILLING_PAYMENT_RECORDED for ANY branch ("One Truck Sthaniya")
+        let bill_res = DatabaseResource {
+            id: None,
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: Some(serde_json::json!({
+                "sanghBranch": "One Truck Sthaniya",
+                "billingDate": "2026-10-28",
+                "periodEnd": "2026-10-31",
+                "fiscalYear": "2082/83",
+                "receiptNumber": "MAIN.215",
+                "paymentMethod": "CASH",
+                "status": "PAID",
+                "total": 2000.0,
+                "vehicle": { "id": "35997", "vehicleNumber": "Ga Pra-23-45-GA-3320" },
+                "items": [
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "FEE-01", "periodId": "2082-04" }
+                ]
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        let create_resp = create_bill(
+            web::Json(bill_res),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_bill: DatabaseResource = serde_json::from_slice(
+            &actix_web::body::to_bytes(create_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        let bill_id = created_bill.id.unwrap();
+
+        let (raw_1, json_1) = recv_webhook(&mut rx).await;
+        assert!(raw_1.starts_with("POST /_webhooks/lodbod/billing/payment-updates "));
+        assert!(raw_1.contains(&format!(
+            "Bearer {}",
+            narayani_integrations::DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN
+        )));
+        assert!(raw_1.to_ascii_lowercase().contains("content-type: application/json"));
+        assert_eq!(json_1["eventType"], "BILLING_PAYMENT_RECORDED");
+        assert_eq!(json_1["sthaniyaBranch"], "One Truck Sthaniya");
+        assert_eq!(json_1["fiscalYear"], "2082/2083");
+        assert_eq!(json_1["billingPeriod"], "2082-04");
+        assert_eq!(json_1["dueDate"], "2026-10-31");
+        assert_eq!(json_1["receiptNumber"], "MAIN.215");
+        assert_eq!(json_1["billingId"], format!("BILL-{bill_id}"));
+
+        // 2. modify_bill -> BILLING_PAYMENT_CHANGED
+        let mod_bill = DatabaseResource {
+            id: None,
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: Some(serde_json::json!({
+                "sanghBranch": "One Truck Sthaniya",
+                "billingDate": "2026-10-29",
+                "periodEnd": "2026-11-30",
+                "fiscalYear": "2082/83",
+                "receiptNumber": "MAIN.216",
+                "paymentMethod": "CASH",
+                "status": "PAID",
+                "total": 4000.0,
+                "vehicle": { "id": "35997", "vehicleNumber": "Ga Pra-23-45-GA-3320" },
+                "items": [
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "FEE-01", "periodId": "2082-04" },
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "FEE-01", "periodId": "2082-05" }
+                ]
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        let mod_resp = modify_bill(
+            web::Path::from(bill_id),
+            web::Json(mod_bill),
+            actix_web::test::TestRequest::put().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(mod_resp.status(), StatusCode::OK);
+        let mod_created: DatabaseResource = serde_json::from_slice(
+            &actix_web::body::to_bytes(mod_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        let mod_bill_id = mod_created.id.unwrap();
+
+        let (_raw_2, json_2) = recv_webhook(&mut rx).await;
+        assert_eq!(json_2["eventType"], "BILLING_PAYMENT_CHANGED");
+        assert_eq!(json_2["billingId"], format!("BILL-{mod_bill_id}"));
+        assert_eq!(json_2["amount"], "4000.00");
+        assert_eq!(json_2["billingPeriod"], "2082-04, 2082-05");
+        assert_eq!(json_2["dueDate"], "2026-11-30");
+
+        // 3. rollback_bill -> BILLING_PAYMENT_CHANGED
+        let rb_resp = rollback_bill(
+            web::Path::from(mod_bill_id.to_string()),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(rb_resp.status(), StatusCode::OK);
+        let (_raw_3, json_3) = recv_webhook(&mut rx).await;
+        assert_eq!(json_3["eventType"], "BILLING_PAYMENT_CHANGED");
+        assert_eq!(json_3["billingId"], format!("BILL-{mod_bill_id}"));
+        assert_eq!(json_3["paymentStatus"], "ROLLED_BACK");
+
+        // 4. delete_bill (soft delete) -> MUST NOT fire any webhook
+        let del_resp = delete_bill(
+            web::Path::from(mod_bill_id),
+            actix_web::test::TestRequest::delete().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert_no_test_vehicle_webhook(&mut rx, "delete_bill must not emit webhook").await;
+
+        // 5. submit_vehicle_payment with ECHO_LODBOD_BILL_WEBHOOK unset (defaults to true) -> emits BILLING_PAYMENT_RECORDED
+        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let lodbod_pay_1 = SubmitVehiclePaymentRequest {
+            lodbod_payment_reference_id: format!("LB-ECHO-ON-{uniq}"),
+            esewa_transaction_id: format!("ESW-ECHO-ON-{uniq}"),
+            payment_verified_by: "LODBOD".to_string(),
+            payment_verified_at: "2026-10-28T11:30:00+05:45".to_string(),
+            vehicle_id: "35997".to_string(),
+            vehicle_number: "Ga Pra-23-45-GA-3320".to_string(),
+            paid_amount: "2000.00".to_string(),
+            currency: "NPR".to_string(),
+            selected_fees: vec![SelectedFee {
+                fee_id: "FEE-01".to_string(),
+                fee_title: "Sadahitkosh Sulka".to_string(),
+                fiscal_year: "2082/83".to_string(),
+                billing_period_type: "MONTH".to_string(),
+                amount: None,
+                periods: vec![SelectedFeePeriod {
+                    period_id: "2082-04".to_string(),
+                    amount: "2000.00".to_string(),
+                }],
+            }],
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+        let p_resp_1 = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(lodbod_pay_1),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(p_resp_1.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(p_resp_1.into_body()).await.unwrap();
+
+        let (_raw_4, json_4) = recv_webhook(&mut rx).await;
+        assert_eq!(json_4["eventType"], "BILLING_PAYMENT_RECORDED");
+        assert_eq!(json_4["sthaniyaBranch"], "Loadboard sthaniya");
+        assert_eq!(json_4["billingPeriod"], "2082-04");
+        assert_eq!(json_4["fiscalYear"], "2082/2083");
+        assert_eq!(
+            json_4["lodbodPaymentReferenceId"],
+            format!("LB-ECHO-ON-{uniq}")
+        );
+        assert_eq!(json_4["esewaTransactionId"], format!("ESW-ECHO-ON-{uniq}"));
+        assert!(json_4["dueDate"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // 6. submit_vehicle_payment with ECHO_LODBOD_BILL_WEBHOOK=false -> suppresses echo webhook
+        std::env::set_var("ECHO_LODBOD_BILL_WEBHOOK", "false");
+        let lodbod_pay_2 = SubmitVehiclePaymentRequest {
+            lodbod_payment_reference_id: format!("LB-ECHO-OFF-{uniq}"),
+            esewa_transaction_id: format!("ESW-ECHO-OFF-{uniq}"),
+            payment_verified_by: "LODBOD".to_string(),
+            payment_verified_at: "2026-10-28T11:35:00+05:45".to_string(),
+            vehicle_id: "35997".to_string(),
+            vehicle_number: "Ga Pra-23-45-GA-3320".to_string(),
+            paid_amount: "2000.00".to_string(),
+            currency: "NPR".to_string(),
+            selected_fees: vec![SelectedFee {
+                fee_id: "FEE-01".to_string(),
+                fee_title: "Sadahitkosh Sulka".to_string(),
+                fiscal_year: "2082/83".to_string(),
+                billing_period_type: "MONTH".to_string(),
+                amount: None,
+                periods: vec![SelectedFeePeriod {
+                    period_id: "2082-05".to_string(),
+                    amount: "2000.00".to_string(),
+                }],
+            }],
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+        let p_resp_2 = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(lodbod_pay_2),
+            s_data,
+        )
+        .await;
+        assert_eq!(p_resp_2.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(p_resp_2.into_body()).await.unwrap();
+        assert_no_test_vehicle_webhook(
+            &mut rx,
+            "ECHO_LODBOD_BILL_WEBHOOK=false must suppress echo webhook",
+        )
+        .await;
+
+        server_task.abort();
+    }
+
+    #[actix_web::test]
+    async fn test_sequential_monthly_payment_enforcement_and_forced_flag_extreme() {
+        let s_data = create_mock_server_data().await;
+        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::VehicleResource,
+                9101,
+                DatabaseResource {
+                    id: Some(9101),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": "VH-SEQ-1",
+                        "VehicleNumber": "BA-1-PA-1100",
+                        "VehicleType": "Truck",
+                        "SanghBranch": "Loadboard sthaniya, Other Branch",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Sequence Owner", "Phone": "9800009101" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+            // VehicleHistoryResource linking BA-1-PA-1100 -> Province-3-01-PA-2200
+            let mut chain = crate::vehicle_history::VehicleHistoryChain::new("VHIST-SEQ-1".to_string());
+            let old_s = serde_json::json!({ "VehicleId": "VH-SEQ-1", "VehicleNumber": "BA-1-PA-1100" });
+            let new_s = serde_json::json!({ "VehicleId": "VH-SEQ-1", "VehicleNumber": "Province-3-01-PA-2200" });
+            chain.prepend_node(
+                crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+                Some(9101),
+                Some(&old_s),
+                Some(&new_s),
+                None,
+                None,
+            );
+            cache.write(
+                ResourceName::VehicleHistoryResource,
+                9101,
+                DatabaseResource {
+                    id: Some(9101),
+                    resource_name: Some(ResourceName::VehicleHistoryResource),
+                    inner_content: Some(chain.to_json_value()),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+        }
+
+        let make_counter_bill = |periods: &[&str], date: &str, branch: &str, vnum: &str| {
+            let items: Vec<Value> = periods
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "title": "Sadahitkosh Sulka",
+                        "amount": 2000.0,
+                        "ruleId": "FEE-01",
+                        "periodId": p
+                    })
+                })
+                .collect();
+            DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "sanghBranch": branch,
+                    "billingDate": date,
+                    "total": (periods.len() as f64) * 2000.0,
+                    "paymentMethod": "CASH",
+                    "vehicle": { "id": "VH-SEQ-1", "vehicleNumber": vnum },
+                    "items": items
+                })),
+                external_content: None,
+                sangh_branch: Some(branch.to_string()),
+            }
+        };
+
+        // 1. Fresh vehicle cannot pay Poush/Magh (2083-09, 2083-10) when Shrawan..Mangsir are unpaid
+        for uri in [
+            "/api/v1/bills/create",
+            "/api/v1/bills/create?forced=false",
+            "/api/v1/bills/create?forced=0",
+            "/api/v1/bills/create?forced=null",
+            "/api/v1/bills/create?forced=",
+        ] {
+            let resp = create_bill(
+                web::Json(make_counter_bill(
+                    &["2083-09", "2083-10"],
+                    "2026-12-20",
+                    "Loadboard sthaniya",
+                    "BA-1-PA-1100",
+                )),
+                actix_web::test::TestRequest::post().uri(uri).to_http_request(),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+            let err: ApiErrorResponse = serde_json::from_slice(
+                &actix_web::body::to_bytes(resp.into_body()).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(err.error.code, "OUTSTANDING_PREVIOUS_PERIODS");
+        }
+
+        // Same enforcement on Lodbod submit_vehicle_payment + Nepali digits ("२०८३-०९")
+        let lodbod_skip = SubmitVehiclePaymentRequest {
+            lodbod_payment_reference_id: format!("LB-SKIP-{uniq}"),
+            esewa_transaction_id: format!("ESW-SKIP-{uniq}"),
+            payment_verified_by: "LODBOD".to_string(),
+            payment_verified_at: "2026-12-20T10:00:00+05:45".to_string(),
+            vehicle_id: "VH-SEQ-1".to_string(),
+            vehicle_number: "BA-1-PA-1100".to_string(),
+            paid_amount: "4000.00".to_string(),
+            currency: "NPR".to_string(),
+            selected_fees: vec![SelectedFee {
+                fee_id: "FEE-01".to_string(),
+                fee_title: "Sadahitkosh Sulka".to_string(),
+                fiscal_year: "2083/2084".to_string(),
+                billing_period_type: "MONTH".to_string(),
+                amount: None,
+                periods: vec![
+                    SelectedFeePeriod {
+                        period_id: "२०८३-०९".to_string(),
+                        amount: "2000.00".to_string(),
+                    },
+                    SelectedFeePeriod {
+                        period_id: "2083-10".to_string(),
+                        amount: "2000.00".to_string(),
+                    },
+                ],
+            }],
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+        let resp_lb_skip = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .uri("/api/integrations/lodbod/v1/payments/vehicle-receipts?forced=false")
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(lodbod_skip.clone()),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_lb_skip.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Internal gap in a single multi-month bill ([2083-04, 2083-06] missing Jestha/Bhadra 2083-05) fails
+        let resp_internal_gap = create_bill(
+            web::Json(make_counter_bill(
+                &["2083-04", "2083-06"],
+                "2026-08-01",
+                "Loadboard sthaniya",
+                "BA-1-PA-1100",
+            )),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_internal_gap.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Forced skip on Poush (2083-09) succeeds with ?forced=true, does NOT unlock Magh (2083-10) until earlier months paid
+        let resp_forced_lb = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .uri("/api/integrations/lodbod/v1/payments/vehicle-receipts?forced=true")
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(SubmitVehiclePaymentRequest {
+                lodbod_payment_reference_id: format!("LB-FORCED-09-{uniq}"),
+                esewa_transaction_id: format!("ESW-FORCED-09-{uniq}"),
+                selected_fees: vec![SelectedFee {
+                    fee_id: "FEE-01".to_string(),
+                    fee_title: "Sadahitkosh Sulka".to_string(),
+                    fiscal_year: "2083/2084".to_string(),
+                    billing_period_type: "MONTH".to_string(),
+                    amount: None,
+                    periods: vec![SelectedFeePeriod {
+                        period_id: "2083-09".to_string(),
+                        amount: "2000.00".to_string(),
+                    }],
+                }],
+                ..lodbod_skip.clone()
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_forced_lb.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(resp_forced_lb.into_body()).await.unwrap();
+
+        let resp_still_blocked = create_bill(
+            web::Json(make_counter_bill(
+                &["2083-10"],
+                "2027-01-15",
+                "Loadboard sthaniya",
+                "BA-1-PA-1100",
+            )),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_still_blocked.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Cross-FY scenario: pay 2082-04..2082-12, leaving 2083-01 (Baisakh) & 2083-02 (Jestha) unpaid -> blocks 2083-10!
+        let resp_2082 = create_bill(
+            web::Json(make_counter_bill(
+                &[
+                    "2082-04", "2082-05", "2082-06", "2082-07", "2082-08", "2082-09", "2082-10",
+                    "2082-11", "2082-12",
+                ],
+                "2026-04-01",
+                "Loadboard sthaniya",
+                "BA-1-PA-1100",
+            )),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_2082.status(), StatusCode::CREATED);
+
+        let resp_missing_bj = create_bill(
+            web::Json(make_counter_bill(
+                &["2083-10"],
+                "2027-01-16",
+                "Loadboard sthaniya",
+                "BA-1-PA-1100",
+            )),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_missing_bj.status(), StatusCode::BAD_REQUEST);
+        let err_bj: ApiErrorResponse = serde_json::from_slice(
+            &actix_web::body::to_bytes(resp_missing_bj.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(err_bj.error.details[0].contains("2083-01 (2083 Baisakh)"));
+        assert!(err_bj.error.details[0].contains("2083-02 (2083 Jestha)"));
+
+        // Clear Baisakh, Jestha, Asar (2083-01..2083-03) and Shrawan..Mangsir (2083-04..2083-08) in out-of-order contiguous bundle
+        let resp_clear_gap = create_bill(
+            web::Json(make_counter_bill(
+                &[
+                    "2083-08", "2083-03", "2083-01", "2083-05", "2083-02", "2083-06", "2083-04",
+                    "2083-07",
+                ],
+                "2026-12-01",
+                "Loadboard sthaniya",
+                "BA-1-PA-1100",
+            )),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_clear_gap.status(), StatusCode::CREATED);
+        let clear_bill: DatabaseResource = serde_json::from_slice(
+            &actix_web::body::to_bytes(resp_clear_gap.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let clear_bill_id = clear_bill.id.unwrap();
+
+        // 5. Via VehicleHistoryResource transitioned plate (Province-3-01-PA-2200), Magh (2083-10) now succeeds sequentially!
+        let resp_magh = create_bill(
+            web::Json(make_counter_bill(
+                &["2083-10"],
+                "2027-01-17",
+                "Loadboard sthaniya",
+                "Province-3-01-PA-2200",
+            )),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_magh.status(), StatusCode::CREATED);
+
+        // 6. Soft-deleting `clear_bill_id` re-opens missing months -> Falgun (2083-11) is now blocked!
+        let resp_del = delete_bill(
+            web::Path::from(clear_bill_id),
+            actix_web::test::TestRequest::delete().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_del.status(), StatusCode::OK);
+
+        let resp_falgun_blocked = create_bill(
+            web::Json(make_counter_bill(
+                &["2083-11"],
+                "2027-02-15",
+                "Loadboard sthaniya",
+                "Province-3-01-PA-2200",
+            )),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_falgun_blocked.status(), StatusCode::BAD_REQUEST);
+
+        // ?forced=1 still allows overriding Falgun
+        let resp_falgun_forced = create_bill(
+            web::Json(make_counter_bill(
+                &["2083-11"],
+                "2027-02-15",
+                "Loadboard sthaniya",
+                "Province-3-01-PA-2200",
+            )),
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=1")
+                .to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_falgun_forced.status(), StatusCode::CREATED);
+
+        // 7. Cross-branch isolation: "Other Branch" starts fresh from 2083-04 independently
+        let resp_other_branch = create_bill(
+            web::Json(make_counter_bill(
+                &["2083-04"],
+                "2026-08-01",
+                "Other Branch",
+                "BA-1-PA-1100",
+            )),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_other_branch.status(), StatusCode::CREATED);
+
+        // 8. Annual FEE-02 unaffected without previous months
+        let annual_bill = DatabaseResource {
+            id: None,
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: Some(serde_json::json!({
+                "sanghBranch": "Loadboard sthaniya",
+                "billingDate": "2026-12-20",
+                "fiscalYear": "2083/84",
+                "total": 500.0,
+                "paymentMethod": "CASH",
+                "vehicle": { "id": "VH-SEQ-1", "vehicleNumber": "BA-1-PA-1100" },
+                "items": [
+                    { "title": "सदस्यता नविकरण शूल्क", "amount": 500.0, "ruleId": "FEE-02", "periodId": "2083/84" }
+                ]
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+        let resp_annual = create_bill(
+            web::Json(annual_bill),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_annual.status(), StatusCode::CREATED);
+
+        // 9. Counter bill using `periodStart` + `billingMonths` enforces sequence too
+        s_data.cache.write().await.write(
+            ResourceName::VehicleResource,
+            9102,
+            DatabaseResource {
+                id: Some(9102),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": "VH-SEQ-PS",
+                    "VehicleNumber": "BA-2-PA-2200",
+                    "SanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        let counter_ps_skip = DatabaseResource {
+            id: None,
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: Some(serde_json::json!({
+                "sanghBranch": "Loadboard sthaniya",
+                "billingDate": "2026-11-10",
+                "periodStart": "2083-06-01",
+                "billingMonths": 2,
+                "total": 4000.0,
+                "paymentMethod": "CASH",
+                "vehicle": { "id": "VH-SEQ-PS", "vehicleNumber": "BA-2-PA-2200" },
+                "items": [{ "title": "Monthly", "amount": 4000.0, "ruleId": "FEE-01" }]
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+        let resp_ps_block = create_bill(
+            web::Json(counter_ps_skip.clone()),
+            actix_web::test::TestRequest::post().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_ps_block.status(), StatusCode::BAD_REQUEST);
+        let resp_ps_forced = create_bill(
+            web::Json(counter_ps_skip),
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .to_http_request(),
+            s_data,
+        )
+        .await;
+        assert_eq!(resp_ps_forced.status(), StatusCode::CREATED);
     }
 }
