@@ -472,6 +472,37 @@ pub async fn save_file_to_disk(
     Ok(prepared.metadata)
 }
 
+/// Validates `stored_name` and verifies the file exists on disk without loading it into memory.
+pub async fn resolve_existing_file_path(
+    config: &FileUploadConfig,
+    stored_name: &str,
+) -> Result<(PathBuf, &'static str), FileUploadError> {
+    if !is_safe_stored_filename(stored_name) {
+        return Err(FileUploadError::InvalidFilename(stored_name.to_string()));
+    }
+    let target_path = config.upload_dir.join(stored_name);
+    let meta = tokio::fs::metadata(&target_path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            FileUploadError::NotFound(stored_name.to_string())
+        } else {
+            FileUploadError::Io(err)
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(FileUploadError::NotFound(stored_name.to_string()));
+    }
+    Ok((target_path, detect_content_type_from_ext(stored_name)))
+}
+
+/// Removes an uploaded file by `stored_name`, ignoring `NotFound` errors.
+pub async fn delete_file_from_disk(config: &FileUploadConfig, stored_name: &str) {
+    if !is_safe_stored_filename(stored_name) {
+        return;
+    }
+    let target_path = config.upload_dir.join(stored_name);
+    let _ = tokio::fs::remove_file(target_path).await;
+}
+
 pub async fn read_file_from_disk(
     config: &FileUploadConfig,
     stored_name: &str,

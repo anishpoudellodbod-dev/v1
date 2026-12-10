@@ -27,15 +27,24 @@ pub struct DateRange{
 }
 
 pub fn check_ad_bs(date: DateParams) -> DateType {
-    
     if date.year > 2050 && date.year < 2090 {
         DateType::BS
-    } else if date.year > 1950 && date.year < 2050{
+    } else if date.year > 1950 && date.year < 2050 {
         DateType::AD
     } else {
         panic!("Year {} falls outside the valid range of 1950-2090", date.year);
     }
+}
 
+/// Non-panicking inclusive classifier matching `ad_date_str_to_bs_ymd` (`1950..=2050` AD, `2051..=2095` BS).
+pub fn classify_ad_bs(year: i32) -> Option<DateType> {
+    if (2051..=2095).contains(&year) {
+        Some(DateType::BS)
+    } else if (1950..=2050).contains(&year) {
+        Some(DateType::AD)
+    } else {
+        None
+    }
 }
 
 impl std::fmt::Display for DateType {

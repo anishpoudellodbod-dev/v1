@@ -18,9 +18,9 @@ use narayani_analytics::reports::filter_options::build_user_filter_aliases;
 use narayani_analytics::reports::resolve_caller_branch_context;
 use narayani_billing::is_vehicle_blacklisted;
 use narayani_core::{
-    extract_sangh_branch_from_resource, extract_string_or_int, normalize_key,
-    normalize_vehicle_number, normalize_vehicle_search, primary_sangh_branch,
-    split_sangh_branches, TenantContext,
+    extract_branch_code, extract_sangh_branch_from_resource, extract_string_or_int, is_bill_ignored,
+    normalize_key, normalize_tenant_slug, normalize_vehicle_number, normalize_vehicle_search,
+    primary_sangh_branch, split_sangh_branches, TenantContext,
 };
 use narayani_date::{
     ad_date_str_to_bs_ymd, canonical_fiscal_year_short, parse_fiscal_year_start,
@@ -29,6 +29,7 @@ use narayani_date::{
 use narayani_plate::canonical_normalized_key;
 use narayani_settings::{
     current_bs_fiscal_year_start_year, generate_fiscal_year_selector, load_settings_from_resources,
+    resolve_sangh_code_from_resources,
 };
 use narayani_storage::{ProjectedReceipt, ReportIndex};
 use narayani_vehicle_history::{
@@ -89,7 +90,7 @@ pub(crate) async fn ensure_cache_buckets_loaded(s_data: &ServerData, resources: 
     cache.ensure_reports_fresh();
 }
 
-async fn ensure_reports_fresh_if_needed(s_data: &ServerData) {
+pub(crate) async fn ensure_reports_fresh_if_needed(s_data: &ServerData) {
     if !s_data.cache.read().await.is_reports_dirty() {
         return;
     }
@@ -97,17 +98,40 @@ async fn ensure_reports_fresh_if_needed(s_data: &ServerData) {
     cache.ensure_reports_fresh();
 }
 
-async fn load_users_from_db_or_cache(s_data: &ServerData) -> Vec<DatabaseResource> {
-    if let Ok(db_users) = s_data.db.read_all_resource(ResourceName::UserResource).await {
-        if !db_users.is_empty() {
-            return db_users;
+pub(crate) async fn ensure_user_directory_loaded(s_data: &ServerData) -> Vec<DatabaseResource> {
+    {
+        let cache = s_data.cache.read().await;
+        if cache.user_version() > 0 {
+            return cache.derived().user_directory.all_users_cloned();
+        }
+        if let Ok(cached) = cache.read_all(ResourceName::UserResource) {
+            if !cached.is_empty() {
+                let cloned: Vec<DatabaseResource> = cached.into_iter().cloned().collect();
+                drop(cache);
+                let mut w = s_data.cache.write().await;
+                if w.user_version() == 0 {
+                    w.sync_user_directory(cloned.clone());
+                    w.ensure_reports_fresh();
+                }
+                return cloned;
+            }
         }
     }
-    let cache = s_data.cache.read().await;
-    cache
-        .read_all(ResourceName::UserResource)
-        .map(|v| v.into_iter().cloned().collect())
-        .unwrap_or_default()
+    let fetched = s_data
+        .db
+        .read_all_resource(ResourceName::UserResource)
+        .await
+        .unwrap_or_default();
+    let mut w = s_data.cache.write().await;
+    if w.user_version() == 0 {
+        w.sync_user_directory(fetched);
+        w.ensure_reports_fresh();
+    }
+    w.derived().user_directory.all_users_cloned()
+}
+
+async fn load_users_from_db_or_cache(s_data: &ServerData) -> Vec<DatabaseResource> {
+    ensure_user_directory_loaded(s_data).await
 }
 
 fn non_empty_opt<'a>(raw: Option<&'a str>) -> Option<&'a str> {
@@ -164,6 +188,47 @@ fn matches_requested_branch_opt(
     !target_branch_name.is_empty() && target_branch_name.trim().eq_ignore_ascii_case(f)
 }
 
+fn s_field_or_obj_name(obj: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        match obj.get(*k) {
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+            Some(Value::Object(map)) => {
+                let name = s_field(
+                    &Value::Object(map.clone()),
+                    &["name", "Name", "fullName", "FullName"],
+                );
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+fn normalize_date_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return dt.date_naive().format("%Y-%m-%d").to_string();
+    }
+    if trimmed.len() >= 10 && trimmed.as_bytes().get(4) == Some(&b'-') && trimmed.as_bytes().get(7) == Some(&b'-') {
+        let prefix = &trimmed[..10];
+        if prefix.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+            return prefix.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn extract_vehicle_summary_fields(res: &DatabaseResource) -> VehicleProjectedFields {
     let inner = res.inner_content.as_ref().unwrap_or(&Value::Null);
     let id = res.id.unwrap_or(0);
@@ -198,58 +263,135 @@ fn extract_vehicle_summary_fields(res: &DatabaseResource) -> VehicleProjectedFie
         .unwrap_or("ACTIVE")
         .to_string();
 
-    let reg_date = inner
+    let raw_reg_date = inner
         .pointer("/Registration/Date")
         .or_else(|| inner.pointer("/Registration/RegistrationDate"))
-        .or_else(|| inner.pointer("/Registration/ExpiryDate"))
+        .or_else(|| inner.pointer("/Registration/RegisteredDate"))
+        .or_else(|| inner.pointer("/registration/date"))
+        .or_else(|| inner.pointer("/registration/registrationDate"))
         .or_else(|| inner.get("registrationDate"))
+        .or_else(|| inner.get("RegistrationDate"))
+        .or_else(|| inner.get("registeredAt"))
+        .or_else(|| inner.get("createdAt"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let reg_date = normalize_date_display(raw_reg_date);
 
-    let mut owner_name = s_field(inner, &["ownerName", "OwnerName", "customerName"]);
-    let mut operator_name = s_field(inner, &["operatorName", "sanchalakName", "OperatorName"]);
-    let mut phone = s_field(inner, &["phone", "Phone", "ownerPhone"]);
-    let mut email = s_field(inner, &["email", "Email"]);
-    let mut address = s_field(inner, &["address", "Address"]);
+    let mut owner_name = s_field_or_obj_name(
+        inner,
+        &[
+            "ownerName",
+            "OwnerName",
+            "customerName",
+            "sawariDhaniName",
+            "sawariDhani",
+            "mainOwner",
+            "owner",
+            "Owner",
+        ],
+    );
+    let mut operator_name = s_field_or_obj_name(
+        inner,
+        &[
+            "sanchalakName",
+            "SanchalakName",
+            "sanchalak_name",
+            "sanchalak",
+            "Sanchalak",
+            "operatorName",
+            "OperatorName",
+            "operator_name",
+            "operator",
+            "Operator",
+        ],
+    );
+    if operator_name.is_empty() {
+        if let Some(meta) = inner.get("metadata") {
+            operator_name = s_field_or_obj_name(
+                meta,
+                &[
+                    "sanchalakName",
+                    "SanchalakName",
+                    "sanchalak",
+                    "operatorName",
+                    "OperatorName",
+                ],
+            );
+        }
+    }
+
+    let mut phone = s_field(
+        inner,
+        &[
+            "phone",
+            "Phone",
+            "ownerPhone",
+            "smsPhone",
+            "mobile",
+            "contactPhone",
+            "phoneNumber",
+        ],
+    );
+    let mut email = s_field(
+        inner,
+        &[
+            "email",
+            "Email",
+            "ownerEmail",
+            "OwnerEmail",
+            "customerEmail",
+        ],
+    );
+    let mut address = s_field(
+        inner,
+        &["address", "Address", "ownerAddress", "OwnerAddress"],
+    );
     let mut is_dummy_phone_used = b_field(inner, &["isDummyPhoneUsed", "IsDummyPhoneUsed"]);
+
+    if let Some(meta) = inner.get("metadata") {
+        if phone.is_empty() {
+            phone = s_field(meta, &["smsPhone", "phone", "Phone"]);
+        }
+        if email.is_empty() {
+            email = s_field(meta, &["email", "Email"]);
+        }
+        if address.is_empty() {
+            address = s_field(meta, &["address", "Address"]);
+        }
+    }
 
     if let Some(owners) = inner
         .get("Owners")
         .or_else(|| inner.get("owners"))
         .and_then(Value::as_array)
     {
-        let mut fallback_owner: Option<&Value> = None;
+        let mut main_owner_entry: Option<&Value> = None;
+        let mut non_sanchalak_named_entry: Option<&Value> = None;
+
         for o in owners {
-            let otype = s_field(o, &["Type", "type"]).to_ascii_lowercase();
-            let oname = s_field(o, &["Name", "name"]);
-            if (otype.contains("sanchalak") || otype.contains("operator")) && operator_name.is_empty()
-            {
+            let otype = s_field(o, &["Type", "type", "role", "Role"]).to_ascii_lowercase();
+            let is_sanchalak_role = otype.contains("sanchalak")
+                || otype.contains("operator")
+                || b_field(o, &["isSanchalak", "IsSanchalak", "isOperator", "IsOperator"]);
+            let oname = s_field(o, &["Name", "name", "fullName", "FullName"]);
+
+            if is_sanchalak_role && operator_name.is_empty() && !oname.is_empty() {
                 operator_name = oname.clone();
-            } else if otype.contains("main") && owner_name.is_empty() {
-                owner_name = oname.clone();
-                if phone.is_empty() {
-                    phone = s_field(o, &["Phone", "phone"]);
-                }
-                if address.is_empty() {
-                    address = s_field(o, &["Address", "address"]);
-                }
-                if email.is_empty() {
-                    email = s_field(o, &["Email", "email"]);
-                }
-                is_dummy_phone_used = is_dummy_phone_used
-                    || b_field(o, &["IsDummyPhoneUsed", "isDummyPhoneUsed"]);
             }
-            if fallback_owner.is_none() && !oname.is_empty() {
-                fallback_owner = Some(o);
+
+            if otype.contains("main") && !is_sanchalak_role && !oname.is_empty() && main_owner_entry.is_none() {
+                main_owner_entry = Some(o);
+            }
+            if !is_sanchalak_role && !oname.is_empty() && non_sanchalak_named_entry.is_none() {
+                non_sanchalak_named_entry = Some(o);
             }
         }
+
         if owner_name.is_empty() {
-            if let Some(o) = fallback_owner {
-                owner_name = s_field(o, &["Name", "name"]);
+            if let Some(o) = main_owner_entry.or(non_sanchalak_named_entry) {
+                owner_name = s_field(o, &["Name", "name", "fullName", "FullName"]);
                 if phone.is_empty() {
-                    phone = s_field(o, &["Phone", "phone"]);
+                    phone = s_field(o, &["Phone", "phone", "SmsPhone", "smsPhone", "Mobile", "mobile"]);
                 }
                 if address.is_empty() {
                     address = s_field(o, &["Address", "address"]);
@@ -260,10 +402,28 @@ fn extract_vehicle_summary_fields(res: &DatabaseResource) -> VehicleProjectedFie
                 is_dummy_phone_used = is_dummy_phone_used
                     || b_field(o, &["IsDummyPhoneUsed", "isDummyPhoneUsed"]);
             }
+        }
+
+        // Fill remaining contact details from any owner entry (even when Name is blank e.g. "  ")
+        for o in owners {
+            if phone.is_empty() {
+                phone = s_field(o, &["Phone", "phone", "SmsPhone", "smsPhone", "Mobile", "mobile"]);
+            }
+            if address.is_empty() {
+                address = s_field(o, &["Address", "address"]);
+            }
+            if email.is_empty() {
+                email = s_field(o, &["Email", "email"]);
+            }
+            is_dummy_phone_used = is_dummy_phone_used
+                || b_field(o, &["IsDummyPhoneUsed", "isDummyPhoneUsed"]);
         }
     }
 
-    let member_number = s_field(inner, &["memberNumber", "membershipNumber", "MemberNumber"]);
+    let member_number = s_field(
+        inner,
+        &["memberNumber", "membershipNumber", "MemberNumber", "memberNo"],
+    );
     let is_blacklisted = is_vehicle_blacklisted(inner);
 
     VehicleProjectedFields {
@@ -381,22 +541,33 @@ pub async fn bootstrap_handler(
         ],
     )
     .await;
-    ensure_reports_fresh_if_needed(&s_data).await;
+    ensure_user_directory_loaded(&s_data).await;
+    {
+        let needs_bs_refresh = s_data.cache.read().await.is_branches_or_settings_dirty();
+        if needs_bs_refresh {
+            s_data.cache.write().await.ensure_branches_and_settings_fresh();
+        }
+    }
 
     let q = query.into_inner();
     let claims_opt = req.extensions().get::<Claims>().cloned();
     let caller_is_super_admin = crate::actions::is_super_admin(&req);
-    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
-
-    let cache_ver = {
+    let requested_tenant = non_empty_opt(q.tenant_id.as_deref());
+    let tenant_ctx = {
         let cache = s_data.cache.read().await;
-        cache.resources_version_fingerprint(&[
+        crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, requested_tenant)
+    };
+
+    let (cache_ver, user_ver) = {
+        let cache = s_data.cache.read().await;
+        let fp = cache.resources_version_fingerprint(&[
             ResourceName::BranchResource,
             ResourceName::SettingResource,
             ResourceName::BillingEntityResource,
             ResourceName::PermissionResource,
             ResourceName::UserResource,
-        ])
+        ]);
+        (fp, cache.user_version())
     };
     let caller_sub = claims_opt
         .as_ref()
@@ -412,8 +583,9 @@ pub async fn bootstrap_handler(
         .map(Claims::effective_role_name)
         .unwrap_or_else(|| "User".to_string());
     let etag = make_etag(&[
-        "bootstrap/v3",
+        "bootstrap/v4",
         &cache_ver,
+        &user_ver.to_string(),
         caller_sub,
         &caller_uid,
         &caller_role,
@@ -424,8 +596,18 @@ pub async fn bootstrap_handler(
         return json_response_with_etag(&req, &etag, &Value::Null);
     }
 
-    // 1. User identity
-    let user_row = if let Some(uid) = claims_opt.as_ref().and_then(|c| c.user_id) {
+    // 1. User identity (from cached UserDirectory, falling back to DB only if absent)
+    let cached_user_row = {
+        let cache = s_data.cache.read().await;
+        cache
+            .derived()
+            .user_directory
+            .find_user(claims_opt.as_ref().and_then(|c| c.user_id), caller_sub)
+            .map(|arc| (**arc).clone())
+    };
+    let user_row = if cached_user_row.is_some() {
+        cached_user_row
+    } else if let Some(uid) = claims_opt.as_ref().and_then(|c| c.user_id) {
         crate::access::find_user_by_id_in_db(&s_data.db, uid)
             .await
             .ok()
@@ -456,7 +638,7 @@ pub async fn bootstrap_handler(
         .map(|i| s_field(i, &["branchId", "branch_id"]))
         .filter(|s| !s.is_empty());
 
-    let tenant_id = match non_empty_opt(q.tenant_id.as_deref()) {
+    let tenant_id = match requested_tenant {
         Some(t) if caller_is_super_admin || tenant_ctx.allows_branch(Some(t)) => {
             narayani_auth::normalize_tenant_id(t)
         }
@@ -510,7 +692,19 @@ pub async fn bootstrap_handler(
     // 3. Access / selectable sthaniya branches
     let has_all_branches = caller_is_super_admin || tenant_ctx.has_all_branches();
     let sthaniya_branches = if has_all_branches {
-        crate::access::collect_all_known_sthaniya_branches(&s_data).await
+        let cache = s_data.cache.read().await;
+        let kb = &cache.derived().known_branches;
+        let from_derived: Vec<String> = kb
+            .ordered_tenants
+            .iter()
+            .filter_map(|slug| kb.tenant_display_by_slug.get(slug).cloned())
+            .collect();
+        if from_derived.is_empty() {
+            drop(cache);
+            crate::access::collect_all_known_sthaniya_branches(&s_data).await
+        } else {
+            from_derived
+        }
     } else if let Some(assigned) = claims_opt
         .as_ref()
         .map(|c| c.assigned_sangh_branches())
@@ -744,42 +938,57 @@ pub async fn dashboard_overview_handler(
         ],
     )
     .await;
+
     ensure_reports_fresh_if_needed(&s_data).await;
 
     let q = query.into_inner();
-    let db_vehicles = get_cached_db_vehicles(&s_data).await;
     let claims_opt = req.extensions().get::<Claims>().cloned();
-    let users = load_users_from_db_or_cache(&s_data).await;
-
-    let cache = s_data.cache.read().await;
-
-    let requested_sangh = non_empty_opt(q.sangh_branch.as_deref());
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-        &req,
-        &cache,
-        requested_sangh,
+    let users = ensure_user_directory_loaded(&s_data).await;
+    let today_date = current_date();
+    let today_str = format!(
+        "{}-{}-{}",
+        today_date.date.year, today_date.date.month, today_date.date.day
     );
-    let caller = resolve_caller_branch_context(claims_opt.as_ref(), &users, &cache.report_index);
-    let qfp = query_fingerprint(&req);
-    let ver_fp = cache.resources_version_fingerprint(&[
-        ResourceName::SettingResource,
-        ResourceName::BillingRuleResource,
-        ResourceName::BillResource,
-        ResourceName::VehicleResource,
-        ResourceName::MemberResource,
-        ResourceName::VehicleHistoryResource,
-        ResourceName::BranchResource,
-    ]);
-    let etag = make_etag(&[
-        "dashboard/overview/v3",
-        &ver_fp,
-        &format!("{tenant_ctx:?}"),
-        caller.assigned_branch_name.as_deref().unwrap_or(""),
-        &qfp,
-    ]);
-    if if_none_match_matches(&req, &etag) {
-        return json_response_with_etag(&req, &etag, &Value::Null);
-    }
+
+    let (tenant_ctx, caller, etag) = {
+        let cache = s_data.cache.read().await;
+        let requested_sangh = non_empty_opt(q.sangh_branch.as_deref());
+        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+            &req,
+            &cache,
+            requested_sangh,
+        );
+        let caller =
+            resolve_caller_branch_context(claims_opt.as_ref(), &users, &cache.report_index);
+        let qfp = query_fingerprint(&req);
+        let ver_fp = cache.resources_version_fingerprint(&[
+            ResourceName::SettingResource,
+            ResourceName::BillingRuleResource,
+            ResourceName::BillResource,
+            ResourceName::VehicleResource,
+            ResourceName::MemberResource,
+            ResourceName::VehicleHistoryResource,
+            ResourceName::BranchResource,
+        ]);
+        let etag = make_etag(&[
+            "dashboard/overview/v4",
+            &ver_fp,
+            &cache.user_version().to_string(),
+            &today_str,
+            &format!("{tenant_ctx:?}"),
+            caller.assigned_branch_name.as_deref().unwrap_or(""),
+            &qfp,
+        ]);
+        if if_none_match_matches(&req, &etag) {
+            return json_response_with_etag(&req, &etag, &Value::Null);
+        }
+        (tenant_ctx, caller, etag)
+    };
+
+    let db_vehicles = get_cached_db_vehicles(&s_data).await;
+    let cache = s_data.cache.read().await;
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(tenant_ctx.sangh_branch());
 
     let dash_query = DashboardQuery {
         fiscal_year: q.fiscal_year.clone(),
@@ -790,7 +999,7 @@ pub async fn dashboard_overview_handler(
         &dash_query,
         &cache,
         &db_vehicles,
-        current_date(),
+        today_date,
         &tenant_ctx,
     );
 
@@ -820,8 +1029,7 @@ pub async fn dashboard_overview_handler(
             if !target_fy_canon.is_empty() && r.fiscal_year_canonical != target_fy_canon {
                 return false;
             }
-            if !r.sangh_branch.trim().is_empty() && !tenant_ctx.allows_branch(Some(&r.sangh_branch))
-            {
+            if !tenant_ctx.allows_branch(Some(&r.sangh_branch)) {
                 return false;
             }
             caller.matches_receipt(r, eff_branch.as_deref())
@@ -859,12 +1067,14 @@ pub async fn dashboard_overview_handler(
     for r in &matching_receipts {
         let amt = if r.is_paid { r.total_amount } else { 0.0 };
 
-        let date_str = if !r.payment_date_str.is_empty() {
-            &r.payment_date_str
-        } else {
-            &r.billing_date_str
-        };
-        if let Some((bs_y, bs_m, _)) = ad_date_str_to_bs_ymd(date_str) {
+        if let Some((bs_y, bs_m)) = r.payment_bs_ym.or(r.billing_bs_ym).or_else(|| {
+            let date_str = if !r.payment_date_str.is_empty() {
+                &r.payment_date_str
+            } else {
+                &r.billing_date_str
+            };
+            ad_date_str_to_bs_ymd(date_str).map(|(y, m, _)| (y, m))
+        }) {
             let key = format!("{bs_y}-{bs_m:02}");
             if let Some(&idx) = slot_pos.get(&key) {
                 month_slots[idx].2 += amt;
@@ -1010,10 +1220,23 @@ pub async fn dashboard_overview_handler(
         .into_iter()
         .take(10)
         .map(|r| {
+            let current_plate = latest_plate_index
+                .resolve_latest_vehicle_number(
+                    None,
+                    (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
+                    (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
+                )
+                .unwrap_or(r.vehicle_number.as_str());
+            let (billing_cat, tqms_vt) = derived
+                .resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &r.vehicle_type);
             json!({
                 "id": r.receipt_id.to_string(),
                 "receiptNumber": r.receipt_number,
                 "vehicleNumber": r.vehicle_number,
+                "currentVehicleNumber": current_plate,
+                "vehicleType": r.vehicle_type,
+                "billingCategory": billing_cat,
+                "tqmsVehicleType": tqms_vt,
                 "customerName": r.customer_name,
                 "totalAmount": round2(r.total_amount),
                 "billingDate": r.billing_date_str,
@@ -1143,34 +1366,40 @@ pub async fn bills_list_handler(
 
     let q = query.into_inner();
     let claims_opt = req.extensions().get::<Claims>().cloned();
-    let users = load_users_from_db_or_cache(&s_data).await;
+    let users = ensure_user_directory_loaded(&s_data).await;
+
+    let (tenant_ctx, caller, etag) = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+            &req,
+            &cache,
+            non_empty_opt(q.sangh_branch.as_deref()),
+        );
+        let caller =
+            resolve_caller_branch_context(claims_opt.as_ref(), &users, &cache.report_index);
+        let qfp = query_fingerprint(&req);
+        let ver_fp = cache.resources_version_fingerprint(&[
+            ResourceName::BillResource,
+            ResourceName::BranchResource,
+            ResourceName::BillingRuleResource,
+            ResourceName::SettingResource,
+            ResourceName::VehicleHistoryResource,
+        ]);
+        let etag = make_etag(&[
+            "bills/list/v4",
+            &ver_fp,
+            &cache.user_version().to_string(),
+            &format!("{tenant_ctx:?}"),
+            caller.assigned_branch_name.as_deref().unwrap_or(""),
+            &qfp,
+        ]);
+        if if_none_match_matches(&req, &etag) {
+            return json_response_with_etag(&req, &etag, &Value::Null);
+        }
+        (tenant_ctx, caller, etag)
+    };
 
     let cache = s_data.cache.read().await;
-
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-        &req,
-        &cache,
-        non_empty_opt(q.sangh_branch.as_deref()),
-    );
-    let caller = resolve_caller_branch_context(claims_opt.as_ref(), &users, &cache.report_index);
-    let qfp = query_fingerprint(&req);
-    let ver_fp = cache.resources_version_fingerprint(&[
-        ResourceName::BillResource,
-        ResourceName::BranchResource,
-        ResourceName::BillingRuleResource,
-        ResourceName::SettingResource,
-        ResourceName::VehicleHistoryResource,
-    ]);
-    let etag = make_etag(&[
-        "bills/list/v3",
-        &ver_fp,
-        &format!("{tenant_ctx:?}"),
-        caller.assigned_branch_name.as_deref().unwrap_or(""),
-        &qfp,
-    ]);
-    if if_none_match_matches(&req, &etag) {
-        return json_response_with_etag(&req, &etag, &Value::Null);
-    }
 
     let page = q.page.unwrap_or(1);
     let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
@@ -1191,10 +1420,8 @@ pub async fn bills_list_handler(
         .map(str::to_ascii_uppercase);
     let user_match = build_user_filter_aliases(q.user.as_deref(), &cache.report_index, &users);
 
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(tenant_ctx.sangh_branch());
 
     let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let search_lower = search_raw.map(str::to_ascii_lowercase);
@@ -1203,8 +1430,11 @@ pub async fn bills_list_handler(
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
     let search_expansion = search_raw.map(|raw| {
+        let history_refs: Vec<&DatabaseResource> = cache
+            .read_all(ResourceName::VehicleHistoryResource)
+            .unwrap_or_default();
         narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-            history_refs.iter().copied(),
+            history_refs.into_iter(),
             raw,
         )
     });
@@ -1215,9 +1445,25 @@ pub async fn bills_list_handler(
     let mut opt_users: BTreeSet<String> = BTreeSet::new();
     let mut opt_payment_methods: BTreeSet<String> = BTreeSet::new();
 
+    let candidate_set = cache.report_index.candidate_ids(
+        tenant_ctx.sangh_branch(),
+        (!include_filter_options).then_some(fy_canon.as_deref()).flatten(),
+        None,
+        None,
+        None,
+    );
+
     let mut matched: Vec<(&ProjectedReceipt, String)> = Vec::new();
-    for r in cache.report_index.receipts.values() {
-        if !r.sangh_branch.trim().is_empty() && !tenant_ctx.allows_branch(Some(&r.sangh_branch)) {
+    let candidates_iter: Box<dyn Iterator<Item = &Arc<ProjectedReceipt>>> = match &candidate_set {
+        Some(ids) => Box::new(
+            ids.iter()
+                .filter_map(|id| cache.report_index.receipts.get(id)),
+        ),
+        None => Box::new(cache.report_index.receipts.values()),
+    };
+
+    for r in candidates_iter {
+        if !tenant_ctx.allows_branch(Some(&r.sangh_branch)) {
             continue;
         }
         if !caller.matches_receipt(r, None) {
@@ -1362,12 +1608,25 @@ pub async fn bills_list_handler(
             } else {
                 r.created_by_username.clone()
             };
+            let current_plate = latest_plate_index
+                .resolve_latest_vehicle_number(
+                    None,
+                    (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
+                    (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
+                )
+                .unwrap_or(display_vehicle_number.as_str());
+            let (billing_cat, tqms_vt) = derived
+                .resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &r.vehicle_type);
             json!({
                 "id": r.receipt_id.to_string(),
                 "receiptNumber": r.receipt_number,
                 "billingType": r.billing_type,
                 "vehicleId": r.vehicle_id,
                 "vehicleNumber": display_vehicle_number,
+                "currentVehicleNumber": current_plate,
+                "vehicleType": r.vehicle_type,
+                "billingCategory": billing_cat,
+                "tqmsVehicleType": tqms_vt,
                 "finalDigits": trailing_digits(&display_vehicle_number),
                 "customerName": r.customer_name,
                 "operatorName": r.operator_name,
@@ -1605,6 +1864,31 @@ struct LatestReceiptInfo {
     period_end: String,
     period_end_date: Option<NaiveDate>,
     billing_months: i32,
+    customer_name: String,
+    operator_name: String,
+    phone: String,
+    address: String,
+    vehicle_type: String,
+    branch_id: String,
+    branch_code: String,
+    branch_name: String,
+    sangh_branch: String,
+}
+
+#[derive(Clone, Default)]
+struct FirstBillInfo {
+    sort_date: Option<NaiveDate>,
+    bill_id: i32,
+    billing_date_str: String,
+    branch_id: String,
+    branch_code: String,
+    branch_name: String,
+    sangh_branch: String,
+    email: String,
+    owner_name: String,
+    operator_name: String,
+    phone: String,
+    address: String,
 }
 
 fn build_latest_receipt_by_vehicle(
@@ -1621,7 +1905,7 @@ fn build_latest_receipt_by_vehicle(
         if is_receipt_cancelled_status(&r.status) {
             continue;
         }
-        if !r.sangh_branch.trim().is_empty() && !tenant_ctx.allows_branch(Some(&r.sangh_branch)) {
+        if !tenant_ctx.allows_branch(Some(&r.sangh_branch)) {
             continue;
         }
         let sort_d = r.period_end.or(r.billing_date).or(r.payment_date);
@@ -1631,6 +1915,15 @@ fn build_latest_receipt_by_vehicle(
             period_end: r.period_end_str.clone(),
             period_end_date: r.period_end,
             billing_months: r.billing_months,
+            customer_name: r.customer_name.clone(),
+            operator_name: r.operator_name.clone(),
+            phone: r.customer_phone.clone(),
+            address: r.address.clone(),
+            vehicle_type: r.vehicle_type.clone(),
+            branch_id: r.branch_id.clone(),
+            branch_code: r.branch_code.clone(),
+            branch_name: r.branch_name.clone(),
+            sangh_branch: r.sangh_branch.clone(),
         };
 
         if !r.vehicle_id.is_empty() {
@@ -1688,51 +1981,38 @@ fn lookup_latest_receipt<'a>(
         .or_else(|| canonical_normalized_key(vehicle_number).and_then(|c| by_plate.get(&c)))
 }
 
-struct MemberRowDto {
-    id: i32,
-    member_number: String,
-    vehicle_id: String,
-    vehicle_number: String,
-    vehicle_type: String,
-    tqms_vehicle_type: String,
-    owner_name: String,
-    sanchalak_name: String,
-    status: String,
-    valid_until: String,
-    phone: String,
-    email: String,
-    address: String,
-    registration_date: String,
-    is_displaced: bool,
-    is_blacklisted: bool,
-    current_tags: Vec<String>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberRowDto {
+    pub id: i32,
+    pub member_number: String,
+    pub vehicle_id: String,
+    pub vehicle_number: String,
+    pub vehicle_type: String,
+    #[serde(default)]
+    pub billing_category: String,
+    pub tqms_vehicle_type: String,
+    pub owner_name: String,
+    pub sanchalak_name: String,
+    pub status: String,
+    pub valid_until: String,
+    pub phone: String,
+    pub email: String,
+    pub address: String,
+    pub registration_date: String,
+    pub is_displaced: bool,
+    pub is_blacklisted: bool,
+    #[serde(default)]
+    pub current_tags: Vec<String>,
 }
 
 impl MemberRowDto {
-    fn into_json(self) -> Value {
-        json!({
-            "id": self.id,
-            "memberNumber": self.member_number,
-            "vehicleId": self.vehicle_id,
-            "vehicleNumber": self.vehicle_number,
-            "vehicleType": self.vehicle_type,
-            "tqmsVehicleType": self.tqms_vehicle_type,
-            "ownerName": self.owner_name,
-            "sanchalakName": self.sanchalak_name,
-            "status": self.status,
-            "validUntil": self.valid_until,
-            "phone": self.phone,
-            "email": self.email,
-            "address": self.address,
-            "registrationDate": self.registration_date,
-            "isDisplaced": self.is_displaced,
-            "isBlacklisted": self.is_blacklisted,
-            "currentTags": self.current_tags,
-        })
+    pub fn into_json(self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
     }
 }
 
-fn collect_scoped_displaced_members<'a>(
+pub(crate) fn collect_scoped_displaced_members<'a>(
     cache: &'a crate::cache::Cache,
     tenant_ctx: &TenantContext,
     bucket_displaced: &[&'a DatabaseResource],
@@ -1866,29 +2146,55 @@ pub(crate) fn build_valid_bill_cache_plate_index(
     let mut valid_vids: HashSet<String> = HashSet::new();
     let mut valid_plates: HashSet<String> = HashSet::new();
 
-    for bill in cache
-        .read_all_scoped(ResourceName::BillResource, tenant_ctx)
-        .unwrap_or_default()
+    if !cache.report_index.receipts.is_empty()
+        || cache
+            .read_all(ResourceName::BillResource)
+            .is_ok_and(|b| b.is_empty())
     {
-        if !is_non_null_tombstone(bill) {
-            continue;
-        }
-        let Some(inner) = bill.inner_content.as_ref() else {
-            continue;
-        };
-        if narayani_core::is_bill_ignored(inner) {
-            continue;
-        }
-        let (vid_opt, vnum_opt) = narayani_core::extract_bill_vehicle(inner);
-        if let Some(vid) = vid_opt {
-            valid_vids.insert(vid.to_string());
-        }
-        if let Some(vnum) = vnum_opt {
-            if let Some(norm) = normalize_vehicle_number(vnum) {
-                valid_plates.insert(norm);
+        for r in cache.report_index.receipts.values() {
+            if is_receipt_cancelled_status(&r.status) {
+                continue;
             }
-            if let Some(canon) = canonical_normalized_key(vnum) {
-                valid_plates.insert(canon);
+            if !tenant_ctx.allows_branch(Some(&r.sangh_branch)) {
+                continue;
+            }
+            if !r.vehicle_id.is_empty() {
+                valid_vids.insert(r.vehicle_id.clone());
+            }
+            if !r.vehicle_number.is_empty() {
+                if let Some(norm) = normalize_vehicle_number(&r.vehicle_number) {
+                    valid_plates.insert(norm);
+                }
+                if let Some(canon) = canonical_normalized_key(&r.vehicle_number) {
+                    valid_plates.insert(canon);
+                }
+            }
+        }
+    } else {
+        for bill in cache
+            .read_all_scoped(ResourceName::BillResource, tenant_ctx)
+            .unwrap_or_default()
+        {
+            if !is_non_null_tombstone(bill) {
+                continue;
+            }
+            let Some(inner) = bill.inner_content.as_ref() else {
+                continue;
+            };
+            if narayani_core::is_bill_ignored(inner) {
+                continue;
+            }
+            let (vid_opt, vnum_opt) = narayani_core::extract_bill_vehicle(inner);
+            if let Some(vid) = vid_opt {
+                valid_vids.insert(vid.to_string());
+            }
+            if let Some(vnum) = vnum_opt {
+                if let Some(norm) = normalize_vehicle_number(vnum) {
+                    valid_plates.insert(norm);
+                }
+                if let Some(canon) = canonical_normalized_key(vnum) {
+                    valid_plates.insert(canon);
+                }
             }
         }
     }
@@ -2006,6 +2312,7 @@ pub async fn members_list_handler(
             ResourceName::MemberResource,
             ResourceName::VehicleHistoryResource,
             ResourceName::VehicleCategoryResource,
+            ResourceName::BranchResource,
         ],
     )
     .await;
@@ -2013,31 +2320,37 @@ pub async fn members_list_handler(
 
     let q = query.into_inner();
     let db_vehicles = get_cached_db_vehicles(&s_data).await;
-    let cache = s_data.cache.read().await;
 
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-        &req,
-        &cache,
-        non_empty_opt(q.sangh_branch.as_deref()),
-    );
-    let qfp = query_fingerprint(&req);
-    let ver_fp = cache.resources_version_fingerprint(&[
-        ResourceName::SettingResource,
-        ResourceName::BillingRuleResource,
-        ResourceName::BillResource,
-        ResourceName::VehicleResource,
-        ResourceName::MemberResource,
-        ResourceName::VehicleHistoryResource,
-        ResourceName::VehicleCategoryResource,
-    ]);
-    let etag = make_etag(&[
-        "members/list/v6",
-        &ver_fp,
-        &format!("{tenant_ctx:?}"),
-        &qfp,
-    ]);
-    if if_none_match_matches(&req, &etag) {
-        return json_response_with_etag(&req, &etag, &Value::Null);
+    let (tenant_ctx, etag_candidate) = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+            &req,
+            &cache,
+            non_empty_opt(q.sangh_branch.as_deref()),
+        );
+        let qfp = query_fingerprint(&req);
+        let ver_fp = cache.resources_version_fingerprint(&[
+            ResourceName::SettingResource,
+            ResourceName::BillingRuleResource,
+            ResourceName::BillResource,
+            ResourceName::VehicleResource,
+            ResourceName::MemberResource,
+            ResourceName::VehicleHistoryResource,
+            ResourceName::VehicleCategoryResource,
+            ResourceName::BranchResource,
+        ]);
+        let assign_fp = cache.member_number_assignments.len().to_string();
+        let etag = make_etag(&[
+            "members/list/v7",
+            &ver_fp,
+            &assign_fp,
+            &format!("{tenant_ctx:?}"),
+            &qfp,
+        ]);
+        (tenant_ctx, etag)
+    };
+    if if_none_match_matches(&req, &etag_candidate) {
+        return json_response_with_etag(&req, &etag_candidate, &Value::Null);
     }
 
     let dash_query = DashboardQuery {
@@ -2045,281 +2358,52 @@ pub async fn members_list_handler(
         sangh_branch: q.sangh_branch.clone(),
         ..Default::default()
     };
-    let buckets = compute_member_bucket_refs_with_tenant(
-        &dash_query,
-        &cache,
-        &db_vehicles,
-        current_date(),
-        &tenant_ctx,
-    );
-
     let tab = q.tab.as_deref().unwrap_or("all").trim();
     let tab_lower = tab.to_ascii_lowercase();
 
-    let scoped_displaced_members =
-        collect_scoped_displaced_members(&cache, &tenant_ctx, &buckets.displaced_users);
+    let ctx = prepare_member_enrichment_context(
+        &s_data,
+        &dash_query,
+        &db_vehicles,
+        &tenant_ctx,
+        q.search.as_deref(),
+    )
+    .await;
 
-    let (active_ids, active_vids, active_plates) =
-        collect_member_identity_sets(buckets.total_active_users.iter().map(|c| c.as_ref()));
-    let (displaced_ids, displaced_vids, displaced_plates) =
-        collect_member_identity_sets(scoped_displaced_members.iter().copied());
-    let (m_ids, m_vids, m_plates) =
-        collect_member_identity_sets(buckets.total_users.iter().map(|c| c.as_ref()));
-
-    let source_refs: Vec<&DatabaseResource> = match tab_lower.as_str() {
-        "active" => buckets.total_active_users.iter().map(|c| c.as_ref()).collect(),
-        "new" => buckets.new_users.iter().map(|c| c.as_ref()).collect(),
-        "inactive" => buckets.inactive_year.iter().map(|c| c.as_ref()).collect(),
-        "displaced" => scoped_displaced_members,
-        "blacklisted" => buckets
-            .total_users
-            .iter()
-            .map(|c| c.as_ref())
-            .filter(|v| v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted))
-            .collect(),
-        "nonmemberblacklisted" | "non_member_blacklisted" => cache
-            .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|v| {
-                is_non_null_tombstone(v)
-                    && v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted)
-                    && !vehicle_matches_member_key_set(v, &m_ids, &m_vids, &m_plates)
-            })
-            .collect(),
-        _ => buckets.total_users.iter().map(|c| c.as_ref()).collect(),
+    let rows = match tab_lower.as_str() {
+        "active" => materialize_member_rows(&s_data, &ctx, &ctx.total_active_users, true).await,
+        "new" => materialize_member_rows(&s_data, &ctx, &ctx.new_users, true).await,
+        "inactive" => materialize_member_rows(&s_data, &ctx, &ctx.inactive_year, true).await,
+        "displaced" => materialize_member_rows(&s_data, &ctx, &ctx.scoped_displaced, true).await,
+        "blacklisted" => {
+            let sources: Vec<DatabaseResource> = ctx
+                .total_users
+                .iter()
+                .filter(|v| v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted))
+                .cloned()
+                .collect();
+            materialize_member_rows(&s_data, &ctx, &sources, true).await
+        }
+        "nonmemberblacklisted" | "non_member_blacklisted" => {
+            let cache = s_data.cache.read().await;
+            let owned_sources: Vec<DatabaseResource> = cache
+                .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|v| {
+                    is_non_null_tombstone(v)
+                        && v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted)
+                        && !vehicle_matches_member_key_set(v, &ctx.m_ids, &ctx.m_vids, &ctx.m_plates)
+                })
+                .cloned()
+                .collect();
+            drop(cache);
+            materialize_member_rows(&s_data, &ctx, &owned_sources, true).await
+        }
+        _ => materialize_member_rows(&s_data, &ctx, &ctx.total_users, true).await,
     };
 
-    // Index MemberResource metadata by vehicleId / vehicleNumber for memberNumber / registrationDate enrichment
-    let mut member_meta_vid: HashMap<String, String> = HashMap::new();
-    let mut member_meta_plate: HashMap<String, String> = HashMap::new();
-    for mr in cache
-        .read_all_scoped(ResourceName::MemberResource, &tenant_ctx)
-        .unwrap_or_default()
-    {
-        let Some(inner) = mr.inner_content.as_ref() else {
-            continue;
-        };
-        let mem_no = s_field(inner, &["memberNumber", "membershipNumber", "MemberNumber"]);
-        if mem_no.is_empty() {
-            continue;
-        }
-        if let Some(vid) = extract_string_or_int(inner.get("vehicleId"))
-            .or_else(|| extract_string_or_int(inner.get("VehicleId")))
-        {
-            member_meta_vid.entry(vid).or_insert_with(|| mem_no.clone());
-        }
-        if let Some(norm) = inner
-            .get("vehicleNumber")
-            .or_else(|| inner.get("VehicleNumber"))
-            .and_then(Value::as_str)
-            .and_then(normalize_vehicle_number)
-        {
-            member_meta_plate.entry(norm).or_insert(mem_no);
-        }
-    }
-
-    let (latest_by_vid, latest_by_plate) =
-        build_latest_receipt_by_vehicle(&cache.report_index, &tenant_ctx);
-
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs.clone());
-    let current_tags_index =
-        narayani_vehicle_history::VehicleHistoryCurrentTagsIndex::build(history_refs.iter().copied());
-    let valid_bill_cache_plates =
-        build_valid_bill_cache_plate_index(&cache, &tenant_ctx, &history_refs);
-    let category_by_vehicle_type = build_vehicle_category_lookup(&cache, &tenant_ctx);
-
-    let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let search_lower = search_raw.map(str::to_ascii_lowercase);
-    let search_norm = search_raw.map(normalize_key);
-    let search_plate = search_raw
-        .map(normalize_vehicle_search)
-        .filter(|s| !s.is_empty());
-    let search_expansion = search_raw.map(|raw| {
-        narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-            history_refs.iter().copied(),
-            raw,
-        )
-    });
-
-    let mut rows: Vec<MemberRowDto> = Vec::with_capacity(source_refs.len());
-    for res in source_refs {
-        let vf = extract_vehicle_summary_fields(res);
-        let vehicle_db_id = (res.resource_name == Some(ResourceName::VehicleResource))
-            .then_some(res.id)
-            .flatten();
-        let lookup_vid = res.inner_content.as_ref().and_then(|inner| {
-            let is_member = res.resource_name == Some(ResourceName::MemberResource);
-            extract_string_or_int(inner.get("VehicleId"))
-                .or_else(|| extract_string_or_int(inner.get("vehicleId")))
-                .or_else(|| {
-                    if is_member {
-                        None
-                    } else {
-                        extract_string_or_int(inner.get("id"))
-                    }
-                })
-        });
-        let from_history = latest_plate_index.resolve_latest_vehicle_number(
-            vehicle_db_id,
-            lookup_vid.as_deref(),
-            (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
-        );
-        let from_cache_valid_bill = valid_bill_cache_plates.resolve(
-            vehicle_db_id,
-            lookup_vid.as_deref(),
-            (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
-        );
-        let display_vehicle_number = pick_preferred_display_vehicle_number(
-            from_history,
-            from_cache_valid_bill,
-            (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
-        )
-        .unwrap_or_else(|| vf.vehicle_number.clone());
-
-        let is_active = vehicle_matches_member_key_set(res, &active_ids, &active_vids, &active_plates);
-        let is_disp =
-            vehicle_matches_member_key_set(res, &displaced_ids, &displaced_vids, &displaced_plates)
-                || normalize_vehicle_number(&display_vehicle_number)
-                    .is_some_and(|n| displaced_plates.contains(&n))
-                || res
-                    .inner_content
-                    .as_ref()
-                    .is_some_and(is_vehicle_displaced);
-
-        let status = if vf.is_blacklisted {
-            "BLACKLISTED".to_string()
-        } else if is_disp {
-            "DISPLACED".to_string()
-        } else if is_active {
-            "ACTIVE".to_string()
-        } else {
-            "INACTIVE".to_string()
-        };
-
-        let member_number = member_meta_vid
-            .get(&vf.vehicle_id)
-            .cloned()
-            .or_else(|| {
-                normalize_vehicle_number(&display_vehicle_number)
-                    .and_then(|n| member_meta_plate.get(&n).cloned())
-            })
-            .or_else(|| {
-                normalize_vehicle_number(&vf.vehicle_number)
-                    .and_then(|n| member_meta_plate.get(&n).cloned())
-            })
-            .unwrap_or(vf.member_number);
-
-        let valid_until = lookup_latest_receipt(
-            &latest_by_vid,
-            &latest_by_plate,
-            &vf.vehicle_id,
-            &display_vehicle_number,
-        )
-        .or_else(|| {
-            lookup_latest_receipt(
-                &latest_by_vid,
-                &latest_by_plate,
-                &vf.vehicle_id,
-                &vf.vehicle_number,
-            )
-        })
-        .map(|lr| lr.period_end.clone())
-        .unwrap_or_default();
-
-        let tqms_vt = vf.vehicle_type.clone();
-        let mapped_vehicle_type = if vf.vehicle_type.is_empty() {
-            String::new()
-        } else {
-            let vt_key = normalize_key(&vf.vehicle_type);
-            category_by_vehicle_type
-                .get(&vt_key)
-                .cloned()
-                .unwrap_or_else(|| vf.vehicle_type.clone())
-        };
-
-        if let Some(ref sl) = search_lower {
-            let mut hit = display_vehicle_number.to_ascii_lowercase().contains(sl)
-                || vf.vehicle_number.to_ascii_lowercase().contains(sl)
-                || vf.vehicle_id.to_ascii_lowercase().contains(sl)
-                || member_number.to_ascii_lowercase().contains(sl)
-                || vf.phone.to_ascii_lowercase().contains(sl);
-            if !hit {
-                if let Some(ref sn) = search_norm {
-                    hit = normalize_key(&vf.owner_name).contains(sn)
-                        || normalize_key(&vf.operator_name).contains(sn)
-                        || normalize_key(&vf.address).contains(sn)
-                        || normalize_key(&mapped_vehicle_type).contains(sn)
-                        || normalize_key(&tqms_vt).contains(sn);
-                }
-            }
-            if !hit {
-                if let Some(ref sp) = search_plate {
-                    hit = normalize_vehicle_search(&display_vehicle_number).contains(sp)
-                        || normalize_vehicle_search(&vf.vehicle_number).contains(sp);
-                }
-            }
-            if !hit {
-                hit = search_expansion.as_ref().is_some_and(|exp| {
-                    exp.matches_identifiers(
-                        vehicle_db_id,
-                        lookup_vid.as_deref(),
-                        (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
-                    )
-                });
-            }
-            if !hit {
-                continue;
-            }
-        }
-
-        let current_tags = current_tags_index
-            .resolve_history_current_tags(
-                vehicle_db_id,
-                lookup_vid.as_deref(),
-                (!display_vehicle_number.is_empty()).then_some(display_vehicle_number.as_str()),
-            )
-            .or_else(|| {
-                if !vf.vehicle_number.is_empty() && vf.vehicle_number != display_vehicle_number {
-                    current_tags_index.resolve_history_current_tags(
-                        vehicle_db_id,
-                        lookup_vid.as_deref(),
-                        Some(vf.vehicle_number.as_str()),
-                    )
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| {
-                res.inner_content
-                    .as_ref()
-                    .map(narayani_vehicle_history::extract_vehicle_tags)
-                    .unwrap_or_default()
-            });
-
-        rows.push(MemberRowDto {
-            id: vf.id,
-            member_number,
-            vehicle_id: vf.vehicle_id,
-            vehicle_number: display_vehicle_number,
-            vehicle_type: mapped_vehicle_type,
-            tqms_vehicle_type: tqms_vt,
-            owner_name: vf.owner_name,
-            sanchalak_name: vf.operator_name,
-            status,
-            valid_until,
-            phone: vf.phone,
-            email: vf.email,
-            address: vf.address,
-            registration_date: vf.reg_date,
-            is_displaced: is_disp,
-            is_blacklisted: vf.is_blacklisted,
-            current_tags,
-        });
-    }
+    let mut rows = rows;
 
     let sort_desc = q
         .sort_dir
@@ -2357,10 +2441,34 @@ pub async fn members_list_handler(
 
     let page = q.page.unwrap_or(1);
     let page_size = q.page_size.unwrap_or(20).clamp(1, 100);
-    let (page_rows, pagination) = paginate(&rows_to_values(rows), page, page_size, 100);
+    let (page_dtos, pagination) = paginate(&rows, page, page_size, 100);
+    let page_rows = rows_to_values(page_dtos);
+
+    let etag = {
+        let cache = s_data.cache.read().await;
+        let qfp = query_fingerprint(&req);
+        let ver_fp = cache.resources_version_fingerprint(&[
+            ResourceName::SettingResource,
+            ResourceName::BillingRuleResource,
+            ResourceName::BillResource,
+            ResourceName::VehicleResource,
+            ResourceName::MemberResource,
+            ResourceName::VehicleHistoryResource,
+            ResourceName::VehicleCategoryResource,
+            ResourceName::BranchResource,
+        ]);
+        let assign_fp = cache.member_number_assignments.len().to_string();
+        make_etag(&[
+            "members/list/v7",
+            &ver_fp,
+            &assign_fp,
+            &format!("{tenant_ctx:?}"),
+            &qfp,
+        ])
+    };
 
     let payload = json!({
-        "fiscalYear": buckets.fiscal_year,
+        "fiscalYear": ctx.fiscal_year,
         "tab": tab,
         "total": pagination.total,
         "page": pagination.page,
@@ -2370,6 +2478,1559 @@ pub async fn members_list_handler(
     });
 
     json_response_with_etag(&req, &etag, &payload)
+}
+
+#[derive(Clone, Default)]
+struct VehicleMetaFallback {
+    owner_name: String,
+    sanchalak_name: String,
+    phone: String,
+    email: String,
+    address: String,
+    registration_date: String,
+    valid_until: String,
+    member_number: String,
+    vehicle_type: String,
+    sangh_branch: String,
+}
+
+impl VehicleMetaFallback {
+    fn merge_from(&mut self, other: &VehicleMetaFallback) {
+        if self.owner_name.is_empty() && !other.owner_name.is_empty() {
+            self.owner_name = other.owner_name.clone();
+        }
+        if self.sanchalak_name.is_empty() && !other.sanchalak_name.is_empty() {
+            self.sanchalak_name = other.sanchalak_name.clone();
+        }
+        if self.phone.is_empty() && !other.phone.is_empty() {
+            self.phone = other.phone.clone();
+        }
+        if self.email.is_empty() && !other.email.is_empty() {
+            self.email = other.email.clone();
+        }
+        if self.address.is_empty() && !other.address.is_empty() {
+            self.address = other.address.clone();
+        }
+        if self.registration_date.is_empty() && !other.registration_date.is_empty() {
+            self.registration_date = other.registration_date.clone();
+        }
+        if self.valid_until.is_empty() && !other.valid_until.is_empty() {
+            self.valid_until = other.valid_until.clone();
+        }
+        if self.member_number.is_empty() && !other.member_number.is_empty() {
+            self.member_number = other.member_number.clone();
+        }
+        if self.vehicle_type.is_empty() && !other.vehicle_type.is_empty() {
+            self.vehicle_type = other.vehicle_type.clone();
+        }
+        if self.sangh_branch.is_empty() && !other.sangh_branch.is_empty() {
+            self.sangh_branch = other.sangh_branch.clone();
+        }
+    }
+}
+
+struct BranchCodeDirectory {
+    default_code: Option<String>,
+    by_branch_id: HashMap<String, String>,
+    by_branch_name_lower: HashMap<String, String>,
+}
+
+struct TenantCodeRegistry {
+    sangh_code_by_tenant: HashMap<String, String>,
+    branches_by_tenant: HashMap<String, BranchCodeDirectory>,
+}
+
+impl TenantCodeRegistry {
+    fn build(cache: &crate::cache::Cache) -> Self {
+        let mut settings_by_tenant: HashMap<String, Vec<&DatabaseResource>> = HashMap::new();
+        for res in cache
+            .read_all(ResourceName::SettingResource)
+            .unwrap_or_default()
+        {
+            if !is_non_null_tombstone(res) {
+                continue;
+            }
+            let slug = extract_sangh_branch_from_resource(res)
+                .map(|b| normalize_tenant_slug(&b))
+                .unwrap_or_default();
+            settings_by_tenant.entry(slug).or_default().push(res);
+        }
+
+        let mut sangh_code_by_tenant = HashMap::new();
+        for (slug, list) in settings_by_tenant {
+            if let Some(code) = resolve_sangh_code_from_resources(list) {
+                sangh_code_by_tenant.insert(slug, code);
+            }
+        }
+
+        let mut raw_branches_by_tenant: HashMap<String, Vec<&DatabaseResource>> = HashMap::new();
+        for b in cache
+            .read_all(ResourceName::BranchResource)
+            .unwrap_or_default()
+        {
+            if !is_non_null_tombstone(b) {
+                continue;
+            }
+            let slug = extract_sangh_branch_from_resource(b)
+                .map(|s| normalize_tenant_slug(&s))
+                .unwrap_or_default();
+            raw_branches_by_tenant.entry(slug).or_default().push(b);
+        }
+
+        let mut branches_by_tenant = HashMap::new();
+        for (slug, mut list) in raw_branches_by_tenant {
+            list.sort_by_key(|b| {
+                let inner = b.inner_content.as_ref().unwrap_or(&Value::Null);
+                let st = s_field(inner, &["status", "Status"]);
+                let is_inactive = !st.is_empty() && !st.eq_ignore_ascii_case("ACTIVE");
+                (is_inactive, b.id.unwrap_or(i32::MAX))
+            });
+            let mut default_code: Option<String> = None;
+            let mut by_branch_id: HashMap<String, String> = HashMap::new();
+            let mut by_branch_name_lower: HashMap<String, String> = HashMap::new();
+
+            for b in list {
+                let Some(inner) = b.inner_content.as_ref() else {
+                    continue;
+                };
+                let Some(code) = extract_branch_code(inner) else {
+                    continue;
+                };
+                if default_code.is_none() {
+                    default_code = Some(code.clone());
+                }
+                if let Some(id_num) = b.id {
+                    by_branch_id.entry(id_num.to_string()).or_insert_with(|| code.clone());
+                }
+                if let Some(inner_id) = extract_string_or_int(inner.get("id")) {
+                    by_branch_id.entry(inner_id).or_insert_with(|| code.clone());
+                }
+                if let Some(bname) = narayani_core::extract_branch_name(inner) {
+                    by_branch_name_lower
+                        .entry(bname.to_ascii_lowercase())
+                        .or_insert_with(|| code.clone());
+                }
+            }
+
+            branches_by_tenant.insert(
+                slug,
+                BranchCodeDirectory {
+                    default_code,
+                    by_branch_id,
+                    by_branch_name_lower,
+                },
+            );
+        }
+
+        Self {
+            sangh_code_by_tenant,
+            branches_by_tenant,
+        }
+    }
+
+    fn resolve_sangh_code(&self, tenant_slug: &str) -> Option<&str> {
+        self.sangh_code_by_tenant
+            .get(tenant_slug)
+            .or_else(|| {
+                if self.sangh_code_by_tenant.len() == 1 {
+                    self.sangh_code_by_tenant.values().next()
+                } else {
+                    self.sangh_code_by_tenant.get("")
+                }
+            })
+            .map(String::as_str)
+    }
+
+    fn resolve_branch_code(
+        &self,
+        tenant_slug: &str,
+        branch_id: &str,
+        branch_code: &str,
+        branch_name: &str,
+    ) -> Option<String> {
+        let dir = self.branches_by_tenant.get(tenant_slug).or_else(|| {
+            if self.branches_by_tenant.len() == 1 {
+                self.branches_by_tenant.values().next()
+            } else {
+                self.branches_by_tenant.get("")
+            }
+        });
+        if let Some(d) = dir {
+            if !branch_id.trim().is_empty() {
+                if let Some(code) = d.by_branch_id.get(branch_id.trim()) {
+                    return Some(code.clone());
+                }
+            }
+            if !branch_name.trim().is_empty() {
+                if let Some(code) = d.by_branch_name_lower.get(&branch_name.trim().to_ascii_lowercase()) {
+                    return Some(code.clone());
+                }
+            }
+            if !branch_code.trim().is_empty() {
+                return Some(branch_code.trim().to_string());
+            }
+            if let Some(ref def) = d.default_code {
+                return Some(def.clone());
+            }
+        }
+        if !branch_code.trim().is_empty() {
+            return Some(branch_code.trim().to_string());
+        }
+        None
+    }
+}
+
+struct HistoryAliasLookup {
+    chain_uid_by_db_id: HashMap<i32, String>,
+    chain_uid_by_vid: HashMap<String, String>,
+    chain_uid_by_plate: HashMap<String, String>,
+    all_vids_by_uid: HashMap<String, Vec<String>>,
+    all_plates_by_uid: HashMap<String, Vec<String>>,
+}
+
+impl HistoryAliasLookup {
+    fn build(histories: &[&DatabaseResource]) -> Self {
+        let mut chain_uid_by_db_id = HashMap::new();
+        let mut chain_uid_by_vid = HashMap::new();
+        let mut chain_uid_by_plate = HashMap::new();
+        let mut all_vids_by_uid: HashMap<String, Vec<String>> = HashMap::new();
+        let mut all_plates_by_uid: HashMap<String, Vec<String>> = HashMap::new();
+
+        for hist in histories {
+            let Some(inner) = hist.inner_content.as_ref() else {
+                continue;
+            };
+            let Some(uid) = inner
+                .get("vehicleUid")
+                .or_else(|| inner.get("vehicle_uid"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| hist.id.map(|i| format!("hid:{i}")))
+            else {
+                continue;
+            };
+            let (h_db_ids, h_vids, h_nums) =
+                narayani_vehicle_history::extract_all_identifiers_from_history(inner);
+            for id in h_db_ids {
+                chain_uid_by_db_id.entry(id).or_insert_with(|| uid.clone());
+            }
+            for vid in &h_vids {
+                chain_uid_by_vid
+                    .entry(vid.clone())
+                    .or_insert_with(|| uid.clone());
+                all_vids_by_uid
+                    .entry(uid.clone())
+                    .or_default()
+                    .push(vid.clone());
+            }
+            for num in &h_nums {
+                if let Some(norm) = normalize_vehicle_number(num) {
+                    chain_uid_by_plate
+                        .entry(norm.clone())
+                        .or_insert_with(|| uid.clone());
+                    all_plates_by_uid
+                        .entry(uid.clone())
+                        .or_default()
+                        .push(norm);
+                }
+                if let Some(canon) = canonical_normalized_key(num) {
+                    chain_uid_by_plate
+                        .entry(canon.clone())
+                        .or_insert_with(|| uid.clone());
+                    all_plates_by_uid
+                        .entry(uid.clone())
+                        .or_default()
+                        .push(canon);
+                }
+            }
+        }
+
+        Self {
+            chain_uid_by_db_id,
+            chain_uid_by_vid,
+            chain_uid_by_plate,
+            all_vids_by_uid,
+            all_plates_by_uid,
+        }
+    }
+
+    fn resolve_chain_uid(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> Option<&str> {
+        if let Some(id) = db_id {
+            if let Some(u) = self.chain_uid_by_db_id.get(&id) {
+                return Some(u.as_str());
+            }
+        }
+        if let Some(v) = vid.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(u) = self.chain_uid_by_vid.get(v) {
+                return Some(u.as_str());
+            }
+        }
+        for p in plates {
+            if let Some(norm) = normalize_vehicle_number(p) {
+                if let Some(u) = self.chain_uid_by_plate.get(&norm) {
+                    return Some(u.as_str());
+                }
+            }
+            if let Some(canon) = canonical_normalized_key(p) {
+                if let Some(u) = self.chain_uid_by_plate.get(&canon) {
+                    return Some(u.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    fn candidate_keys(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> Vec<String> {
+        let mut keys = Vec::new();
+        let chain_uid = self.resolve_chain_uid(db_id, vid, plates);
+        if let Some(uid) = chain_uid {
+            keys.push(format!("vhist:{uid}"));
+        }
+        if let Some(v) = vid.map(str::trim).filter(|s| !s.is_empty()) {
+            let k = format!("vid:{v}");
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        for p in plates {
+            if let Some(canon) = canonical_normalized_key(p) {
+                let k = format!("plate:{canon}");
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            } else if let Some(norm) = normalize_vehicle_number(p) {
+                let k = format!("plate:{norm}");
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        if let Some(uid) = chain_uid {
+            if let Some(vids) = self.all_vids_by_uid.get(uid) {
+                for v in vids {
+                    let k = format!("vid:{v}");
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+            if let Some(pls) = self.all_plates_by_uid.get(uid) {
+                for p in pls {
+                    let k = format!("plate:{p}");
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    fn primary_canonical_key(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> String {
+        if let Some(uid) = self.resolve_chain_uid(db_id, vid, plates) {
+            return format!("vhist:{uid}");
+        }
+        if let Some(v) = vid.map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("vid:{v}");
+        }
+        for p in plates {
+            if let Some(canon) = canonical_normalized_key(p) {
+                return format!("plate:{canon}");
+            }
+            if let Some(norm) = normalize_vehicle_number(p) {
+                return format!("plate:{norm}");
+            }
+        }
+        db_id
+            .map(|id| format!("db:{id}"))
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+}
+
+fn parse_structured_member_number(raw: &str) -> Option<(String, String, i32)> {
+    let parts: Vec<&str> = raw.trim().rsplitn(3, '-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let seq = parts[0].trim().parse::<i32>().ok()?;
+    if seq <= 0 {
+        return None;
+    }
+    let branch_code = parts[1].trim();
+    let sangh_code = parts[2].trim();
+    if sangh_code.is_empty() || branch_code.is_empty() {
+        return None;
+    }
+    Some((sangh_code.to_string(), branch_code.to_string(), seq))
+}
+
+fn resolve_bill_branch_fields(inner: &Value) -> (String, String, String) {
+    let mut b_id = s_field(inner, &["branchId", "branch_id"]);
+    let mut b_code = s_field(inner, &["branchCode", "BranchCode"]);
+    let mut b_name = s_field(inner, &["branchName", "branch"]);
+    if let Some(b_obj) = inner.get("branch").and_then(Value::as_object) {
+        let bv = Value::Object(b_obj.clone());
+        if b_id.is_empty() {
+            b_id = s_field(&bv, &["id", "branchId"]);
+        }
+        if b_code.is_empty() {
+            b_code = extract_branch_code(&bv).unwrap_or_default();
+        }
+        if b_name.is_empty() {
+            b_name = s_field(&bv, &["name", "branchName"]);
+        }
+    }
+    (b_id, b_code, b_name)
+}
+
+fn parse_bill_sort_date(inner: &Value, ext: Option<&Value>) -> Option<NaiveDate> {
+    for key in ["billingDate", "paymentDate", "paidAt", "createdAt"] {
+        if let Some(raw) = inner.get(key).and_then(Value::as_str) {
+            if let Some(d) = parse_naive_date_converting_bs_to_ad(raw) {
+                return Some(d);
+            }
+        }
+    }
+    if let Some(ct) = ext.and_then(|e| e.get("createdTime")).and_then(Value::as_str) {
+        if let Some(d) = parse_naive_date_converting_bs_to_ad(ct) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+pub(crate) async fn ensure_member_number_for_bill(
+    s_data: &ServerData,
+    bill: &DatabaseResource,
+) -> Option<String> {
+    let inner = bill.inner_content.as_ref()?;
+    if is_bill_ignored(inner) {
+        return None;
+    }
+    let (v_id_opt, v_num_opt) = narayani_core::extract_bill_vehicle(inner);
+    if v_id_opt.is_none() && v_num_opt.is_none() {
+        return None;
+    }
+
+    let (b_id, b_code, b_name) = resolve_bill_branch_fields(inner);
+    let (existing_opt, params_opt) = {
+        let cache = s_data.cache.read().await;
+        let history_refs: Vec<&DatabaseResource> = cache
+            .read_all(ResourceName::VehicleHistoryResource)
+            .unwrap_or_default();
+        let hist_lookup = HistoryAliasLookup::build(&history_refs);
+        let code_reg = TenantCodeRegistry::build(&cache);
+
+        let raw_branch = extract_sangh_branch_from_resource(bill).unwrap_or_default();
+        let tenant_slug = normalize_tenant_slug(&raw_branch);
+        let Some(sangh_code) = code_reg.resolve_sangh_code(&tenant_slug).map(String::from) else {
+            return None;
+        };
+        let Some(branch_code) = code_reg.resolve_branch_code(&tenant_slug, &b_id, &b_code, &b_name)
+        else {
+            return None;
+        };
+
+        let plates: Vec<&str> = v_num_opt.as_deref().into_iter().collect();
+        let candidate_keys = hist_lookup.candidate_keys(None, v_id_opt.as_deref(), &plates);
+        for key in &candidate_keys {
+            if let Some(found) = cache.get_member_number(&tenant_slug, key) {
+                return Some(found.to_string());
+            }
+        }
+        let primary_key = hist_lookup.primary_canonical_key(None, v_id_opt.as_deref(), &plates);
+        (None::<String>, Some((tenant_slug, primary_key, sangh_code, branch_code)))
+    };
+
+    if existing_opt.is_some() {
+        return existing_opt;
+    }
+    let (tenant_slug, primary_key, sangh_code, branch_code) = params_opt?;
+
+    match s_data
+        .db
+        .get_or_assign_member_number(&tenant_slug, &primary_key, &sangh_code, &branch_code)
+        .await
+    {
+        Ok(assigned) => {
+            let seq = parse_structured_member_number(&assigned)
+                .map(|(_, _, s)| s)
+                .unwrap_or(0);
+            s_data.cache.write().await.record_member_number_assignment(
+                &tenant_slug,
+                &primary_key,
+                &sangh_code,
+                &branch_code,
+                seq,
+                assigned.clone(),
+            );
+            Some(assigned)
+        }
+        Err(_) => {
+            let assigned = s_data.cache.write().await.assign_member_number_in_memory(
+                &tenant_slug,
+                &primary_key,
+                &sangh_code,
+                &branch_code,
+            );
+            Some(assigned)
+        }
+    }
+}
+
+pub(crate) struct MemberEnrichmentContext {
+    pub(crate) fiscal_year: String,
+    pub(crate) fiscal_year_range: Option<narayani_date::FiscalYearDateRange>,
+    pub(crate) date: narayani_date::Date,
+    pub(crate) total_users: Vec<DatabaseResource>,
+    pub(crate) total_active_users: Vec<DatabaseResource>,
+    pub(crate) new_users: Vec<DatabaseResource>,
+    pub(crate) scoped_displaced: Vec<DatabaseResource>,
+    pub(crate) inactive_year: Vec<DatabaseResource>,
+    pub(crate) m_ids: HashSet<i32>,
+    pub(crate) m_vids: HashSet<String>,
+    pub(crate) m_plates: HashSet<String>,
+    active_ids: HashSet<i32>,
+    active_vids: HashSet<String>,
+    active_plates: HashSet<String>,
+    displaced_ids: HashSet<i32>,
+    displaced_vids: HashSet<String>,
+    displaced_plates: HashSet<String>,
+    tenant_ctx: TenantContext,
+    search_raw: Option<String>,
+    indexes: PreparedStaticIndexes,
+}
+
+struct PreparedStaticIndexes {
+    vehicle_fallback_vid: HashMap<String, VehicleMetaFallback>,
+    vehicle_fallback_plate: HashMap<String, VehicleMetaFallback>,
+    member_meta_vid: HashMap<String, VehicleMetaFallback>,
+    member_meta_plate: HashMap<String, VehicleMetaFallback>,
+    first_bill_vid: HashMap<String, FirstBillInfo>,
+    first_bill_plate: HashMap<String, FirstBillInfo>,
+    latest_by_vid: HashMap<String, LatestReceiptInfo>,
+    latest_by_plate: HashMap<String, LatestReceiptInfo>,
+    derived: Arc<narayani_storage::DerivedReadIndexes>,
+    valid_bill_cache_plates: ValidBillCachePlateIndex,
+    code_registry: TenantCodeRegistry,
+    history_alias: HistoryAliasLookup,
+    existing_assignments: std::sync::Mutex<HashMap<(String, String), String>>,
+}
+
+struct PendingMemberNumberAssign {
+    row_idx: usize,
+    tenant_slug: String,
+    vehicle_key: String,
+    sangh_code: String,
+    branch_code: String,
+    first_bill_date: Option<NaiveDate>,
+    first_bill_id: i32,
+    res_id: i32,
+    vehicle_id: String,
+    vehicle_number: String,
+}
+
+struct PendingExistingRegister {
+    tenant_slug: String,
+    vehicle_key: String,
+    sangh_code: String,
+    branch_code: String,
+    seq: i32,
+    member_number: String,
+}
+
+impl PreparedStaticIndexes {
+    fn build(cache: &crate::cache::Cache, tenant_ctx: &TenantContext) -> Self {
+        let mut vehicle_fallback_vid: HashMap<String, VehicleMetaFallback> = HashMap::new();
+        let mut vehicle_fallback_plate: HashMap<String, VehicleMetaFallback> = HashMap::new();
+        let mut scoped_vehicles: Vec<&DatabaseResource> = cache
+            .read_all_scoped(ResourceName::VehicleResource, tenant_ctx)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|v| is_non_null_tombstone(v))
+            .collect();
+        scoped_vehicles.sort_unstable_by(|a, b| {
+            parse_vehicle_cache_ts(b)
+                .cmp(&parse_vehicle_cache_ts(a))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        for vr in scoped_vehicles {
+            let vf = extract_vehicle_summary_fields(vr);
+            let reg_fallback = if !vf.reg_date.is_empty() {
+                vf.reg_date.clone()
+            } else {
+                vr.external_content
+                    .as_ref()
+                    .and_then(|e| e.get("createdTime"))
+                    .and_then(Value::as_str)
+                    .map(normalize_date_display)
+                    .unwrap_or_default()
+            };
+            let meta = VehicleMetaFallback {
+                owner_name: vf.owner_name.clone(),
+                sanchalak_name: vf.operator_name.clone(),
+                phone: vf.phone.clone(),
+                email: vf.email.clone(),
+                address: vf.address.clone(),
+                registration_date: reg_fallback,
+                valid_until: String::new(),
+                member_number: vf.member_number.clone(),
+                vehicle_type: vf.vehicle_type.clone(),
+                sangh_branch: vf.branch.clone(),
+            };
+            if !vf.vehicle_id.is_empty() {
+                vehicle_fallback_vid
+                    .entry(vf.vehicle_id.clone())
+                    .and_modify(|e| e.merge_from(&meta))
+                    .or_insert_with(|| meta.clone());
+            }
+            if !vf.vehicle_number.is_empty() {
+                if let Some(norm) = normalize_vehicle_number(&vf.vehicle_number) {
+                    vehicle_fallback_plate
+                        .entry(norm)
+                        .and_modify(|e| e.merge_from(&meta))
+                        .or_insert_with(|| meta.clone());
+                }
+                if let Some(canon) = canonical_normalized_key(&vf.vehicle_number) {
+                    vehicle_fallback_plate
+                        .entry(canon)
+                        .and_modify(|e| e.merge_from(&meta))
+                        .or_insert_with(|| meta.clone());
+                }
+            }
+        }
+
+        let mut member_meta_vid: HashMap<String, VehicleMetaFallback> = HashMap::new();
+        let mut member_meta_plate: HashMap<String, VehicleMetaFallback> = HashMap::new();
+        let mut member_rows: Vec<&DatabaseResource> = cache
+            .read_all_scoped(ResourceName::MemberResource, tenant_ctx)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| is_non_null_tombstone(m))
+            .collect();
+        member_rows.sort_by_key(|m| std::cmp::Reverse(m.id.unwrap_or(0)));
+
+        for mr in member_rows {
+            let Some(inner) = mr.inner_content.as_ref() else {
+                continue;
+            };
+            let vf = extract_vehicle_summary_fields(mr);
+            let reg_date = if !vf.reg_date.is_empty() {
+                vf.reg_date.clone()
+            } else {
+                let raw_b = s_field(
+                    inner,
+                    &[
+                        "registrationDate",
+                        "RegistrationDate",
+                        "joinedDate",
+                        "billingDate",
+                        "createdAt",
+                    ],
+                );
+                if !raw_b.is_empty() {
+                    normalize_date_display(&raw_b)
+                } else {
+                    mr.external_content
+                        .as_ref()
+                        .and_then(|e| e.get("createdTime"))
+                        .and_then(Value::as_str)
+                        .map(normalize_date_display)
+                        .unwrap_or_default()
+                }
+            };
+            let valid_until = normalize_date_display(&s_field(
+                inner,
+                &["validUntil", "periodEnd", "expiryDate"],
+            ));
+            let mem_no = s_field(
+                inner,
+                &["memberNumber", "membershipNumber", "MemberNumber", "memberNo"],
+            );
+            let meta = VehicleMetaFallback {
+                owner_name: vf.owner_name.clone(),
+                sanchalak_name: vf.operator_name.clone(),
+                phone: vf.phone.clone(),
+                email: vf.email.clone(),
+                address: vf.address.clone(),
+                registration_date: reg_date,
+                valid_until,
+                member_number: mem_no,
+                vehicle_type: vf.vehicle_type.clone(),
+                sangh_branch: vf.branch.clone(),
+            };
+            if let Some(vid) = extract_string_or_int(inner.get("vehicleId"))
+                .or_else(|| extract_string_or_int(inner.get("VehicleId")))
+            {
+                member_meta_vid
+                    .entry(vid)
+                    .and_modify(|e| e.merge_from(&meta))
+                    .or_insert_with(|| meta.clone());
+            }
+            if let Some(vnum) = inner
+                .get("vehicleNumber")
+                .or_else(|| inner.get("VehicleNumber"))
+                .and_then(Value::as_str)
+            {
+                if let Some(norm) = normalize_vehicle_number(vnum) {
+                    member_meta_plate
+                        .entry(norm)
+                        .and_modify(|e| e.merge_from(&meta))
+                        .or_insert_with(|| meta.clone());
+                }
+                if let Some(canon) = canonical_normalized_key(vnum) {
+                    member_meta_plate
+                        .entry(canon)
+                        .and_modify(|e| e.merge_from(&meta))
+                        .or_insert_with(|| meta.clone());
+                }
+            }
+        }
+
+        let mut first_bill_vid: HashMap<String, FirstBillInfo> = HashMap::new();
+        let mut first_bill_plate: HashMap<String, FirstBillInfo> = HashMap::new();
+        for bill in cache
+            .read_all_scoped(ResourceName::BillResource, tenant_ctx)
+            .unwrap_or_default()
+        {
+            if !is_non_null_tombstone(bill) {
+                continue;
+            }
+            let Some(inner) = bill.inner_content.as_ref() else {
+                continue;
+            };
+            if is_bill_ignored(inner) {
+                continue;
+            }
+            let (vid_opt, vnum_opt) = narayani_core::extract_bill_vehicle(inner);
+            if vid_opt.is_none() && vnum_opt.is_none() {
+                continue;
+            }
+            let bill_id = bill.id.unwrap_or(i32::MAX);
+            let sort_date = parse_bill_sort_date(inner, bill.external_content.as_ref());
+            let billing_date_str = normalize_date_display(&s_field(
+                inner,
+                &["billingDate", "paymentDate", "paidAt", "createdAt"],
+            ));
+            let (branch_id, branch_code, branch_name) = resolve_bill_branch_fields(inner);
+            let sangh_branch = extract_sangh_branch_from_resource(bill).unwrap_or_default();
+            let veh_obj = inner.get("vehicle").unwrap_or(&Value::Null);
+            let owner_name = s_field_or_obj_name(
+                inner,
+                &["customerName", "ownerName", "OwnerName"],
+            )
+            .if_empty_then(|| {
+                s_field_or_obj_name(veh_obj, &["ownerName", "OwnerName", "customerName"])
+            });
+            let operator_name = s_field_or_obj_name(
+                inner,
+                &["operatorName", "sanchalakName", "OperatorName", "SanchalakName"],
+            )
+            .if_empty_then(|| {
+                s_field_or_obj_name(
+                    veh_obj,
+                    &["operatorName", "sanchalakName", "OperatorName", "SanchalakName"],
+                )
+            });
+            let phone = s_field(inner, &["phone", "customerPhone", "Phone"])
+                .if_empty_then(|| s_field(veh_obj, &["phone", "Phone", "smsPhone"]));
+            let address = s_field(inner, &["address", "customerAddress", "Address"])
+                .if_empty_then(|| s_field(veh_obj, &["address", "Address"]));
+            let email = s_field(inner, &["email", "customerEmail", "ownerEmail", "Email"])
+                .if_empty_then(|| s_field(veh_obj, &["email", "Email"]));
+
+            let info = FirstBillInfo {
+                sort_date,
+                bill_id,
+                billing_date_str,
+                branch_id,
+                branch_code,
+                branch_name,
+                sangh_branch,
+                email,
+                owner_name,
+                operator_name,
+                phone,
+                address,
+            };
+
+            let is_earlier = |cand: &FirstBillInfo, prev: &FirstBillInfo| -> bool {
+                (cand.sort_date.unwrap_or(NaiveDate::MAX), cand.bill_id)
+                    < (prev.sort_date.unwrap_or(NaiveDate::MAX), prev.bill_id)
+            };
+
+            if let Some(ref vid) = vid_opt {
+                match first_bill_vid.get_mut(vid) {
+                    None => {
+                        first_bill_vid.insert(vid.clone(), info.clone());
+                    }
+                    Some(prev) => {
+                        if is_earlier(&info, prev) {
+                            let merged_email = if info.email.is_empty() {
+                                prev.email.clone()
+                            } else {
+                                info.email.clone()
+                            };
+                            *prev = info.clone();
+                            prev.email = merged_email;
+                        } else if prev.email.is_empty() && !info.email.is_empty() {
+                            prev.email = info.email.clone();
+                        }
+                    }
+                }
+            }
+            if let Some(ref vnum) = vnum_opt {
+                for key in [
+                    normalize_vehicle_number(vnum),
+                    canonical_normalized_key(vnum),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    match first_bill_plate.get_mut(&key) {
+                        None => {
+                            first_bill_plate.insert(key, info.clone());
+                        }
+                        Some(prev) => {
+                            if is_earlier(&info, prev) {
+                                *prev = info.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (latest_by_vid, latest_by_plate) =
+            build_latest_receipt_by_vehicle(&cache.report_index, tenant_ctx);
+        let history_refs_borrowed: Vec<&DatabaseResource> = cache
+            .read_all(ResourceName::VehicleHistoryResource)
+            .unwrap_or_default();
+        let derived = cache.derived_arc();
+        let valid_bill_cache_plates =
+            build_valid_bill_cache_plate_index(cache, tenant_ctx, &history_refs_borrowed);
+        let code_registry = TenantCodeRegistry::build(cache);
+        let history_alias = HistoryAliasLookup::build(&history_refs_borrowed);
+        let existing_assignments = std::sync::Mutex::new(cache.member_number_assignments.clone());
+
+        Self {
+            vehicle_fallback_vid,
+            vehicle_fallback_plate,
+            member_meta_vid,
+            member_meta_plate,
+            first_bill_vid,
+            first_bill_plate,
+            latest_by_vid,
+            latest_by_plate,
+            derived,
+            valid_bill_cache_plates,
+            code_registry,
+            history_alias,
+            existing_assignments,
+        }
+    }
+}
+
+trait StringFallbackExt {
+    fn if_empty_then<F: FnOnce() -> String>(self, f: F) -> String;
+}
+
+impl StringFallbackExt for String {
+    fn if_empty_then<F: FnOnce() -> String>(self, f: F) -> String {
+        if self.is_empty() {
+            f()
+        } else {
+            self
+        }
+    }
+}
+
+fn lookup_plate_map<'a, T>(
+    map: &'a HashMap<String, T>,
+    plate_a: &str,
+    plate_b: &str,
+) -> Option<&'a T> {
+    for p in [plate_a, plate_b] {
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(norm) = normalize_vehicle_number(p) {
+            if let Some(v) = map.get(&norm) {
+                return Some(v);
+            }
+        }
+        if let Some(canon) = canonical_normalized_key(p) {
+            if let Some(v) = map.get(&canon) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) async fn prepare_member_enrichment_context(
+    s_data: &ServerData,
+    dash_query: &DashboardQuery,
+    db_vehicles: &[DatabaseResource],
+    tenant_ctx: &TenantContext,
+    search: Option<&str>,
+) -> MemberEnrichmentContext {
+    let cache = s_data.cache.read().await;
+    let owned_buckets = narayani_analytics::dashboard::compute_member_buckets_with_tenant(
+        dash_query,
+        &cache,
+        db_vehicles,
+        current_date(),
+        tenant_ctx,
+    );
+    let displaced_refs_in: Vec<&DatabaseResource> = owned_buckets.displaced_users.iter().collect();
+    let scoped_displaced: Vec<DatabaseResource> =
+        collect_scoped_displaced_members(&cache, tenant_ctx, &displaced_refs_in)
+            .into_iter()
+            .cloned()
+            .collect();
+    let indexes = PreparedStaticIndexes::build(&cache, tenant_ctx);
+    drop(cache);
+
+    let (active_ids, active_vids, active_plates) =
+        collect_member_identity_sets(owned_buckets.total_active_users.iter());
+    let (displaced_ids, displaced_vids, displaced_plates) =
+        collect_member_identity_sets(scoped_displaced.iter());
+    let (m_ids, m_vids, m_plates) = collect_member_identity_sets(owned_buckets.total_users.iter());
+
+    MemberEnrichmentContext {
+        fiscal_year: owned_buckets.fiscal_year,
+        fiscal_year_range: owned_buckets.fiscal_year_range,
+        date: owned_buckets.date,
+        total_users: owned_buckets.total_users,
+        total_active_users: owned_buckets.total_active_users,
+        new_users: owned_buckets.new_users,
+        scoped_displaced,
+        inactive_year: owned_buckets.inactive_year,
+        m_ids,
+        m_vids,
+        m_plates,
+        active_ids,
+        active_vids,
+        active_plates,
+        displaced_ids,
+        displaced_vids,
+        displaced_plates,
+        tenant_ctx: tenant_ctx.clone(),
+        search_raw: search.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        indexes,
+    }
+}
+
+pub(crate) async fn materialize_member_rows(
+    s_data: &ServerData,
+    ctx: &MemberEnrichmentContext,
+    sources: &[DatabaseResource],
+    apply_search: bool,
+) -> Vec<MemberRowDto> {
+    let idx = &ctx.indexes;
+    let search_raw = if apply_search {
+        ctx.search_raw.as_deref()
+    } else {
+        None
+    };
+    let search_lower = search_raw.map(str::to_ascii_lowercase);
+    let search_norm = search_raw.map(normalize_key);
+    let search_plate = search_raw
+        .map(normalize_vehicle_search)
+        .filter(|s| !s.is_empty());
+    let search_expansion = if search_raw.is_some() {
+        let cache = s_data.cache.read().await;
+        let history_borrowed = cache
+            .read_all(ResourceName::VehicleHistoryResource)
+            .unwrap_or_default();
+        search_raw.map(|raw| {
+            narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+                history_borrowed.into_iter(),
+                raw,
+            )
+        })
+    } else {
+        None
+    };
+
+    let mut rows: Vec<MemberRowDto> = Vec::with_capacity(sources.len());
+    let mut raw_plates: Vec<String> = Vec::with_capacity(sources.len());
+    let mut pending_existing: Vec<PendingExistingRegister> = Vec::new();
+    let mut pending_assign: Vec<PendingMemberNumberAssign> = Vec::new();
+
+    for res in sources {
+        let vf = extract_vehicle_summary_fields(res);
+        let vehicle_db_id = (res.resource_name == Some(ResourceName::VehicleResource))
+            .then_some(res.id)
+            .flatten();
+        let lookup_vid = res.inner_content.as_ref().and_then(|inner| {
+            let is_member = res.resource_name == Some(ResourceName::MemberResource);
+            extract_string_or_int(inner.get("VehicleId"))
+                .or_else(|| extract_string_or_int(inner.get("vehicleId")))
+                .or_else(|| {
+                    if is_member {
+                        None
+                    } else {
+                        extract_string_or_int(inner.get("id"))
+                    }
+                })
+        });
+
+        let from_history = idx
+            .derived
+            .history_latest_for_tenant(ctx.tenant_ctx.sangh_branch())
+            .resolve_latest_vehicle_number(
+                vehicle_db_id,
+                lookup_vid.as_deref(),
+                (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
+            );
+        let from_cache_valid_bill = idx.valid_bill_cache_plates.resolve(
+            vehicle_db_id,
+            lookup_vid.as_deref(),
+            (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
+        );
+        let display_vehicle_number = pick_preferred_display_vehicle_number(
+            from_history,
+            from_cache_valid_bill,
+            (!vf.vehicle_number.is_empty()).then_some(vf.vehicle_number.as_str()),
+        )
+        .unwrap_or_else(|| vf.vehicle_number.clone());
+
+        let sibling_vehicle_meta = (!vf.vehicle_id.is_empty())
+            .then(|| idx.vehicle_fallback_vid.get(&vf.vehicle_id))
+            .flatten()
+            .or_else(|| {
+                lookup_plate_map(
+                    &idx.vehicle_fallback_plate,
+                    &display_vehicle_number,
+                    &vf.vehicle_number,
+                )
+            });
+        let member_meta = (!vf.vehicle_id.is_empty())
+            .then(|| idx.member_meta_vid.get(&vf.vehicle_id))
+            .flatten()
+            .or_else(|| {
+                lookup_plate_map(
+                    &idx.member_meta_plate,
+                    &display_vehicle_number,
+                    &vf.vehicle_number,
+                )
+            });
+        let first_bill = (!vf.vehicle_id.is_empty())
+            .then(|| idx.first_bill_vid.get(&vf.vehicle_id))
+            .flatten()
+            .or_else(|| {
+                lookup_plate_map(
+                    &idx.first_bill_plate,
+                    &display_vehicle_number,
+                    &vf.vehicle_number,
+                )
+            });
+        let latest_receipt = lookup_latest_receipt(
+            &idx.latest_by_vid,
+            &idx.latest_by_plate,
+            &vf.vehicle_id,
+            &display_vehicle_number,
+        )
+        .or_else(|| {
+            lookup_latest_receipt(
+                &idx.latest_by_vid,
+                &idx.latest_by_plate,
+                &vf.vehicle_id,
+                &vf.vehicle_number,
+            )
+        });
+
+        let owner_name = vf
+            .owner_name
+            .clone()
+            .if_empty_then(|| {
+                sibling_vehicle_meta
+                    .map(|m| m.owner_name.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| member_meta.map(|m| m.owner_name.clone()).unwrap_or_default())
+            .if_empty_then(|| {
+                latest_receipt
+                    .map(|lr| lr.customer_name.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| first_bill.map(|fb| fb.owner_name.clone()).unwrap_or_default());
+
+        let sanchalak_name = vf
+            .operator_name
+            .clone()
+            .if_empty_then(|| {
+                sibling_vehicle_meta
+                    .map(|m| m.sanchalak_name.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| {
+                member_meta
+                    .map(|m| m.sanchalak_name.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| {
+                latest_receipt
+                    .map(|lr| lr.operator_name.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| first_bill.map(|fb| fb.operator_name.clone()).unwrap_or_default());
+
+        let phone = vf
+            .phone
+            .clone()
+            .if_empty_then(|| {
+                sibling_vehicle_meta
+                    .map(|m| m.phone.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| member_meta.map(|m| m.phone.clone()).unwrap_or_default())
+            .if_empty_then(|| latest_receipt.map(|lr| lr.phone.clone()).unwrap_or_default())
+            .if_empty_then(|| first_bill.map(|fb| fb.phone.clone()).unwrap_or_default());
+
+        let email = vf
+            .email
+            .clone()
+            .if_empty_then(|| {
+                sibling_vehicle_meta
+                    .map(|m| m.email.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| member_meta.map(|m| m.email.clone()).unwrap_or_default())
+            .if_empty_then(|| first_bill.map(|fb| fb.email.clone()).unwrap_or_default());
+
+        let address = vf
+            .address
+            .clone()
+            .if_empty_then(|| {
+                sibling_vehicle_meta
+                    .map(|m| m.address.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| member_meta.map(|m| m.address.clone()).unwrap_or_default())
+            .if_empty_then(|| latest_receipt.map(|lr| lr.address.clone()).unwrap_or_default())
+            .if_empty_then(|| first_bill.map(|fb| fb.address.clone()).unwrap_or_default());
+
+        let registration_date = vf
+            .reg_date
+            .clone()
+            .if_empty_then(|| {
+                sibling_vehicle_meta
+                    .map(|m| m.registration_date.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| {
+                member_meta
+                    .map(|m| m.registration_date.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| {
+                first_bill
+                    .map(|fb| fb.billing_date_str.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| {
+                latest_receipt
+                    .map(|lr| normalize_date_display(&lr.billing_date))
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| {
+                res.external_content
+                    .as_ref()
+                    .and_then(|e| e.get("createdTime"))
+                    .and_then(Value::as_str)
+                    .map(normalize_date_display)
+                    .unwrap_or_default()
+            });
+
+        let valid_until = latest_receipt
+            .map(|lr| lr.period_end.clone())
+            .unwrap_or_default()
+            .if_empty_then(|| member_meta.map(|m| m.valid_until.clone()).unwrap_or_default());
+
+        let tqms_vt = vf
+            .vehicle_type
+            .clone()
+            .if_empty_then(|| {
+                sibling_vehicle_meta
+                    .map(|m| m.vehicle_type.clone())
+                    .unwrap_or_default()
+            })
+            .if_empty_then(|| {
+                latest_receipt
+                    .map(|lr| lr.vehicle_type.clone())
+                    .unwrap_or_default()
+            });
+        let (billing_category, canonical_tqms_vt) = idx
+            .derived
+            .resolve_canonical_vehicle_types(ctx.tenant_ctx.sangh_branch(), &tqms_vt);
+        let mapped_vehicle_type = if tqms_vt.is_empty() {
+            String::new()
+        } else if !billing_category.is_empty() && billing_category != tqms_vt {
+            billing_category.clone()
+        } else {
+            tqms_vt.clone()
+        };
+
+        let is_active =
+            vehicle_matches_member_key_set(res, &ctx.active_ids, &ctx.active_vids, &ctx.active_plates);
+        let is_disp = vehicle_matches_member_key_set(
+            res,
+            &ctx.displaced_ids,
+            &ctx.displaced_vids,
+            &ctx.displaced_plates,
+        ) || normalize_vehicle_number(&display_vehicle_number)
+            .is_some_and(|n| ctx.displaced_plates.contains(&n))
+            || res
+                .inner_content
+                .as_ref()
+                .is_some_and(is_vehicle_displaced);
+
+        let status = if vf.is_blacklisted {
+            "BLACKLISTED".to_string()
+        } else if is_disp {
+            "DISPLACED".to_string()
+        } else if is_active {
+            "ACTIVE".to_string()
+        } else {
+            "INACTIVE".to_string()
+        };
+
+        // Determine tenant & branch code for permanent memberNumber {{SANGH_CODE}}-{{BRANCH_CODE}}-{{id}}
+        let row_branch_raw = extract_sangh_branch_from_resource(res)
+            .or_else(|| {
+                (!vf.branch.is_empty()).then(|| vf.branch.clone())
+            })
+            .or_else(|| {
+                first_bill
+                    .map(|fb| fb.sangh_branch.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                latest_receipt
+                    .map(|lr| lr.sangh_branch.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| ctx.tenant_ctx.sangh_branch().map(|s| primary_sangh_branch(s).unwrap_or_else(|| s.to_string())))
+            .unwrap_or_default();
+        let row_tenant_slug = primary_sangh_branch(&row_branch_raw)
+            .map(|b| normalize_tenant_slug(&b))
+            .unwrap_or_else(|| normalize_tenant_slug(&row_branch_raw));
+
+        let mut plates_buf: Vec<&str> = Vec::new();
+        if !display_vehicle_number.is_empty() {
+            plates_buf.push(display_vehicle_number.as_str());
+        }
+        if !vf.vehicle_number.is_empty() && vf.vehicle_number != display_vehicle_number {
+            plates_buf.push(vf.vehicle_number.as_str());
+        }
+        let candidate_keys =
+            idx.history_alias
+                .candidate_keys(vehicle_db_id, lookup_vid.as_deref(), &plates_buf);
+        let primary_vkey =
+            idx.history_alias
+                .primary_canonical_key(vehicle_db_id, lookup_vid.as_deref(), &plates_buf);
+
+        let legacy_member_number = member_meta
+            .map(|m| m.member_number.clone())
+            .unwrap_or_default()
+            .if_empty_then(|| vf.member_number.clone());
+
+        let mut resolved_member_number = {
+            let guard = idx
+                .existing_assignments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            candidate_keys
+                .iter()
+                .find_map(|k| guard.get(&(row_tenant_slug.clone(), k.clone())).cloned())
+                .unwrap_or_default()
+        };
+
+        let sangh_code_opt = idx.code_registry.resolve_sangh_code(&row_tenant_slug);
+        if resolved_member_number.is_empty() {
+            if let Some(sangh_code) = sangh_code_opt {
+                if let Some((parsed_s, parsed_b, parsed_seq)) =
+                    parse_structured_member_number(&legacy_member_number)
+                {
+                    if parsed_s.eq_ignore_ascii_case(sangh_code) {
+                        resolved_member_number = legacy_member_number.clone();
+                        pending_existing.push(PendingExistingRegister {
+                            tenant_slug: row_tenant_slug.clone(),
+                            vehicle_key: primary_vkey.clone(),
+                            sangh_code: parsed_s,
+                            branch_code: parsed_b,
+                            seq: parsed_seq,
+                            member_number: resolved_member_number.clone(),
+                        });
+                    }
+                }
+            } else {
+                resolved_member_number = legacy_member_number.clone();
+            }
+        }
+
+        let current_tags_index = idx
+            .derived
+            .history_tags_for_tenant(ctx.tenant_ctx.sangh_branch());
+        let current_tags = current_tags_index
+            .resolve_history_current_tags(
+                vehicle_db_id,
+                lookup_vid.as_deref(),
+                (!display_vehicle_number.is_empty()).then_some(display_vehicle_number.as_str()),
+            )
+            .or_else(|| {
+                if !vf.vehicle_number.is_empty() && vf.vehicle_number != display_vehicle_number {
+                    current_tags_index.resolve_history_current_tags(
+                        vehicle_db_id,
+                        lookup_vid.as_deref(),
+                        Some(vf.vehicle_number.as_str()),
+                    )
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                res.inner_content
+                    .as_ref()
+                    .map(narayani_vehicle_history::extract_vehicle_tags)
+                    .unwrap_or_default()
+            });
+
+        let row = MemberRowDto {
+            id: vf.id,
+            member_number: resolved_member_number,
+            vehicle_id: vf.vehicle_id.clone(),
+            vehicle_number: display_vehicle_number.clone(),
+            vehicle_type: mapped_vehicle_type,
+            billing_category,
+            tqms_vehicle_type: if canonical_tqms_vt.is_empty() {
+                tqms_vt
+            } else {
+                canonical_tqms_vt
+            },
+            owner_name,
+            sanchalak_name,
+            status,
+            valid_until,
+            phone,
+            email,
+            address,
+            registration_date,
+            is_displaced: is_disp,
+            is_blacklisted: vf.is_blacklisted,
+            current_tags,
+        };
+
+        let row_idx = rows.len();
+        if row.member_number.is_empty() {
+            if let Some(sangh_code) = sangh_code_opt {
+                let (b_id, b_code, b_name) = if let Some(fb) = first_bill {
+                    (
+                        fb.branch_id.as_str(),
+                        fb.branch_code.as_str(),
+                        fb.branch_name.as_str(),
+                    )
+                } else if let Some(lr) = latest_receipt {
+                    (
+                        lr.branch_id.as_str(),
+                        lr.branch_code.as_str(),
+                        lr.branch_name.as_str(),
+                    )
+                } else {
+                    ("", "", "")
+                };
+                if let Some(branch_code) =
+                    idx.code_registry
+                        .resolve_branch_code(&row_tenant_slug, b_id, b_code, b_name)
+                {
+                    pending_assign.push(PendingMemberNumberAssign {
+                        row_idx,
+                        tenant_slug: row_tenant_slug,
+                        vehicle_key: primary_vkey,
+                        sangh_code: sangh_code.to_string(),
+                        branch_code,
+                        first_bill_date: first_bill.and_then(|fb| fb.sort_date),
+                        first_bill_id: first_bill.map(|fb| fb.bill_id).unwrap_or(i32::MAX),
+                        res_id: vf.id,
+                        vehicle_id: vf.vehicle_id,
+                        vehicle_number: vf.vehicle_number.clone(),
+                    });
+                }
+            }
+        }
+        raw_plates.push(vf.vehicle_number);
+        rows.push(row);
+    }
+
+    if !pending_existing.is_empty() {
+        for reg in pending_existing {
+            let already_assigned = idx
+                .existing_assignments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&(reg.tenant_slug.clone(), reg.vehicle_key.clone()));
+            if already_assigned {
+                continue;
+            }
+            let _ = s_data
+                .db
+                .register_existing_member_number(
+                    &reg.tenant_slug,
+                    &reg.vehicle_key,
+                    &reg.sangh_code,
+                    &reg.branch_code,
+                    reg.seq,
+                    &reg.member_number,
+                )
+                .await;
+            idx.existing_assignments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    (reg.tenant_slug.clone(), reg.vehicle_key.clone()),
+                    reg.member_number.clone(),
+                );
+            s_data.cache.write().await.record_member_number_assignment(
+                &reg.tenant_slug,
+                &reg.vehicle_key,
+                &reg.sangh_code,
+                &reg.branch_code,
+                reg.seq,
+                reg.member_number,
+            );
+        }
+    }
+
+    if !pending_assign.is_empty() {
+        pending_assign.sort_by(|a, b| {
+            a.first_bill_date
+                .unwrap_or(NaiveDate::MAX)
+                .cmp(&b.first_bill_date.unwrap_or(NaiveDate::MAX))
+                .then_with(|| a.first_bill_id.cmp(&b.first_bill_id))
+                .then_with(|| a.res_id.cmp(&b.res_id))
+                .then_with(|| a.vehicle_id.cmp(&b.vehicle_id))
+                .then_with(|| a.vehicle_number.cmp(&b.vehicle_number))
+        });
+
+        let mut assigned_in_batch: HashMap<(String, String), String> = HashMap::new();
+        for item in pending_assign {
+            let batch_key = (item.tenant_slug.clone(), item.vehicle_key.clone());
+            let cached_before_db = idx
+                .existing_assignments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&batch_key)
+                .cloned();
+            let assigned = if let Some(prev) = assigned_in_batch.get(&batch_key) {
+                prev.clone()
+            } else if let Some(prev) = cached_before_db {
+                prev
+            } else {
+                let res_num = match s_data
+                    .db
+                    .get_or_assign_member_number(
+                        &item.tenant_slug,
+                        &item.vehicle_key,
+                        &item.sangh_code,
+                        &item.branch_code,
+                    )
+                    .await
+                {
+                    Ok(num) => {
+                        let seq = parse_structured_member_number(&num)
+                            .map(|(_, _, s)| s)
+                            .unwrap_or(0);
+                        s_data.cache.write().await.record_member_number_assignment(
+                            &item.tenant_slug,
+                            &item.vehicle_key,
+                            &item.sangh_code,
+                            &item.branch_code,
+                            seq,
+                            num.clone(),
+                        );
+                        num
+                    }
+                    Err(_) => s_data.cache.write().await.assign_member_number_in_memory(
+                        &item.tenant_slug,
+                        &item.vehicle_key,
+                        &item.sangh_code,
+                        &item.branch_code,
+                    ),
+                };
+                idx.existing_assignments
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(batch_key.clone(), res_num.clone());
+                assigned_in_batch.insert(batch_key, res_num.clone());
+                res_num
+            };
+            if let Some(row) = rows.get_mut(item.row_idx) {
+                row.member_number = assigned;
+            }
+        }
+    }
+
+    if let Some(ref sl) = search_lower {
+        let mut filtered = Vec::with_capacity(rows.len());
+        for (row, raw_plate) in rows.into_iter().zip(raw_plates.into_iter()) {
+            let mut hit = row.vehicle_number.to_ascii_lowercase().contains(sl)
+                || raw_plate.to_ascii_lowercase().contains(sl)
+                || row.vehicle_id.to_ascii_lowercase().contains(sl)
+                || row.member_number.to_ascii_lowercase().contains(sl)
+                || row.phone.to_ascii_lowercase().contains(sl);
+            if !hit {
+                if let Some(ref sn) = search_norm {
+                    hit = normalize_key(&row.owner_name).contains(sn)
+                        || normalize_key(&row.sanchalak_name).contains(sn)
+                        || normalize_key(&row.address).contains(sn)
+                        || normalize_key(&row.vehicle_type).contains(sn)
+                        || normalize_key(&row.tqms_vehicle_type).contains(sn);
+                }
+            }
+            if !hit {
+                if let Some(ref sp) = search_plate {
+                    hit = normalize_vehicle_search(&row.vehicle_number).contains(sp)
+                        || normalize_vehicle_search(&raw_plate).contains(sp);
+                }
+            }
+            if !hit {
+                hit = search_expansion.as_ref().is_some_and(|exp| {
+                    exp.matches_identifiers(
+                        (row.id > 0).then_some(row.id),
+                        (!row.vehicle_id.is_empty()).then_some(row.vehicle_id.as_str()),
+                        (!raw_plate.is_empty()).then_some(raw_plate.as_str()),
+                    )
+                });
+            }
+            if hit {
+                filtered.push(row);
+            }
+        }
+        rows = filtered;
+    }
+
+    rows
 }
 
 fn rows_to_values(rows: Vec<MemberRowDto>) -> Vec<Value> {
@@ -2405,10 +4066,13 @@ pub async fn vehicles_list_handler(
 
     ensure_cache_buckets_loaded(
         &s_data,
-        &[ResourceName::VehicleResource, ResourceName::VehicleHistoryResource],
+        &[
+            ResourceName::VehicleResource,
+            ResourceName::VehicleHistoryResource,
+            ResourceName::VehicleCategoryResource,
+        ],
     )
     .await;
-    ensure_reports_fresh_if_needed(&s_data).await;
 
     let q = query.into_inner();
     let cache = s_data.cache.read().await;
@@ -2421,9 +4085,10 @@ pub async fn vehicles_list_handler(
     let ver_fp = cache.resources_version_fingerprint(&[
         ResourceName::VehicleResource,
         ResourceName::VehicleHistoryResource,
+        ResourceName::VehicleCategoryResource,
     ]);
     let etag = make_etag(&[
-        "vehicles/list/v2",
+        "vehicles/list/v3",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -2443,10 +4108,8 @@ pub async fn vehicles_list_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(str::to_ascii_lowercase);
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(tenant_ctx.sangh_branch());
 
     let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let search_lower = search_raw.map(str::to_ascii_lowercase);
@@ -2455,13 +4118,22 @@ pub async fn vehicles_list_handler(
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
     let search_expansion = search_raw.map(|raw| {
+        let history_refs: Vec<&DatabaseResource> = cache
+            .read_all(ResourceName::VehicleHistoryResource)
+            .unwrap_or_default();
         narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-            history_refs.iter().copied(),
+            history_refs.into_iter(),
             raw,
         )
     });
 
-    let mut matching: Vec<Value> = Vec::new();
+    #[derive(Clone)]
+    struct VehicleListItem {
+        vf: VehicleProjectedFields,
+        display_vehicle_number: String,
+    }
+
+    let mut matching: Vec<VehicleListItem> = Vec::new();
     for res in cache
         .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
         .unwrap_or_default()
@@ -2483,7 +4155,7 @@ pub async fn vehicles_list_handler(
             continue;
         }
         let display_vehicle_number =
-            resolve_vehicle_display_number(res, &vf, &latest_plate_index);
+            resolve_vehicle_display_number(res, &vf, latest_plate_index);
         if let Some(ref sl) = search_lower {
             let mut hit = display_vehicle_number.to_ascii_lowercase().contains(sl)
                 || vf.vehicle_number.to_ascii_lowercase().contains(sl)
@@ -2501,7 +4173,7 @@ pub async fn vehicles_list_handler(
                 if let Some(ref sp) = search_plate {
                     hit = normalize_vehicle_search(&display_vehicle_number).contains(sp)
                         || normalize_vehicle_search(&vf.vehicle_number).contains(sp)
-                        || cache
+                        || derived
                             .vehicle_aliases
                             .resolve(Some(&vf.vehicle_id), Some(&vf.vehicle_number))
                             .is_some_and(|r| {
@@ -2522,32 +4194,58 @@ pub async fn vehicles_list_handler(
             }
         }
 
-        matching.push(json!({
-            "id": vf.id,
-            "vehicleId": vf.vehicle_id,
-            "vehicleNumber": display_vehicle_number,
-            "vehicleType": vf.vehicle_type,
-            "ownerName": vf.owner_name,
-            "operatorName": vf.operator_name,
-            "phone": vf.phone,
-            "isDummyPhoneUsed": vf.is_dummy_phone_used,
-            "branch": vf.branch,
-            "status": vf.status,
-            "address": vf.address,
-        }));
+        matching.push(VehicleListItem {
+            vf,
+            display_vehicle_number,
+        });
     }
 
     matching.sort_by(|a, b| {
-        a["vehicleNumber"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(b["vehicleNumber"].as_str().unwrap_or(""))
-            .then_with(|| a["id"].as_i64().unwrap_or(0).cmp(&b["id"].as_i64().unwrap_or(0)))
+        a.display_vehicle_number
+            .cmp(&b.display_vehicle_number)
+            .then_with(|| a.vf.id.cmp(&b.vf.id))
     });
 
     let page = q.page.unwrap_or(1);
     let page_size = q.page_size.unwrap_or(25).clamp(1, 100);
-    let (rows, pagination) = paginate(&matching, page, page_size, 100);
+    let (page_items, pagination) = paginate(&matching, page, page_size, 100);
+    let fields_filter: Option<Vec<String>> = q
+        .fields
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    let rows: Vec<Value> = page_items
+        .into_iter()
+        .map(|item| {
+            let (billing_cat, tqms_vt) = derived
+                .resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &item.vf.vehicle_type);
+            let mut val = json!({
+                "id": item.vf.id,
+                "vehicleId": item.vf.vehicle_id,
+                "vehicleNumber": item.display_vehicle_number,
+                "vehicleType": item.vf.vehicle_type,
+                "billingCategory": billing_cat,
+                "tqmsVehicleType": tqms_vt,
+                "ownerName": item.vf.owner_name,
+                "operatorName": item.vf.operator_name,
+                "phone": item.vf.phone,
+                "isDummyPhoneUsed": item.vf.is_dummy_phone_used,
+                "branch": item.vf.branch,
+                "status": item.vf.status,
+                "address": item.vf.address,
+            });
+            if let Some(ref fields) = fields_filter {
+                val = crate::http_cache::project_json_fields(&val, fields);
+            }
+            val
+        })
+        .collect();
 
     let payload = json!({
         "total": pagination.total,
@@ -2575,6 +4273,7 @@ pub struct VehiclesOwnersQuery {
     pub search: Option<String>,
 }
 
+#[derive(Clone)]
 struct OwnerGroupBuilder {
     owner_key: String,
     name: String,
@@ -2632,10 +4331,8 @@ pub async fn vehicles_owners_handler(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(str::to_ascii_lowercase);
 
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(tenant_ctx.sangh_branch());
 
     let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let search_lower = search_raw.map(str::to_ascii_lowercase);
@@ -2644,8 +4341,11 @@ pub async fn vehicles_owners_handler(
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
     let search_expansion = search_raw.map(|raw| {
+        let history_refs: Vec<&DatabaseResource> = cache
+            .read_all(ResourceName::VehicleHistoryResource)
+            .unwrap_or_default();
         narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-            history_refs.iter().copied(),
+            history_refs.into_iter(),
             raw,
         )
     });
@@ -2675,6 +4375,7 @@ pub async fn vehicles_owners_handler(
             .get("Owners")
             .or_else(|| inner.get("owners"))
             .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
             .cloned()
             .unwrap_or_else(|| {
                 vec![json!({
@@ -2686,7 +4387,9 @@ pub async fn vehicles_owners_handler(
             });
 
         let display_vehicle_number =
-            resolve_vehicle_display_number(res, &vf, &latest_plate_index);
+            resolve_vehicle_display_number(res, &vf, latest_plate_index);
+        let (billing_cat, tqms_vt) =
+            derived.resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &vf.vehicle_type);
         let exp_hit = search_expansion
             .as_ref()
             .is_some_and(|exp| exp.matches_vehicle_resource(res));
@@ -2695,6 +4398,8 @@ pub async fn vehicles_owners_handler(
             "vehicleId": vf.vehicle_id,
             "vehicleNumber": display_vehicle_number,
             "vehicleType": vf.vehicle_type,
+            "billingCategory": billing_cat,
+            "tqmsVehicleType": tqms_vt,
         });
 
         for o in owners {
@@ -2771,7 +4476,7 @@ pub async fn vehicles_owners_handler(
         }
     }
 
-    let mut owner_rows: Vec<Value> = groups
+    let mut owner_builders: Vec<OwnerGroupBuilder> = groups
         .into_values()
         .filter(|g| {
             let Some(ref sl) = search_lower else {
@@ -2797,6 +4502,21 @@ pub async fn vehicles_owners_handler(
                 normalize_key(&g.name).contains(sn) || normalize_key(&g.address).contains(sn)
             })
         })
+        .collect();
+
+    owner_builders.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.owner_key.cmp(&b.owner_key))
+    });
+
+    let total_owners = owner_builders.len();
+    let page = q.page.unwrap_or(1);
+    let page_size = q.page_size.unwrap_or(25).clamp(1, 100);
+    let (page_builders, pagination) = paginate(&owner_builders, page, page_size, 100);
+    let rows: Vec<Value> = page_builders
+        .into_iter()
         .map(|g| {
             json!({
                 "ownerKey": g.owner_key,
@@ -2810,20 +4530,6 @@ pub async fn vehicles_owners_handler(
             })
         })
         .collect();
-
-    owner_rows.sort_by(|a, b| {
-        a["name"]
-            .as_str()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .cmp(&b["name"].as_str().unwrap_or("").to_ascii_lowercase())
-            .then_with(|| a["ownerKey"].as_str().cmp(&b["ownerKey"].as_str()))
-    });
-
-    let total_owners = owner_rows.len();
-    let page = q.page.unwrap_or(1);
-    let page_size = q.page_size.unwrap_or(25).clamp(1, 100);
-    let (rows, pagination) = paginate(&owner_rows, page, page_size, 100);
 
     let payload = json!({
         "totalOwners": total_owners,
@@ -2858,6 +4564,8 @@ pub struct VehicleComplianceArrearsQuery {
     pub sort_order: Option<String>,
     #[serde(alias = "hydrate_compliance")]
     pub hydrate_compliance: Option<bool>,
+    #[serde(alias = "include_documents")]
+    pub include_documents: Option<bool>,
     pub page: Option<usize>,
     #[serde(alias = "page_size")]
     pub page_size: Option<usize>,
@@ -2921,6 +4629,8 @@ pub async fn vehicles_compliance_arrears_handler(
         &cache,
         non_empty_opt(q.sangh_branch.as_deref()),
     );
+    let today = chrono::Local::now().date_naive();
+    let today_str = today.to_string();
     let qfp = query_fingerprint(&req);
     let ver_fp = cache.resources_version_fingerprint(&[
         ResourceName::VehicleResource,
@@ -2930,9 +4640,10 @@ pub async fn vehicles_compliance_arrears_handler(
     ]);
     let comp_ver = crate::tqms_integration::compliance_cache_version().to_string();
     let mut etag = make_etag(&[
-        "vehicles/compliance/arrears/v3",
+        "vehicles/compliance/arrears/v4",
         &ver_fp,
         &comp_ver,
+        &today_str,
         &format!("{tenant_ctx:?}"),
         &qfp,
     ]);
@@ -2944,6 +4655,7 @@ pub async fn vehicles_compliance_arrears_handler(
     let view_lower = view.to_ascii_lowercase();
     let is_doc_view = is_document_compliance_view(&view_lower);
     let hydrate_compliance = q.hydrate_compliance.unwrap_or(true);
+    let include_documents = q.include_documents.unwrap_or(true);
     let branch_filter = q
         .branch
         .as_deref()
@@ -2956,10 +4668,8 @@ pub async fn vehicles_compliance_arrears_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(str::to_ascii_lowercase);
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index = VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(tenant_ctx.sangh_branch());
 
     let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let search_lower = search_raw.map(str::to_ascii_lowercase);
@@ -2968,17 +4678,28 @@ pub async fn vehicles_compliance_arrears_handler(
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
     let search_expansion = search_raw.map(|raw| {
+        let history_refs: Vec<&DatabaseResource> = cache
+            .read_all(ResourceName::VehicleHistoryResource)
+            .unwrap_or_default();
         narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-            history_refs.iter().copied(),
+            history_refs.into_iter(),
             raw,
         )
     });
 
     let (latest_by_vid, latest_by_plate) =
         build_latest_receipt_by_vehicle(&cache.report_index, &tenant_ctx);
-    let today = chrono::Local::now().date_naive();
 
-    let mut matched: Vec<Value> = Vec::new();
+    #[derive(Clone)]
+    struct ArrearsRowEntry {
+        vehicle_number: String,
+        raw_vehicle_number: String,
+        expiry_date: Option<NaiveDate>,
+        overdue_days: i64,
+        row: Value,
+    }
+
+    let mut matched: Vec<ArrearsRowEntry> = Vec::new();
     for res in cache
         .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
         .unwrap_or_default()
@@ -2996,7 +4717,9 @@ pub async fn vehicles_compliance_arrears_handler(
         }
 
         let display_vehicle_number =
-            resolve_vehicle_display_number(res, &vf, &latest_plate_index);
+            resolve_vehicle_display_number(res, &vf, latest_plate_index);
+        let (billing_cat, tqms_vt) =
+            derived.resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &vf.vehicle_type);
         let inner = res.inner_content.as_ref().unwrap_or(&Value::Null);
         let latest_receipt = lookup_latest_receipt(
             &latest_by_vid,
@@ -3015,18 +4738,25 @@ pub async fn vehicles_compliance_arrears_handler(
 
         let ttl_comp = crate::tqms_integration::get_cached_compliance_for_plate(
             &s_data,
-            &display_vehicle_number,
+            &vf.vehicle_number,
         )
         .or_else(|| {
-            crate::tqms_integration::get_cached_compliance_for_plate(&s_data, &vf.vehicle_number)
+            crate::tqms_integration::get_cached_compliance_for_plate(
+                &s_data,
+                &display_vehicle_number,
+            )
         });
-        let ttl_docs = crate::tqms_integration::get_cached_documents_for_plate(
-            &s_data,
-            &display_vehicle_number,
-        )
-        .or_else(|| {
+        let ttl_docs = if include_documents {
             crate::tqms_integration::get_cached_documents_for_plate(&s_data, &vf.vehicle_number)
-        });
+                .or_else(|| {
+                    crate::tqms_integration::get_cached_documents_for_plate(
+                        &s_data,
+                        &display_vehicle_number,
+                    )
+                })
+        } else {
+            None
+        };
         let local_comp =
             crate::tqms_integration::extract_normalized_compliance_from_vehicle(inner);
         let effective_comp = if let Some(ref c) = ttl_comp {
@@ -3141,12 +4871,19 @@ pub async fn vehicles_compliance_arrears_handler(
             }
         }
 
-        matched.push(json!({
+        let parsed_exp_sort = parsed_expiry_date.or_else(|| {
+            non_empty_opt(Some(expiry_date_str.as_str()))
+                .and_then(parse_naive_date_converting_bs_to_ad)
+        });
+        let ov_days = overdue_days.unwrap_or(0);
+        let row_val = json!({
             "key": vf.vehicle_id,
             "id": vf.id,
             "vehicleId": vf.vehicle_id,
             "vehicleNumber": display_vehicle_number,
             "vehicleType": vf.vehicle_type,
+            "billingCategory": billing_cat,
+            "tqmsVehicleType": tqms_vt,
             "ownerName": vf.owner_name,
             "operatorName": vf.operator_name,
             "phone": vf.phone,
@@ -3157,9 +4894,16 @@ pub async fn vehicles_compliance_arrears_handler(
             "complianceStatus": comp_status,
             "complianceHydrated": row_hydrated,
             "compliance": effective_comp,
-            "vehicleDocuments": ttl_docs.unwrap_or_else(|| json!([])),
-            "overdueDays": overdue_days.unwrap_or(0),
-        }));
+            "vehicleDocuments": if include_documents { ttl_docs.unwrap_or_else(|| json!([])) } else { json!([]) },
+            "overdueDays": ov_days,
+        });
+        matched.push(ArrearsRowEntry {
+            vehicle_number: display_vehicle_number,
+            raw_vehicle_number: vf.vehicle_number,
+            expiry_date: parsed_exp_sort,
+            overdue_days: ov_days,
+            row: row_val,
+        });
     }
 
     let sort_by_raw = q.sort_by.as_deref().map(str::trim).unwrap_or("");
@@ -3167,18 +4911,11 @@ pub async fn vehicles_compliance_arrears_handler(
     matched.sort_by(|a, b| {
         if sort_by_raw.eq_ignore_ascii_case("vehicleNumber") {
             let asc = !sort_order_raw.eq_ignore_ascii_case("desc");
-            let ord = a["vehicleNumber"]
-                .as_str()
-                .unwrap_or("")
-                .cmp(b["vehicleNumber"].as_str().unwrap_or(""));
+            let ord = a.vehicle_number.cmp(&b.vehicle_number);
             if asc { ord } else { ord.reverse() }
         } else if sort_by_raw.eq_ignore_ascii_case("expiryDate") {
             let asc = !sort_order_raw.eq_ignore_ascii_case("desc");
-            let da = non_empty_opt(a["expiryDate"].as_str())
-                .and_then(parse_naive_date_converting_bs_to_ad);
-            let db = non_empty_opt(b["expiryDate"].as_str())
-                .and_then(parse_naive_date_converting_bs_to_ad);
-            let ord = match (da, db) {
+            let ord = match (a.expiry_date, b.expiry_date) {
                 (Some(x), Some(y)) => {
                     let o = x.cmp(&y);
                     if asc { o } else { o.reverse() }
@@ -3187,45 +4924,39 @@ pub async fn vehicles_compliance_arrears_handler(
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => std::cmp::Ordering::Equal,
             };
-            ord.then_with(|| {
-                a["vehicleNumber"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(b["vehicleNumber"].as_str().unwrap_or(""))
-            })
+            ord.then_with(|| a.vehicle_number.cmp(&b.vehicle_number))
         } else {
-            let desc = if sort_order_raw.eq_ignore_ascii_case("asc") {
-                false
-            } else {
-                true
-            };
-            let ord = a["overdueDays"]
-                .as_i64()
-                .unwrap_or(0)
-                .cmp(&b["overdueDays"].as_i64().unwrap_or(0));
+            let desc = !sort_order_raw.eq_ignore_ascii_case("asc");
+            let ord = a.overdue_days.cmp(&b.overdue_days);
             let primary = if desc { ord.reverse() } else { ord };
-            primary.then_with(|| {
-                a["vehicleNumber"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(b["vehicleNumber"].as_str().unwrap_or(""))
-            })
+            primary.then_with(|| a.vehicle_number.cmp(&b.vehicle_number))
         }
     });
 
     let page = q.page.unwrap_or(1);
     let page_size = q.page_size.unwrap_or(25).clamp(1, 100);
     let (rows_slice, pagination) = paginate(&matched, page, page_size, 100);
-    let mut rows: Vec<Value> = rows_slice.to_vec();
+    let tqms_plates: Vec<String> = rows_slice
+        .iter()
+        .map(|e| {
+            if !e.raw_vehicle_number.is_empty() {
+                e.raw_vehicle_number.clone()
+            } else {
+                e.vehicle_number.clone()
+            }
+        })
+        .collect();
+    let mut rows: Vec<Value> = rows_slice.into_iter().map(|e| e.row).collect();
     drop(cache);
 
-    if hydrate_compliance && s_data.tqms_client.base_url_key().is_some() {
-        let missing_plates: Vec<String> = rows
+    if hydrate_compliance && is_doc_view && s_data.tqms_client.base_url_key().is_some() {
+        let missing_plates: Vec<String> = tqms_plates
             .iter()
-            .filter_map(|r| non_empty_opt(r["vehicleNumber"].as_str()).map(String::from))
+            .filter(|p| !p.trim().is_empty())
             .filter(|plate| {
                 crate::tqms_integration::get_cached_documents_for_plate(&s_data, plate).is_none()
             })
+            .cloned()
             .collect();
 
         if !missing_plates.is_empty() {
@@ -3236,21 +4967,21 @@ pub async fn vehicles_compliance_arrears_handler(
                 )
                 .await;
             if !hydrated_map.is_empty() {
-                for row in &mut rows {
-                    let plate = row["vehicleNumber"].as_str().unwrap_or("").to_string();
-                    if let Some(fresh) = hydrated_map.get(&plate) {
+                for (row, query_plate) in rows.iter_mut().zip(tqms_plates.iter()) {
+                    let display_plate = row["vehicleNumber"].as_str().unwrap_or("").to_string();
+                    let fresh = hydrated_map
+                        .get(query_plate)
+                        .or_else(|| hydrated_map.get(&display_plate));
+                    if let Some(fresh) = fresh {
                         let merged = row["compliance"]
                             .clone()
                             .pipe_merge_sections(&fresh.compliance);
-                        let (exp_str, exp_date, comp_st) = if is_doc_view {
+                        let (exp_str, exp_date, comp_st) =
                             crate::tqms_integration::extract_compliance_expiry_and_status(
                                 &merged,
                                 &view_lower,
                                 today,
-                            )
-                        } else {
-                            (String::new(), None, "unknown")
-                        };
+                            );
                         let ov = exp_date
                             .and_then(|exp| {
                                 let d = today.signed_duration_since(exp).num_days();
@@ -3259,16 +4990,17 @@ pub async fn vehicles_compliance_arrears_handler(
                             .unwrap_or(0);
                         if let Some(obj) = row.as_object_mut() {
                             obj.insert("compliance".to_string(), merged);
-                            if let Some(ref docs) = fresh.documents {
-                                obj.insert("vehicleDocuments".to_string(), docs.clone());
+                            if include_documents {
+                                if let Some(ref docs) = fresh.documents {
+                                    obj.insert("vehicleDocuments".to_string(), docs.clone());
+                                }
                             }
                             obj.insert("complianceHydrated".to_string(), Value::Bool(true));
-                            if is_doc_view
-                                && (!exp_str.is_empty()
-                                    || obj
-                                        .get("expiryDate")
-                                        .and_then(Value::as_str)
-                                        .is_none_or(|s| s.is_empty()))
+                            if !exp_str.is_empty()
+                                || obj
+                                    .get("expiryDate")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|s| s.is_empty())
                             {
                                 obj.insert("expiryDate".to_string(), Value::String(exp_str));
                                 obj.insert(
@@ -3282,9 +5014,10 @@ pub async fn vehicles_compliance_arrears_handler(
                 }
                 let updated_comp_ver = crate::tqms_integration::compliance_cache_version().to_string();
                 etag = make_etag(&[
-                    "vehicles/compliance/arrears/v3",
+                    "vehicles/compliance/arrears/v4",
                     &ver_fp,
                     &updated_comp_ver,
+                    &today_str,
                     &format!("{tenant_ctx:?}"),
                     &qfp,
                 ]);
@@ -3345,6 +5078,9 @@ pub struct BillsByVehicleQuery {
     #[serde(alias = "alt_vehicle_ids")]
     pub alt_vehicle_ids: Option<String>,
     pub limit: Option<usize>,
+    pub page: Option<usize>,
+    #[serde(alias = "page_size")]
+    pub page_size: Option<usize>,
     #[serde(alias = "sangh_branch")]
     pub sangh_branch: Option<String>,
 }
@@ -3444,26 +5180,60 @@ pub async fn bills_by_vehicle_handler(
         changed
     };
 
+    let derived = cache.derived();
     let history_refs: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
 
     let mut target_plates: HashSet<String> = HashSet::new();
     let mut target_vids: HashSet<String> = HashSet::new();
+    let mut target_db_ids: HashSet<i32> = HashSet::new();
     for num in &vehicle_numbers {
         push_plate(&mut target_plates, num);
+        if let Some(resolved) = derived.vehicle_aliases.resolve(None, Some(num)) {
+            if let Some(id) = resolved.target.db_id {
+                target_db_ids.insert(id);
+            }
+            for p in &resolved.target.previous_vehicle_numbers {
+                push_plate(&mut target_plates, p);
+            }
+            if !resolved.target.vehicle_number.is_empty() {
+                push_plate(&mut target_plates, &resolved.target.vehicle_number);
+            }
+            for v in &resolved.target.previous_vehicle_ids {
+                push_vid(&mut target_vids, v);
+            }
+            if !resolved.target.vehicle_id.is_empty() {
+                push_vid(&mut target_vids, &resolved.target.vehicle_id);
+            }
+        }
     }
     for vid in &vehicle_ids {
         push_vid(&mut target_vids, vid);
+        if let Some(resolved) = derived.vehicle_aliases.resolve(Some(vid), None) {
+            if let Some(id) = resolved.target.db_id {
+                target_db_ids.insert(id);
+            }
+            for p in &resolved.target.previous_vehicle_numbers {
+                push_plate(&mut target_plates, p);
+            }
+            if !resolved.target.vehicle_number.is_empty() {
+                push_plate(&mut target_plates, &resolved.target.vehicle_number);
+            }
+            for v in &resolved.target.previous_vehicle_ids {
+                push_vid(&mut target_vids, v);
+            }
+            if !resolved.target.vehicle_id.is_empty() {
+                push_vid(&mut target_vids, &resolved.target.vehicle_id);
+            }
+        }
     }
     for token in vehicle_numbers.iter().chain(vehicle_ids.iter()) {
         let exp = narayani_vehicle_history::VehicleSearchExpansion::from_histories(
             history_refs.iter().copied(),
             token,
         );
-        for id in exp.matched_db_ids {
-            push_vid(&mut target_vids, &id.to_string());
-        }
+        target_db_ids.extend(exp.matched_db_ids);
         for vid in exp.matched_vehicle_ids {
             push_vid(&mut target_vids, &vid);
         }
@@ -3475,27 +5245,8 @@ pub async fn bills_by_vehicle_handler(
         }
     }
 
-    // Pre-extract identifier groups from all VehicleHistoryResource and scoped VehicleResource rows
-    // so transitive history links resolve in a fixed-point loop.
-    let mut id_groups: Vec<(Vec<String>, Vec<String>)> = Vec::new();
-    for hist in &history_refs {
-        let Some(inner) = hist.inner_content.as_ref() else {
-            continue;
-        };
-        let (h_db_ids, h_vids, h_norms) =
-            crate::vehicle_history::extract_all_identifiers_from_history(inner);
-        let mut vids = Vec::new();
-        for id in h_db_ids {
-            vids.push(id.to_string());
-        }
-        for vid in h_vids {
-            let n = narayani_core::normalize_ascii_digits(vid.trim());
-            if !n.is_empty() {
-                vids.push(n);
-            }
-        }
-        id_groups.push((vids, h_norms));
-    }
+    // Single pass over scoped VehicleResource rows to gather sibling plates / VehicleIds without
+    // mixing database primary keys (`res.id`) into TQMS `VehicleId` sets.
     for res in cache
         .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
         .unwrap_or_default()
@@ -3503,17 +5254,14 @@ pub async fn bills_by_vehicle_handler(
         if !is_non_null_tombstone(res) {
             continue;
         }
-        let mut vids = Vec::new();
-        if let Some(id) = res.id {
-            vids.push(id.to_string());
-        }
-        let mut plates = Vec::new();
+        let mut row_vids = Vec::new();
+        let mut row_plates = Vec::new();
         if let Some(inner) = res.inner_content.as_ref() {
-            for k in ["VehicleId", "vehicleId"] {
+            for k in ["VehicleId", "vehicleId", "tqmsVehicleId"] {
                 if let Some(v) = extract_string_or_int(inner.get(k)) {
                     let n = narayani_core::normalize_ascii_digits(v.trim());
                     if !n.is_empty() {
-                        vids.push(n);
+                        row_vids.push(n);
                     }
                 }
             }
@@ -3526,38 +5274,29 @@ pub async fn bills_by_vehicle_handler(
                 if let Some(s) = inner.get(k).and_then(Value::as_str) {
                     let t = s.trim();
                     if !t.is_empty() {
-                        plates.push(t.to_string());
+                        row_plates.push(t.to_string());
                     }
                 }
             }
         }
-        if !vids.is_empty() || !plates.is_empty() {
-            id_groups.push((vids, plates));
-        }
-    }
-
-    loop {
-        let mut changed = false;
-        for (vids, plates) in &id_groups {
-            let hit = vids.iter().any(|v| target_vids.contains(v))
-                || plates.iter().any(|p| {
-                    let ascii = narayani_core::normalize_ascii_digits(p.trim());
-                    normalize_vehicle_number(&ascii)
-                        .is_some_and(|n| target_plates.contains(&n))
-                        || canonical_normalized_key(&ascii)
-                            .is_some_and(|c| target_plates.contains(&c))
-                });
-            if hit {
-                for v in vids {
-                    changed |= push_vid(&mut target_vids, v);
-                }
-                for p in plates {
-                    changed |= push_plate(&mut target_plates, p);
-                }
+        let hit = res.id.is_some_and(|id| target_db_ids.contains(&id))
+            || row_vids.iter().any(|v| target_vids.contains(v))
+            || row_plates.iter().any(|p| {
+                let ascii = narayani_core::normalize_ascii_digits(p.trim());
+                normalize_vehicle_number(&ascii).is_some_and(|n| target_plates.contains(&n))
+                    || canonical_normalized_key(&ascii)
+                        .is_some_and(|c| target_plates.contains(&c))
+            });
+        if hit {
+            if let Some(id) = res.id {
+                target_db_ids.insert(id);
             }
-        }
-        if !changed {
-            break;
+            for v in row_vids {
+                push_vid(&mut target_vids, &v);
+            }
+            for p in row_plates {
+                push_plate(&mut target_plates, &p);
+            }
         }
     }
 
@@ -3585,16 +5324,15 @@ pub async fn bills_by_vehicle_handler(
         let vid_matched = b_vid_opt
             .as_deref()
             .is_some_and(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(v.trim())))
-            || [
-                "/vehicle/tqmsVehicleId",
-                "/tqmsVehicleId",
-                "/vehicle/dbId",
-                "/vehicleDbId",
-                "/VehicleId",
-            ]
-            .iter()
-            .filter_map(|ptr| extract_string_or_int(inner.pointer(ptr)))
-            .any(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(v.trim())));
+            || ["/vehicle/tqmsVehicleId", "/tqmsVehicleId", "/VehicleId"]
+                .iter()
+                .filter_map(|ptr| extract_string_or_int(inner.pointer(ptr)))
+                .any(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(v.trim())))
+            || ["/vehicle/dbId", "/vehicleDbId"]
+                .iter()
+                .filter_map(|ptr| extract_string_or_int(inner.pointer(ptr)))
+                .filter_map(|v| narayani_core::normalize_ascii_digits(v.trim()).parse::<i32>().ok())
+                .any(|db_id| target_db_ids.contains(&db_id));
 
         let num_matched = b_vnum_opt.is_some_and(bill_matches_plate)
             || [
@@ -3626,14 +5364,57 @@ pub async fn bills_by_vehicle_handler(
         matched.truncate(lim.max(1));
     }
 
-    let payload = json!({
-        "items": matched,
-        "total": total,
-        "matchedBy": {
-            "vehicleNumbers": vehicle_numbers,
-            "vehicleIds": vehicle_ids,
+    let latest_plate_index = derived.history_latest_for_tenant(tenant_ctx.sangh_branch());
+    let enrich_bill_item = |bill: &DatabaseResource| -> Value {
+        let mut val = serde_json::to_value(bill).unwrap_or(Value::Null);
+        if let (Some(inner), Some(obj)) = (bill.inner_content.as_ref(), val.as_object_mut()) {
+            let (b_vid_opt, b_vnum_opt) = narayani_core::extract_bill_vehicle(inner);
+            let hist_vnum = b_vnum_opt.unwrap_or("");
+            let curr_vnum = latest_plate_index
+                .resolve_latest_vehicle_number(
+                    None,
+                    b_vid_opt,
+                    (!hist_vnum.is_empty()).then_some(hist_vnum),
+                )
+                .unwrap_or(hist_vnum)
+                .to_string();
+            let raw_vt = narayani_core::extract_bill_vehicle_type(inner).unwrap_or_default();
+            let (billing_cat, tqms_vt) =
+                derived.resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &raw_vt);
+            obj.insert("currentVehicleNumber".to_string(), Value::String(curr_vnum));
+            obj.insert("billingCategory".to_string(), Value::String(billing_cat));
+            obj.insert("tqmsVehicleType".to_string(), Value::String(tqms_vt));
         }
-    });
+        val
+    };
+
+    let payload = if q.page.is_some() || q.page_size.is_some() {
+        let page = q.page.unwrap_or(1);
+        let page_size = q.page_size.unwrap_or(25).clamp(1, 200);
+        let (slice, pagination) = paginate(&matched, page, page_size, 200);
+        let items: Vec<Value> = slice.iter().map(enrich_bill_item).collect();
+        json!({
+            "items": items,
+            "total": total,
+            "page": pagination.page,
+            "pageSize": pagination.page_size,
+            "totalPages": pagination.total_pages,
+            "matchedBy": {
+                "vehicleNumbers": vehicle_numbers,
+                "vehicleIds": vehicle_ids,
+            }
+        })
+    } else {
+        let items: Vec<Value> = matched.iter().map(enrich_bill_item).collect();
+        json!({
+            "items": items,
+            "total": total,
+            "matchedBy": {
+                "vehicleNumbers": vehicle_numbers,
+                "vehicleIds": vehicle_ids,
+            }
+        })
+    };
     json_response_with_etag(&req, &etag, &payload)
 }
 
@@ -3694,7 +5475,7 @@ pub async fn active_billing_rules_handler(
         );
     }
 
-    let settings = cache.cached_settings_ref();
+    let settings = cache.cached_settings_for_tenant(&tenant_ctx);
     let current_start = current_bs_fiscal_year_start_year();
     let fy_selector = generate_fiscal_year_selector(&settings.fiscal_year.selector, current_start);
     let requested_fy = q
@@ -3740,7 +5521,10 @@ pub async fn active_billing_rules_handler(
                 }
             }
             if fy_filter_active {
-                let rule_fy = s_field(inner, &["fiscalYear", "fiscal_year"]);
+                let rule_fy = s_field(
+                    inner,
+                    &["fiscalYear", "fiscal_year", "fiscalYearId", "fiscal_year_id"],
+                );
                 if !rule_fy.is_empty() && canonical_fiscal_year_short(&rule_fy) != active_fy_canon {
                     return false;
                 }
@@ -3798,28 +5582,31 @@ pub async fn platform_overview_handler(
             ResourceName::VehicleResource,
             ResourceName::BillResource,
             ResourceName::SettingResource,
-            ResourceName::ActionLogsResource,
-            ResourceName::AuditTrailResource,
         ],
     )
     .await;
+    ensure_reports_fresh_if_needed(&s_data).await;
 
-    let users = load_users_from_db_or_cache(&s_data).await;
-    let known_branches = crate::access::collect_all_known_sthaniya_branches(&s_data).await;
+    let users = ensure_user_directory_loaded(&s_data).await;
+    let action_logs_24h = crate::log::recent_action_logs_24h_count();
+    let (action_logs_total, last_action_at) = crate::log::get_async_action_logger().store_summary();
+    let audit_24h = crate::audit::recent_audit_entries_24h_count();
+    let (audit_total, last_audit_at) = crate::audit::global_audit_logger().store_summary();
 
     let cache = s_data.cache.read().await;
+    let derived = cache.derived();
     let ver_fp = cache.resources_version_fingerprint(&[
         ResourceName::BranchResource,
         ResourceName::VehicleResource,
         ResourceName::BillResource,
         ResourceName::SettingResource,
-        ResourceName::ActionLogsResource,
-        ResourceName::AuditTrailResource,
     ]);
     let etag = make_etag(&[
-        "platform/overview",
+        "platform/overview/v2",
         &ver_fp,
-        &users.len().to_string(),
+        &cache.user_version().to_string(),
+        &action_logs_total.to_string(),
+        &audit_total.to_string(),
     ]);
     if if_none_match_matches(&req, &etag) {
         return json_response_with_etag(&req, &etag, &Value::Null);
@@ -3844,8 +5631,12 @@ pub async fn platform_overview_handler(
         if is_all {
             *users_by_tenant.entry("allBranches".to_string()).or_insert(0) += 1;
         } else {
+            let mut seen_slugs: HashSet<String> = HashSet::new();
             for b in branches {
-                *users_by_tenant.entry(b).or_insert(0) += 1;
+                let slug = normalize_tenant_slug(&b);
+                if !slug.is_empty() && seen_slugs.insert(slug.clone()) {
+                    *users_by_tenant.entry(slug).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -3859,10 +5650,12 @@ pub async fn platform_overview_handler(
         if !is_non_null_tombstone(v) {
             continue;
         }
-        let branch = extract_sangh_branch_from_resource(v)
+        let slug = extract_sangh_branch_from_resource(v)
             .and_then(|s| primary_sangh_branch(&s))
-            .unwrap_or_else(|| "Unassigned".to_string());
-        *vehicles_by_tenant.entry(branch).or_insert(0) += 1;
+            .map(|b| normalize_tenant_slug(&b))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unassigned".to_string());
+        *vehicles_by_tenant.entry(slug).or_insert(0) += 1;
 
         if let Some(ct) = v
             .external_content
@@ -3883,12 +5676,14 @@ pub async fn platform_overview_handler(
     let mut bills_by_tenant: BTreeMap<String, (usize, f64)> = BTreeMap::new();
     let mut esewa_receipts_count = 0usize;
     for r in cache.report_index.receipts.values() {
-        let branch = if r.sangh_branch.trim().is_empty() {
-            "Unassigned".to_string()
-        } else {
-            primary_sangh_branch(&r.sangh_branch).unwrap_or_else(|| r.sangh_branch.clone())
-        };
-        let entry = bills_by_tenant.entry(branch).or_insert((0, 0.0));
+        if is_receipt_cancelled_status(&r.status) {
+            continue;
+        }
+        let slug = primary_sangh_branch(&r.sangh_branch)
+            .map(|b| normalize_tenant_slug(&b))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unassigned".to_string());
+        let entry = bills_by_tenant.entry(slug).or_insert((0, 0.0));
         entry.0 += 1;
         if r.is_paid {
             entry.1 += r.total_amount;
@@ -3908,23 +5703,32 @@ pub async fn platform_overview_handler(
         if !is_non_null_tombstone(b) {
             continue;
         }
-        let tenant = extract_sangh_branch_from_resource(b)
+        let slug = extract_sangh_branch_from_resource(b)
             .and_then(|s| primary_sangh_branch(&s))
-            .unwrap_or_else(|| "Unassigned".to_string());
-        *branches_by_tenant.entry(tenant).or_insert(0) += 1;
+            .map(|t| normalize_tenant_slug(&t))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unassigned".to_string());
+        *branches_by_tenant.entry(slug).or_insert(0) += 1;
     }
 
-    let tenant_summaries: Vec<Value> = known_branches
+    let kb = &derived.known_branches;
+    let tenant_summaries: Vec<Value> = kb
+        .ordered_tenants
         .iter()
-        .map(|name| {
-            let (bill_count, bill_amount) = bills_by_tenant.get(name).copied().unwrap_or((0, 0.0));
+        .map(|slug| {
+            let display_name = kb
+                .tenant_display_by_slug
+                .get(slug)
+                .map(String::as_str)
+                .unwrap_or(slug.as_str());
+            let (bill_count, bill_amount) = bills_by_tenant.get(slug).copied().unwrap_or((0, 0.0));
             json!({
-                "sanghBranch": name,
-                "branchesCount": branches_by_tenant.get(name).copied().unwrap_or(0),
-                "vehiclesCount": vehicles_by_tenant.get(name).copied().unwrap_or(0),
+                "sanghBranch": display_name,
+                "branchesCount": branches_by_tenant.get(slug).copied().unwrap_or(0),
+                "vehiclesCount": vehicles_by_tenant.get(slug).copied().unwrap_or(0),
                 "billsCount": bill_count,
                 "collectionAmount": round2(bill_amount),
-                "usersCount": users_by_tenant.get(name).copied().unwrap_or(0),
+                "usersCount": users_by_tenant.get(slug).copied().unwrap_or(0),
             })
         })
         .collect();
@@ -3943,62 +5747,9 @@ pub async fn platform_overview_handler(
         .is_empty()
         || esewa_receipts_count > 0;
 
-    let cutoff_24h = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
-    let mut action_logs_total = 0usize;
-    let mut action_logs_24h = 0usize;
-    let mut last_action_at: Option<String> = None;
-    for log_row in cache
-        .read_all(ResourceName::ActionLogsResource)
-        .unwrap_or_default()
-    {
-        if !is_non_null_tombstone(log_row) {
-            continue;
-        }
-        action_logs_total += 1;
-        if let Some(ts) = log_row
-            .inner_content
-            .as_ref()
-            .and_then(|i| i.get("timestamp").and_then(Value::as_str))
-            .map(str::trim)
-        {
-            if ts >= cutoff_24h.as_str() {
-                action_logs_24h += 1;
-            }
-            if last_action_at.as_ref().is_none_or(|prev| ts > prev.as_str()) {
-                last_action_at = Some(ts.to_string());
-            }
-        }
-    }
-
-    let mut audit_total = 0usize;
-    let mut audit_24h = 0usize;
-    let mut last_audit_at: Option<String> = None;
-    for audit_row in cache
-        .read_all(ResourceName::AuditTrailResource)
-        .unwrap_or_default()
-    {
-        if !is_non_null_tombstone(audit_row) {
-            continue;
-        }
-        audit_total += 1;
-        if let Some(ts) = audit_row
-            .inner_content
-            .as_ref()
-            .and_then(|i| i.get("timestamp").and_then(Value::as_str))
-            .map(str::trim)
-        {
-            if ts >= cutoff_24h.as_str() {
-                audit_24h += 1;
-            }
-            if last_audit_at.as_ref().is_none_or(|prev| ts > prev.as_str()) {
-                last_audit_at = Some(ts.to_string());
-            }
-        }
-    }
-
     let payload = json!({
         "tenantBranches": {
-            "totalTenants": known_branches.len(),
+            "totalTenants": kb.ordered_tenants.len(),
             "tenants": tenant_summaries,
         },
         "users": {
@@ -7415,5 +9166,381 @@ mod tests {
         );
         assert_eq!(row_for(7102)["currentTags"], json!([]));
         assert_eq!(row_for(7103)["currentTags"], json!(["fallback-tag"]));
+    }
+
+    #[actix_web::test]
+    async fn member_number_sequence_and_full_field_enrichment_across_member_routes() {
+        let mut db_state = crate::access::test_helpers::MockDbState::default();
+
+        // Tenant A: "Loadboard sthaniya" (sanghCode = "NYS"), branches "B1" (id=1) and "B2" (id=2)
+        db_state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "schemaVersion": 1,
+                    "sanghCode": "NYS",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({
+                    "id": "1",
+                    "code": "B1",
+                    "name": "Branch One",
+                    "status": "ACTIVE",
+                    "billingEntityIds": [1],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({
+                    "id": "2",
+                    "code": "B2",
+                    "name": "Branch Two",
+                    "status": "ACTIVE",
+                    "billingEntityIds": [1],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        // Tenant B: "Pokhara sthaniya" (sanghCode = "PKR"), branch "B1" (id=3 -> same branch code "B1" independent sequence!)
+        db_state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "schemaVersion": 1,
+                    "sanghCode": "PKR",
+                    "sanghBranch": "Pokhara sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Pokhara sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(3),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({
+                    "id": "3",
+                    "code": "B1",
+                    "name": "Pokhara Branch One",
+                    "status": "ACTIVE",
+                    "billingEntityIds": [2],
+                    "sanghBranch": "Pokhara sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Pokhara sthaniya".into()),
+            },
+        );
+
+        // Vehicle 101 (Tenant NYS, first billed at B1 on 2026-11-01, later billed at B2 on 2026-11-20; has blank Owners[0].Name + phone/address + sanchalak)
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(101),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "801",
+                    "VehicleNumber": "NA-1-KA-801",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Registration": { "Status": "ACTIVE", "Date": "2025-05-10" },
+                    "email": "v801@test.com",
+                    "Owners": [
+                        { "Name": "  ", "Type": "Bank & Finance(Bluebook)", "Phone": "9800000801", "Address": "Birgunj" },
+                        { "Name": "Hari Sanchalak", "Type": "Sanchalak" }
+                    ]
+                })),
+                external_content: Some(json!({ "createdTime": "2026-12-01T06:43:42Z" })),
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        // Vehicle 102 (Tenant NYS, first billed at B1 on 2026-11-05 -> NYS-B1-2)
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(102),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "802",
+                    "VehicleNumber": "NA-1-KA-802",
+                    "VehicleType": "Bus",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "sanchalakName": "Ramu Sanchalak",
+                    "Owners": [{ "Name": "Sita Owner", "Type": "Main Owner", "Phone": "9800000802", "Address": "Hetauda", "Email": "sita@test.com" }]
+                })),
+                external_content: Some(json!({ "createdTime": "2026-11-05T06:43:42Z" })),
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        // Vehicle 103 (Tenant NYS, billed ONLY at B2 on 2026-11-06 -> NYS-B2-1)
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(103),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "803",
+                    "VehicleNumber": "NA-1-KA-803",
+                    "VehicleType": "Bus",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Owners": [{ "Name": "B2 Owner", "Phone": "9800000803", "Address": "Bharatpur" }]
+                })),
+                external_content: Some(json!({ "createdTime": "2026-11-06T06:43:42Z" })),
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        // Vehicle 104 (Tenant NYS, initially unbilled; billed later via /api/v1/bills/create -> NYS-B1-3)
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(104),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "804",
+                    "VehicleNumber": "NA-1-KA-804",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Owners": [{ "Name": "  ", "SanghBranch": "Loadboard sthaniya" }]
+                })),
+                external_content: Some(json!({ "createdTime": "2026-11-28T06:43:42Z" })),
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        // Vehicle 201 (Tenant PKR, billed at PKR B1 -> PKR-B1-1)
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(201),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "901",
+                    "VehicleNumber": "GA-1-KA-901",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Pokhara sthaniya",
+                    "Owners": [{ "Name": "Pokhara Owner", "Phone": "9800000901", "Address": "Pokhara" }]
+                })),
+                external_content: Some(json!({ "createdTime": "2026-11-06T06:43:42Z" })),
+                sangh_branch: Some("Pokhara sthaniya".into()),
+            },
+        );
+
+        // Bills (note 801's customerName in bill provides ownerName since Owners[0].Name is "  ")
+        for (bid, vid, vnum, branch_id, bdate, pend, cname, tenant) in [
+            (1, "801", "NA-1-KA-801", "1", "2026-11-01", "2026-12-01", "Bill Owner 801", "Loadboard sthaniya"),
+            (2, "801", "NA-1-KA-801", "2", "2026-11-20", "2026-12-30", "Bill Owner 801", "Loadboard sthaniya"),
+            (3, "802", "NA-1-KA-802", "1", "2026-11-05", "2026-12-15", "Sita Owner", "Loadboard sthaniya"),
+            (4, "803", "NA-1-KA-803", "2", "2026-11-06", "2026-12-20", "B2 Owner", "Loadboard sthaniya"),
+            (5, "901", "GA-1-KA-901", "3", "2026-11-07", "2026-12-25", "Pokhara Owner", "Pokhara sthaniya"),
+        ] {
+            db_state.seed(
+                ResourceName::BillResource,
+                DatabaseResource {
+                    id: Some(bid),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": format!("R.{bid}"),
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "billingDate": bdate,
+                        "periodStart": bdate,
+                        "periodEnd": pend,
+                        "total": 1000.0,
+                        "customerName": cname,
+                        "branch": { "id": branch_id },
+                        "vehicle": { "id": vid, "vehicleNumber": vnum },
+                        "items": [{ "feeHeadId": "1", "title": "Fee", "amount": 1000.0 }],
+                        "sanghBranch": tenant
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant.into()),
+                },
+            );
+        }
+
+        // VehicleHistoryResource renaming NA-1-KA-802 -> Bagmati-01-KA-802
+        let mut chain = crate::vehicle_history::VehicleHistoryChain::new("VHIST-MEM-802".into());
+        let old_s = json!({ "VehicleId": "802", "VehicleNumber": "NA-1-KA-802" });
+        let new_s = json!({ "VehicleId": "802", "VehicleNumber": "Bagmati-01-KA-802" });
+        chain.prepend_node(
+            crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+            Some(102),
+            Some(&old_s),
+            Some(&new_s),
+            None,
+            None,
+        );
+        db_state.seed(
+            ResourceName::VehicleHistoryResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::VehicleHistoryResource),
+                inner_content: Some(chain.to_json_value()),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        let (s_data, _db_guard) =
+            crate::access::test_helpers::create_mock_server_data_with_state(db_state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/members")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .configure(crate::members::configure_routes),
+                )
+                .service(
+                    web::scope("/api/v1/bills")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/create", web::post().to(crate::billing_actions::create_bill)),
+                ),
+        )
+        .await;
+
+        let super_tok = crate::auth::create_jwt_with_tenant_context(
+            "super@narayani.test",
+            &Roles::SuperAdmin,
+            Some(99),
+            Some("SuperAdmin".to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let resp_list = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members/list?tab=all&fiscalYear=2083/84&pageSize=50")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_list.status(), StatusCode::OK);
+        let body_list: Value = actix_test::read_body_json(resp_list).await;
+        let rows = body_list["rows"].as_array().unwrap();
+        let row_by_vid = |vid: &str| -> &Value {
+            rows.iter()
+                .find(|r| r["vehicleId"].as_str() == Some(vid))
+                .expect("expected member row")
+        };
+
+        // 1. Independent serial sequences + binding to first bill's branch + enriched fields
+        assert_eq!(row_by_vid("801")["memberNumber"], "NYS-B1-1");
+        assert_eq!(row_by_vid("801")["ownerName"], "Bill Owner 801");
+        assert_eq!(row_by_vid("801")["sanchalakName"], "Hari Sanchalak");
+        assert_eq!(row_by_vid("801")["phone"], "9800000801");
+        assert_eq!(row_by_vid("801")["address"], "Birgunj");
+        assert_eq!(row_by_vid("801")["email"], "v801@test.com");
+        assert_eq!(row_by_vid("801")["registrationDate"], "2025-05-10");
+        assert_eq!(row_by_vid("801")["validUntil"], "2026-12-30");
+
+        assert_eq!(row_by_vid("802")["memberNumber"], "NYS-B1-2");
+        assert_eq!(row_by_vid("802")["vehicleNumber"], "Bagmati-01-KA-802");
+        assert_eq!(row_by_vid("802")["ownerName"], "Sita Owner");
+        assert_eq!(row_by_vid("802")["sanchalakName"], "Ramu Sanchalak");
+        assert_eq!(row_by_vid("802")["email"], "sita@test.com");
+        assert_eq!(row_by_vid("802")["registrationDate"], "2026-11-05");
+
+        assert_eq!(row_by_vid("803")["memberNumber"], "NYS-B2-1");
+        assert_eq!(row_by_vid("901")["memberNumber"], "PKR-B1-1");
+
+        // 2. Subsequent reads preserve identical memberNumber (no double increment)
+        let resp_all_members = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members/total_users?fiscalYear=2083/84")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_all_members.status(), StatusCode::OK);
+        let arr_members: Vec<MemberRowDto> = actix_test::read_body_json(resp_all_members).await;
+        let m801 = arr_members.iter().find(|r| r.vehicle_id == "801").unwrap();
+        assert_eq!(m801.member_number, "NYS-B1-1");
+        assert_eq!(m801.sanchalak_name, "Hari Sanchalak");
+
+        // 3. New bill creation auto-assigns next serial for NYS-B1 -> NYS-B1-3
+        let new_bill_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .set_json(json!({
+                    "inner_content": {
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "billingDate": "2026-11-28",
+                        "periodStart": "2026-11-28",
+                        "periodEnd": "2027-01-01",
+                        "total": 1000.0,
+                        "customerName": "New Bill Owner",
+                        "branch": { "id": "1" },
+                        "vehicle": { "id": "804", "vehicleNumber": "NA-1-KA-804" },
+                        "items": [{ "feeHeadId": "1", "title": "Fee", "amount": 1000.0 }],
+                        "sanghBranch": "Loadboard sthaniya"
+                    }
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(new_bill_resp.status(), StatusCode::CREATED);
+
+        let resp_after_bill = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members/list?tab=all&fiscalYear=2083/84&pageSize=50")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .to_request(),
+        )
+        .await;
+        let body_after: Value = actix_test::read_body_json(resp_after_bill).await;
+        let rows_after = body_after["rows"].as_array().unwrap();
+        let row_804 = rows_after
+            .iter()
+            .find(|r| r["vehicleId"].as_str() == Some("804"))
+            .expect("new billed vehicle must appear");
+        assert_eq!(row_804["memberNumber"], "NYS-B1-3");
+        assert_eq!(row_804["ownerName"], "New Bill Owner");
     }
 }

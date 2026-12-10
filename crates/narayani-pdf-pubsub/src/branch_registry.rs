@@ -152,7 +152,7 @@ pub fn parse_jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
 /// Multi-branch template registry mapping `sanghBranch` values/aliases to branch receipt layouts and assets.
 #[derive(Debug, Clone)]
 pub struct BranchTemplateRegistry {
-    templates: Vec<BranchReceiptTemplate>,
+    templates: Vec<Option<std::sync::Arc<BranchReceiptTemplate>>>,
     slug_index: HashMap<String, usize>,
     default_index: Option<usize>,
     fallback_to_default: bool,
@@ -190,7 +190,7 @@ impl BranchTemplateRegistry {
             }
         }
 
-        self.templates.push(template);
+        self.templates.push(Some(std::sync::Arc::new(template)));
         if self.default_index.is_none() {
             self.default_index = Some(idx);
         }
@@ -203,6 +203,54 @@ impl BranchTemplateRegistry {
         idx
     }
 
+    pub fn register_or_replace(&mut self, template: BranchReceiptTemplate) -> usize {
+        let mut keys = vec![
+            template.manifest.branch_name.clone(),
+            template.manifest.branch_slug.clone(),
+        ];
+        keys.extend(template.manifest.aliases.iter().cloned());
+
+        let existing_idx = keys.iter().find_map(|k| {
+            let slug = normalize_tenant_slug(k);
+            if slug.is_empty() {
+                None
+            } else {
+                self.slug_index.get(&slug).copied()
+            }
+        });
+
+        if let Some(idx) = existing_idx {
+            for key in keys {
+                let slug = normalize_tenant_slug(&key);
+                if !slug.is_empty() {
+                    self.slug_index.insert(slug, idx);
+                }
+            }
+            self.templates[idx] = Some(std::sync::Arc::new(template));
+            idx
+        } else {
+            self.register(template)
+        }
+    }
+
+    pub fn unregister(&mut self, sangh_branch: &str) -> bool {
+        let slug = normalize_tenant_slug(sangh_branch);
+        if slug.is_empty() {
+            return false;
+        }
+        let Some(idx) = self.slug_index.get(&slug).copied() else {
+            return false;
+        };
+        self.slug_index.retain(|_, &mut mapped| mapped != idx);
+        if let Some(slot) = self.templates.get_mut(idx) {
+            *slot = None;
+        }
+        if self.default_index == Some(idx) {
+            self.default_index = self.templates.iter().position(|t| t.is_some());
+        }
+        true
+    }
+
     pub fn get_exact(&self, sangh_branch: &str) -> Option<&BranchReceiptTemplate> {
         let slug = normalize_tenant_slug(sangh_branch);
         if slug.is_empty() {
@@ -211,6 +259,7 @@ impl BranchTemplateRegistry {
         self.slug_index
             .get(&slug)
             .and_then(|&idx| self.templates.get(idx))
+            .and_then(|opt| opt.as_deref())
     }
 
     pub fn resolve_for_branch(&self, sangh_branch: Option<&str>) -> Option<&BranchReceiptTemplate> {
@@ -220,7 +269,36 @@ impl BranchTemplateRegistry {
             }
         }
         if self.fallback_to_default {
-            self.default_index.and_then(|idx| self.templates.get(idx))
+            self.default_index
+                .and_then(|idx| self.templates.get(idx))
+                .and_then(|opt| opt.as_deref())
+        } else {
+            None
+        }
+    }
+
+    pub fn resolve_arc_for_branch(
+        &self,
+        sangh_branch: Option<&str>,
+    ) -> Option<std::sync::Arc<BranchReceiptTemplate>> {
+        if let Some(branch) = sangh_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            let slug = normalize_tenant_slug(branch);
+            if !slug.is_empty() {
+                if let Some(arc) = self
+                    .slug_index
+                    .get(&slug)
+                    .and_then(|&idx| self.templates.get(idx))
+                    .and_then(|opt| opt.as_ref())
+                {
+                    return Some(std::sync::Arc::clone(arc));
+                }
+            }
+        }
+        if self.fallback_to_default {
+            self.default_index
+                .and_then(|idx| self.templates.get(idx))
+                .and_then(|opt| opt.as_ref())
+                .map(std::sync::Arc::clone)
         } else {
             None
         }
@@ -229,6 +307,7 @@ impl BranchTemplateRegistry {
     pub fn registered_branches(&self) -> Vec<&str> {
         self.templates
             .iter()
+            .filter_map(|t| t.as_deref())
             .map(|t| t.manifest.branch_name.as_str())
             .collect()
     }

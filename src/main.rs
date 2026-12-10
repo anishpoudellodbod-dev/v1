@@ -32,7 +32,10 @@ pub mod reports;
 pub mod vehicle_history;
 pub mod file_upload;
 pub mod http_cache;
+pub mod tenant_setup;
 pub mod views;
+#[cfg(test)]
+mod contract_tests;
 pub use narayani_plate as vehicle_number;
 
 #[derive(Clone)]
@@ -40,6 +43,81 @@ pub struct ServerData {
     pub db: Arc<Database>,
     pub tqms_client: Arc<tqms_integration::TQMSClient>,
     pub cache: Arc<tokio::sync::RwLock<cache::Cache>>,
+}
+
+impl ServerData {
+    /// Unified mutation & cache/index invalidation hub so mutations anywhere in the backend
+    /// update `Cache`, `DerivedReadIndexes`, `UserDirectory`, `DB_VEHICLES_CACHE`,
+    /// `PDF_TEMPLATE_REGISTRY`, and the async `ReportProjectionWorker` in lockstep.
+    pub async fn on_resource_mutated(
+        &self,
+        resource_name: crate::resource::ResourceName,
+        id: i32,
+        resource_opt: Option<DatabaseResource>,
+        deleted: bool,
+    ) {
+        let mut deleted_snapshot: Option<DatabaseResource> = None;
+        {
+            let mut cache = self.cache.write().await;
+            if deleted {
+                deleted_snapshot = cache.remove(resource_name, id).or(resource_opt.clone());
+            } else if let Some(res) = resource_opt.clone() {
+                cache.write(resource_name, id, res);
+            }
+            cache.ensure_reports_fresh();
+        }
+        self.after_cache_mutated(resource_name, id, resource_opt.as_ref().or(deleted_snapshot.as_ref()), deleted);
+    }
+
+    /// Runs downstream invalidations and async projection syncs after `self.cache` was already updated.
+    pub fn after_cache_mutated(
+        &self,
+        resource_name: crate::resource::ResourceName,
+        id: i32,
+        snapshot: Option<&DatabaseResource>,
+        deleted: bool,
+    ) {
+        match resource_name {
+            crate::resource::ResourceName::VehicleResource => {
+                crate::dashboard_statistics::invalidate_db_vehicles_cache();
+                crate::reports::enqueue_report_projection_sync(
+                    Arc::clone(&self.db),
+                    Arc::clone(&self.cache),
+                    resource_name,
+                    id,
+                    deleted,
+                    deleted.then(|| snapshot.cloned()).flatten(),
+                );
+            }
+            crate::resource::ResourceName::BillResource
+            | crate::resource::ResourceName::VehicleHistoryResource => {
+                crate::reports::enqueue_report_projection_sync(
+                    Arc::clone(&self.db),
+                    Arc::clone(&self.cache),
+                    resource_name,
+                    id,
+                    deleted,
+                    snapshot.cloned(),
+                );
+            }
+            crate::resource::ResourceName::SettingResource => {
+                if deleted {
+                    if let Some(branch) = snapshot.and_then(narayani_core::extract_sangh_branch_from_resource) {
+                        for tok in narayani_core::split_sangh_branches(&branch) {
+                            crate::billing_actions::unregister_branch_pdf_template(&tok);
+                        }
+                    }
+                } else if let Some(inner) = snapshot.and_then(|s| s.inner_content.as_ref()) {
+                    if let Ok(Some(tpl)) =
+                        crate::billing_actions::parse_branch_pdf_template_from_setting_inner(inner)
+                    {
+                        let _ = crate::billing_actions::register_branch_pdf_template(tpl);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -62,78 +140,6 @@ struct SampleContext {
     file_name: String,
     payment_ref: String,
     fee_head_id: i32,
-}
-
-fn is_sensitive_key(key: &str) -> bool {
-    let norm: String = key
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    matches!(
-        norm.as_str(),
-        "password" | "apikey" | "apisecret" | "secret" | "token" | "privatekey"
-    )
-}
-
-fn redact_sensitive_fields(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if is_sensitive_key(k) {
-                    *v = serde_json::Value::String("[REDACTED]".to_string());
-                } else {
-                    redact_sensitive_fields(v);
-                }
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                redact_sensitive_fields(item);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn sanitize_resource(mut res: DatabaseResource) -> DatabaseResource {
-    if let Some(ref mut inner) = res.inner_content {
-        redact_sensitive_fields(inner);
-    }
-    if let Some(ref mut ext) = res.external_content {
-        redact_sensitive_fields(ext);
-    }
-    res
-}
-
-async fn load_resource_samples(
-    s_data: &ServerData,
-    resource_name: resource::ResourceName,
-    limit: usize,
-) -> Vec<DatabaseResource> {
-    let is_uncached = matches!(
-        resource_name,
-        resource::ResourceName::UserResource | resource::ResourceName::PermissionResource
-    );
-
-    let mut rows: Vec<DatabaseResource> = if !is_uncached {
-        let cache_r = s_data.cache.read().await;
-        match cache_r.read_all(resource_name) {
-            Ok(items) if !items.is_empty() => items.into_iter().cloned().collect(),
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-
-    if rows.is_empty() {
-        if let Ok(db_rows) = s_data.db.read_all_resource(resource_name).await {
-            rows = db_rows;
-        }
-    }
-
-    rows.sort_by_key(|r| r.id.unwrap_or(i32::MAX));
-    rows.into_iter().take(limit).map(sanitize_resource).collect()
 }
 
 fn first_inner_str(
@@ -314,20 +320,10 @@ fn first_sample_inner(
 pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
     use resource::ResourceName::*;
 
-    const SAMPLE_LIMIT: usize = 2;
     let resource_list = s_data.db.resource_name.clone();
 
-    let mut samples_map = std::collections::HashMap::with_capacity(resource_list.len());
-    let mut database_samples = serde_json::Map::new();
-    for res_name in &resource_list {
-        let rows = load_resource_samples(&s_data, *res_name, SAMPLE_LIMIT).await;
-        let canonical = narayani_auth::canonical_resource_name(*res_name);
-        database_samples.insert(
-            canonical.to_string(),
-            serde_json::to_value(&rows).unwrap_or_else(|_| serde_json::json!([])),
-        );
-        samples_map.insert(*res_name, rows);
-    }
+    // Do NOT query or leak database rows on the unauthenticated `GET /` catalog.
+    let samples_map = std::collections::HashMap::new();
 
     let ctx = extract_sample_context(&samples_map);
     let sample_vehicle = sample_values(&samples_map, VehicleResource);
@@ -352,7 +348,6 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         serde_json::json!({}),
         serde_json::json!({
             "totalRoutes": "<number>",
-            "databaseSamples": { "VehicleResource": sample_vehicle, "BillResource": sample_bill },
             "routes": [{ "method": "GET", "path": "/", "auth": "Public", "request": {}, "response": {} }]
         }),
     );
@@ -378,7 +373,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/dashboard/statistics",
-        "Public",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
         serde_json::json!({}),
         serde_json::json!({
             "fiscalYear": ctx.fiscal_year,
@@ -390,7 +385,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/dashboard/statistics/{fiscal_year}",
-        "Public",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
         serde_json::json!({ "pathParams": { "fiscal_year": ctx.fiscal_year } }),
         serde_json::json!({ "fiscalYear": ctx.fiscal_year, "sampleBills": sample_bill }),
     );
@@ -433,7 +428,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
                 &mut routes,
                 "GET",
                 path,
-                "Public",
+                "Bearer JWT (User|Admin|Operator|SuperAdmin)",
                 req,
                 serde_json::json!({
                     "fiscalYear": ctx.fiscal_year,
@@ -449,7 +444,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "POST",
         "/api/v1/tqms/search",
-        "Public",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
         serde_json::json!({
             "body": {
                 "page": 1,
@@ -467,7 +462,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/tqms/validate/{vehicle_number}",
-        "Public",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
         serde_json::json!({ "pathParams": { "vehicle_number": ctx.vehicle_number } }),
         serde_json::json!({ "Code": 200, "valid": true, "vehicleNumber": ctx.vehicle_number }),
     );
@@ -475,7 +470,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/tqms/vehicle_details/{vehicle_number}",
-        "Public",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
         serde_json::json!({ "pathParams": { "vehicle_number": ctx.vehicle_number } }),
         serde_json::json!({ "Code": 200, "Data": sample_vehicle }),
     );
@@ -483,7 +478,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         &mut routes,
         "GET",
         "/api/v1/tqms/vehicle_documents/{vehicle_number}",
-        "Public",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
         serde_json::json!({ "pathParams": { "vehicle_number": ctx.vehicle_number } }),
         serde_json::json!({ "Code": 200, "Message": "Success", "Data": [] }),
     );
@@ -1275,10 +1270,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
     for resource in resource_list {
         let r_str = resource.to_string();
         let canonical = narayani_auth::canonical_resource_name(resource);
-        let r_samples = database_samples
-            .get(canonical)
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([]));
+        let r_samples = serde_json::json!([]);
         let sample_id = samples_map
             .get(&resource)
             .and_then(|v| v.first())
@@ -1352,19 +1344,20 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
 
     HttpResponse::Ok().json(serde_json::json!({
         "totalRoutes": routes.len(),
-        "databaseSamples": database_samples,
         "routes": routes,
     }))
 }
 
 //Check if user with email admin@narayanisangh.com exists, if not create one with password Admin@123
-pub async fn create_admin_user_if_not_exists(db: &Database) {
+async fn ensure_admin_user_with_users(
+    db: &Database,
+    users: Option<&[DatabaseResource]>,
+    setting_branch: Option<String>,
+) {
     let email = "admin@narayanisangh.com";
     let password = "Admin@123";
-    let setting_branch = access::get_setting_sangh_branch_from_db(db).await;
 
-    let db_user = db.read_all_resource(resource::ResourceName::UserResource).await;
-    if let Ok(users) = db_user {
+    if let Some(users) = users {
         if !users.is_empty() {
             println!("Admin user already exists");
             if let Some(admin) = users.iter().find(|u| {
@@ -1448,13 +1441,13 @@ pub async fn create_admin_user_if_not_exists(db: &Database) {
     }
 }
 
-pub async fn create_super_admin_user_if_not_exists(db: &Database) {
+async fn ensure_super_admin_user_with_users(db: &Database, users: Option<&[DatabaseResource]>) {
     let email = env::var("SUPER_ADMIN_EMAIL")
         .unwrap_or_else(|_| "superadmin@narayanisangh.com".to_string());
     let password =
         env::var("SUPER_ADMIN_PASSWORD").unwrap_or_else(|_| "SuperAdmin@123".to_string());
 
-    if let Ok(users) = db.read_all_resource(resource::ResourceName::UserResource).await {
+    if let Some(users) = users {
         let exists = users.iter().any(|u| {
             u.inner_content
                 .as_ref()
@@ -1493,6 +1486,33 @@ pub async fn create_super_admin_user_if_not_exists(db: &Database) {
         Ok(id) => println!("SuperAdmin user created successfully (id={id})"),
         Err(err) => println!("Failed to create SuperAdmin user: {:?}", err),
     }
+}
+
+pub async fn ensure_bootstrap_users_if_not_exists(db: &Database) {
+    let setting_branch = access::get_setting_sangh_branch_from_db(db).await;
+    let users = db
+        .read_all_resource(resource::ResourceName::UserResource)
+        .await
+        .ok();
+    ensure_admin_user_with_users(db, users.as_deref(), setting_branch).await;
+    ensure_super_admin_user_with_users(db, users.as_deref()).await;
+}
+
+pub async fn create_admin_user_if_not_exists(db: &Database) {
+    let setting_branch = access::get_setting_sangh_branch_from_db(db).await;
+    let users = db
+        .read_all_resource(resource::ResourceName::UserResource)
+        .await
+        .ok();
+    ensure_admin_user_with_users(db, users.as_deref(), setting_branch).await;
+}
+
+pub async fn create_super_admin_user_if_not_exists(db: &Database) {
+    let users = db
+        .read_all_resource(resource::ResourceName::UserResource)
+        .await
+        .ok();
+    ensure_super_admin_user_with_users(db, users.as_deref()).await;
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -2121,7 +2141,24 @@ async fn run_sthaniya_branch_migration_with_logs(
             continue;
         };
 
-        if map.get("sthaniyaBranch").and_then(|v| v.as_str()) == Some("Loadboard sthaniya") {
+        let has_existing_branch = map
+            .get("sthaniyaBranch")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+            || map
+                .get("sanghBranch")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+            || map
+                .get("SanghBranch")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+            || item
+                .sangh_branch
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        if has_existing_branch {
             stats.skipped += 1;
             continue;
         }
@@ -2546,6 +2583,45 @@ fn load_tls_config() -> io::Result<ServerConfig> {
 async fn main() -> std::io::Result<()> {
     dotenv().ok();
 
+    if env::args().any(|arg| arg == "--setup-tenant") {
+        let args: Vec<String> = env::args().skip(1).collect();
+        let cfg = match tenant_setup::parse_setup_args(&args) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                print!("{}", tenant_setup::tenant_setup_usage());
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("Error: {err}\n\n{}", tenant_setup::tenant_setup_usage());
+                std::process::exit(2);
+            }
+        };
+
+        if cfg.dry_run {
+            let report = tenant_setup::build_dry_run_report(&cfg);
+            if let Ok(json_out) = serde_json::to_string_pretty(&report) {
+                println!("{json_out}");
+            }
+            return Ok(());
+        }
+
+        let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let mut db = Database::connect_pooled(&database_url)
+            .expect("Failed to create PostgreSQL connection pool");
+        match tenant_setup::run_tenant_setup(&mut db, &cfg).await {
+            Ok(report) => {
+                if let Ok(json_out) = serde_json::to_string_pretty(&report) {
+                    println!("{json_out}");
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("Tenant setup failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let mut db = Database::connect_pooled(&database_url)
         .expect("Failed to create PostgreSQL connection pool");
@@ -2634,13 +2710,16 @@ async fn main() -> std::io::Result<()> {
     } else {
         db.enable_rls_session();
     }
-    create_admin_user_if_not_exists(&db).await;
-    create_super_admin_user_if_not_exists(&db).await;
+    ensure_bootstrap_users_if_not_exists(&db).await;
 
     let mut cache = cache::Cache::new();
     println!("Loading cache from database...");
-    cache.load_from_db(&db).await;
+    cache.load_from_db_runtime(&db).await;
     println!("Cache loaded from database");
+    let loaded_pdf_templates = billing_actions::hydrate_branch_pdf_templates_from_cache(&cache);
+    if loaded_pdf_templates > 0 {
+        println!("Hydrated {loaded_pdf_templates} branch PDF receipt template(s)");
+    }
     match db.backfill_report_tables_if_empty(&cache.report_index).await {
         Ok(0) => {}
         Ok(count) => println!("Backfilled {count} receipts into report_receipts"),
@@ -2653,17 +2732,11 @@ async fn main() -> std::io::Result<()> {
         cache: Arc::new(tokio::sync::RwLock::new(cache)),
     };
     permissions::hydrate_role_policies(&server_data).await;
-    log::init_persistent_action_logger(
-        server_data.db.clone(),
-        Some(server_data.cache.clone()),
-    )
-    .await;
-    audit::init_persistent_audit_trail(
-        server_data.db.clone(),
-        Some(server_data.cache.clone()),
-    )
-    .await;
-    let _tls_config = load_tls_config()?;
+    log::init_persistent_action_logger(server_data.db.clone(), None).await;
+    audit::init_persistent_audit_trail(server_data.db.clone(), None).await;
+    if let Err(err) = load_tls_config() {
+        eprintln!("Note: TLS cert/key not loaded ({err}); continuing in HTTP mode.");
+    }
     let pdf_workers = env::var("PDF_WORKER_THREADS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -2674,14 +2747,23 @@ async fn main() -> std::io::Result<()> {
                 .unwrap_or(2)
         });
     billing_actions::init_pdf_pubsub_workers(pdf_workers);
+    let app_host = env::var("APP_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
     let app_port = env::var("APP_PORT").unwrap_or_else(|_| "5001".to_owned());
+    let actix_workers = env::var("ACTIX_WORKERS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
     #[cfg(debug_assertions)]
     eprintln!(
         "WARNING: running a debug build; deploy with `cargo build --release` (`target/release/v1`) for production throughput."
     );
-    println!("Starting server on port {}", app_port);
-    // Create and start HTTPS server
-    let server_result = HttpServer::new(move || {
+    println!("Starting server on {}:{}", app_host, app_port);
+    // Create and start HTTP server
+    let mut server = HttpServer::new(move || {
         let cors = Cors::default()
             .allow_any_origin()
             .allow_any_method()
@@ -2691,6 +2773,7 @@ async fn main() -> std::io::Result<()> {
                 "Cache-Control",
                 "Content-Encoding",
                 "Vary",
+                "X-Request-Id",
                 "X-Stream-Format",
                 "X-Batch-Size",
                 "X-Concurrency",
@@ -3027,7 +3110,11 @@ async fn main() -> std::io::Result<()> {
             .service(
                 web::scope("/api/v1/platform")
                     .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin))
-                    .route("/overview", web::get().to(views::platform_overview_handler)),
+                    .route("/overview", web::get().to(views::platform_overview_handler))
+                    .route(
+                        "/tenants/admin",
+                        web::post().to(tenant_setup::create_tenant_admin_handler),
+                    ),
             )
             .service(
                 web::scope("/api/v1/settings")
@@ -3108,11 +3195,15 @@ async fn main() -> std::io::Result<()> {
                         web::get().to(tqms_integration::get_vehicle_from_tqms),
                     ),
             )
-    })
-    .bind(format!("127.0.0.1:{}", app_port))
-    .expect("Failed to bind to port")
-    .run()
-    .await;
+    });
+    if let Some(workers) = actix_workers {
+        server = server.workers(workers);
+    }
+    let server_result = server
+        .bind(format!("{}:{}", app_host, app_port))
+        .expect("Failed to bind to port")
+        .run()
+        .await;
 
     log::flush_action_logs().await;
     audit::flush_audit_trail().await;
@@ -3478,23 +3569,9 @@ mod tests {
 
         let body: serde_json::Value = test::read_body_json(resp).await;
         assert!(body["totalRoutes"].as_u64().unwrap() > 100);
-
-        let samples = &body["databaseSamples"];
-        assert_eq!(
-            samples["VehicleResource"][0]["inner_content"]["VehicleNumber"],
-            "Province-4-15-23-KHA-5555"
-        );
-        assert_eq!(
-            samples["BillResource"][0]["inner_content"]["receiptNumber"],
-            "RCP-2082-001"
-        );
-        assert_eq!(
-            samples["UserResource"][0]["inner_content"]["password"],
-            "[REDACTED]"
-        );
-        assert_eq!(
-            samples["FileResource"][0]["inner_content"]["storedName"],
-            "12345-1-bluebook.png"
+        assert!(
+            body.get("databaseSamples").is_none(),
+            "public GET / must not expose databaseSamples"
         );
 
         let routes = body["routes"].as_array().expect("routes array");
@@ -3512,18 +3589,31 @@ mod tests {
             .find(|r| r["path"] == "/api/v1/tqms/vehicle_documents/{vehicle_number}")
             .expect("tqms vehicle_documents route documented");
         assert_eq!(
+            tqms_doc_route["auth"],
+            "Bearer JWT (User|Admin|Operator|SuperAdmin)"
+        );
+        assert_eq!(
             tqms_doc_route["request"]["pathParams"]["vehicle_number"],
-            "Province-4-15-23-KHA-5555"
+            "NA-5-KHA-1234"
+        );
+
+        let stats_route = routes
+            .iter()
+            .find(|r| r["path"] == "/api/v1/dashboard/statistics")
+            .expect("dashboard statistics route documented");
+        assert_eq!(
+            stats_route["auth"],
+            "Bearer JWT (User|Admin|Operator|SuperAdmin)"
         );
 
         let bill_read_route = routes
             .iter()
             .find(|r| r["path"] == "/api/v1/read/BillResource/{id}")
             .expect("BillResource read route documented");
-        assert_eq!(bill_read_route["request"]["pathParams"]["id"], 22);
+        assert_eq!(bill_read_route["request"]["pathParams"]["id"], 1);
         assert_eq!(
-            bill_read_route["response"][0]["inner_content"]["receiptNumber"],
-            "RCP-2082-001"
+            bill_read_route["response"],
+            serde_json::json!([])
         );
 
         let migrations_route = routes

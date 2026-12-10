@@ -19,7 +19,7 @@ use narayani_vehicle_history::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MahasangReportRequest {
     pub fiscal_year: Option<String>,
@@ -90,6 +90,7 @@ pub struct MahasangActiveContext<'a> {
     pub valid_bill_cache_by_db_id: Option<&'a HashMap<i32, String>>,
     pub valid_bill_cache_by_vid: Option<&'a HashMap<String, String>>,
     pub valid_bill_cache_by_plate: Option<&'a HashMap<String, String>>,
+    pub extra_users: Option<&'a [narayani_core::DatabaseResource]>,
 }
 
 struct VehicleAggregate {
@@ -194,11 +195,29 @@ pub fn build_mahasang_rows_with_context(
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
 
-    let user_match: Option<UserFilterAliases> =
-        build_user_filter_aliases(req.user.as_deref(), index, &[]);
+    let user_match: Option<UserFilterAliases> = build_user_filter_aliases(
+        req.user.as_deref(),
+        index,
+        ctx.extra_users.unwrap_or(&[]),
+    );
+
+    let candidate_tenant = ctx
+        .tenant
+        .and_then(|t| t.sangh_branch())
+        .or_else(|| {
+            (!caller.is_super_admin && !caller.all_branches)
+                .then_some(caller.tenant_sangh_branch.as_deref())
+                .flatten()
+        });
+    let cand_ids = index.candidate_ids(candidate_tenant, effective_fy.as_deref(), None, None, None);
+    let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<narayani_storage::ProjectedReceipt>>> =
+        match &cand_ids {
+            Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
+            None => Box::new(index.receipts.values()),
+        };
 
     let mut by_vehicle: HashMap<String, VehicleAggregate> = HashMap::new();
-    for r in index.receipts.values() {
+    for r in iter_receipts {
         if !matches_status_filter(r, req.status.as_deref(), true) {
             continue;
         }
@@ -211,7 +230,7 @@ pub fn build_mahasang_rows_with_context(
             }
         }
         if let Some(tenant) = ctx.tenant {
-            if !r.sangh_branch.trim().is_empty() && !tenant.allows_branch(Some(&r.sangh_branch)) {
+            if !tenant.allows_branch(Some(&r.sangh_branch)) {
                 continue;
             }
         }

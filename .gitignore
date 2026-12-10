@@ -12,3 +12,5 @@ code_deploy.log
 logrotate-billing-narayani.conf
 haproxy-billingtestapi.cfg
 code_deploy.log.*
+.env.*
+backend.md

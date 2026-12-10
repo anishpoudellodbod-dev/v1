@@ -1,7 +1,8 @@
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod, Runtime};
-use futures_util::future::{join_all, try_join_all};
 use narayani_core::resource::{DatabaseResource, ResourceName};
-use narayani_core::{extract_sangh_branch_from_resource, TenantContext};
+use narayani_core::{
+    extract_sangh_branch_from_resource, extract_sangh_branch_slugs, TenantContext,
+};
 use std::fmt;
 use std::sync::Arc;
 use tokio_postgres::{self, NoTls};
@@ -11,6 +12,8 @@ pub enum DbError {
     Postgres(tokio_postgres::Error),
     Pool(String),
     Conflict(String),
+    InvalidInput(String),
+    NotFound(String),
 }
 
 impl DbError {
@@ -20,8 +23,16 @@ impl DbError {
             Self::Postgres(err) => {
                 err.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
             }
-            Self::Pool(_) => false,
+            Self::Pool(_) | Self::InvalidInput(_) | Self::NotFound(_) => false,
         }
+    }
+
+    pub fn is_invalid_input(&self) -> bool {
+        matches!(self, Self::InvalidInput(_))
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound(_))
     }
 }
 
@@ -31,6 +42,8 @@ impl fmt::Display for DbError {
             Self::Postgres(err) => write!(f, "{err}"),
             Self::Pool(msg) => write!(f, "PostgreSQL pool error: {msg}"),
             Self::Conflict(msg) => write!(f, "{msg}"),
+            Self::InvalidInput(msg) => write!(f, "{msg}"),
+            Self::NotFound(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -39,7 +52,7 @@ impl std::error::Error for DbError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Postgres(err) => Some(err),
-            Self::Pool(_) | Self::Conflict(_) => None,
+            Self::Pool(_) | Self::Conflict(_) | Self::InvalidInput(_) | Self::NotFound(_) => None,
         }
     }
 }
@@ -97,6 +110,8 @@ pub fn rls_policy_ddl_for_table(table: &str) -> String {
     format!(
         r#"
 ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sangh_branch TEXT;
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sangh_branch_slugs TEXT[];
+CREATE INDEX IF NOT EXISTS idx_{table}_sangh_branch_slugs ON {table} USING GIN (sangh_branch_slugs);
 ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
 ALTER TABLE {table} FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS {table}_tenant_rls_policy ON {table};
@@ -105,15 +120,23 @@ USING (
     current_setting('app.is_super_admin', true) = 'true'
     OR (
         COALESCE(btrim(sangh_branch), '') <> ''
-        AND EXISTS (
-            SELECT 1
-            FROM regexp_split_to_table(COALESCE(current_setting('app.current_sangh_branch', true), ''), '[,;]') AS allowed(tok)
-            WHERE btrim(tok) <> ''
-              AND (
-                  lower(btrim(sangh_branch)) = lower(btrim(tok))
-                  OR btrim(regexp_replace(lower(btrim(sangh_branch)), '[^a-z0-9]+', '-', 'g'), '-')
-                   = btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-')
-              )
+        AND (
+            (
+                sangh_branch_slugs IS NOT NULL
+                AND array_length(sangh_branch_slugs, 1) IS NOT NULL
+                AND COALESCE(current_setting('app.current_sangh_branch_slugs', true), '') <> ''
+                AND sangh_branch_slugs && string_to_array(current_setting('app.current_sangh_branch_slugs', true), ',')
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM regexp_split_to_table(COALESCE(current_setting('app.current_sangh_branch', true), ''), '[,;]') AS allowed(tok)
+                WHERE btrim(tok) <> ''
+                  AND (
+                      lower(btrim(sangh_branch)) = lower(btrim(tok))
+                      OR btrim(regexp_replace(lower(btrim(sangh_branch)), '[^a-z0-9]+', '-', 'g'), '-')
+                       = btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-')
+                  )
+            )
         )
     )
 )
@@ -121,15 +144,23 @@ WITH CHECK (
     current_setting('app.is_super_admin', true) = 'true'
     OR (
         COALESCE(btrim(sangh_branch), '') <> ''
-        AND EXISTS (
-            SELECT 1
-            FROM regexp_split_to_table(COALESCE(current_setting('app.current_sangh_branch', true), ''), '[,;]') AS allowed(tok)
-            WHERE btrim(tok) <> ''
-              AND (
-                  lower(btrim(sangh_branch)) = lower(btrim(tok))
-                  OR btrim(regexp_replace(lower(btrim(sangh_branch)), '[^a-z0-9]+', '-', 'g'), '-')
-                   = btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-')
-              )
+        AND (
+            (
+                sangh_branch_slugs IS NOT NULL
+                AND array_length(sangh_branch_slugs, 1) IS NOT NULL
+                AND COALESCE(current_setting('app.current_sangh_branch_slugs', true), '') <> ''
+                AND sangh_branch_slugs && string_to_array(current_setting('app.current_sangh_branch_slugs', true), ',')
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM regexp_split_to_table(COALESCE(current_setting('app.current_sangh_branch', true), ''), '[,;]') AS allowed(tok)
+                WHERE btrim(tok) <> ''
+                  AND (
+                      lower(btrim(sangh_branch)) = lower(btrim(tok))
+                      OR btrim(regexp_replace(lower(btrim(sangh_branch)), '[^a-z0-9]+', '-', 'g'), '-')
+                       = btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-')
+                  )
+            )
         )
     )
 );
@@ -229,17 +260,52 @@ fn default_resource_names() -> Vec<ResourceName> {
 }
 
 pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String> {
-    let mut statements = Vec::with_capacity(resources.len() + 3);
+    let mut statements = Vec::with_capacity(resources.len() + 10);
     for resource in resources {
         let table = resource.table_name();
         statements.push(format!(
-            "CREATE TABLE IF NOT EXISTS {table} (id SERIAL PRIMARY KEY, inner_content JSONB, external_content JSONB, sangh_branch TEXT);\
+            "CREATE TABLE IF NOT EXISTS {table} (id SERIAL PRIMARY KEY, inner_content JSONB, external_content JSONB, sangh_branch TEXT, sangh_branch_slugs TEXT[]);\
              ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sangh_branch TEXT;\
+             ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sangh_branch_slugs TEXT[];\
              CREATE INDEX IF NOT EXISTS idx_{table}_sangh_branch ON {table} (lower(btrim(sangh_branch)));\
-             CREATE INDEX IF NOT EXISTS idx_{table}_nonnull_inner ON {table} (id) WHERE inner_content IS NOT NULL;",
+             CREATE INDEX IF NOT EXISTS idx_{table}_sangh_branch_slugs ON {table} USING GIN (sangh_branch_slugs);\
+             CREATE INDEX IF NOT EXISTS idx_{table}_nonnull_inner ON {table} (id) WHERE inner_content IS NOT NULL;\
+             UPDATE {table} SET sangh_branch_slugs = ARRAY(\
+                 SELECT DISTINCT btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-') \
+                 FROM regexp_split_to_table(COALESCE(sangh_branch, ''), '[,;]') AS tok \
+                 WHERE btrim(tok) <> ''\
+             ) WHERE sangh_branch IS NOT NULL AND btrim(sangh_branch) <> '' \
+               AND (sangh_branch_slugs IS NULL OR array_length(sangh_branch_slugs, 1) IS NULL);",
             table = table
         ));
     }
+    statements.push(
+        "CREATE INDEX IF NOT EXISTS idx_billresource_status \
+         ON billresource ((lower(btrim(COALESCE(inner_content->>'status', 'PAID'))))) \
+         WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_billresource_vehicle_num \
+         ON billresource ((COALESCE(inner_content->'vehicle'->>'vehicleNumber', inner_content->'vehicle'->>'VehicleNumber', inner_content->>'vehicleNumber'))) \
+         WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_billresource_vehicle_id \
+         ON billresource ((COALESCE(inner_content->'vehicle'->>'id', inner_content->'vehicle'->>'vehicleId', inner_content->>'vehicleId'))) \
+         WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_billresource_dates \
+         ON billresource ((COALESCE(inner_content->>'paymentDate', inner_content->>'billingDate', inner_content->>'createdAt'))) \
+         WHERE inner_content IS NOT NULL;"
+            .to_string(),
+    );
+    statements.push(
+        "CREATE INDEX IF NOT EXISTS idx_vehicleresource_vid \
+         ON vehicleresource ((COALESCE(inner_content->>'VehicleId', inner_content->>'vehicleId'))) \
+         WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_vehicleresource_vnum_lower \
+         ON vehicleresource ((lower(btrim(COALESCE(inner_content->>'VehicleNumber', inner_content->>'vehicleNumber'))))) \
+         WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_fileresource_stored_name \
+         ON fileresource ((inner_content->>'storedName')) \
+         WHERE inner_content IS NOT NULL;"
+            .to_string(),
+    );
     statements.push(
         "CREATE INDEX IF NOT EXISTS idx_userresource_email_lower \
          ON userresource ((lower(btrim(inner_content->>'email')))) \
@@ -262,8 +328,18 @@ pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String
     );
     statements.push(
         "DO $$ BEGIN \
+         IF EXISTS ( \
+             SELECT 1 FROM pg_indexes \
+             WHERE indexname = 'idx_branchresource_code_unique' \
+               AND indexdef NOT ILIKE '%sangh_branch%' \
+         ) THEN \
+             DROP INDEX IF EXISTS idx_branchresource_code_unique; \
+         END IF; \
          CREATE UNIQUE INDEX IF NOT EXISTS idx_branchresource_code_unique \
-             ON branchresource ((lower(btrim(COALESCE(inner_content->>'code', inner_content->>'Code', inner_content->>'branchCode', inner_content->>'BranchCode'))))) \
+             ON branchresource (\
+                 (lower(btrim(COALESCE(sangh_branch, '')))), \
+                 (lower(btrim(COALESCE(inner_content->>'code', inner_content->>'Code', inner_content->>'branchCode', inner_content->>'BranchCode'))))\
+             ) \
              WHERE inner_content IS NOT NULL \
                AND btrim(COALESCE(inner_content->>'code', inner_content->>'Code', inner_content->>'branchCode', inner_content->>'BranchCode', '')) <> ''; \
          EXCEPTION WHEN unique_violation THEN NULL; \
@@ -271,12 +347,52 @@ pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String
     );
     statements.push(
         "DO $$ BEGIN \
+         IF EXISTS ( \
+             SELECT 1 FROM pg_indexes \
+             WHERE indexname = 'idx_branchresource_name_unique' \
+               AND indexdef NOT ILIKE '%sangh_branch%' \
+         ) THEN \
+             DROP INDEX IF EXISTS idx_branchresource_name_unique; \
+         END IF; \
          CREATE UNIQUE INDEX IF NOT EXISTS idx_branchresource_name_unique \
-             ON branchresource ((lower(btrim(COALESCE(inner_content->>'name', inner_content->>'Name', inner_content->>'branchName', inner_content->>'BranchName'))))) \
+             ON branchresource (\
+                 (lower(btrim(COALESCE(sangh_branch, '')))), \
+                 (lower(btrim(COALESCE(inner_content->>'name', inner_content->>'Name', inner_content->>'branchName', inner_content->>'BranchName'))))\
+             ) \
              WHERE inner_content IS NOT NULL \
                AND btrim(COALESCE(inner_content->>'name', inner_content->>'Name', inner_content->>'branchName', inner_content->>'BranchName', '')) <> ''; \
          EXCEPTION WHEN unique_violation THEN NULL; \
          END $$;".to_string(),
+    );
+    statements.push(
+        "DO $$ BEGIN \
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_settingresource_sangh_code_unique \
+             ON settingresource ((lower(btrim(COALESCE(inner_content->>'sanghCode', inner_content->>'sangh_code', inner_content->>'SANGH_CODE'))))) \
+             WHERE inner_content IS NOT NULL \
+               AND btrim(COALESCE(inner_content->>'sanghCode', inner_content->>'sangh_code', inner_content->>'SANGH_CODE', '')) <> ''; \
+         EXCEPTION WHEN unique_violation THEN NULL; \
+         END $$;".to_string(),
+    );
+    statements.push(
+        "CREATE TABLE IF NOT EXISTS member_number_sequences (\
+             sangh_code TEXT NOT NULL,\
+             branch_code TEXT NOT NULL,\
+             last_seq INTEGER NOT NULL DEFAULT 0,\
+             PRIMARY KEY (sangh_code, branch_code)\
+         );\
+         CREATE TABLE IF NOT EXISTS member_number_assignments (\
+             tenant_slug TEXT NOT NULL,\
+             vehicle_key TEXT NOT NULL,\
+             sangh_code TEXT NOT NULL,\
+             branch_code TEXT NOT NULL,\
+             seq INTEGER NOT NULL,\
+             member_number TEXT NOT NULL,\
+             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\
+             PRIMARY KEY (tenant_slug, vehicle_key),\
+             UNIQUE (sangh_code, branch_code, seq),\
+             UNIQUE (member_number)\
+         );"
+            .to_string(),
     );
     statements.push(
         "DO $$ BEGIN \
@@ -370,11 +486,12 @@ impl Database {
         };
         if conn.in_tx {
             conn.client().batch_execute("BEGIN").await?;
+            let slugs_guc = ctx.rls_sangh_branch_slugs_setting();
             if let Err(err) = conn
                 .client()
                 .query(
-                    "SELECT set_config('app.is_super_admin', $1, true), set_config('app.current_sangh_branch', $2, true);",
-                    &[&ctx.rls_is_super_admin_flag(), &ctx.rls_sangh_branch_setting()],
+                    "SELECT set_config('app.is_super_admin', $1, true), set_config('app.current_sangh_branch', $2, true), set_config('app.current_sangh_branch_slugs', $3, true);",
+                    &[&ctx.rls_is_super_admin_flag(), &ctx.rls_sangh_branch_setting(), &slugs_guc],
                 )
                 .await
             {
@@ -591,23 +708,82 @@ impl Database {
             .await
     }
 
-    fn check_insert_conflict(
+    fn needs_conflict_scan(resource_name: ResourceName, candidate: &DatabaseResource) -> bool {
+        let Some(inner) = candidate
+            .inner_content
+            .as_ref()
+            .filter(|v| !v.is_null())
+        else {
+            return false;
+        };
+        match resource_name {
+            ResourceName::BranchResource => {
+                narayani_core::extract_branch_code(inner).is_some()
+                    || narayani_core::extract_branch_name(inner).is_some()
+            }
+            ResourceName::UserResource => narayani_core::extract_user_email(inner).is_some(),
+            ResourceName::SettingResource => narayani_core::extract_setting_sangh_code(inner).is_some(),
+            _ => false,
+        }
+    }
+
+    fn validate_write_payload(
         resource_name: ResourceName,
         candidate: &DatabaseResource,
+    ) -> Result<(), DbError> {
+        let Some(inner) = candidate
+            .inner_content
+            .as_ref()
+            .filter(|v| !v.is_null())
+        else {
+            return Ok(());
+        };
+        match resource_name {
+            ResourceName::BranchResource => {
+                narayani_core::validate_branch_resource_payload(inner)
+                    .map_err(DbError::InvalidInput)?;
+            }
+            ResourceName::SettingResource => {
+                if narayani_core::setting_has_explicit_empty_sangh_code(inner) {
+                    return Err(DbError::InvalidInput(
+                        "SettingResource 'sanghCode' cannot be null or empty".to_string(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_write_conflict(
+        resource_name: ResourceName,
+        candidate: &DatabaseResource,
+        exclude_id: Option<i32>,
         existing: &[DatabaseResource],
     ) -> Result<(), DbError> {
         match resource_name {
             ResourceName::BranchResource => {
-                if let Some(conflict) =
-                    narayani_core::find_branch_resource_conflict(candidate, None, existing.iter())
-                {
+                if let Some(conflict) = narayani_core::find_branch_resource_conflict(
+                    candidate,
+                    exclude_id,
+                    existing.iter(),
+                ) {
                     return Err(DbError::Conflict(conflict.to_string()));
                 }
             }
             ResourceName::UserResource => {
                 if let Some(conflict) =
-                    narayani_core::find_user_email_conflict(candidate, None, existing.iter())
+                    narayani_core::find_user_email_conflict(candidate, exclude_id, existing.iter())
                 {
+                    return Err(DbError::Conflict(conflict.to_string()));
+                }
+            }
+            ResourceName::SettingResource => {
+                if let Some(conflict) = narayani_core::find_setting_sangh_code_conflict(
+                    candidate,
+                    exclude_id,
+                    existing.iter(),
+                ) {
                     return Err(DbError::Conflict(conflict.to_string()));
                 }
             }
@@ -616,21 +792,79 @@ impl Database {
         Ok(())
     }
 
+    /// Indexed targeted lookup for conflict candidates (avoids `SELECT *` full-table scan).
+    async fn find_conflict_candidates(
+        &self,
+        resource_name: ResourceName,
+        candidate: &DatabaseResource,
+    ) -> Result<Vec<DatabaseResource>, DbError> {
+        let Some(inner) = candidate
+            .inner_content
+            .as_ref()
+            .filter(|v| !v.is_null())
+        else {
+            return Ok(Vec::new());
+        };
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let rows_res = match resource_name {
+            ResourceName::UserResource => {
+                let email = narayani_core::extract_user_email(inner).unwrap_or_default();
+                let q = "SELECT id, inner_content, external_content, sangh_branch \
+                         FROM userresource \
+                         WHERE inner_content IS NOT NULL \
+                           AND lower(btrim(COALESCE(inner_content->>'email', inner_content->>'Email', ''))) = lower(btrim($1));";
+                conn.client().query(q, &[&email]).await
+            }
+            ResourceName::BranchResource => {
+                let code = narayani_core::extract_branch_code(inner).unwrap_or_default();
+                let name = narayani_core::extract_branch_name(inner).unwrap_or_default();
+                let q = "SELECT id, inner_content, external_content, sangh_branch \
+                         FROM branchresource \
+                         WHERE inner_content IS NOT NULL \
+                           AND (\
+                               ($1 <> '' AND lower(btrim(COALESCE(inner_content->>'code', inner_content->>'Code', inner_content->>'branchCode', inner_content->>'BranchCode', ''))) = lower(btrim($1))) \
+                               OR ($2 <> '' AND lower(btrim(COALESCE(inner_content->>'name', inner_content->>'Name', inner_content->>'branchName', inner_content->>'BranchName', ''))) = lower(btrim($2)))\
+                           );";
+                conn.client().query(q, &[&code, &name]).await
+            }
+            ResourceName::SettingResource => {
+                let code = narayani_core::extract_setting_sangh_code(inner).unwrap_or_default();
+                let q = "SELECT id, inner_content, external_content, sangh_branch \
+                         FROM settingresource \
+                         WHERE inner_content IS NOT NULL \
+                           AND lower(btrim(COALESCE(inner_content->>'sanghCode', inner_content->>'sangh_code', inner_content->>'SANGH_CODE', ''))) = lower(btrim($1));";
+                conn.client().query(q, &[&code]).await
+            }
+            _ => {
+                conn.finish(Ok(())).await?;
+                return Ok(Vec::new());
+            }
+        };
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| Self::row_to_resource(resource_name, &r))
+            .collect())
+    }
+
     async fn create_resource_with_ctx(
         &self,
         resource_name: ResourceName,
         resource: &DatabaseResource,
         ctx: &TenantContext,
     ) -> Result<i32, DbError> {
-        if matches!(
-            resource_name,
-            ResourceName::BranchResource | ResourceName::UserResource
-        ) {
-            let existing = self.read_all_resource(resource_name).await?;
-            Self::check_insert_conflict(resource_name, resource, &existing)?;
+        Self::validate_write_payload(resource_name, resource)?;
+        if Self::needs_conflict_scan(resource_name, resource) {
+            let existing = self.find_conflict_candidates(resource_name, resource).await?;
+            Self::check_write_conflict(resource_name, resource, None, &existing)?;
         }
         let query = format!(
-            "INSERT INTO {} (inner_content, external_content, sangh_branch) VALUES ($1, $2, $3) RETURNING id;",
+            "INSERT INTO {} (inner_content, external_content, sangh_branch, sangh_branch_slugs) \
+             VALUES ($1, $2, $3, \
+             CASE WHEN $3 IS NULL OR btrim($3) = '' THEN NULL ELSE ARRAY(\
+                 SELECT DISTINCT btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-') \
+                 FROM regexp_split_to_table($3, '[,;]') AS tok WHERE btrim(tok) <> ''\
+             ) END) RETURNING id;",
             resource_name.table_name()
         );
         let external_content = Self::prepare_external_content_for_create(&resource.external_content);
@@ -683,12 +917,13 @@ impl Database {
         resource_name: ResourceName,
         resources: Vec<DatabaseResource>,
     ) -> Result<Vec<i32>, DbError> {
-        let futures = resources
-            .into_iter()
-            .map(|resource| self.create_resource(resource_name, resource));
-
-        let ids = try_join_all(futures).await?;
-
+        if resources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (ids, errors) = self.create_resources_batch(resource_name, &resources).await?;
+        if let Some(first_err) = errors.into_iter().next() {
+            return Err(DbError::Pool(first_err));
+        }
         Ok(ids)
     }
 
@@ -703,53 +938,62 @@ impl Database {
 
         if matches!(
             resource_name,
-            ResourceName::BranchResource | ResourceName::UserResource
+            ResourceName::BranchResource | ResourceName::UserResource | ResourceName::SettingResource
         ) {
             let mut seen = self.read_all_resource(resource_name).await?;
             for res in resources {
-                Self::check_insert_conflict(resource_name, res, &seen)?;
+                Self::validate_write_payload(resource_name, res)?;
+                Self::check_write_conflict(resource_name, res, None, &seen)?;
                 seen.push(res.clone());
             }
         }
 
         let query = format!(
-            "INSERT INTO {} (inner_content, external_content, sangh_branch) VALUES ($1, $2, $3) RETURNING id;",
+            "INSERT INTO {} (inner_content, external_content, sangh_branch, sangh_branch_slugs) \
+             SELECT u.ic, u.ec, u.sb, \
+             CASE WHEN u.slugs IS NULL THEN NULL ELSE ARRAY(SELECT jsonb_array_elements_text(u.slugs)) END \
+             FROM UNNEST($1::jsonb[], $2::jsonb[], $3::text[], $4::jsonb[]) AS u(ic, ec, sb, slugs) \
+             RETURNING id;",
             resource_name.table_name()
         );
         let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
         let mut created_ids = Vec::with_capacity(resources.len());
         let mut errors = Vec::new();
 
-        for chunk in resources.chunks(100) {
-            let ext_and_branches: Vec<(Option<serde_json::Value>, Option<String>)> = chunk
-                .iter()
-                .map(|res| {
-                    (
-                        Self::prepare_external_content_for_create(&res.external_content),
-                        extract_sangh_branch_from_resource(res),
-                    )
-                })
-                .collect();
-            let futures = chunk.iter().zip(ext_and_branches.iter()).map(|(res, (ext, sb))| {
-                let q = &query[..];
-                let client = conn.client();
-                async move {
-                    client
-                        .query(q, &[&res.inner_content, ext, sb])
-                        .await
-                        .map(|rows| rows[0].get::<usize, i32>(0))
-                }
-            });
+        for chunk in resources.chunks(500) {
+            let mut inners: Vec<Option<serde_json::Value>> = Vec::with_capacity(chunk.len());
+            let mut externals: Vec<Option<serde_json::Value>> = Vec::with_capacity(chunk.len());
+            let mut branches: Vec<Option<String>> = Vec::with_capacity(chunk.len());
+            let mut slugs_json: Vec<Option<serde_json::Value>> = Vec::with_capacity(chunk.len());
 
-            let results = join_all(futures).await;
-            for res in results {
-                match res {
-                    Ok(id) => created_ids.push(id),
-                    Err(err) => errors.push(format!("{err:?}")),
-                }
+            for res in chunk {
+                inners.push(res.inner_content.clone());
+                externals.push(Self::prepare_external_content_for_create(&res.external_content));
+                branches.push(extract_sangh_branch_from_resource(res));
+                let slugs = extract_sangh_branch_slugs(res);
+                slugs_json.push(if slugs.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::Value::Array(
+                        slugs.into_iter().map(serde_json::Value::String).collect(),
+                    ))
+                });
             }
-            if !errors.is_empty() {
-                break;
+
+            match conn
+                .client()
+                .query(&query[..], &[&inners, &externals, &branches, &slugs_json])
+                .await
+            {
+                Ok(rows) => {
+                    for row in rows {
+                        created_ids.push(row.get::<usize, i32>(0));
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!("{err:?}"));
+                    break;
+                }
             }
         }
 
@@ -771,13 +1015,15 @@ impl Database {
         id: i32,
         resource: impl std::borrow::Borrow<DatabaseResource>,
     ) -> Result<(), DbError> {
-        self.update_resource_with_ctx(
-            resource_name,
-            id,
-            resource.borrow(),
-            &TenantContext::SuperAdmin,
-        )
-        .await
+        let _ = self
+            .update_resource_with_ctx_checked(
+                resource_name,
+                id,
+                resource.borrow(),
+                &TenantContext::SuperAdmin,
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn update_resources_batch(
@@ -790,41 +1036,54 @@ impl Database {
         }
 
         let query = format!(
-            "UPDATE {} SET inner_content = $1, external_content = $2, sangh_branch = $3 WHERE id = $4;",
+            "UPDATE {} AS t SET \
+             inner_content = u.ic, \
+             external_content = u.ec, \
+             sangh_branch = u.sb, \
+             sangh_branch_slugs = CASE WHEN u.slugs IS NULL THEN NULL ELSE ARRAY(SELECT jsonb_array_elements_text(u.slugs)) END \
+             FROM UNNEST($1::int4[], $2::jsonb[], $3::jsonb[], $4::text[], $5::jsonb[]) AS u(id, ic, ec, sb, slugs) \
+             WHERE t.id = u.id;",
             resource_name.table_name()
         );
         let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
         let mut updated = 0usize;
         let mut errors = Vec::new();
 
-        for chunk in updates.chunks(100) {
-            let sangh_branches: Vec<Option<String>> = chunk
-                .iter()
-                .map(|(_, res)| extract_sangh_branch_from_resource(res))
-                .collect();
-            let futures = chunk.iter().zip(sangh_branches.iter()).map(|((id, res), sb)| {
-                let q = &query[..];
-                let client = conn.client();
-                async move {
-                    let exec = client
-                        .execute(
-                            q,
-                            &[&res.inner_content, &res.external_content, sb, id],
-                        )
-                        .await;
-                    (*id, exec)
-                }
-            });
+        for chunk in updates.chunks(500) {
+            let mut ids: Vec<i32> = Vec::with_capacity(chunk.len());
+            let mut inners: Vec<Option<serde_json::Value>> = Vec::with_capacity(chunk.len());
+            let mut externals: Vec<Option<serde_json::Value>> = Vec::with_capacity(chunk.len());
+            let mut branches: Vec<Option<String>> = Vec::with_capacity(chunk.len());
+            let mut slugs_json: Vec<Option<serde_json::Value>> = Vec::with_capacity(chunk.len());
 
-            let results = join_all(futures).await;
-            for (id, res) in results {
-                match res {
-                    Ok(_) => updated += 1,
-                    Err(err) => errors.push((id, format!("{err:?}"))),
-                }
+            for (id, res) in chunk {
+                ids.push(*id);
+                inners.push(res.inner_content.clone());
+                externals.push(res.external_content.clone());
+                branches.push(extract_sangh_branch_from_resource(res));
+                let slugs = extract_sangh_branch_slugs(res);
+                slugs_json.push(if slugs.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::Value::Array(
+                        slugs.into_iter().map(serde_json::Value::String).collect(),
+                    ))
+                });
             }
-            if !errors.is_empty() {
-                break;
+
+            match conn
+                .client()
+                .execute(
+                    &query[..],
+                    &[&ids, &inners, &externals, &branches, &slugs_json],
+                )
+                .await
+            {
+                Ok(n) => updated += n as usize,
+                Err(err) => {
+                    errors.push((chunk[0].0, format!("{err:?}")));
+                    break;
+                }
             }
         }
 
@@ -840,15 +1099,24 @@ impl Database {
         Ok((updated, errors))
     }
 
-    async fn update_resource_with_ctx(
+    async fn update_resource_with_ctx_checked(
         &self,
         resource_name: ResourceName,
         id: i32,
         resource: &DatabaseResource,
         ctx: &TenantContext,
-    ) -> Result<(), DbError> {
+    ) -> Result<u64, DbError> {
+        Self::validate_write_payload(resource_name, resource)?;
+        if Self::needs_conflict_scan(resource_name, resource) {
+            let existing = self.find_conflict_candidates(resource_name, resource).await?;
+            Self::check_write_conflict(resource_name, resource, Some(id), &existing)?;
+        }
         let query = format!(
-            "UPDATE {} SET inner_content = $1, external_content = $2, sangh_branch = $3 WHERE id = $4;",
+            "UPDATE {} SET inner_content = $1, external_content = $2, sangh_branch = $3, \
+             sangh_branch_slugs = CASE WHEN $3 IS NULL OR btrim($3) = '' THEN NULL ELSE ARRAY(\
+                 SELECT DISTINCT btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-') \
+                 FROM regexp_split_to_table($3, '[,;]') AS tok WHERE btrim(tok) <> ''\
+             ) END WHERE id = $4;",
             resource_name.table_name()
         );
         let sangh_branch = extract_sangh_branch_from_resource(resource);
@@ -865,7 +1133,40 @@ impl Database {
                 ],
             )
             .await;
-        conn.finish(exec_res).await?;
+        let affected = conn.finish(exec_res).await.map_err(|err| {
+            if err.is_conflict() {
+                DbError::Conflict(format!("{resource_name:?} conflict: {err}"))
+            } else {
+                err
+            }
+        })?;
+        Ok(affected)
+    }
+
+    pub async fn update_resource_scoped_db_checked(
+        &self,
+        resource_name: ResourceName,
+        id: i32,
+        resource: &DatabaseResource,
+        ctx: &TenantContext,
+    ) -> Result<u64, DbError> {
+        let mut scoped = resource.clone();
+        ctx.enforce_write_on_resource(&mut scoped)
+            .map_err(DbError::Pool)?;
+        self.update_resource_with_ctx_checked(resource_name, id, &scoped, ctx)
+            .await
+    }
+
+    pub async fn update_resource_scoped_db(
+        &self,
+        resource_name: ResourceName,
+        id: i32,
+        resource: &DatabaseResource,
+        ctx: &TenantContext,
+    ) -> Result<(), DbError> {
+        let _ = self
+            .update_resource_scoped_db_checked(resource_name, id, resource, ctx)
+            .await?;
         Ok(())
     }
 
@@ -876,9 +1177,7 @@ impl Database {
         resource: &DatabaseResource,
         ctx: &TenantContext,
     ) -> Result<(), String> {
-        let mut scoped = resource.clone();
-        ctx.enforce_write_on_resource(&mut scoped)?;
-        self.update_resource_with_ctx(resource_name, id, &scoped, ctx)
+        self.update_resource_scoped_db(resource_name, id, resource, ctx)
             .await
             .map_err(|e| format!("Database error: {}", e))
     }
@@ -892,19 +1191,30 @@ impl Database {
             .await
     }
 
-    pub async fn delete_resource_scoped(
+    pub async fn delete_resource_scoped_checked(
         &self,
         resource_name: ResourceName,
         id: i32,
         ctx: &TenantContext,
-    ) -> Result<(), DbError> {
+    ) -> Result<u64, DbError> {
         let query = format!(
             "DELETE FROM {} WHERE id = $1;",
             resource_name.table_name()
         );
         let conn = self.acquire_for_ctx(ctx).await?;
         let exec_res = conn.client().execute(&query[..], &[&id]).await;
-        conn.finish(exec_res).await?;
+        conn.finish(exec_res).await
+    }
+
+    pub async fn delete_resource_scoped(
+        &self,
+        resource_name: ResourceName,
+        id: i32,
+        ctx: &TenantContext,
+    ) -> Result<(), DbError> {
+        let _ = self
+            .delete_resource_scoped_checked(resource_name, id, ctx)
+            .await?;
         Ok(())
     }
 
@@ -1172,6 +1482,39 @@ impl Database {
         Ok(())
     }
 
+    pub async fn delete_report_vehicle_alias(
+        &self,
+        current_vehicle_id: &str,
+        alias_norm_keys: &[String],
+    ) -> Result<(), DbError> {
+        let vid = current_vehicle_id.trim();
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let res: Result<(), tokio_postgres::Error> = async {
+            if !vid.is_empty() {
+                conn.client()
+                    .execute(
+                        "DELETE FROM report_vehicle_aliases WHERE current_vehicle_id = $1 OR alias_vehicle_id = $1;",
+                        &[&vid],
+                    )
+                    .await?;
+            }
+            for k in alias_norm_keys {
+                let norm = k.trim();
+                if !norm.is_empty() {
+                    conn.client()
+                        .execute(
+                            "DELETE FROM report_vehicle_aliases WHERE alias_vehicle_number_norm = $1;",
+                            &[&norm],
+                        )
+                        .await?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        conn.finish(res).await
+    }
+
     pub async fn upsert_report_vehicle_alias(
         &self,
         target: &narayani_vehicle_history::VehicleAliasTarget,
@@ -1255,6 +1598,138 @@ impl Database {
         }
         Ok(inserted)
     }
+
+    pub async fn load_all_member_number_assignments(
+        &self,
+    ) -> Result<Vec<(String, String, String, String, i32, String)>, DbError> {
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let rows_res = conn
+            .client()
+            .query(
+                "SELECT tenant_slug, vehicle_key, sangh_code, branch_code, seq, member_number \
+                 FROM member_number_assignments ORDER BY sangh_code, branch_code, seq;",
+                &[],
+            )
+            .await;
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
+            .collect())
+    }
+
+    pub async fn register_existing_member_number(
+        &self,
+        tenant_slug: &str,
+        vehicle_key: &str,
+        sangh_code: &str,
+        branch_code: &str,
+        seq: i32,
+        member_number: &str,
+    ) -> Result<(), DbError> {
+        let sangh_key = sangh_code.trim().to_ascii_uppercase();
+        let branch_key = branch_code.trim().to_ascii_uppercase();
+        let t_slug = tenant_slug.trim().to_ascii_lowercase();
+        let v_key = vehicle_key.trim().to_string();
+        let m_num = member_number.trim().to_string();
+        if t_slug.is_empty() || v_key.is_empty() || sangh_key.is_empty() || branch_key.is_empty() || m_num.is_empty() || seq <= 0 {
+            return Ok(());
+        }
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let res: Result<(), tokio_postgres::Error> = async {
+            conn.client()
+                .query(
+                    "INSERT INTO member_number_sequences (sangh_code, branch_code, last_seq) \
+                     VALUES ($1, $2, $3) \
+                     ON CONFLICT (sangh_code, branch_code) \
+                     DO UPDATE SET last_seq = GREATEST(member_number_sequences.last_seq, EXCLUDED.last_seq) \
+                     RETURNING last_seq;",
+                    &[&sangh_key, &branch_key, &seq],
+                )
+                .await?;
+            conn.client()
+                .execute(
+                    "INSERT INTO member_number_assignments \
+                     (tenant_slug, vehicle_key, sangh_code, branch_code, seq, member_number) \
+                     VALUES ($1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (tenant_slug, vehicle_key) DO NOTHING;",
+                    &[&t_slug, &v_key, &sangh_key, &branch_key, &seq, &m_num],
+                )
+                .await?;
+            Ok(())
+        }
+        .await;
+        conn.finish(res).await
+    }
+
+    pub async fn get_or_assign_member_number(
+        &self,
+        tenant_slug: &str,
+        vehicle_key: &str,
+        sangh_code: &str,
+        branch_code: &str,
+    ) -> Result<String, DbError> {
+        let t_slug = tenant_slug.trim().to_ascii_lowercase();
+        let v_key = vehicle_key.trim().to_string();
+        let sangh_display = sangh_code.trim().to_string();
+        let branch_display = branch_code.trim().to_string();
+        let sangh_key = sangh_display.to_ascii_uppercase();
+        let branch_key = branch_display.to_ascii_uppercase();
+
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let out_res: Result<String, tokio_postgres::Error> = async {
+            let existing = conn
+                .client()
+                .query(
+                    "SELECT member_number FROM member_number_assignments \
+                     WHERE tenant_slug = $1 AND vehicle_key = $2;",
+                    &[&t_slug, &v_key],
+                )
+                .await?;
+            if let Some(row) = existing.first() {
+                return Ok(row.get(0));
+            }
+
+            let seq_row = conn
+                .client()
+                .query_one(
+                    "INSERT INTO member_number_sequences (sangh_code, branch_code, last_seq) \
+                     VALUES ($1, $2, 1) \
+                     ON CONFLICT (sangh_code, branch_code) \
+                     DO UPDATE SET last_seq = member_number_sequences.last_seq + 1 \
+                     RETURNING last_seq;",
+                    &[&sangh_key, &branch_key],
+                )
+                .await?;
+            let next_seq: i32 = seq_row.get(0);
+            let candidate_number = format!("{sangh_display}-{branch_display}-{next_seq}");
+
+            conn.client()
+                .execute(
+                    "INSERT INTO member_number_assignments \
+                     (tenant_slug, vehicle_key, sangh_code, branch_code, seq, member_number) \
+                     VALUES ($1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (tenant_slug, vehicle_key) DO NOTHING;",
+                    &[&t_slug, &v_key, &sangh_key, &branch_key, &next_seq, &candidate_number],
+                )
+                .await?;
+
+            let final_rows = conn
+                .client()
+                .query(
+                    "SELECT member_number FROM member_number_assignments \
+                     WHERE tenant_slug = $1 AND vehicle_key = $2;",
+                    &[&t_slug, &v_key],
+                )
+                .await?;
+            Ok(final_rows
+                .first()
+                .map(|r| r.get(0))
+                .unwrap_or(candidate_number))
+        }
+        .await;
+        conn.finish(out_res).await
+    }
 }
 
 #[cfg(test)]
@@ -1287,6 +1762,9 @@ mod tests {
         assert!(joined.contains("idx_userresource_nonnull_inner"));
         assert!(joined.contains("idx_branchresource_code_unique"));
         assert!(joined.contains("idx_branchresource_name_unique"));
+        assert!(joined.contains("idx_settingresource_sangh_code_unique"));
+        assert!(joined.contains("member_number_sequences"));
+        assert!(joined.contains("member_number_assignments"));
         assert!(joined.contains("idx_userresource_tenant_email_unique"));
     }
 

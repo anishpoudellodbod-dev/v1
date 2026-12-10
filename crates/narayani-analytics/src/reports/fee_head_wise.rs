@@ -45,7 +45,13 @@ pub struct FeeHeadWiseRow {
     pub receipt_number: String,
     pub billing_date: String,
     pub vehicle_number: String,
+    #[serde(default)]
+    pub current_vehicle_number: String,
     pub vehicle_type: String,
+    #[serde(default)]
+    pub billing_category: String,
+    #[serde(default)]
+    pub tqms_vehicle_type: String,
     pub customer_name: String,
     pub operator_name: String,
     pub phone: String,
@@ -88,6 +94,17 @@ pub fn compute_fee_head_wise_report_with_latest_plates(
     index: &ReportIndex,
     extra_users: &[DatabaseResource],
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+) -> FeeHeadWiseResponse {
+    compute_fee_head_wise_core(query, caller, index, extra_users, latest_plates, true)
+}
+
+fn compute_fee_head_wise_core(
+    query: &FeeHeadWiseQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    extra_users: &[DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    paginate_rows: bool,
 ) -> FeeHeadWiseResponse {
     let page = query.page.unwrap_or(1);
     let page_size = query.page_size.unwrap_or(15).clamp(1, 200);
@@ -145,9 +162,16 @@ pub fn compute_fee_head_wise_report_with_latest_plates(
     let user_match: Option<UserFilterAliases> =
         build_user_filter_aliases(query.user.as_deref(), index, extra_users);
 
-    let mut matched: Vec<&ProjectedReceipt> = index
-        .receipts
-        .values()
+    let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
+        .then_some(caller.tenant_sangh_branch.as_deref())
+        .flatten();
+    let cand_ids = index.candidate_ids(candidate_tenant, fy_canon.as_deref(), None, None, None);
+    let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
+        Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
+        None => Box::new(index.receipts.values()),
+    };
+
+    let mut matched: Vec<&ProjectedReceipt> = iter_receipts
         .filter(|r| {
             if !matches_status_filter(r, query.status.as_deref(), true) {
                 return false;
@@ -228,12 +252,18 @@ pub fn compute_fee_head_wise_report_with_latest_plates(
         }
         let r_total = if r.is_paid { round2(r.total_amount) } else { 0.0 };
         all_total += r_total;
+        let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
+        let billing_category = index
+            .resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
         all_rows.push(FeeHeadWiseRow {
             receipt_id: r.receipt_id.to_string(),
             receipt_number: r.receipt_number.clone(),
             billing_date: r.billing_date_str.clone(),
-            vehicle_number: resolve_receipt_display_vehicle_number(r, latest_plates),
+            vehicle_number: r.vehicle_number.clone(),
+            current_vehicle_number,
             vehicle_type: r.vehicle_type.clone(),
+            billing_category,
+            tqms_vehicle_type: r.vehicle_type.clone(),
             customer_name: r.customer_name.clone(),
             operator_name: r.operator_name.clone(),
             phone: r.customer_phone.clone(),
@@ -270,7 +300,20 @@ pub fn compute_fee_head_wise_report_with_latest_plates(
         .cloned()
         .collect();
 
-    let (rows, pagination) = paginate(&all_rows, page, page_size, 200);
+    let (rows, pagination) = if paginate_rows {
+        paginate(&all_rows, page, page_size, 200)
+    } else {
+        let total = all_rows.len();
+        (
+            all_rows,
+            PaginationMeta {
+                page: 1,
+                page_size: total.max(1),
+                total,
+                total_pages: usize::from(total > 0),
+            },
+        )
+    };
     let mut page_amounts: BTreeMap<String, f64> = BTreeMap::new();
     let mut page_total = 0.0;
     for row in &rows {
@@ -315,25 +358,7 @@ pub fn compute_fee_head_wise_all_rows_with_latest_plates(
     extra_users: &[DatabaseResource],
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> FeeHeadWiseResponse {
-    let mut full_q = query.clone();
-    full_q.page = Some(1);
-    full_q.page_size = Some(200_000);
-    let page_resp = compute_fee_head_wise_report_with_latest_plates(
-        &full_q,
-        caller,
-        index,
-        extra_users,
-        latest_plates,
-    );
-    // Note paginate caps to max_page_size 200; for export fetch unpaginated rows cleanly:
-    let _ = page_resp;
-    compute_fee_head_wise_unpaginated_with_latest_plates(
-        query,
-        caller,
-        index,
-        extra_users,
-        latest_plates,
-    )
+    compute_fee_head_wise_core(query, caller, index, extra_users, latest_plates, false)
 }
 
 pub fn compute_fee_head_wise_unpaginated(
@@ -352,83 +377,5 @@ pub fn compute_fee_head_wise_unpaginated_with_latest_plates(
     extra_users: &[DatabaseResource],
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> FeeHeadWiseResponse {
-    let mut res = compute_fee_head_wise_report_with_latest_plates(
-        query,
-        caller,
-        index,
-        extra_users,
-        latest_plates,
-    );
-    if res.pagination.total > res.rows.len() {
-        // Re-collect unpaginated rows when total exceeds 200
-        let dr = DateRangeFilter::parse(query.date_from.as_deref(), query.date_to.as_deref());
-        if !dr.invalid_range {
-            let basis = DateBasis::from_opt(query.date_basis.as_deref());
-            let eff_branch = caller.effective_branch_lower(query.branch.as_deref());
-            let fy_canon = query
-                .fiscal_year
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-                .map(canonical_fiscal_year_short);
-            let user_match = build_user_filter_aliases(query.user.as_deref(), index, extra_users);
-            let mut matched: Vec<&ProjectedReceipt> = index
-                .receipts
-                .values()
-                .filter(|r| {
-                    matches_status_filter(r, query.status.as_deref(), true)
-                        && matches_payment_method_filter(r, query.payment_method.as_deref())
-                        && fy_canon
-                        .as_ref()
-                        .is_none_or(|fy| r.fiscal_year_canonical == *fy)
-                        && caller.matches_receipt(r, eff_branch.as_deref())
-                        && user_match.as_ref().is_none_or(|um| um.matches(r))
-                        && receipt_matches_fee_head(r, query.fee_head.as_deref())
-                        && dr.matches_receipt(r, basis, false)
-                })
-                .map(|arc| arc.as_ref())
-                .collect();
-            matched.sort_by(|a, b| {
-                b.billing_date
-                    .cmp(&a.billing_date)
-                    .then_with(|| b.receipt_number.cmp(&a.receipt_number))
-                    .then_with(|| b.receipt_id.cmp(&a.receipt_id))
-            });
-            res.rows = matched
-                .iter()
-                .map(|r| {
-                    let mut row_amounts = BTreeMap::new();
-                    for item in &r.items {
-                        let key = if !item.fee_head_id.is_empty() {
-                            item.fee_head_id.clone()
-                        } else {
-                            item.fee_title_norm.clone()
-                        };
-                        if !key.is_empty() {
-                            let val = if r.is_paid { item.amount } else { 0.0 };
-                            *row_amounts.entry(key).or_insert(0.0) += val;
-                        }
-                    }
-                    for v in row_amounts.values_mut() {
-                        *v = round2(*v);
-                    }
-                    FeeHeadWiseRow {
-                        receipt_id: r.receipt_id.to_string(),
-                        receipt_number: r.receipt_number.clone(),
-                        billing_date: r.billing_date_str.clone(),
-                        vehicle_number: resolve_receipt_display_vehicle_number(r, latest_plates),
-                        vehicle_type: r.vehicle_type.clone(),
-                        customer_name: r.customer_name.clone(),
-                        operator_name: r.operator_name.clone(),
-                        phone: r.customer_phone.clone(),
-                        address: r.address.clone(),
-                        note: r.note.clone(),
-                        total_amount: if r.is_paid { round2(r.total_amount) } else { 0.0 },
-                        amounts: row_amounts,
-                    }
-                })
-                .collect();
-        }
-    }
-    res
+    compute_fee_head_wise_core(query, caller, index, extra_users, latest_plates, false)
 }

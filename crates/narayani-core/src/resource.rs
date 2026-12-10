@@ -164,6 +164,7 @@ pub struct BranchConflict {
     pub existing_id: Option<i32>,
     pub matched_code: Option<String>,
     pub matched_name: Option<String>,
+    pub sangh_branch: Option<String>,
 }
 
 impl std::fmt::Display for BranchConflict {
@@ -177,6 +178,9 @@ impl std::fmt::Display for BranchConflict {
             (None, Some(n)) => write!(f, "BranchResource conflict: name '{n}' already exists"),
             (None, None) => write!(f, "BranchResource conflict: duplicate branch"),
         }?;
+        if let Some(ref branch) = self.sangh_branch {
+            write!(f, " in tenant '{branch}'")?;
+        }
         if let Some(id) = self.existing_id {
             write!(f, " (existing id {id})")?;
         }
@@ -197,11 +201,69 @@ fn extract_trimmed_non_empty_str(inner: &serde_json::Value, keys: &[&str]) -> Op
 }
 
 pub fn extract_branch_code(inner: &serde_json::Value) -> Option<String> {
-    extract_trimmed_non_empty_str(inner, &["code", "Code", "branchCode", "BranchCode"])
+    for key in ["code", "Code", "branchCode", "BranchCode"] {
+        if let Some(s) = crate::normalize::extract_string_or_int(inner.get(key)) {
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
 }
 
 pub fn extract_branch_name(inner: &serde_json::Value) -> Option<String> {
     extract_trimmed_non_empty_str(inner, &["name", "Name", "branchName", "BranchName"])
+}
+
+/// Validates required fields on a `BranchResource.inner_content` payload for create/update:
+/// requires a non-empty `code` and a non-null, non-empty `billingEntityIds` array of valid IDs.
+pub fn validate_branch_resource_payload(inner: &serde_json::Value) -> Result<(), String> {
+    if !inner.is_object() {
+        return Err("BranchResource inner_content must be a JSON object".to_string());
+    }
+    if extract_branch_code(inner).is_none() {
+        return Err("BranchResource requires a non-empty 'code'".to_string());
+    }
+    let entities_val = inner
+        .get("billingEntityIds")
+        .or_else(|| inner.get("billing_entity_ids"));
+    let Some(arr) = entities_val.and_then(serde_json::Value::as_array) else {
+        return Err(
+            "BranchResource requires a non-null, non-empty 'billingEntityIds' array".to_string(),
+        );
+    };
+    if arr.is_empty() {
+        return Err(
+            "BranchResource 'billingEntityIds' cannot be empty; at least one billing entity ID is required"
+                .to_string(),
+        );
+    }
+    let all_valid = arr.iter().all(|v| match v {
+        serde_json::Value::Number(n) => n.as_i64().is_some() || n.as_u64().is_some(),
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        _ => false,
+    });
+    if !all_valid {
+        return Err(
+            "BranchResource 'billingEntityIds' must contain valid non-empty billing entity IDs"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn branches_share_tenant_scope(
+    left: Option<&str>,
+    right: Option<&str>,
+) -> bool {
+    match (
+        left.map(str::trim).filter(|s| !s.is_empty()),
+        right.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (None, None) => true,
+        (Some(l), Some(r)) => crate::tenant::sangh_branch_list_matches(l, r),
+        _ => false,
+    }
 }
 
 pub fn find_branch_resource_conflict<'a, I>(
@@ -221,6 +283,7 @@ where
     if cand_code.is_none() && cand_name.is_none() {
         return None;
     }
+    let cand_branch = crate::tenant::extract_sangh_branch_from_resource(candidate);
     let cand_code_l = cand_code.as_deref().map(str::to_lowercase);
     let cand_name_l = cand_name.as_deref().map(str::to_lowercase);
 
@@ -231,6 +294,10 @@ where
         let Some(other_inner) = other.inner_content.as_ref().filter(|v| !v.is_null()) else {
             continue;
         };
+        let other_branch = crate::tenant::extract_sangh_branch_from_resource(other);
+        if !branches_share_tenant_scope(cand_branch.as_deref(), other_branch.as_deref()) {
+            continue;
+        }
         let other_code_l = extract_branch_code(other_inner).map(|s| s.to_lowercase());
         let other_name_l = extract_branch_name(other_inner).map(|s| s.to_lowercase());
 
@@ -248,6 +315,90 @@ where
                 existing_id: other.id,
                 matched_code,
                 matched_name,
+                sangh_branch: cand_branch.or(other_branch),
+            });
+        }
+    }
+
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingSanghCodeConflict {
+    pub existing_id: Option<i32>,
+    pub sangh_code: String,
+    pub existing_sangh_branch: Option<String>,
+}
+
+impl std::fmt::Display for SettingSanghCodeConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SettingResource conflict: sanghCode '{}' already exists",
+            self.sangh_code
+        )?;
+        if let Some(ref branch) = self.existing_sangh_branch {
+            write!(f, " for tenant '{branch}'")?;
+        }
+        if let Some(id) = self.existing_id {
+            write!(f, " (existing id {id})")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn extract_setting_sangh_code(inner: &serde_json::Value) -> Option<String> {
+    for key in ["sanghCode", "sangh_code", "SANGH_CODE"] {
+        if let Some(s) = crate::normalize::extract_string_or_int(inner.get(key)) {
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+pub fn setting_has_explicit_empty_sangh_code(inner: &serde_json::Value) -> bool {
+    let Some(map) = inner.as_object() else {
+        return false;
+    };
+    let has_key = ["sanghCode", "sangh_code", "SANGH_CODE"]
+        .iter()
+        .any(|k| map.contains_key(*k));
+    has_key && extract_setting_sangh_code(inner).is_none()
+}
+
+pub fn find_setting_sangh_code_conflict<'a, I>(
+    candidate: &DatabaseResource,
+    exclude_id: Option<i32>,
+    existing: I,
+) -> Option<SettingSanghCodeConflict>
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    let inner = candidate
+        .inner_content
+        .as_ref()
+        .filter(|v| !v.is_null())?;
+    let cand_code = extract_setting_sangh_code(inner)?;
+    let cand_code_l = cand_code.to_lowercase();
+
+    for other in existing {
+        if exclude_id.is_some() && other.id == exclude_id {
+            continue;
+        }
+        let Some(other_inner) = other.inner_content.as_ref().filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(other_code_l) = extract_setting_sangh_code(other_inner).map(|s| s.to_lowercase())
+        else {
+            continue;
+        };
+        if other_code_l == cand_code_l {
+            return Some(SettingSanghCodeConflict {
+                existing_id: other.id,
+                sangh_code: cand_code,
+                existing_sangh_branch: crate::tenant::extract_sangh_branch_from_resource(other),
             });
         }
     }

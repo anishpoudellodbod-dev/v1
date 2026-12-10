@@ -7,7 +7,8 @@ use futures_util::stream;
 pub use narayani_billing::lodbod::*;
 pub use narayani_integrations::send_payment_update_to_lodbod;
 use narayani_pdf_pubsub::{
-    BranchPdfRenderer, FileUploadPdfStorage, PdfPubSubBroker, PdfRenderJob, PdfRenderStatus,
+    BranchPdfRenderer, BranchReceiptTemplate, BranchTemplateManifest, BranchTemplateRegistry,
+    FileUploadPdfStorage, PdfPubSubBroker, PdfRenderJob, PdfRenderStatus,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -17,6 +18,166 @@ static IDEMPOTENCY_STORE: OnceLock<narayani_billing::IdempotencyCache<SubmitVehi
 static RECONCILIATION_STORE: OnceLock<RwLock<HashMap<String, Vec<VehiclePaymentResult>>>> = OnceLock::new();
 static RECEIPT_COUNTER: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
 static PDF_BROKER: OnceLock<Arc<PdfPubSubBroker>> = OnceLock::new();
+static PDF_TEMPLATE_REGISTRY: OnceLock<Arc<RwLock<BranchTemplateRegistry>>> = OnceLock::new();
+
+pub fn get_pdf_template_registry() -> &'static Arc<RwLock<BranchTemplateRegistry>> {
+    PDF_TEMPLATE_REGISTRY.get_or_init(|| Arc::new(RwLock::new(BranchTemplateRegistry::default_registry())))
+}
+
+pub fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    let raw_b64 = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((_, data_part)) = rest.split_once(";base64,") else {
+            return Err("Invalid base64 data URI (expected ';base64,')".to_string());
+        };
+        data_part
+    } else {
+        trimmed
+    };
+
+    let mut clean: Vec<u8> = Vec::with_capacity(raw_b64.len());
+    for b in raw_b64.bytes() {
+        if !b.is_ascii_whitespace() {
+            clean.push(b);
+        }
+    }
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clean.len() % 4 != 0 {
+        return Err("Invalid base64 length".to_string());
+    }
+
+    let decode_val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("Invalid base64 character '{}'", b as char)),
+        }
+    };
+
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == clean.len() / 4;
+        let pad = match (chunk[2], chunk[3]) {
+            (b'=', b'=') => 2,
+            (c, b'=') if c != b'=' => 1,
+            (c, d) if c != b'=' && d != b'=' => 0,
+            _ => return Err("Invalid base64 padding".to_string()),
+        };
+        if pad > 0 && !is_last {
+            return Err("Unexpected '=' padding before end of base64 stream".to_string());
+        }
+        let v0 = decode_val(chunk[0])?;
+        let v1 = decode_val(chunk[1])?;
+        let v2 = if pad >= 2 { 0 } else { decode_val(chunk[2])? };
+        let v3 = if pad >= 1 { 0 } else { decode_val(chunk[3])? };
+
+        out.push((v0 << 2) | (v1 >> 4));
+        if pad < 2 {
+            out.push((v1 << 4) | (v2 >> 2));
+        }
+        if pad < 1 {
+            out.push((v2 << 6) | v3);
+        }
+    }
+    Ok(out)
+}
+
+pub fn register_branch_pdf_template(template: BranchReceiptTemplate) -> Result<usize, String> {
+    let mut guard = get_pdf_template_registry()
+        .write()
+        .map_err(|_| "PDF template registry lock poisoned".to_string())?;
+    Ok(guard.register_or_replace(template))
+}
+
+pub fn unregister_branch_pdf_template(sangh_branch: &str) -> bool {
+    let Ok(mut guard) = get_pdf_template_registry().write() else {
+        return false;
+    };
+    guard.unregister(sangh_branch)
+}
+
+pub fn resolve_registered_pdf_template_for_branch(
+    sangh_branch: &str,
+) -> Option<BranchReceiptTemplate> {
+    let guard = get_pdf_template_registry().read().ok()?;
+    guard.get_exact(sangh_branch).cloned()
+}
+
+pub fn parse_branch_pdf_template_from_setting_inner(
+    inner: &Value,
+) -> Result<Option<BranchReceiptTemplate>, String> {
+    let is_pdf_doc = inner
+        .get("key")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.trim().eq_ignore_ascii_case("pdf-template"))
+        || inner.get("pdfTemplate").is_some();
+    if !is_pdf_doc {
+        return Ok(None);
+    }
+
+    let container = inner.get("pdfTemplate").unwrap_or(inner);
+    let manifest_val = container.get("manifest").unwrap_or(container);
+    let mut manifest: BranchTemplateManifest = serde_json::from_value(manifest_val.clone())
+        .map_err(|e| format!("Invalid pdfTemplate manifest: {e}"))?;
+    if manifest.branch_name.trim().is_empty() {
+        if let Some(sb) = narayani_core::extract_sangh_branch_from_value(inner) {
+            manifest.branch_name = sb;
+        }
+    }
+    if manifest.branch_slug.trim().is_empty() && !manifest.branch_name.trim().is_empty() {
+        manifest.branch_slug = narayani_core::normalize_tenant_slug(&manifest.branch_name);
+    }
+    if manifest.branch_name.trim().is_empty() || manifest.branch_slug.trim().is_empty() {
+        return Err("pdfTemplate manifest requires branchName/branchSlug".to_string());
+    }
+
+    let logo_b64 = container
+        .get("logoBase64")
+        .or_else(|| container.get("logo_base64"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let logo_bytes = match logo_b64 {
+        Some(raw) => Some(decode_base64_bytes(raw)?),
+        None => None,
+    };
+    let tpl = BranchReceiptTemplate::from_manifest_and_logo(manifest, logo_bytes.as_deref())?;
+    Ok(Some(tpl))
+}
+
+pub fn hydrate_branch_pdf_templates_from_cache(cache: &crate::cache::Cache) -> usize {
+    let Ok(settings) = cache.read_all(ResourceName::SettingResource) else {
+        return 0;
+    };
+    let mut sorted: Vec<&DatabaseResource> = settings;
+    sorted.sort_by_key(|r| r.id.unwrap_or(0));
+    let mut count = 0usize;
+    for res in sorted {
+        let Some(inner) = res.inner_content.as_ref() else {
+            continue;
+        };
+        match parse_branch_pdf_template_from_setting_inner(inner) {
+            Ok(Some(tpl)) => {
+                if register_branch_pdf_template(tpl).is_ok() {
+                    count += 1;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "Warning: skipping malformed PDF template SettingResource {:?}: {err}",
+                    res.id
+                );
+            }
+        }
+    }
+    count
+}
 
 pub fn parse_forced_query_param(req: &HttpRequest) -> Option<bool> {
     for pair in req.query_string().split('&') {
@@ -179,7 +340,9 @@ pub fn init_pdf_pubsub_workers(worker_count: usize) {
     let _ = PDF_BROKER.get_or_init(|| {
         Arc::new(PdfPubSubBroker::start_workers(
             worker_count,
-            Arc::new(BranchPdfRenderer::default_renderer()),
+            Arc::new(BranchPdfRenderer::new_shared(Arc::clone(
+                get_pdf_template_registry(),
+            ))),
             Arc::new(build_pdf_storage()),
         ))
     });
@@ -193,7 +356,9 @@ fn get_pdf_broker() -> &'static Arc<PdfPubSubBroker> {
             .max(2);
         Arc::new(PdfPubSubBroker::start_workers(
             count,
-            Arc::new(BranchPdfRenderer::default_renderer()),
+            Arc::new(BranchPdfRenderer::new_shared(Arc::clone(
+                get_pdf_template_registry(),
+            ))),
             Arc::new(build_pdf_storage()),
         ))
     })
@@ -616,7 +781,7 @@ async fn resolve_single_vehicle_billing_details(
         }
     }
 
-    let ((resolved_outcome, has_sangh_rules, selected_fy), cache_update) = {
+    let ((resolved_outcome, has_sangh_rules), cache_update) = {
         let cache = s_data.cache.read().await;
         let default_sangh = crate::settings::resolve_tqms_sangh_branch_from_cache(&cache)
             .unwrap_or_else(|| REQUIRED_STHANIYA_BRANCH.to_string());
@@ -751,23 +916,70 @@ async fn resolve_single_vehicle_billing_details(
                 .unwrap_or(q_num)
                 .to_string();
 
-            let paid_history = cache
+            let settings = cache
+                .read_all(ResourceName::SettingResource)
+                .unwrap_or_default();
+            let billing_rules = cache
+                .read_all(ResourceName::BillingRuleResource)
+                .unwrap_or_default();
+            let (mut hist_vids, mut hist_plates) =
+                collect_vehicle_history_identities(&cache, &actual_id, &actual_num);
+            let (q_hist_vids, q_hist_plates) =
+                collect_vehicle_history_identities(&cache, q_id, q_num);
+            hist_vids.extend(q_hist_vids);
+            hist_plates.extend(q_hist_plates);
+
+            let is_deregistered = inner
+                .get("Registration")
+                .and_then(|r| r.get("Status"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("DEREGISTERED"));
+            let is_blacklisted = is_vehicle_blacklisted(&inner) || cached_is_blacklisted;
+            let owners = resolve_owners_from_inner(&inner);
+            let is_eligible = !is_deregistered && !is_blacklisted && owners.is_some();
+
+            let v_details = if is_eligible {
+                let vtype = inner.get("VehicleType").cloned();
+                Some(serde_json::json!({
+                    "vehicleCategory": vtype.clone().unwrap_or_else(|| Value::String("Vehicle".to_string())),
+                    "vehicleType": vtype.unwrap_or_else(|| Value::String("Commercial".to_string()))
+                }))
+            } else {
+                None
+            };
+
+            let bills_iter = cache
                 .cache
                 .get(&ResourceName::BillResource)
-                .map(|bm| {
-                    extract_payment_history_for_branch_from_iter(
-                        &actual_id,
-                        &actual_num,
-                        Some(requested_branch),
-                        bm.values(),
-                    )
-                })
-                .unwrap_or_default();
+                .into_iter()
+                .flat_map(|bm| bm.values());
 
-            (inner, actual_id, actual_num, cached_is_blacklisted, paid_history)
+            let (paid_history, fees) = build_payment_history_and_applicable_fees(
+                &actual_id,
+                &actual_num,
+                Some(requested_branch),
+                &hist_vids,
+                &hist_plates,
+                bills_iter,
+                &settings,
+                &billing_rules,
+                v_details,
+                Some(selected_fy.clone()),
+                is_eligible,
+            );
+
+            (
+                inner,
+                actual_id,
+                actual_num,
+                is_eligible,
+                owners,
+                fees,
+                paid_history,
+            )
         });
 
-        ((outcome, has_sangh_rules, selected_fy), cache_update)
+        ((outcome, has_sangh_rules), cache_update)
     };
 
     if let Some((cache_id, updated_res)) = cache_update {
@@ -778,7 +990,8 @@ async fn resolve_single_vehicle_billing_details(
             .write(ResourceName::VehicleResource, cache_id, updated_res);
     }
 
-    let Some((inner, actual_id, actual_num, cached_is_blacklisted, paid_history)) = resolved_outcome
+    let Some((inner, actual_id, actual_num, is_eligible, owners, fees, paid_history)) =
+        resolved_outcome
     else {
         return Ok(VehicleBillingDetails {
             vehicle_id: q_id.to_string(),
@@ -798,30 +1011,10 @@ async fn resolve_single_vehicle_billing_details(
         return Err(VehicleBillingDetailsError::BranchUnavailable);
     };
 
-    let is_deregistered = inner
-        .get("Registration")
-        .and_then(|r| r.get("Status"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.eq_ignore_ascii_case("DEREGISTERED"));
-
-    let is_blacklisted = is_vehicle_blacklisted(&inner) || cached_is_blacklisted;
-    let owners = resolve_owners_from_inner(&inner);
-    let is_eligible = !is_deregistered && !is_blacklisted && owners.is_some();
     let vehicle_status = if is_eligible {
         "ELIGIBLE".to_string()
     } else {
         "INELIGIBLE".to_string()
-    };
-
-    let fees = if is_eligible {
-        let vtype = inner.get("VehicleType").cloned();
-        let v_details = Some(serde_json::json!({
-            "vehicleCategory": vtype.clone().unwrap_or_else(|| Value::String("Vehicle".to_string())),
-            "vehicleType": vtype.unwrap_or_else(|| Value::String("Commercial".to_string()))
-        }));
-        generate_applicable_fees(v_details, Some(selected_fy), &paid_history)
-    } else {
-        vec![]
     };
 
     let (is_sample_billing_data, sample_source_branch, message) = if is_eligible && !has_sangh_rules
@@ -1001,6 +1194,31 @@ pub async fn get_vehicle_billing_details(
             },
             request_id: req_id,
         });
+    }
+
+    let required_buckets = [
+        ResourceName::BillResource,
+        ResourceName::SettingResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::VehicleHistoryResource,
+    ];
+    for bucket in required_buckets {
+        let needs_load = {
+            let cache = s_data.cache.read().await;
+            !cache.is_fully_loaded(bucket)
+                && cache.cache.get(&bucket).is_none_or(|m| m.is_empty())
+        };
+        if needs_load {
+            if let Ok(items) = s_data.db.read_all_resource(bucket).await {
+                let mut cache = s_data.cache.write().await;
+                for item in items {
+                    if let Some(id) = item.id {
+                        cache.write(bucket, id, item);
+                    }
+                }
+                cache.mark_fully_loaded(bucket);
+            }
+        }
     }
 
     let mut results: Vec<VehicleBillingDetails> = Vec::with_capacity(body.vehicles.len());
@@ -1822,11 +2040,19 @@ pub async fn submit_vehicle_payment(
                     let existing_bills = cache
                         .read_all(ResourceName::BillResource)
                         .unwrap_or_default();
-                    validate_monthly_payment_sequence(
+                    let settings = cache
+                        .read_all(ResourceName::SettingResource)
+                        .unwrap_or_default();
+                    let billing_rules = cache
+                        .read_all(ResourceName::BillingRuleResource)
+                        .unwrap_or_default();
+                    validate_monthly_payment_sequence_with_context(
                         &probe_bill,
                         existing_bills,
                         &hist_vids,
                         &hist_norms,
+                        &settings,
+                        &billing_rules,
                     )
                     .err()
                 } else {
@@ -2191,6 +2417,7 @@ pub async fn submit_vehicle_payment(
         .write(ResourceName::BillResource, created_id, db_res_with_id.clone());
     crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, created_id, false)
         .await;
+    let _ = crate::views::ensure_member_number_for_bill(&s_data, &db_res_with_id).await;
     dispatch_bill_payment_webhook(
         &s_data,
         &db_res_with_id,
@@ -3090,11 +3317,19 @@ pub async fn create_bill(
                         let existing_bills = cache
                             .read_all(ResourceName::BillResource)
                             .unwrap_or_default();
-                        if let Err(violations) = validate_monthly_payment_sequence(
+                        let settings = cache
+                            .read_all(ResourceName::SettingResource)
+                            .unwrap_or_default();
+                        let billing_rules = cache
+                            .read_all(ResourceName::BillingRuleResource)
+                            .unwrap_or_default();
+                        if let Err(violations) = validate_monthly_payment_sequence_with_context(
                             candidate_inner,
                             existing_bills,
                             &hist_vids,
                             &hist_norms,
+                            &settings,
+                            &billing_rules,
                         ) {
                             rule_err = Some(CreateBillRuleError::OutstandingPreviousPeriods(
                                 violations,
@@ -3223,6 +3458,7 @@ pub async fn create_bill(
     resource.id = Some(id);
     s_data.cache.write().await.write(ResourceName::BillResource, id, resource.clone());
     crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, id, false).await;
+    let _ = crate::views::ensure_member_number_for_bill(&s_data, &resource).await;
     dispatch_bill_payment_webhook(&s_data, &resource, LODBOD_EVENT_PAYMENT_RECORDED, false).await;
     println!("Created new bill with id: {}", id);
     println!("Starting audit log for bill id: {}", id);
@@ -3709,6 +3945,29 @@ pub async fn rollback_bill(
         .get::<crate::auth::Claims>()
         .map(|c| c.sub.clone())
         .unwrap_or_else(|| "admin@narayanisangh.com".to_string());
+
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    if !tenant_ctx.is_unrestricted_all_branches() {
+        if let Ok(bill_id) = log_or_bill_id.trim().parse::<i32>() {
+            let allowed = {
+                let cache = s_data.cache.read().await;
+                cache
+                    .read_ref(ResourceName::BillResource, bill_id)
+                    .is_none_or(|b| tenant_ctx.allows_resource(b))
+            };
+            if !allowed {
+                let denied = crate::permissions::build_tenant_denied_body(
+                    "Forbidden: cannot rollback a bill outside your assigned sanghBranch tenant.",
+                    Some("BillResource"),
+                    Some(crate::permissions::action::VOID),
+                    None,
+                    Vec::new(),
+                    false,
+                );
+                return api_forbidden_from_body("TENANT_ACCESS_DENIED", denied, &req);
+            }
+        }
+    }
 
     match crate::log::rollback_action(&log_or_bill_id, &admin_user, &s_data).await {
         Ok(restored_resource) => {
@@ -11220,5 +11479,310 @@ mod tests {
         )
         .await;
         assert_eq!(resp_ps_forced.status(), StatusCode::CREATED);
+    }
+
+    #[actix_web::test]
+    async fn test_billing_details_excludes_counter_paid_durations_history_aliases_and_unrelated_fees() {
+        let s_data = create_mock_server_data().await;
+        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::SettingResource,
+                1,
+                DatabaseResource {
+                    id: Some(1),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "schemaVersion": 1,
+                        "fiscalYear": { "activeFiscalYears": ["2082/2083"] },
+                        "billing": {
+                            "arrears": {
+                                "monthlyPaid": {
+                                    "enabled": true,
+                                    "fiscalYear": "2082/83",
+                                    "billingRuleId": "45",
+                                    "feeHeadId": "148"
+                                },
+                                "paidExpired": {
+                                    "enabled": true,
+                                    "billingRuleId": "5"
+                                }
+                            }
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                45,
+                DatabaseResource {
+                    id: Some(45),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "id": "45",
+                        "name": "Sadahitkosh Monthly",
+                        "feeHeadId": "148",
+                        "billingPeriodType": "MONTH",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                35998,
+                DatabaseResource {
+                    id: Some(35998),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": "35998",
+                        "VehicleNumber": "Province-4-23-45-GA-3321",
+                        "VehicleType": "Tipper 10 wheeler 25 ton",
+                        "SanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Akmar Khatun Dhuniya", "Phone": "9806911612" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            // VehicleHistoryResource linking old plate "Ga Pra-23-45-GA-3320" -> new plate "Province-4-23-45-GA-3321"
+            let mut chain = crate::vehicle_history::VehicleHistoryChain::new("VHIST-35998".to_string());
+            let old_s = serde_json::json!({ "VehicleId": "35998", "VehicleNumber": "Ga Pra-23-45-GA-3320" });
+            let new_s = serde_json::json!({ "VehicleId": "35998", "VehicleNumber": "Province-4-23-45-GA-3321" });
+            chain.prepend_node(
+                crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+                Some(35998),
+                Some(&old_s),
+                Some(&new_s),
+                None,
+                None,
+            );
+            cache.write(
+                ResourceName::VehicleHistoryResource,
+                35998,
+                DatabaseResource {
+                    id: Some(35998),
+                    resource_name: Some(ResourceName::VehicleHistoryResource),
+                    inner_content: Some(chain.to_json_value()),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+
+            // 1. Accident insurance bill -> must NOT mark FEE-01 or FEE-02 paid!
+            cache.write(
+                ResourceName::BillResource,
+                37,
+                DatabaseResource {
+                    id: Some(37),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(serde_json::json!({
+                        "receiptNumber": "REC-000037",
+                        "billingDate": "2026-11-01",
+                        "fiscalYear": "2082/2083",
+                        "paymentMethod": "नगद",
+                        "status": "PAID",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicle": { "id": "35998", "vehicleNumber": "Province-4-23-45-GA-3321" },
+                        "items": [{ "title": "यातायात मजदुर दुर्घटना बिमा", "amount": 1000.0, "ruleId": "1" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            // 2. Counter membership renewal bill -> MUST mark FEE-02 paid
+            cache.write(
+                ResourceName::BillResource,
+                34,
+                DatabaseResource {
+                    id: Some(34),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(serde_json::json!({
+                        "receiptNumber": "MAIN.034",
+                        "billingDate": "2025-09-01",
+                        "periodEnd": "2026-07-16",
+                        "fiscalYear": "2082/2083",
+                        "paymentMethod": "नगद",
+                        "status": "PAID",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicle": { "id": "35998", "vehicleNumber": "Province-4-23-45-GA-3321" },
+                        "items": [
+                            { "title": "सदस्यता नविकरण शूल्क", "amount": 500.0, "ruleId": "5" },
+                            { "title": "यातायात मजदुर दुर्घटना बिमा", "amount": 1000.0, "ruleId": "2" }
+                        ]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            // 3. Counter monthly bill under OLD plate + integer vehicle.id + SettingResource monthlyPaid ruleId "45"
+            //    covering 2082-04..2082-06 ("2082-04-01" .. "2082-06-30")
+            cache.write(
+                ResourceName::BillResource,
+                330,
+                DatabaseResource {
+                    id: Some(330),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(serde_json::json!({
+                        "receiptNumber": "MAIN.330",
+                        "billingDate": "2025-07-20",
+                        "periodStart": "2082-04-01",
+                        "periodEnd": "2082-06-30",
+                        "billingMonths": 3,
+                        "fiscalYear": "2082/2083",
+                        "paymentMethod": "CASH",
+                        "status": "PAID",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicle": { "id": 999999, "vehicleNumber": "Ga Pra-23-45-GA-3320" },
+                        "items": [{ "title": "Monthly Levy", "amount": 6000.0, "ruleId": "45" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            // 4. DELETED bill for 2082-07 & Other-branch bill for 2082-08 must be IGNORED
+            cache.write(
+                ResourceName::BillResource,
+                331,
+                DatabaseResource {
+                    id: Some(331),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(serde_json::json!({
+                        "status": "DELETED",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicle": { "id": "35998", "vehicleNumber": "Province-4-23-45-GA-3321" },
+                        "items": [{ "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "FEE-01", "periodId": "2082-07" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                332,
+                DatabaseResource {
+                    id: Some(332),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(serde_json::json!({
+                        "status": "PAID",
+                        "sanghBranch": "Other Branch",
+                        "vehicle": { "id": "35998", "vehicleNumber": "Province-4-23-45-GA-3321" },
+                        "items": [{ "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "FEE-01", "periodId": "2082-08" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Other Branch".to_string()),
+                },
+            );
+            // 5. Mark caches as loaded so test doesn't query dummy postgres on read_all
+            for b in [
+                ResourceName::BillResource,
+                ResourceName::SettingResource,
+                ResourceName::BillingRuleResource,
+                ResourceName::VehicleHistoryResource,
+            ] {
+                cache.mark_fully_loaded(b);
+            }
+        }
+
+        let resp = get_vehicle_billing_details(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(GetVehicleBillingDetailsRequest {
+                vehicles: vec![LodbodVehicleQuery {
+                    vehicle_id: "35998".to_string(),
+                    sthaniya_branch: "Loadboard sthaniya".to_string(),
+                    vehicle_number: "Province-4-23-45-GA-3321".to_string(),
+                }],
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let parsed: ApiResponse<Vec<VehicleBillingDetails>> = serde_json::from_slice(
+            &actix_web::body::to_bytes(resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+
+        let d = &parsed.data[0];
+        // Months 2082-04, 2082-05, 2082-06 are excluded -> 9 unpaid months starting at 2082-07!
+        assert_eq!(d.fees[0].periods.len(), 9);
+        assert_eq!(d.fees[0].periods[0].period_id, "2082-07");
+        assert!(!d.fees[0].periods.iter().any(|p| p.period_id == "2082-04" || p.period_id == "2082-05" || p.period_id == "2082-06"));
+        // Yearly FEE-02 marked paid by BILL-34
+        assert!(d.fees[1].periods.is_empty());
+
+        // paymentHistory reports real billingPeriod & dueDate for BILL-330 instead of "2083-06" / "2026-10-31"
+        let hist_330 = d
+            .payment_history
+            .iter()
+            .find(|h| h.billing_id == "BILL-330")
+            .expect("BILL-330 matched across VehicleHistoryResource");
+        assert_eq!(hist_330.billing_period, "2082-04, 2082-05, 2082-06");
+        assert_eq!(hist_330.due_date.as_deref(), Some("2082-06-30"));
+
+        // Paying the first unpaid month returned by billing-details (2082-07) via Lodbod submit_vehicle_payment
+        // MUST succeed sequentially WITHOUT ?forced=true because counter bill BILL-330 satisfied 2082-04..06!
+        let next_pay_resp = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .uri("/api/integrations/lodbod/v1/payments/vehicle-receipts")
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(SubmitVehiclePaymentRequest {
+                lodbod_payment_reference_id: format!("LB-NEXT-07-{uniq}"),
+                esewa_transaction_id: format!("ESW-NEXT-07-{uniq}"),
+                payment_verified_by: "LODBOD".to_string(),
+                payment_verified_at: "2025-10-20T12:00:00+05:45".to_string(),
+                vehicle_id: "35998".to_string(),
+                vehicle_number: "Province-4-23-45-GA-3321".to_string(),
+                paid_amount: "2000.00".to_string(),
+                currency: "NPR".to_string(),
+                selected_fees: vec![SelectedFee {
+                    fee_id: "FEE-01".to_string(),
+                    fee_title: "Sadahitkosh Sulka".to_string(),
+                    fiscal_year: "2082/2083".to_string(),
+                    billing_period_type: "MONTH".to_string(),
+                    amount: None,
+                    periods: vec![SelectedFeePeriod {
+                        period_id: "2082-07".to_string(),
+                        amount: "2000.00".to_string(),
+                    }],
+                }],
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(next_pay_resp.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(next_pay_resp.into_body()).await.unwrap();
+
+        // Now billing-details should start unpaid at 2082-08 (8 months left)!
+        let resp_after = get_vehicle_billing_details(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(GetVehicleBillingDetailsRequest {
+                vehicles: vec![LodbodVehicleQuery {
+                    vehicle_id: "35998".to_string(),
+                    sthaniya_branch: "Loadboard sthaniya".to_string(),
+                    vehicle_number: "Province-4-23-45-GA-3321".to_string(),
+                }],
+            }),
+            s_data,
+        )
+        .await;
+        assert_eq!(resp_after.status(), StatusCode::OK);
+        let parsed_after: ApiResponse<Vec<VehicleBillingDetails>> = serde_json::from_slice(
+            &actix_web::body::to_bytes(resp_after.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed_after.data[0].fees[0].periods.len(), 8);
+        assert_eq!(parsed_after.data[0].fees[0].periods[0].period_id, "2082-08");
     }
 }

@@ -1875,7 +1875,7 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex as AsyncMutex;
 
@@ -1887,6 +1887,8 @@ pub(crate) mod test_helpers {
         pub current_rls_is_super_admin: Option<String>,
         pub current_rls_sangh_branch: Option<String>,
         pub rls_history: Vec<(String, String)>,
+        pub member_number_sequences: BTreeMap<(String, String), i32>,
+        pub member_number_assignments: BTreeMap<(String, String), (String, String, i32, String)>,
     }
 
     impl MockDbState {
@@ -1935,19 +1937,39 @@ pub(crate) mod test_helpers {
         SelectAll(String),
         SelectById(String),
         SelectUserByEmail,
+        SelectUserConflictCandidates,
+        SelectBranchConflictCandidates,
+        SelectSettingConflictCandidates,
         SelectPermissionByUserId,
         SelectPermissionByTenantRole,
         Insert(String),
+        UnnestInsert(String),
         Update(String),
+        UnnestUpdate(String),
         Delete(String),
         SetConfig,
         ReportProjectionNoOp(Vec<u32>),
+        SelectAllMemberAssignments,
+        SelectMemberAssignment,
+        UpsertMemberSeqRegister,
+        UpsertMemberSeqNext,
+        InsertMemberAssignment,
     }
 
     fn classify_query(sql: &str) -> QueryKind {
         let lower = sql.trim().to_lowercase();
         if lower.starts_with("select set_config(") {
             QueryKind::SetConfig
+        } else if lower.contains("from member_number_assignments") && lower.contains("where tenant_slug") {
+            QueryKind::SelectMemberAssignment
+        } else if lower.contains("from member_number_assignments") {
+            QueryKind::SelectAllMemberAssignments
+        } else if lower.starts_with("insert into member_number_sequences") && lower.contains("greatest(") {
+            QueryKind::UpsertMemberSeqRegister
+        } else if lower.starts_with("insert into member_number_sequences") {
+            QueryKind::UpsertMemberSeqNext
+        } else if lower.starts_with("insert into member_number_assignments") {
+            QueryKind::InsertMemberAssignment
         } else if lower.starts_with("select id, inner_content, external_content") && lower.contains(" from ") {
             let after_from = lower.split(" from ").nth(1).unwrap_or("");
             let table = after_from
@@ -1958,8 +1980,14 @@ pub(crate) mod test_helpers {
                 .to_string();
             if lower.contains(" where id = ") {
                 QueryKind::SelectById(table)
-            } else if table == "userresource" && lower.contains("inner_content->>'email'") {
+            } else if table == "userresource" && lower.contains("inner_content->>'email'") && lower.contains("limit 1") {
                 QueryKind::SelectUserByEmail
+            } else if table == "userresource" && lower.contains("inner_content->>'email'") {
+                QueryKind::SelectUserConflictCandidates
+            } else if table == "branchresource" && lower.contains("inner_content->>'code'") {
+                QueryKind::SelectBranchConflictCandidates
+            } else if table == "settingresource" && lower.contains("inner_content->>'sanghcode'") {
+                QueryKind::SelectSettingConflictCandidates
             } else if table == "permissionresource" && lower.contains("inner_content->>'userid'") {
                 QueryKind::SelectPermissionByUserId
             } else if table == "permissionresource" && lower.contains("inner_content->>'tenantid'") {
@@ -1985,14 +2013,24 @@ pub(crate) mod test_helpers {
             QueryKind::ReportProjectionNoOp(vec![23, 23, 25, 25, 25, 701])
         } else if lower.starts_with("insert into report_vehicle_aliases") {
             QueryKind::ReportProjectionNoOp(vec![25, 25, 25, 25, 25, 25, 25])
+        } else if lower.starts_with("delete from report_vehicle_aliases") {
+            QueryKind::ReportProjectionNoOp(vec![25])
         } else if lower.starts_with("insert into ") {
             let after = lower.strip_prefix("insert into ").unwrap();
             let table = after.split_whitespace().next().unwrap_or("").to_string();
-            QueryKind::Insert(table)
+            if lower.contains("from unnest(") {
+                QueryKind::UnnestInsert(table)
+            } else {
+                QueryKind::Insert(table)
+            }
         } else if lower.starts_with("update ") {
             let after = lower.strip_prefix("update ").unwrap();
             let table = after.split_whitespace().next().unwrap_or("").to_string();
-            QueryKind::Update(table)
+            if lower.contains("from unnest(") {
+                QueryKind::UnnestUpdate(table)
+            } else {
+                QueryKind::Update(table)
+            }
         } else if lower.starts_with("delete from ") {
             let after = lower.strip_prefix("delete from ").unwrap();
             let table = after
@@ -2078,6 +2116,40 @@ pub(crate) mod test_helpers {
         }
         let json_slice = if bytes[0] == 1 { &bytes[1..] } else { &bytes[..] };
         serde_json::from_slice(json_slice).ok()
+    }
+
+    fn decode_pg_array_elems(raw: &Option<Vec<u8>>) -> Vec<Option<Vec<u8>>> {
+        let Some(bytes) = raw.as_ref() else {
+            return Vec::new();
+        };
+        if bytes.len() < 12 {
+            return Vec::new();
+        }
+        let ndim = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if ndim <= 0 || bytes.len() < 20 {
+            return Vec::new();
+        }
+        let len = i32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]).max(0) as usize;
+        let mut pos = 20usize;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            if pos + 4 > bytes.len() {
+                break;
+            }
+            let elen = i32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+            pos += 4;
+            if elen < 0 {
+                out.push(None);
+            } else {
+                let ulen = elen as usize;
+                if pos + ulen > bytes.len() {
+                    break;
+                }
+                out.push(Some(bytes[pos..pos + ulen].to_vec()));
+                pos += ulen;
+            }
+        }
+        out
     }
 
     fn build_data_row(cols: &[Option<Vec<u8>>]) -> Vec<u8> {
@@ -2207,7 +2279,10 @@ pub(crate) mod test_helpers {
                                             ]),
                                         );
                                     }
-                                    QueryKind::SelectUserByEmail | QueryKind::SelectPermissionByUserId => {
+                                    QueryKind::SelectUserByEmail
+                                    | QueryKind::SelectUserConflictCandidates
+                                    | QueryKind::SelectSettingConflictCandidates
+                                    | QueryKind::SelectPermissionByUserId => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25]));
                                         push_pg_msg(
                                             &mut resp_buf,
@@ -2220,7 +2295,8 @@ pub(crate) mod test_helpers {
                                             ]),
                                         );
                                     }
-                                    QueryKind::SelectPermissionByTenantRole => {
+                                    QueryKind::SelectBranchConflictCandidates
+                                    | QueryKind::SelectPermissionByTenantRole => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25, 25]));
                                         push_pg_msg(
                                             &mut resp_buf,
@@ -2245,11 +2321,31 @@ pub(crate) mod test_helpers {
                                             &build_row_desc(&[("id", 23, 4)]),
                                         );
                                     }
+                                    QueryKind::UnnestInsert(_) => {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b't',
+                                            &build_param_desc(&[3807, 3807, 1009, 3807]),
+                                        );
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[("id", 23, 4)]),
+                                        );
+                                    }
                                     QueryKind::Update(_) => {
                                         push_pg_msg(
                                             &mut resp_buf,
                                             b't',
                                             &build_param_desc(&[3802, 3802, 25, 23]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'n', &[]);
+                                    }
+                                    QueryKind::UnnestUpdate(_) => {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b't',
+                                            &build_param_desc(&[1007, 3807, 3807, 1009, 3807]),
                                         );
                                         push_pg_msg(&mut resp_buf, b'n', &[]);
                                     }
@@ -2261,7 +2357,7 @@ pub(crate) mod test_helpers {
                                         push_pg_msg(
                                             &mut resp_buf,
                                             b't',
-                                            &build_param_desc(&[25, 25]),
+                                            &build_param_desc(&[25, 25, 25]),
                                         );
                                         push_pg_msg(
                                             &mut resp_buf,
@@ -2269,11 +2365,59 @@ pub(crate) mod test_helpers {
                                             &build_row_desc(&[
                                                 ("set_config", 25, -1),
                                                 ("set_config", 25, -1),
+                                                ("set_config", 25, -1),
                                             ]),
                                         );
                                     }
                                     QueryKind::ReportProjectionNoOp(oids) => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(oids));
+                                        push_pg_msg(&mut resp_buf, b'n', &[]);
+                                    }
+                                    QueryKind::SelectAllMemberAssignments => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("tenant_slug", 25, -1),
+                                                ("vehicle_key", 25, -1),
+                                                ("sangh_code", 25, -1),
+                                                ("branch_code", 25, -1),
+                                                ("seq", 23, 4),
+                                                ("member_number", 25, -1),
+                                            ]),
+                                        );
+                                    }
+                                    QueryKind::SelectMemberAssignment => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25, 25]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[("member_number", 25, -1)]),
+                                        );
+                                    }
+                                    QueryKind::UpsertMemberSeqRegister => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25, 25, 23]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[("last_seq", 23, 4)]),
+                                        );
+                                    }
+                                    QueryKind::UpsertMemberSeqNext => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25, 25]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[("last_seq", 23, 4)]),
+                                        );
+                                    }
+                                    QueryKind::InsertMemberAssignment => {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b't',
+                                            &build_param_desc(&[25, 25, 25, 25, 23, 25]),
+                                        );
                                         push_pg_msg(&mut resp_buf, b'n', &[]);
                                     }
                                 }
@@ -2415,6 +2559,145 @@ pub(crate) mod test_helpers {
                                         push_pg_msg(&mut resp_buf, b'C', b"SELECT 0\0");
                                     }
                                 }
+                                QueryKind::SelectUserConflictCandidates => {
+                                    let target_email = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).trim().to_lowercase())
+                                        .unwrap_or_default();
+                                    let rows: Vec<DatabaseResource> = st
+                                        .tables
+                                        .get("userresource")
+                                        .into_iter()
+                                        .flat_map(|v| v.iter())
+                                        .filter(|r| {
+                                            st.row_visible_under_mock_rls(r)
+                                                && r.inner_content.as_ref().is_some_and(|c| {
+                                                    narayani_core::extract_user_email(c)
+                                                        .is_some_and(|e| e.eq_ignore_ascii_case(&target_email))
+                                                })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let count = rows.len();
+                                    for r in rows {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::SelectBranchConflictCandidates => {
+                                    let target_code = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).trim().to_lowercase())
+                                        .unwrap_or_default();
+                                    let target_name = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).trim().to_lowercase())
+                                        .unwrap_or_default();
+                                    let rows: Vec<DatabaseResource> = st
+                                        .tables
+                                        .get("branchresource")
+                                        .into_iter()
+                                        .flat_map(|v| v.iter())
+                                        .filter(|r| {
+                                            st.row_visible_under_mock_rls(r)
+                                                && r.inner_content.as_ref().is_some_and(|c| {
+                                                    let code_match = !target_code.is_empty()
+                                                        && narayani_core::extract_branch_code(c)
+                                                            .is_some_and(|bc| {
+                                                                bc.trim().eq_ignore_ascii_case(&target_code)
+                                                            });
+                                                    let name_match = !target_name.is_empty()
+                                                        && narayani_core::extract_branch_name(c)
+                                                            .is_some_and(|bn| {
+                                                                bn.trim().eq_ignore_ascii_case(&target_name)
+                                                            });
+                                                    code_match || name_match
+                                                })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let count = rows.len();
+                                    for r in rows {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::SelectSettingConflictCandidates => {
+                                    let target_code = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).trim().to_lowercase())
+                                        .unwrap_or_default();
+                                    let rows: Vec<DatabaseResource> = st
+                                        .tables
+                                        .get("settingresource")
+                                        .into_iter()
+                                        .flat_map(|v| v.iter())
+                                        .filter(|r| {
+                                            st.row_visible_under_mock_rls(r)
+                                                && r.inner_content.as_ref().is_some_and(|c| {
+                                                    narayani_core::extract_setting_sangh_code(c)
+                                                        .is_some_and(|sc| {
+                                                            sc.trim().eq_ignore_ascii_case(&target_code)
+                                                        })
+                                                })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let count = rows.len();
+                                    for r in rows {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
                                 QueryKind::SelectPermissionByUserId => {
                                     let target_uid: Option<i32> = params
                                         .first()
@@ -2537,6 +2820,39 @@ pub(crate) mod test_helpers {
                                     );
                                     push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
                                 }
+                                QueryKind::UnnestInsert(table) => {
+                                    let inners = decode_pg_array_elems(params.first().unwrap_or(&None));
+                                    let exts = decode_pg_array_elems(params.get(1).unwrap_or(&None));
+                                    let branches = decode_pg_array_elems(params.get(2).unwrap_or(&None));
+                                    let rname = ResourceName::from_str_case_insensitive(&table);
+                                    let n = inners.len();
+                                    for i in 0..n {
+                                        let inner = decode_jsonb_opt(inners.get(i).unwrap_or(&None));
+                                        let ext = decode_jsonb_opt(exts.get(i).unwrap_or(&None));
+                                        let sangh_branch = branches
+                                            .get(i)
+                                            .and_then(|p| p.as_ref())
+                                            .map(|b| String::from_utf8_lossy(b).to_string())
+                                            .filter(|s| !s.trim().is_empty());
+                                        let id = st.seed(
+                                            rname.unwrap_or(ResourceName::PermissionResource),
+                                            DatabaseResource {
+                                                id: None,
+                                                resource_name: rname,
+                                                inner_content: inner,
+                                                external_content: ext,
+                                                sangh_branch,
+                                            },
+                                        );
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[Some(id.to_be_bytes().to_vec())]),
+                                        );
+                                    }
+                                    let tag_str = format!("INSERT 0 {n}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
                                 QueryKind::Update(table) => {
                                     let inner = decode_jsonb_opt(params.first().unwrap_or(&None));
                                     let ext = decode_jsonb_opt(params.get(1).unwrap_or(&None));
@@ -2551,14 +2867,69 @@ pub(crate) mod test_helpers {
                                         .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
                                         .unwrap_or(-1);
                                     let mut updated = 0;
+                                    let rls_active = st.rls_filter_active;
+                                    let is_sa =
+                                        st.current_rls_is_super_admin.as_deref() == Some("true");
+                                    let allowed_branch = st
+                                        .current_rls_sangh_branch
+                                        .clone()
+                                        .unwrap_or_default();
                                     if let Some(rows) = st.tables.get_mut(&table) {
                                         if let Some(row) = rows.iter_mut().find(|r| r.id == Some(target_id)) {
-                                            row.inner_content = inner;
-                                            row.external_content = ext;
-                                            if sangh_branch.is_some() {
-                                                row.sangh_branch = sangh_branch;
+                                            let visible = if !rls_active || is_sa {
+                                                true
+                                            } else {
+                                                narayani_core::extract_sangh_branch_from_resource(row)
+                                                    .as_deref()
+                                                    .is_some_and(|b| {
+                                                        narayani_core::sangh_branch_list_matches(
+                                                            &allowed_branch,
+                                                            b,
+                                                        )
+                                                    })
+                                            };
+                                            if visible {
+                                                row.inner_content = inner;
+                                                row.external_content = ext;
+                                                if sangh_branch.is_some() {
+                                                    row.sangh_branch = sangh_branch;
+                                                }
+                                                updated = 1;
                                             }
-                                            updated = 1;
+                                        }
+                                    }
+                                    let tag_str = format!("UPDATE {updated}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::UnnestUpdate(table) => {
+                                    let ids = decode_pg_array_elems(params.first().unwrap_or(&None));
+                                    let inners = decode_pg_array_elems(params.get(1).unwrap_or(&None));
+                                    let exts = decode_pg_array_elems(params.get(2).unwrap_or(&None));
+                                    let branches = decode_pg_array_elems(params.get(3).unwrap_or(&None));
+                                    let mut updated = 0usize;
+                                    if let Some(rows) = st.tables.get_mut(&table) {
+                                        for i in 0..ids.len() {
+                                            let target_id = ids
+                                                .get(i)
+                                                .and_then(|p| p.as_ref())
+                                                .filter(|b| b.len() >= 4)
+                                                .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                                                .unwrap_or(-1);
+                                            let inner = decode_jsonb_opt(inners.get(i).unwrap_or(&None));
+                                            let ext = decode_jsonb_opt(exts.get(i).unwrap_or(&None));
+                                            let sangh_branch = branches
+                                                .get(i)
+                                                .and_then(|p| p.as_ref())
+                                                .map(|b| String::from_utf8_lossy(b).to_string())
+                                                .filter(|s| !s.trim().is_empty());
+                                            if let Some(row) = rows.iter_mut().find(|r| r.id == Some(target_id)) {
+                                                row.inner_content = inner;
+                                                row.external_content = ext;
+                                                if sangh_branch.is_some() {
+                                                    row.sangh_branch = sangh_branch;
+                                                }
+                                                updated += 1;
+                                            }
                                         }
                                     }
                                     let tag_str = format!("UPDATE {updated}\0");
@@ -2609,6 +2980,11 @@ pub(crate) mod test_helpers {
                                         .and_then(|p| p.as_ref())
                                         .map(|b| String::from_utf8_lossy(b).to_string())
                                         .unwrap_or_default();
+                                    let slugs_val = params
+                                        .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
                                     st.rls_filter_active = true;
                                     st.current_rls_is_super_admin = Some(sa_flag.clone());
                                     st.current_rls_sangh_branch = Some(branch_val.clone());
@@ -2619,11 +2995,148 @@ pub(crate) mod test_helpers {
                                         &build_data_row(&[
                                             Some(sa_flag.into_bytes()),
                                             Some(branch_val.into_bytes()),
+                                            Some(slugs_val.into_bytes()),
                                         ]),
                                     );
                                     push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
                                 }
                                 QueryKind::ReportProjectionNoOp(_) => {
+                                    push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
+                                }
+                                QueryKind::SelectAllMemberAssignments => {
+                                    let count = st.member_number_assignments.len();
+                                    for ((t_slug, v_key), (s_code, b_code, seq, m_num)) in
+                                        &st.member_number_assignments
+                                    {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(t_slug.as_bytes().to_vec()),
+                                                Some(v_key.as_bytes().to_vec()),
+                                                Some(s_code.as_bytes().to_vec()),
+                                                Some(b_code.as_bytes().to_vec()),
+                                                Some(seq.to_be_bytes().to_vec()),
+                                                Some(m_num.as_bytes().to_vec()),
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::SelectMemberAssignment => {
+                                    let t_slug = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let v_key = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    if let Some((_, _, _, m_num)) =
+                                        st.member_number_assignments.get(&(t_slug, v_key))
+                                    {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[Some(m_num.as_bytes().to_vec())]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
+                                    } else {
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 0\0");
+                                    }
+                                }
+                                QueryKind::UpsertMemberSeqRegister => {
+                                    let s_code = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let b_code = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let seq = params
+                                        .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                                        .unwrap_or(0);
+                                    let entry = st
+                                        .member_number_sequences
+                                        .entry((s_code, b_code))
+                                        .or_insert(0);
+                                    if seq > *entry {
+                                        *entry = seq;
+                                    }
+                                    let val = *entry;
+                                    push_pg_msg(
+                                        &mut resp_buf,
+                                        b'D',
+                                        &build_data_row(&[Some(val.to_be_bytes().to_vec())]),
+                                    );
+                                    push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
+                                }
+                                QueryKind::UpsertMemberSeqNext => {
+                                    let s_code = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let b_code = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let entry = st
+                                        .member_number_sequences
+                                        .entry((s_code, b_code))
+                                        .or_insert(0);
+                                    *entry += 1;
+                                    let val = *entry;
+                                    push_pg_msg(
+                                        &mut resp_buf,
+                                        b'D',
+                                        &build_data_row(&[Some(val.to_be_bytes().to_vec())]),
+                                    );
+                                    push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
+                                }
+                                QueryKind::InsertMemberAssignment => {
+                                    let t_slug = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let v_key = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let s_code = params
+                                        .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let b_code = params
+                                        .get(3)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let seq = params
+                                        .get(4)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                                        .unwrap_or(0);
+                                    let m_num = params
+                                        .get(5)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    st.member_number_assignments
+                                        .entry((t_slug, v_key))
+                                        .or_insert((s_code, b_code, seq, m_num));
                                     push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
                                 }
                             }

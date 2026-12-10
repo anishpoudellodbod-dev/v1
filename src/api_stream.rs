@@ -109,6 +109,8 @@ pub async fn search(
     }
 
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let is_super_admin = crate::actions::is_super_admin(&req);
+    let allow_sms_secrets = is_super_admin;
 
     let batch_limit: usize = if batch_limit.eq_ignore_ascii_case("all") {
         5000
@@ -160,16 +162,42 @@ pub async fn search(
         }
     }
 
-    let first_batch = {
+    let mut remaining_ids: VecDeque<i32> = {
         let cache = s_data.cache.read().await;
-
-        cache.search_innercontent_batch_scoped(
+        let mut matched_ids = cache.search_matching_ids_scoped(
             resource_name,
             &search_item,
             &search_query,
-            batch_limit,
-            starting_offset,
             &tenant_ctx,
+        );
+        if resource_name == ResourceName::UserResource && !is_super_admin {
+            matched_ids.retain(|id| {
+                cache
+                    .cache
+                    .get(&ResourceName::UserResource)
+                    .and_then(|m| m.get(id))
+                    .and_then(|u| u.inner_content.as_ref())
+                    .is_none_or(|inner| !crate::actions::user_payload_targets_super_admin(inner))
+            });
+        }
+        matched_ids.into_iter().skip(starting_offset).collect()
+    };
+
+    if remaining_ids.is_empty() {
+        return HttpResponse::NotFound().body(format!(
+            "No resources found for search query: {}",
+            search_query
+        ));
+    }
+
+    let first_batch = {
+        let cache = s_data.cache.read().await;
+        take_search_batch(
+            &cache,
+            resource_name,
+            &mut remaining_ids,
+            batch_limit,
+            allow_sms_secrets,
         )
     };
 
@@ -180,44 +208,39 @@ pub async fn search(
         ));
     }
 
-    let first_batch_len = first_batch.len();
-
     let initial_state = SearchStreamState {
-        next_offset: starting_offset + first_batch_len,
+        s_data: s_data.get_ref().clone(),
+        resource_name,
+        batch_limit,
+        allow_sms_secrets,
+        finished: remaining_ids.is_empty(),
+        remaining_ids,
         pending: resources_to_ndjson_chunks(first_batch),
-        finished: first_batch_len < batch_limit,
     };
 
     let response_stream = stream::unfold(
         initial_state,
         move |mut state| {
-            let s_data = s_data.clone();
-            let search_item = search_item.clone();
-            let search_query = search_query.clone();
-            let tenant_ctx = tenant_ctx.clone();
-
             async move {
                 loop {
                     if let Some(chunk) = state.pending.pop_front() {
                         return Some((chunk, state));
                     }
 
-                    if state.finished {
+                    if state.finished || state.remaining_ids.is_empty() {
                         return None;
                     }
 
                     tokio::task::yield_now().await;
 
                     let resources = {
-                        let cache = s_data.cache.read().await;
-
-                        cache.search_innercontent_batch_scoped(
-                            resource_name,
-                            &search_item,
-                            &search_query,
-                            batch_limit,
-                            state.next_offset,
-                            &tenant_ctx,
+                        let cache = state.s_data.cache.read().await;
+                        take_search_batch(
+                            &cache,
+                            state.resource_name,
+                            &mut state.remaining_ids,
+                            state.batch_limit,
+                            state.allow_sms_secrets,
                         )
                     };
 
@@ -225,12 +248,8 @@ pub async fn search(
                         return None;
                     }
 
-                    let resources_len = resources.len();
-
-                    state.next_offset += resources_len;
-                    state.finished = resources_len < batch_limit;
-                    state.pending =
-                        resources_to_ndjson_chunks(resources);
+                    state.finished = state.remaining_ids.is_empty();
+                    state.pending = resources_to_ndjson_chunks(resources);
                 }
             }
         },
@@ -262,9 +281,49 @@ pub async fn search(
 }
 
 struct SearchStreamState {
-    next_offset: usize,
+    s_data: Arc<ServerData>,
+    resource_name: ResourceName,
+    batch_limit: usize,
+    allow_sms_secrets: bool,
+    remaining_ids: VecDeque<i32>,
     pending: VecDeque<Result<Bytes, Error>>,
     finished: bool,
+}
+
+fn prepare_stream_resource(
+    mut res: DatabaseResource,
+    resource_name: ResourceName,
+    allow_sms_secrets: bool,
+) -> DatabaseResource {
+    if resource_name == ResourceName::SettingResource && !allow_sms_secrets {
+        crate::actions::redact_sms_secrets_on_resource(&mut res, false);
+    } else if resource_name == ResourceName::UserResource {
+        crate::actions::sanitize_user_search_results(&mut res);
+    }
+    res
+}
+
+fn take_search_batch(
+    cache: &crate::cache::Cache,
+    resource_name: ResourceName,
+    remaining_ids: &mut VecDeque<i32>,
+    batch_limit: usize,
+    allow_sms_secrets: bool,
+) -> Vec<DatabaseResource> {
+    let mut batch = Vec::with_capacity(batch_limit.min(remaining_ids.len()));
+    while batch.len() < batch_limit {
+        let Some(id) = remaining_ids.pop_front() else {
+            break;
+        };
+        if let Some(res) = cache.read(resource_name, id) {
+            batch.push(prepare_stream_resource(
+                res,
+                resource_name,
+                allow_sms_secrets,
+            ));
+        }
+    }
+    batch
 }
 
 fn resources_to_ndjson_chunks(
@@ -341,6 +400,27 @@ fn sse_frame(event_name: &str, event_id: u64, value: &serde_json::Value) -> Resu
     )))
 }
 
+fn collect_sse_row_metadata(
+    item: &DatabaseResource,
+    ids: &mut Vec<i32>,
+    sangh_set: &mut BTreeSet<String>,
+    content_key_set: &mut BTreeSet<String>,
+) {
+    if let Some(id) = item.id {
+        ids.push(id);
+    }
+    if let Some(branch) = item.sangh_branch.as_deref().map(str::trim) {
+        if !branch.is_empty() {
+            sangh_set.insert(branch.to_string());
+        }
+    }
+    if let Some(obj) = item.inner_content.as_ref().and_then(serde_json::Value::as_object) {
+        for k in obj.keys() {
+            content_key_set.insert(k.clone());
+        }
+    }
+}
+
 enum ReadAllSsePhase {
     Metadata,
     Batch(usize),
@@ -348,9 +428,27 @@ enum ReadAllSsePhase {
     Finished,
 }
 
+enum SseBatchSource {
+    CachedIds(VecDeque<i32>),
+    OwnedRows(VecDeque<DatabaseResource>),
+}
+
+impl SseBatchSource {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::CachedIds(ids) => ids.is_empty(),
+            Self::OwnedRows(rows) => rows.is_empty(),
+        }
+    }
+}
+
 struct ReadAllSseState {
     phase: ReadAllSsePhase,
+    s_data: Arc<ServerData>,
+    resource_name: ResourceName,
     resource_label: String,
+    allow_sms_secrets: bool,
+    fields: Option<Vec<String>>,
     total_items: usize,
     returned_items: usize,
     batch_size: usize,
@@ -360,7 +458,7 @@ struct ReadAllSseState {
     ids: Vec<i32>,
     sangh_branches: Vec<String>,
     content_keys: Vec<String>,
-    batches: VecDeque<Vec<serde_json::Value>>,
+    source: SseBatchSource,
 }
 
 /// Streams all authorized, tenant-scoped rows for a generic resource over Server-Sent Events (SSE).
@@ -589,80 +687,165 @@ async fn read_all_sse_inner(
         );
     }
 
-    let mut rows: Vec<DatabaseResource> = if resource_name == ResourceName::UserResource
-        || resource_name == ResourceName::PermissionResource
-    {
-        if is_legacy && !crate::actions::is_admin(req) {
-            let body = crate::permissions::build_role_denied_body(
-                crate::permissions::caller_role_name(req).as_deref(),
-                &[crate::roles::Roles::Admin, crate::roles::Roles::SuperAdmin],
-                Some(format!("{} {}", req.method(), req.path())),
-                Some(crate::permissions::canonical_resource_name(resource_name)),
-                Some(crate::permissions::action::READ),
-                Some(&format!("Streaming {} requires Admin or SuperAdmin access.", resource_label)),
-            );
-            return (
-                crate::permissions::forbidden_response(body),
-                resource_label.clone(),
-                resource_id_log,
-                Some(format!("Non-admin SSE read {} rejected", resource_label)),
-                false,
-            );
-        }
+    let batch_count_header = parsed_batch_count
+        .map(|k| k.to_string())
+        .unwrap_or_else(|| "all".to_string());
+    let fields = crate::http_cache::parse_fields_param(req);
 
-        let mut db_rows = match s_data
-            .db
-            .read_all_resource_scoped(resource_name, &tenant_ctx)
-            .await
-        {
-            Ok(resources) => resources,
-            Err(err) => {
-                let msg = format!("Failed to read {}: {:?}", resource_label, err);
+    let (total_items, starting_offset, returned_items, total_batches, ids, sangh_branches, content_keys, source) =
+        if matches!(
+            resource_name,
+            ResourceName::UserResource
+                | ResourceName::PermissionResource
+                | ResourceName::ActionLogsResource
+                | ResourceName::AuditTrailResource
+        ) {
+            if is_legacy
+                && matches!(
+                    resource_name,
+                    ResourceName::UserResource | ResourceName::PermissionResource
+                )
+                && !crate::actions::is_admin(req)
+            {
+                let body = crate::permissions::build_role_denied_body(
+                    crate::permissions::caller_role_name(req).as_deref(),
+                    &[crate::roles::Roles::Admin, crate::roles::Roles::SuperAdmin],
+                    Some(format!("{} {}", req.method(), req.path())),
+                    Some(crate::permissions::canonical_resource_name(resource_name)),
+                    Some(crate::permissions::action::READ),
+                    Some(&format!(
+                        "Streaming {} requires Admin or SuperAdmin access.",
+                        resource_label
+                    )),
+                );
                 return (
-                    HttpResponse::InternalServerError().body(msg.clone()),
+                    crate::permissions::forbidden_response(body),
+                    resource_label.clone(),
+                    resource_id_log,
+                    Some(format!("Non-admin SSE read {} rejected", resource_label)),
+                    false,
+                );
+            }
+
+            let mut db_rows = match s_data
+                .db
+                .read_all_resource_scoped(resource_name, &tenant_ctx)
+                .await
+            {
+                Ok(resources) => resources,
+                Err(err) => {
+                    let msg = format!("Failed to read {}: {:?}", resource_label, err);
+                    return (
+                        HttpResponse::InternalServerError().body(msg.clone()),
+                        resource_label,
+                        resource_id_log,
+                        Some(msg),
+                        false,
+                    );
+                }
+            };
+
+            if resource_name == ResourceName::UserResource {
+                if !tenant_ctx.is_super_admin() {
+                    db_rows.retain(|u| {
+                        !u.inner_content
+                            .as_ref()
+                            .is_some_and(crate::actions::user_payload_targets_super_admin)
+                    });
+                }
+                for u in &mut db_rows {
+                    crate::actions::sanitize_user_search_results(u);
+                }
+            }
+
+            db_rows.retain(crate::http_cache::is_non_null_tombstone);
+            db_rows.sort_by(|a, b| {
+                a.id.unwrap_or(i32::MAX)
+                    .cmp(&b.id.unwrap_or(i32::MAX))
+                    .then_with(|| a.sangh_branch.as_deref().cmp(&b.sangh_branch.as_deref()))
+            });
+
+            let total_items = db_rows.len();
+            if total_items == 0 {
+                return (
+                    HttpResponse::NotFound().body(format!(
+                        "No resources found for resource name: {:?} in database",
+                        resource_name
+                    )),
+                    resource_label,
+                    resource_id_log,
+                    Some("No rows found".to_string()),
+                    false,
+                );
+            }
+
+            let starting_offset = match parsed_offset {
+                StreamOffset::Index(idx) => idx,
+                StreamOffset::Tail => total_items.saturating_sub(batch_size),
+            };
+            if starting_offset >= total_items {
+                let msg = format!(
+                    "Offset {} is out of range for {} item(s)",
+                    starting_offset, total_items
+                );
+                return (
+                    HttpResponse::NotFound().body(msg.clone()),
                     resource_label,
                     resource_id_log,
                     Some(msg),
                     false,
                 );
             }
-        };
 
-        if !tenant_ctx.is_super_admin() && resource_name == ResourceName::UserResource {
-            db_rows.retain(|u| {
-                !u.inner_content
-                    .as_ref()
-                    .is_some_and(crate::actions::user_payload_targets_super_admin)
-            });
-        }
-        db_rows
-    } else {
-        let cached_rows = {
-            let cache = s_data.cache.read().await;
-            if cache.is_fully_loaded(resource_name) {
-                let all_empty = cache
-                    .read_all(resource_name)
-                    .map(|v| v.is_empty())
-                    .unwrap_or(true);
-                let scoped: Vec<DatabaseResource> = cache
-                    .read_all_scoped(resource_name, &tenant_ctx)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                if !scoped.is_empty() || !all_empty {
-                    Some(scoped)
-                } else {
-                    None
-                }
-            } else {
-                None
+            let remaining = total_items - starting_offset;
+            let max_items = match parsed_batch_count {
+                Some(k) => k.saturating_mul(batch_size).min(remaining),
+                None => remaining,
+            };
+
+            let selected_rows: Vec<DatabaseResource> = db_rows
+                .into_iter()
+                .skip(starting_offset)
+                .take(max_items)
+                .collect();
+            let returned_items = selected_rows.len();
+            let total_batches = returned_items.div_ceil(batch_size);
+
+            let mut ids = Vec::with_capacity(returned_items);
+            let mut sangh_set = BTreeSet::new();
+            let mut content_key_set = BTreeSet::new();
+            for item in &selected_rows {
+                collect_sse_row_metadata(item, &mut ids, &mut sangh_set, &mut content_key_set);
             }
-        };
 
-        let mut loaded = match cached_rows {
-            Some(rows) => rows,
-            None => {
+            (
+                total_items,
+                starting_offset,
+                returned_items,
+                total_batches,
+                ids,
+                sangh_set.into_iter().collect::<Vec<String>>(),
+                content_key_set.into_iter().collect::<Vec<String>>(),
+                SseBatchSource::OwnedRows(VecDeque::from(selected_rows)),
+            )
+        } else {
+            let needs_db_load = {
+                let cache = s_data.cache.read().await;
+                if cache.is_fully_loaded(resource_name) {
+                    let all_empty = cache
+                        .read_all(resource_name)
+                        .map(|v| v.is_empty())
+                        .unwrap_or(true);
+                    let scoped_empty = cache
+                        .read_all_scoped_entries(resource_name, &tenant_ctx)
+                        .is_empty();
+                    scoped_empty && all_empty
+                } else {
+                    true
+                }
+            };
+
+            if needs_db_load {
                 let db_resources = match s_data.db.read_all_resource(resource_name).await {
                     Ok(resources) => resources,
                     Err(err) => {
@@ -686,130 +869,102 @@ async fn read_all_sse_inner(
                     }
                     cache.mark_fully_loaded(resource_name);
                 }
-
-                let cache = s_data.cache.read().await;
-                cache
-                    .read_all_scoped(resource_name, &tenant_ctx)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .cloned()
-                    .collect()
             }
+
+            let cache = s_data.cache.read().await;
+            let mut entries: Vec<(i32, i32, String)> = cache
+                .read_all_scoped_entries(resource_name, &tenant_ctx)
+                .into_iter()
+                .filter(|(_, res)| crate::http_cache::is_non_null_tombstone(res))
+                .map(|(key, res)| {
+                    (
+                        key,
+                        res.id.unwrap_or(i32::MAX),
+                        res.sangh_branch.clone().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)).then_with(|| a.0.cmp(&b.0)));
+
+            let total_items = entries.len();
+            if total_items == 0 {
+                return (
+                    HttpResponse::NotFound().body(format!(
+                        "No resources found for resource name: {:?} in database",
+                        resource_name
+                    )),
+                    resource_label,
+                    resource_id_log,
+                    Some("No rows found".to_string()),
+                    false,
+                );
+            }
+
+            let starting_offset = match parsed_offset {
+                StreamOffset::Index(idx) => idx,
+                StreamOffset::Tail => total_items.saturating_sub(batch_size),
+            };
+            if starting_offset >= total_items {
+                let msg = format!(
+                    "Offset {} is out of range for {} item(s)",
+                    starting_offset, total_items
+                );
+                return (
+                    HttpResponse::NotFound().body(msg.clone()),
+                    resource_label,
+                    resource_id_log,
+                    Some(msg),
+                    false,
+                );
+            }
+
+            let remaining = total_items - starting_offset;
+            let max_items = match parsed_batch_count {
+                Some(k) => k.saturating_mul(batch_size).min(remaining),
+                None => remaining,
+            };
+
+            let selected_keys: Vec<i32> = entries
+                .into_iter()
+                .skip(starting_offset)
+                .take(max_items)
+                .map(|(key, _, _)| key)
+                .collect();
+            let returned_items = selected_keys.len();
+            let total_batches = returned_items.div_ceil(batch_size);
+
+            let mut ids = Vec::with_capacity(returned_items);
+            let mut sangh_set = BTreeSet::new();
+            let mut content_key_set = BTreeSet::new();
+            for &key in &selected_keys {
+                if let Some(item) = cache.cache.get(&resource_name).and_then(|m| m.get(&key)) {
+                    collect_sse_row_metadata(item, &mut ids, &mut sangh_set, &mut content_key_set);
+                }
+            }
+
+            (
+                total_items,
+                starting_offset,
+                returned_items,
+                total_batches,
+                ids,
+                sangh_set.into_iter().collect::<Vec<String>>(),
+                content_key_set.into_iter().collect::<Vec<String>>(),
+                SseBatchSource::CachedIds(VecDeque::from(selected_keys)),
+            )
         };
 
-        if resource_name == ResourceName::SettingResource && !allow_sms_secrets {
-            for r in &mut loaded {
-                crate::actions::redact_sms_secrets_on_resource(r, false);
-            }
-        }
-        loaded
-    };
-
-    rows.retain(crate::http_cache::is_non_null_tombstone);
-    rows.sort_by(|a, b| {
-        a.id.unwrap_or(i32::MAX)
-            .cmp(&b.id.unwrap_or(i32::MAX))
-            .then_with(|| a.sangh_branch.as_deref().cmp(&b.sangh_branch.as_deref()))
-    });
-
-    let total_items = rows.len();
-    if total_items == 0 {
-        return (
-            HttpResponse::NotFound().body(format!(
-                "No resources found for resource name: {:?} in database",
-                resource_name
-            )),
-            resource_label,
-            resource_id_log,
-            Some("No rows found".to_string()),
-            false,
-        );
-    }
-
-    let starting_offset = match parsed_offset {
-        StreamOffset::Index(idx) => idx,
-        StreamOffset::Tail => total_items.saturating_sub(batch_size),
-    };
-
-    if starting_offset >= total_items {
-        let msg = format!(
-            "Offset {} is out of range for {} item(s)",
-            starting_offset, total_items
-        );
-        return (
-            HttpResponse::NotFound().body(msg.clone()),
-            resource_label,
-            resource_id_log,
-            Some(msg),
-            false,
-        );
-    }
-
-    let remaining = total_items - starting_offset;
-    let max_items = match parsed_batch_count {
-        Some(k) => k.saturating_mul(batch_size).min(remaining),
-        None => remaining,
-    };
-
-    let selected_rows: Vec<DatabaseResource> = rows
-        .into_iter()
-        .skip(starting_offset)
-        .take(max_items)
-        .collect();
-    let returned_items = selected_rows.len();
-    let total_batches = returned_items.div_ceil(batch_size);
-    let fields = crate::http_cache::parse_fields_param(req);
-
-    let mut ids = Vec::with_capacity(returned_items);
-    let mut sangh_set = BTreeSet::new();
-    let mut content_key_set = BTreeSet::new();
-    for item in &selected_rows {
-        if let Some(id) = item.id {
-            ids.push(id);
-        }
-        if let Some(branch) = item.sangh_branch.as_deref().map(str::trim) {
-            if !branch.is_empty() {
-                sangh_set.insert(branch.to_string());
-            }
-        }
-        if let Some(obj) = item.inner_content.as_ref().and_then(serde_json::Value::as_object) {
-            for k in obj.keys() {
-                content_key_set.insert(k.clone());
-            }
-        }
-    }
-
-    let mut batches: VecDeque<Vec<serde_json::Value>> = VecDeque::with_capacity(total_batches);
-    let mut iter = selected_rows.into_iter();
-    loop {
-        let chunk: Vec<serde_json::Value> = iter
-            .by_ref()
-            .take(batch_size)
-            .map(|r| {
-                if let Some(ref f) = fields {
-                    crate::http_cache::project_resource_fields(&r, f)
-                } else {
-                    serde_json::to_value(&r).unwrap_or(serde_json::Value::Null)
-                }
-            })
-            .collect();
-        if chunk.is_empty() {
-            break;
-        }
-        batches.push_back(chunk);
-    }
-
-    let batch_count_header = parsed_batch_count
-        .map(|k| k.to_string())
-        .unwrap_or_else(|| "all".to_string());
     let summary_detail = format!(
         "Streamed {} {} row(s) in {} SSE batch(es) from offset {} (batch_size={})",
         returned_items, resource_label, total_batches, starting_offset, batch_size
     );
-
     let initial_state = ReadAllSseState {
         phase: ReadAllSsePhase::Metadata,
+        s_data: s_data.get_ref().clone(),
+        resource_name,
         resource_label: resource_label.clone(),
+        allow_sms_secrets,
+        fields,
         total_items,
         returned_items,
         batch_size,
@@ -817,9 +972,9 @@ async fn read_all_sse_inner(
         requested_batch_count: parsed_batch_count,
         total_batches,
         ids,
-        sangh_branches: sangh_set.into_iter().collect(),
-        content_keys: content_key_set.into_iter().collect(),
-        batches,
+        sangh_branches,
+        content_keys,
+        source,
     };
 
     let response_stream = stream::unfold(initial_state, |mut state| async move {
@@ -838,7 +993,7 @@ async fn read_all_sse_inner(
                     "contentKeys": state.content_keys,
                 });
                 let frame = sse_frame("metadata", 1, &payload);
-                state.phase = if state.batches.is_empty() {
+                state.phase = if state.source.is_empty() {
                     ReadAllSsePhase::Done
                 } else {
                     ReadAllSsePhase::Batch(0)
@@ -847,9 +1002,50 @@ async fn read_all_sse_inner(
             }
             ReadAllSsePhase::Batch(batch_idx) => {
                 tokio::task::yield_now().await;
-                if let Some(items) = state.batches.pop_front() {
+                let items: Vec<serde_json::Value> = match &mut state.source {
+                    SseBatchSource::OwnedRows(rows) => {
+                        let mut out = Vec::with_capacity(state.batch_size.min(rows.len()));
+                        while out.len() < state.batch_size {
+                            let Some(r) = rows.pop_front() else {
+                                break;
+                            };
+                            let val = if let Some(ref f) = state.fields {
+                                crate::http_cache::project_resource_fields(&r, f)
+                            } else {
+                                serde_json::to_value(&r).unwrap_or(serde_json::Value::Null)
+                            };
+                            out.push(val);
+                        }
+                        out
+                    }
+                    SseBatchSource::CachedIds(keys) => {
+                        let cache = state.s_data.cache.read().await;
+                        let mut out = Vec::with_capacity(state.batch_size.min(keys.len()));
+                        while out.len() < state.batch_size {
+                            let Some(key) = keys.pop_front() else {
+                                break;
+                            };
+                            if let Some(r) = cache.read(state.resource_name, key) {
+                                let sanitized = prepare_stream_resource(
+                                    r,
+                                    state.resource_name,
+                                    state.allow_sms_secrets,
+                                );
+                                let val = if let Some(ref f) = state.fields {
+                                    crate::http_cache::project_resource_fields(&sanitized, f)
+                                } else {
+                                    serde_json::to_value(&sanitized)
+                                        .unwrap_or(serde_json::Value::Null)
+                                };
+                                out.push(val);
+                            }
+                        }
+                        out
+                    }
+                };
+                if !items.is_empty() || !state.source.is_empty() {
                     let count = items.len();
-                    let has_more = !state.batches.is_empty();
+                    let has_more = !state.source.is_empty();
                     let offset = state.starting_offset + batch_idx * state.batch_size;
                     let payload = json!({
                         "resourceName": state.resource_label,

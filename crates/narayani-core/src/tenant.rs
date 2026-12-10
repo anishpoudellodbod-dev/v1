@@ -239,6 +239,34 @@ pub fn extract_sangh_branch_from_resource(resource: &DatabaseResource) -> Option
     None
 }
 
+/// Extract `DatabaseResource`'s deduplicated sorted `sangh_branch_slugs` for PG TEXT[] storage & GIN RLS.
+pub fn extract_sangh_branch_slugs(resource: &DatabaseResource) -> Vec<String> {
+    let Some(raw) = extract_sangh_branch_from_resource(resource) else {
+        return Vec::new();
+    };
+    let mut slugs = Vec::new();
+    for tok in split_sangh_branches(&raw) {
+        let slug = normalize_tenant_slug(&tok);
+        if !slug.is_empty() && !slugs.contains(&slug) {
+            slugs.push(slug);
+        }
+    }
+    slugs.sort();
+    slugs
+}
+
+/// Canonical tenant header precedence (`X-Sangh-Branch` > `X-Tenant-Id`) shared by middleware and handlers.
+pub fn resolve_tenant_header_pair(
+    sangh_branch_header: Option<&str>,
+    tenant_id_header: Option<&str>,
+) -> Option<String> {
+    sangh_branch_header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| tenant_id_header.map(str::trim).filter(|s| !s.is_empty()))
+        .map(String::from)
+}
+
 pub const ALL_BRANCHES_SENTINEL: &str = "all";
 
 /// Returns `true` when a branch token denotes access to all `sthaniyaBranch`es.
@@ -483,6 +511,22 @@ impl TenantContext {
             | Self::AllBranchesScoped(branch)
             | Self::Tenant(branch) => branch.trim(),
         }
+    }
+
+    /// Comma-separated normalized tenant slugs for PG `app.current_sangh_branch_slugs` GIN RLS GUC.
+    pub fn rls_sangh_branch_slugs_setting(&self) -> String {
+        let raw = self.rls_sangh_branch_setting();
+        if raw.is_empty() {
+            return String::new();
+        }
+        let mut slugs = Vec::new();
+        for tok in split_sangh_branches(raw) {
+            let slug = normalize_tenant_slug(&tok);
+            if !slug.is_empty() && !slugs.contains(&slug) {
+                slugs.push(slug);
+            }
+        }
+        slugs.join(",")
     }
 
     /// Determine whether a row tagged with `row_branch` is visible under this tenant context.

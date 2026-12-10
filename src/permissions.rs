@@ -201,11 +201,17 @@ fn resolve_tenant_from_cache(cache: &Cache) -> Option<String> {
 pub async fn resolve_request_tenant_id(req: Option<&HttpRequest>, s_data: &ServerData) -> String {
     if let Some(r) = req {
         let claims_opt = r.extensions().get::<crate::auth::Claims>().cloned();
-        let hdr_raw = r
+        let sangh_hdr = r
+            .headers()
+            .get("X-Sangh-Branch")
+            .and_then(|v| v.to_str().ok());
+        let tid_hdr = r
             .headers()
             .get("X-Tenant-Id")
-            .or_else(|| r.headers().get("X-Sangh-Branch"))
-            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.to_str().ok());
+        let paired_hdr = narayani_core::resolve_tenant_header_pair(sangh_hdr, tid_hdr);
+        let hdr_raw = paired_hdr
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && !narayani_core::is_all_branches_token(s));
 
@@ -275,6 +281,8 @@ struct CallerSnapshot {
     user_id: Option<i32>,
     role_name: String,
     is_super_admin: bool,
+    has_all_branches: bool,
+    sangh_branch: Option<String>,
 }
 
 fn extract_caller_snapshot(req: &HttpRequest) -> Option<CallerSnapshot> {
@@ -283,6 +291,8 @@ fn extract_caller_snapshot(req: &HttpRequest) -> Option<CallerSnapshot> {
         user_id: c.user_id,
         role_name: c.effective_role_name(),
         is_super_admin: c.is_super_admin(),
+        has_all_branches: c.has_all_branches(),
+        sangh_branch: c.sangh_branch.clone(),
     })
 }
 
@@ -1405,15 +1415,35 @@ pub async fn check_permission_endpoint(
 ) -> HttpResponse {
     let body = payload.into_inner();
     let caller = extract_caller_snapshot(&req);
-    let tenant_id = body
+    let caller_is_sa = caller
+        .as_ref()
+        .is_some_and(|c| c.is_super_admin || is_super_admin_role(&c.role_name));
+    let caller_tenant = resolve_request_tenant_id(Some(&req), &s_data).await;
+
+    let requested_tenant = body
         .tenant_id
         .as_deref()
         .map(normalize_tenant_id)
         .filter(|s| !s.is_empty());
-    let tenant_id = match tenant_id {
-        Some(t) => t,
-        None => resolve_request_tenant_id(Some(&req), &s_data).await,
-    };
+    if !caller_is_sa && caller.is_some() {
+        let caller_has_all = caller.as_ref().is_some_and(|c| c.has_all_branches);
+        if let Some(ref req_t) = requested_tenant {
+            if !caller_has_all && *req_t != caller_tenant {
+                let allowed_sb = caller
+                    .as_ref()
+                    .and_then(|c| c.sangh_branch.as_deref())
+                    .unwrap_or("");
+                if !narayani_core::sangh_branch_list_matches(allowed_sb, req_t) {
+                    return HttpResponse::Forbidden().json(serde_json::json!({
+                        "success": false,
+                        "code": "TENANT_ACCESS_DENIED",
+                        "message": "Forbidden: cannot probe permissions for another tenant"
+                    }));
+                }
+            }
+        }
+    }
+    let tenant_id = requested_tenant.unwrap_or(caller_tenant);
 
     let role = body
         .role
@@ -1423,6 +1453,18 @@ pub async fn check_permission_endpoint(
         .map(String::from)
         .or_else(|| caller.as_ref().map(|c| c.role_name.clone()))
         .unwrap_or_default();
+
+    if !caller_is_sa {
+        if let Some(ref c) = caller {
+            if !role.eq_ignore_ascii_case(&c.role_name) && !c.role_name.eq_ignore_ascii_case("Admin") {
+                return HttpResponse::Forbidden().json(serde_json::json!({
+                    "success": false,
+                    "code": "PERMISSION_DENIED",
+                    "message": "Forbidden: only Admin or SuperAdmin can probe permissions for other roles"
+                }));
+            }
+        }
+    }
 
     let Some(canon_res) = resolve_catalog_resource_name(&body.resource) else {
         return HttpResponse::BadRequest().json(serde_json::json!({

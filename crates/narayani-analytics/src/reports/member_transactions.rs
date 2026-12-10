@@ -1,8 +1,9 @@
-use super::common::{paginate, round2, PaginationMeta};
+use super::common::{is_receipt_cancelled_status, paginate, round2, PaginationMeta};
 use super::rbac::CallerBranchContext;
 use narayani_core::{
-    extract_string_or_int, normalize_key, normalize_vehicle_number, normalize_vehicle_search,
-    DatabaseResource,
+    extract_sangh_branch_from_resource, extract_string_or_int, normalize_key,
+    normalize_tenant_slug, normalize_vehicle_number, normalize_vehicle_search, primary_sangh_branch,
+    sangh_branch_list_matches, DatabaseResource,
 };
 use narayani_storage::{ProjectedReceipt, ReportIndex};
 use narayani_vehicle_history::{
@@ -63,6 +64,10 @@ pub struct MemberProfileDto {
     pub phone: String,
     pub address: String,
     pub vehicle_type: String,
+    #[serde(default)]
+    pub billing_category: String,
+    #[serde(default)]
+    pub tqms_vehicle_type: String,
     pub category: String,
     pub branch_name: String,
     pub last_printed_at: Option<String>,
@@ -74,6 +79,16 @@ pub struct MemberProfileDto {
 pub struct MemberTransactionRow {
     pub receipt_id: String,
     pub receipt_number: String,
+    #[serde(default)]
+    pub vehicle_number: String,
+    #[serde(default)]
+    pub current_vehicle_number: String,
+    #[serde(default)]
+    pub vehicle_type: String,
+    #[serde(default)]
+    pub billing_category: String,
+    #[serde(default)]
+    pub tqms_vehicle_type: String,
     pub payment_date: String,
     pub billing_date: String,
     pub period_start: String,
@@ -491,12 +506,33 @@ pub fn search_member_transactions_with_latest_plates(
             }
             continue;
         }
-        let branch = s_opt(
-            inner
-                .get("SanghBranch")
-                .or_else(|| inner.get("sanghBranch")),
-        );
+        let branch = extract_sangh_branch_from_resource(v)
+            .unwrap_or_else(|| {
+                s_opt(
+                    inner
+                        .get("SanghBranch")
+                        .or_else(|| inner.get("sanghBranch")),
+                )
+            });
         let branch_lower = normalize_key(&branch);
+        if !caller.is_super_admin && !caller.all_branches {
+            let Some(ref allowed_tenant) = caller.tenant_sangh_branch else {
+                continue;
+            };
+            if branch.trim().is_empty() || !sangh_branch_list_matches(allowed_tenant, &branch) {
+                continue;
+            }
+        }
+        if !caller.is_super_admin && !caller.allowed_branch_ids.is_empty() {
+            let vb_id = extract_string_or_int(inner.get("branchId")).unwrap_or_default();
+            let hit = caller.allowed_branch_ids.iter().any(|bid| {
+                (!vb_id.is_empty() && vb_id.eq_ignore_ascii_case(bid.trim()))
+                    || (!branch_lower.is_empty() && branch_lower == normalize_key(bid))
+            });
+            if !hit {
+                continue;
+            }
+        }
         if !caller.is_admin {
             if let Some(ref assigned) = caller.assigned_branch_lower {
                 if !branch_lower.is_empty() && branch_lower != *assigned {
@@ -640,6 +676,34 @@ pub fn compute_member_transactions_with_latest_plates(
     vehicles: &[&DatabaseResource],
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
     histories: &[&DatabaseResource],
+) -> MemberTransactionsResponse {
+    compute_member_transactions_with_context(
+        vehicle_key,
+        query,
+        caller,
+        index,
+        aliases,
+        members,
+        vehicles,
+        latest_plates,
+        histories,
+        None,
+        true,
+    )
+}
+
+pub fn compute_member_transactions_with_context(
+    vehicle_key: &str,
+    query: &MemberTransactionsQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    members: &[&DatabaseResource],
+    vehicles: &[&DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    histories: &[&DatabaseResource],
+    member_number_assignments: Option<&HashMap<(String, String), String>>,
+    paginate_rows: bool,
 ) -> MemberTransactionsResponse {
     let page = query.page.unwrap_or(1);
     let page_size = query.page_size.unwrap_or(100).clamp(1, 200);
@@ -803,16 +867,17 @@ pub fn compute_member_transactions_with_latest_plates(
             total_paid += r.total_amount;
             total_extra += extra;
         }
+        let is_cancelled = is_receipt_cancelled_status(&r.status);
         if let Some(lp) = r.last_printed_at.as_deref() {
             last_printed_at_ref = Some(lp);
         }
-        if !r.billing_date_str.is_empty() {
+        if !is_cancelled && !r.billing_date_str.is_empty() {
             last_billing_date_ref = Some(r.billing_date_str.as_str());
         }
-        if !r.period_start_str.is_empty() {
+        if !is_cancelled && !r.period_start_str.is_empty() {
             last_period_start_ref = Some(r.period_start_str.as_str());
         }
-        if !r.period_end_str.is_empty() {
+        if !is_cancelled && !r.period_end_str.is_empty() {
             last_period_end_ref = Some(r.period_end_str.as_str());
         }
         if resolved_owner.is_empty() && !r.customer_name.is_empty() {
@@ -841,9 +906,26 @@ pub fn compute_member_transactions_with_latest_plates(
         } else {
             r.created_by_username.clone()
         };
+        let row_current_plate = latest_plates
+            .and_then(|idx| {
+                idx.resolve_latest_vehicle_number(
+                    None,
+                    (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
+                    (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
+                )
+            })
+            .unwrap_or(r.vehicle_number.as_str())
+            .to_string();
+        let row_billing_cat = index
+            .resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
         all_rows.push(MemberTransactionRow {
             receipt_id: r.receipt_id.to_string(),
             receipt_number: r.receipt_number.clone(),
+            vehicle_number: r.vehicle_number.clone(),
+            current_vehicle_number: row_current_plate,
+            vehicle_type: r.vehicle_type.clone(),
+            billing_category: row_billing_cat,
+            tqms_vehicle_type: r.vehicle_type.clone(),
             payment_date: r.payment_date_str.clone(),
             billing_date: r.billing_date_str.clone(),
             period_start: r.period_start_str.clone(),
@@ -910,9 +992,54 @@ pub fn compute_member_transactions_with_latest_plates(
     )
     .unwrap_or(resolved_vnum);
 
-    let category = index.resolve_category(&resolved_vtype);
+    if member_number.is_empty() {
+        if let Some(assigns) = member_number_assignments {
+            let tenant_slug_opt = caller
+                .tenant_sangh_branch
+                .as_deref()
+                .and_then(primary_sangh_branch)
+                .map(|b| normalize_tenant_slug(&b))
+                .or_else(|| {
+                    (!resolved_branch.is_empty())
+                        .then(|| normalize_tenant_slug(&resolved_branch))
+                });
+            member_number = assigns
+                .iter()
+                .find_map(|((t_slug, v_key), m_no)| {
+                    if let Some(ref ts) = tenant_slug_opt {
+                        if !t_slug.is_empty() && t_slug != ts {
+                            return None;
+                        }
+                    }
+                    let key_lower = v_key.to_ascii_lowercase();
+                    let hit = match_ids.contains(&key_lower)
+                        || match_norms
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case(v_key))
+                        || normalize_vehicle_number(v_key).is_some_and(|n| match_norms.contains(&n));
+                    hit.then(|| m_no.clone())
+                })
+                .unwrap_or_default();
+        }
+    }
+
+    let category =
+        index.resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &resolved_vtype);
     let compliance = extract_compliance(matched_vehicle_inner);
-    let (rows, pagination) = paginate(&all_rows, page, page_size, 200);
+    let (rows, pagination) = if paginate_rows {
+        paginate(&all_rows, page, page_size, 200)
+    } else {
+        let total = all_rows.len();
+        (
+            all_rows,
+            PaginationMeta {
+                page: 1,
+                page_size: total.max(1),
+                total,
+                total_pages: usize::from(total > 0),
+            },
+        )
+    };
 
     MemberTransactionsResponse {
         profile: MemberProfileDto {
@@ -926,7 +1053,9 @@ pub fn compute_member_transactions_with_latest_plates(
             sanchalak_name: latest_operator,
             phone: latest_phone,
             address: latest_address,
-            vehicle_type: resolved_vtype,
+            vehicle_type: resolved_vtype.clone(),
+            billing_category: category.clone(),
+            tqms_vehicle_type: resolved_vtype,
             category,
             branch_name: resolved_branch,
             last_printed_at,

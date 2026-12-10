@@ -114,41 +114,82 @@ pub async fn rollback_action(
 
     let bill_id = target_log.bill_id;
     let now_str = Utc::now().to_rfc3339();
+    let existing_cached_res = s_data.cache.read().await.read(ResourceName::BillResource, bill_id);
+    let existing_bill_res = match existing_cached_res {
+        Some(r) => Some(r),
+        None => s_data
+            .db
+            .read_resource(ResourceName::BillResource, bill_id)
+            .await
+            .ok()
+            .filter(|r| r.id.is_some()),
+    };
+    let preserved_external = existing_bill_res
+        .as_ref()
+        .and_then(|r| r.external_content.clone());
+    let preserved_sangh_branch = existing_bill_res
+        .as_ref()
+        .and_then(narayani_core::extract_sangh_branch_from_resource);
+
+    let extract_superseding_bill_id = |val: Option<&Value>| -> Option<i32> {
+        let obj = val?.as_object()?;
+        for key in [
+            "replacedByBillId",
+            "newBillId",
+            "supersededById",
+            "replacementBillId",
+            "replacedById",
+        ] {
+            if let Some(id_str) = narayani_core::extract_string_or_int(obj.get(key)) {
+                if let Ok(parsed) = id_str.trim().parse::<i32>() {
+                    if parsed > 0 {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let mut replacement_bill_to_cancel: Option<i32> = None;
 
     // Perform rollback according to original action
     let restored_resource = match target_log.action {
         ActionType::Delete => {
-            // Revert soft-delete: restore previous content or clear DELETED status
-            let restored_inner = match target_log.previous_state.clone() {
-                Some(mut prev) => {
-                    if let Some(obj) = prev.as_object_mut() {
-                        obj.insert("status".to_string(), Value::String("ACTIVE".to_string()));
-                        obj.remove("deletedAt");
-                        obj.insert("restoredAt".to_string(), Value::String(now_str.clone()));
-                        obj.insert("restoredBy".to_string(), Value::String(admin_user.to_string()));
-                    }
-                    prev
-                }
-                None => {
-                    // Fallback: read current and remove deleted status
-                    let current = s_data.cache.read().await.read(ResourceName::BillResource, bill_id);
-                    let mut inner = current.and_then(|r| r.inner_content).unwrap_or(serde_json::json!({}));
-                    if let Some(obj) = inner.as_object_mut() {
-                        obj.insert("status".to_string(), Value::String("ACTIVE".to_string()));
-                        obj.remove("deletedAt");
-                        obj.insert("restoredAt".to_string(), Value::String(now_str.clone()));
-                        obj.insert("restoredBy".to_string(), Value::String(admin_user.to_string()));
-                    }
-                    inner
-                }
+            // Revert soft-delete: preserve pre-delete status or default to "PAID" (never "ACTIVE")
+            let mut restored_inner = match target_log.previous_state.clone() {
+                Some(prev) => prev,
+                None => existing_bill_res
+                    .as_ref()
+                    .and_then(|r| r.inner_content.clone())
+                    .unwrap_or_else(|| serde_json::json!({})),
             };
+            let prev_status_valid = restored_inner
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && !matches!(
+                            s.to_ascii_uppercase().as_str(),
+                            "DELETED" | "CANCELLED" | "CANCELED" | "VOID" | "ROLLED_BACK" | "AMENDED"
+                        )
+                })
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| "PAID".to_string());
+            if let Some(obj) = restored_inner.as_object_mut() {
+                obj.insert("status".to_string(), Value::String(prev_status_valid));
+                obj.remove("deletedAt");
+                obj.insert("restoredAt".to_string(), Value::String(now_str.clone()));
+                obj.insert("restoredBy".to_string(), Value::String(admin_user.to_string()));
+            }
 
             let res = DatabaseResource {
                 id: Some(bill_id),
                 resource_name: Some(ResourceName::BillResource),
                 inner_content: Some(restored_inner),
-                external_content: None,
-                sangh_branch: None,
+                external_content: preserved_external,
+                sangh_branch: preserved_sangh_branch,
             };
 
             s_data
@@ -157,20 +198,38 @@ pub async fn rollback_action(
                 .await
                 .map_err(|e| format!("Failed to update database during rollback: {:?}", e))?;
 
-            s_data.cache.write().await.write(ResourceName::BillResource, bill_id, res.clone());
+            s_data
+                .on_resource_mutated(ResourceName::BillResource, bill_id, Some(res.clone()), false)
+                .await;
             res
         }
         ActionType::Modify => {
-            // Revert modification: restore original previous_state
+            // Revert modification: restore original previous_state and cancel superseding replacement bill if any
             let previous_content = target_log
                 .previous_state
                 .clone()
                 .ok_or_else(|| "No previous state available to restore".to_string())?;
 
+            replacement_bill_to_cancel = extract_superseding_bill_id(target_log.new_state.as_ref())
+                .or_else(|| {
+                    extract_superseding_bill_id(
+                        existing_bill_res
+                            .as_ref()
+                            .and_then(|r| r.inner_content.as_ref()),
+                    )
+                })
+                .filter(|&rep_id| rep_id != bill_id);
+
             let mut restored_inner = previous_content;
             if let Some(obj) = restored_inner.as_object_mut() {
-                // If it was marked AMENDED, restore it to PAID / ACTIVE
-                if obj.get("status").and_then(Value::as_str) == Some("AMENDED") {
+                let cur_status = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .unwrap_or_default();
+                if cur_status.is_empty()
+                    || matches!(cur_status.as_str(), "AMENDED" | "DELETED" | "ROLLED_BACK")
+                {
                     obj.insert("status".to_string(), Value::String("PAID".to_string()));
                 }
                 obj.insert("rolledBackAt".to_string(), Value::String(now_str.clone()));
@@ -181,8 +240,8 @@ pub async fn rollback_action(
                 id: Some(bill_id),
                 resource_name: Some(ResourceName::BillResource),
                 inner_content: Some(restored_inner),
-                external_content: None,
-                sangh_branch: None,
+                external_content: preserved_external,
+                sangh_branch: preserved_sangh_branch,
             };
 
             s_data
@@ -191,13 +250,17 @@ pub async fn rollback_action(
                 .await
                 .map_err(|e| format!("Failed to update database during rollback: {:?}", e))?;
 
-            s_data.cache.write().await.write(ResourceName::BillResource, bill_id, res.clone());
+            s_data
+                .on_resource_mutated(ResourceName::BillResource, bill_id, Some(res.clone()), false)
+                .await;
             res
         }
         ActionType::Create => {
-            // Revert creation: mark newly created bill as CANCELLED / ROLLED_BACK
-            let current = s_data.cache.read().await.read(ResourceName::BillResource, bill_id);
-            let mut inner = current.and_then(|r| r.inner_content).unwrap_or_else(|| serde_json::json!({}));
+            // Revert creation: mark newly created bill as ROLLED_BACK
+            let mut inner = existing_bill_res
+                .as_ref()
+                .and_then(|r| r.inner_content.clone())
+                .unwrap_or_else(|| serde_json::json!({}));
             if let Some(obj) = inner.as_object_mut() {
                 obj.insert("status".to_string(), Value::String("ROLLED_BACK".to_string()));
                 obj.insert("rolledBackAt".to_string(), Value::String(now_str.clone()));
@@ -208,8 +271,8 @@ pub async fn rollback_action(
                 id: Some(bill_id),
                 resource_name: Some(ResourceName::BillResource),
                 inner_content: Some(inner),
-                external_content: None,
-                sangh_branch: None,
+                external_content: preserved_external,
+                sangh_branch: preserved_sangh_branch,
             };
 
             s_data
@@ -218,11 +281,49 @@ pub async fn rollback_action(
                 .await
                 .map_err(|e| format!("Failed to update database during rollback: {:?}", e))?;
 
-            s_data.cache.write().await.write(ResourceName::BillResource, bill_id, res.clone());
+            s_data
+                .on_resource_mutated(ResourceName::BillResource, bill_id, Some(res.clone()), false)
+                .await;
             res
         }
         ActionType::Rollback => unreachable!(),
     };
+
+    if let Some(rep_id) = replacement_bill_to_cancel {
+        let rep_opt = {
+            let cached = s_data.cache.read().await.read(ResourceName::BillResource, rep_id);
+            match cached {
+                Some(r) => Some(r),
+                None => s_data
+                    .db
+                    .read_resource(ResourceName::BillResource, rep_id)
+                    .await
+                    .ok()
+                    .filter(|r| r.id.is_some()),
+            }
+        };
+        if let Some(mut rep_res) = rep_opt {
+            if let Some(Value::Object(ref mut map)) = rep_res.inner_content {
+                map.insert("status".to_string(), Value::String("ROLLED_BACK".to_string()));
+                map.insert("rolledBackAt".to_string(), Value::String(now_str.clone()));
+                map.insert("rolledBackBy".to_string(), Value::String(admin_user.to_string()));
+                map.insert(
+                    "rolledBackReason".to_string(),
+                    Value::String(format!("Superseded modify rollback for bill {}", bill_id)),
+                );
+            }
+            if s_data
+                .db
+                .update_resource(ResourceName::BillResource, rep_id, &rep_res)
+                .await
+                .is_ok()
+            {
+                s_data
+                    .on_resource_mutated(ResourceName::BillResource, rep_id, Some(rep_res), false)
+                    .await;
+            }
+        }
+    }
 
     // Mark the original log entry as rolled back
     {
@@ -525,13 +626,14 @@ fn persist_batch_to_ndjson(
     }
 }
 
+type NdjsonWriterState = Arc<std::sync::Mutex<(Option<BufWriter<std::fs::File>>, bool)>>;
+
 async fn persist_batch_all(
     batch: &mut [ActionLogEntry],
     worker_store: &RwLock<Vec<ActionLogEntry>>,
     active_sink: Option<&ActionLogDbSink>,
     log_file_path: &Option<PathBuf>,
-    writer: &mut Option<BufWriter<std::fs::File>>,
-    file_init_failed: &mut bool,
+    writer_state: &NdjsonWriterState,
 ) {
     for entry in batch.iter_mut() {
         if let Some(meta) = entry.metadata.take() {
@@ -552,7 +654,20 @@ async fn persist_batch_all(
         persist_batch_to_db(sink, batch).await;
     }
 
-    persist_batch_to_ndjson(batch, log_file_path, writer, file_init_failed);
+    if log_file_path.is_some() {
+        let batch_owned = batch.to_vec();
+        let path_owned = log_file_path.clone();
+        let state = writer_state.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let (ref mut writer, ref mut file_init_failed) = *guard;
+            persist_batch_to_ndjson(&batch_owned, &path_owned, writer, file_init_failed);
+        })
+        .await
+        {
+            eprintln!("AsyncActionLogger spawn_blocking NDJSON error: {:?}", err);
+        }
+    }
 }
 
 pub struct AsyncActionLogger {
@@ -575,8 +690,8 @@ impl AsyncActionLogger {
                     .expect("Failed to create async-action-logger Tokio runtime");
 
                 rt.block_on(async move {
-                    let mut writer: Option<BufWriter<std::fs::File>> = None;
-                    let mut file_init_failed = false;
+                    let writer_state: NdjsonWriterState =
+                        Arc::new(std::sync::Mutex::new((None, false)));
                     let mut active_sink: Option<ActionLogDbSink> = None;
 
                     while let Some(first) = rx.recv().await {
@@ -610,8 +725,7 @@ impl AsyncActionLogger {
                                 &worker_store,
                                 active_sink.as_ref(),
                                 &log_file_path,
-                                &mut writer,
-                                &mut file_init_failed,
+                                &writer_state,
                             )
                             .await;
                         }
@@ -681,6 +795,7 @@ impl AsyncActionLogger {
                         let excess = merged.len() - MAX_IN_MEMORY_ACTION_LOGS;
                         merged.drain(..excess);
                     }
+                    seed_action_24h_from_entries(&merged);
                     *guard = merged;
                 }
 
@@ -717,6 +832,19 @@ impl AsyncActionLogger {
     pub fn all(&self) -> Vec<ActionLogEntry> {
         let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
         guard.clone()
+    }
+
+    pub fn store_summary(&self) -> (usize, Option<String>) {
+        let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
+        let last = guard
+            .iter()
+            .filter_map(|e| {
+                let t = e.performed_at.trim();
+                (!t.is_empty()).then_some(t)
+            })
+            .max()
+            .map(String::from);
+        (guard.len(), last)
     }
 
     pub fn flush_sync(&self) {
@@ -769,12 +897,67 @@ fn resolve_default_log_file_path() -> Option<PathBuf> {
     }
 }
 
+static ACTION_LOG_24H: OnceLock<std::sync::Mutex<std::collections::VecDeque<i64>>> = OnceLock::new();
+
+fn record_action_24h_ts(ts_sec: i64) {
+    let lock = ACTION_LOG_24H.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    if let Ok(mut q) = lock.lock() {
+        let cutoff = Utc::now().timestamp() - 86_400;
+        if ts_sec >= cutoff {
+            q.push_back(ts_sec);
+        }
+        while let Some(&front) = q.front() {
+            if front < cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+pub fn recent_action_logs_24h_count() -> usize {
+    let cutoff = Utc::now().timestamp() - 86_400;
+    let lock = ACTION_LOG_24H.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    if let Ok(mut q) = lock.lock() {
+        while let Some(&front) = q.front() {
+            if front < cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        return q.len();
+    }
+    0
+}
+
+fn seed_action_24h_from_entries(entries: &[ActionLogEntry]) {
+    let cutoff = Utc::now().timestamp() - 86_400;
+    let lock = ACTION_LOG_24H.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    if let Ok(mut q) = lock.lock() {
+        q.clear();
+        for e in entries {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(e.performed_at.trim()) {
+                let ts = dt.timestamp();
+                if ts >= cutoff {
+                    q.push_back(ts);
+                }
+            }
+        }
+    }
+}
+
 pub fn get_async_action_logger() -> &'static AsyncActionLogger {
     ASYNC_ACTION_LOGGER.get_or_init(|| AsyncActionLogger::spawn(resolve_default_log_file_path()))
 }
 
 /// Lock-free, zero-await asynchronous enqueue onto the background action logger.
 pub fn log_action_async(entry: ActionLogEntry) {
+    let ts = chrono::DateTime::parse_from_rfc3339(entry.performed_at.trim())
+        .map(|d| d.timestamp())
+        .unwrap_or_else(|_| Utc::now().timestamp());
+    record_action_24h_ts(ts);
     get_async_action_logger().log(entry);
 }
 

@@ -1,15 +1,17 @@
 use chrono::NaiveDate;
 use narayani_core::{
-    extract_bill_vehicle, extract_sangh_branch_from_resource, extract_string_or_int,
-    is_bill_ignored, normalize_key, normalize_vehicle_number, DatabaseResource,
+    extract_bill_vehicle, extract_bill_vehicle_type, extract_sangh_branch_from_resource,
+    extract_string_or_int, normalize_key, normalize_tenant_slug, normalize_vehicle_number,
+    resolve_bill_status as core_resolve_bill_status, split_sangh_branches, DatabaseResource,
+    VehicleCategoryLookup,
 };
 use narayani_date::{
-    canonical_fiscal_year_short, parse_naive_date_converting_bs_to_ad, resolve_bill_fiscal_year,
-    FiscalYearConfig,
+    ad_date_str_to_bs_ymd, canonical_fiscal_year_short, parse_naive_date_converting_bs_to_ad,
+    resolve_bill_fiscal_year, FiscalYearConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +61,12 @@ pub struct ProjectedReceipt {
     pub billing_date: Option<NaiveDate>,
     pub period_start: Option<NaiveDate>,
     pub period_end: Option<NaiveDate>,
+    #[serde(default)]
+    pub payment_bs_ym: Option<(i32, u32)>,
+    #[serde(default)]
+    pub billing_bs_ym: Option<(i32, u32)>,
+    #[serde(default)]
+    pub period_end_bs_ym: Option<(i32, u32)>,
     pub payment_date_str: String,
     pub billing_date_str: String,
     pub period_start_str: String,
@@ -137,40 +145,8 @@ fn date_part(raw: &str) -> String {
 }
 
 fn resolve_bill_status(inner: &Value) -> (String, bool) {
-    if is_bill_ignored(inner) {
-        let explicit = s_opt(inner.get("status"));
-        let status = if explicit.is_empty() {
-            // Check auditHistory last cancelling action
-            let hist_action = inner
-                .get("auditHistory")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().rev().find_map(|e| {
-                        let a = e.get("action").and_then(Value::as_str)?.trim();
-                        if a.eq_ignore_ascii_case("CANCELLED")
-                            || a.eq_ignore_ascii_case("CANCELED")
-                            || a.eq_ignore_ascii_case("VOID")
-                        {
-                            Some(a.to_ascii_uppercase())
-                        } else {
-                            None
-                        }
-                    })
-                });
-            hist_action.unwrap_or_else(|| "CANCELLED".to_string())
-        } else {
-            explicit.to_ascii_uppercase()
-        };
-        return (status, false);
-    }
-
-    let raw_status = s_opt(inner.get("status"));
-    if raw_status.is_empty() {
-        return ("PAID".to_string(), true);
-    }
-    let up = raw_status.to_ascii_uppercase();
-    let is_paid = up == "PAID";
-    (up, is_paid)
+    let info = core_resolve_bill_status(inner);
+    (info.status, info.is_paid)
 }
 
 fn extract_route_permit(vehicle_obj: Option<&Value>, inner: &Value) -> (String, String) {
@@ -291,10 +267,9 @@ impl ProjectedReceipt {
         let vehicle_number_norm = normalize_vehicle_number(&vehicle_number).unwrap_or_default();
 
         let vehicle_obj = inner.get("vehicle");
-        let vehicle_type = vehicle_obj
-            .map(|v| s_opt(v.get("vehicleType").or_else(|| v.get("VehicleType"))))
+        let vehicle_type = extract_bill_vehicle_type(inner)
             .unwrap_or_default()
-            .if_empty_then(|| s_opt(inner.get("vehicleType").or_else(|| inner.get("VehicleType"))));
+            .to_string();
         let vehicle_type_norm = normalize_key(&vehicle_type);
 
         let customer_name = s_opt(inner.get("customerName"))
@@ -401,6 +376,21 @@ impl ProjectedReceipt {
             period_start_str.clone()
         };
 
+        let compute_bs_ym = |raw: &str, parsed: Option<NaiveDate>| -> Option<(i32, u32)> {
+            if !raw.trim().is_empty() {
+                if let Some((y, m, _)) = ad_date_str_to_bs_ymd(raw) {
+                    return Some((y, m));
+                }
+            }
+            parsed.and_then(|d| {
+                let iso = d.format("%Y-%m-%d").to_string();
+                ad_date_str_to_bs_ymd(&iso).map(|(y, m, _)| (y, m))
+            })
+        };
+        let payment_bs_ym = compute_bs_ym(&payment_date_str, payment_date);
+        let billing_bs_ym = compute_bs_ym(&billing_date_str, billing_date);
+        let period_end_bs_ym = compute_bs_ym(&period_end_str, period_end);
+
         let billing_months = i32_opt(inner.get("billingMonths"));
         let subtotal = f64_opt(inner.get("subtotal"));
         let discount = f64_opt(inner.get("discount"));
@@ -488,6 +478,9 @@ impl ProjectedReceipt {
             billing_date,
             period_start,
             period_end,
+            payment_bs_ym,
+            billing_bs_ym,
+            period_end_bs_ym,
             payment_date_str,
             billing_date_str,
             period_start_str,
@@ -509,15 +502,17 @@ impl ProjectedReceipt {
 #[derive(Debug, Clone, Default)]
 pub struct ReportIndex {
     pub receipts: BTreeMap<i32, Arc<ProjectedReceipt>>,
-    pub by_payment_date: BTreeMap<NaiveDate, Vec<i32>>,
-    pub by_billing_date: BTreeMap<NaiveDate, Vec<i32>>,
-    pub by_period_end: BTreeMap<NaiveDate, Vec<i32>>,
-    pub by_fiscal_year: HashMap<Box<str>, Vec<i32>>,
-    pub by_branch_lower: HashMap<Box<str>, Vec<i32>>,
-    pub by_fee_head_id: HashMap<Box<str>, Vec<i32>>,
-    pub by_vehicle_norm: HashMap<Box<str>, Vec<i32>>,
+    pub by_payment_date: BTreeMap<NaiveDate, BTreeSet<i32>>,
+    pub by_billing_date: BTreeMap<NaiveDate, BTreeSet<i32>>,
+    pub by_period_end: BTreeMap<NaiveDate, BTreeSet<i32>>,
+    pub by_fiscal_year: HashMap<Box<str>, BTreeSet<i32>>,
+    pub by_branch_lower: HashMap<Box<str>, BTreeSet<i32>>,
+    pub by_sangh_branch_slug: HashMap<Box<str>, BTreeSet<i32>>,
+    pub by_fee_head_id: HashMap<Box<str>, BTreeSet<i32>>,
+    pub by_vehicle_norm: HashMap<Box<str>, BTreeSet<i32>>,
     pub fee_heads_by_fy: HashMap<Box<str>, Vec<FeeHeadDef>>,
     pub all_fee_heads: Vec<FeeHeadDef>,
+    pub category_lookup: VehicleCategoryLookup,
     pub category_by_vehicle_type: HashMap<Box<str>, String>,
     pub categories_ordered: Vec<String>,
     pub branches_by_id: HashMap<Box<str>, BranchDef>,
@@ -526,38 +521,35 @@ pub struct ReportIndex {
     pub all_fiscal_years: Vec<String>,
 }
 
-fn push_vec_idx(map: &mut HashMap<Box<str>, Vec<i32>>, key: &str, id: i32) {
+fn push_set_idx(map: &mut HashMap<Box<str>, BTreeSet<i32>>, key: &str, id: i32) {
     if key.is_empty() {
         return;
     }
-    if let Some(v) = map.get_mut(key) {
-        if !v.contains(&id) {
-            v.push(id);
-        }
-    } else {
-        map.insert(key.into(), vec![id]);
-    }
+    map.entry(key.into()).or_default().insert(id);
 }
 
-fn remove_vec_idx(map: &mut HashMap<Box<str>, Vec<i32>>, key: &str, id: i32) {
-    if let Some(v) = map.get_mut(key) {
-        v.retain(|&x| x != id);
-    }
-}
-
-fn push_date_idx(map: &mut BTreeMap<NaiveDate, Vec<i32>>, date: Option<NaiveDate>, id: i32) {
-    if let Some(d) = date {
-        let v = map.entry(d).or_default();
-        if !v.contains(&id) {
-            v.push(id);
+fn remove_set_idx(map: &mut HashMap<Box<str>, BTreeSet<i32>>, key: &str, id: i32) {
+    if let Some(set) = map.get_mut(key) {
+        set.remove(&id);
+        if set.is_empty() {
+            map.remove(key);
         }
     }
 }
 
-fn remove_date_idx(map: &mut BTreeMap<NaiveDate, Vec<i32>>, date: Option<NaiveDate>, id: i32) {
+fn push_date_idx(map: &mut BTreeMap<NaiveDate, BTreeSet<i32>>, date: Option<NaiveDate>, id: i32) {
     if let Some(d) = date {
-        if let Some(v) = map.get_mut(&d) {
-            v.retain(|&x| x != id);
+        map.entry(d).or_default().insert(id);
+    }
+}
+
+fn remove_date_idx(map: &mut BTreeMap<NaiveDate, BTreeSet<i32>>, date: Option<NaiveDate>, id: i32) {
+    if let Some(d) = date {
+        if let Some(set) = map.get_mut(&d) {
+            set.remove(&id);
+            if set.is_empty() {
+                map.remove(&d);
+            }
         }
     }
 }
@@ -581,11 +573,19 @@ impl ReportIndex {
         push_date_idx(&mut self.by_payment_date, arc.payment_date, id);
         push_date_idx(&mut self.by_billing_date, arc.billing_date, id);
         push_date_idx(&mut self.by_period_end, arc.period_end, id);
-        push_vec_idx(&mut self.by_fiscal_year, &arc.fiscal_year_canonical, id);
-        push_vec_idx(&mut self.by_branch_lower, &arc.branch_name_lower, id);
-        push_vec_idx(&mut self.by_vehicle_norm, &arc.vehicle_number_norm, id);
+        push_set_idx(&mut self.by_fiscal_year, &arc.fiscal_year_canonical, id);
+        push_set_idx(&mut self.by_branch_lower, &arc.branch_name_lower, id);
+        if !arc.sangh_branch.trim().is_empty() {
+            for tok in split_sangh_branches(&arc.sangh_branch) {
+                let slug = normalize_tenant_slug(&tok);
+                if !slug.is_empty() {
+                    push_set_idx(&mut self.by_sangh_branch_slug, &slug, id);
+                }
+            }
+        }
+        push_set_idx(&mut self.by_vehicle_norm, &arc.vehicle_number_norm, id);
         if !arc.vehicle_id.is_empty() {
-            push_vec_idx(
+            push_set_idx(
                 &mut self.by_vehicle_norm,
                 &arc.vehicle_id.to_ascii_lowercase(),
                 id,
@@ -593,7 +593,7 @@ impl ReportIndex {
         }
         for item in &arc.items {
             if !item.fee_head_id.is_empty() {
-                push_vec_idx(&mut self.by_fee_head_id, &item.fee_head_id, id);
+                push_set_idx(&mut self.by_fee_head_id, &item.fee_head_id, id);
             }
         }
         self.receipts.insert(id, arc);
@@ -606,11 +606,19 @@ impl ReportIndex {
         remove_date_idx(&mut self.by_payment_date, old.payment_date, bill_id);
         remove_date_idx(&mut self.by_billing_date, old.billing_date, bill_id);
         remove_date_idx(&mut self.by_period_end, old.period_end, bill_id);
-        remove_vec_idx(&mut self.by_fiscal_year, &old.fiscal_year_canonical, bill_id);
-        remove_vec_idx(&mut self.by_branch_lower, &old.branch_name_lower, bill_id);
-        remove_vec_idx(&mut self.by_vehicle_norm, &old.vehicle_number_norm, bill_id);
+        remove_set_idx(&mut self.by_fiscal_year, &old.fiscal_year_canonical, bill_id);
+        remove_set_idx(&mut self.by_branch_lower, &old.branch_name_lower, bill_id);
+        if !old.sangh_branch.trim().is_empty() {
+            for tok in split_sangh_branches(&old.sangh_branch) {
+                let slug = normalize_tenant_slug(&tok);
+                if !slug.is_empty() {
+                    remove_set_idx(&mut self.by_sangh_branch_slug, &slug, bill_id);
+                }
+            }
+        }
+        remove_set_idx(&mut self.by_vehicle_norm, &old.vehicle_number_norm, bill_id);
         if !old.vehicle_id.is_empty() {
-            remove_vec_idx(
+            remove_set_idx(
                 &mut self.by_vehicle_norm,
                 &old.vehicle_id.to_ascii_lowercase(),
                 bill_id,
@@ -618,9 +626,110 @@ impl ReportIndex {
         }
         for item in &old.items {
             if !item.fee_head_id.is_empty() {
-                remove_vec_idx(&mut self.by_fee_head_id, &item.fee_head_id, bill_id);
+                remove_set_idx(&mut self.by_fee_head_id, &item.fee_head_id, bill_id);
             }
         }
+    }
+
+    /// Computes a pruned candidate set by intersecting active secondary index slices
+    /// (`tenant_slugs`, `fiscal_year_canonical`, `branch_lower`, `fee_head_id`, `vehicle_norm`).
+    /// Returns `None` when no selective filter is active.
+    pub fn candidate_ids(
+        &self,
+        tenant_sangh_branch: Option<&str>,
+        fiscal_year_canonical: Option<&str>,
+        branch_lower: Option<&str>,
+        fee_head_id: Option<&str>,
+        vehicle_key: Option<&str>,
+    ) -> Option<BTreeSet<i32>> {
+        let mut sets: Vec<BTreeSet<i32>> = Vec::with_capacity(5);
+
+        if let Some(raw_t) = tenant_sangh_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut tenant_union = BTreeSet::new();
+            for tok in split_sangh_branches(raw_t) {
+                let slug = normalize_tenant_slug(&tok);
+                if !slug.is_empty() {
+                    if let Some(s) = self.by_sangh_branch_slug.get(slug.as_str()) {
+                        tenant_union.extend(s.iter().copied());
+                    }
+                    // Legacy bills may match by branch_name_lower when sangh_branch column was empty
+                    if let Some(s) = self.by_branch_lower.get(normalize_key(&tok).as_str()) {
+                        tenant_union.extend(s.iter().copied());
+                    }
+                }
+            }
+            sets.push(tenant_union);
+        }
+
+        if let Some(fy) = fiscal_year_canonical.map(str::trim).filter(|s| !s.is_empty()) {
+            let s = self
+                .by_fiscal_year
+                .get(canonical_fiscal_year_short(fy).as_str())
+                .cloned()
+                .unwrap_or_default();
+            sets.push(s);
+        }
+
+        if let Some(bl) = branch_lower.map(str::trim).filter(|s| !s.is_empty()) {
+            let s = self.by_branch_lower.get(bl).cloned().unwrap_or_default();
+            sets.push(s);
+        }
+
+        if let Some(fhid) = fee_head_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let s = self.by_fee_head_id.get(fhid).cloned().unwrap_or_default();
+            sets.push(s);
+        }
+
+        if let Some(vk) = vehicle_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut v_union = BTreeSet::new();
+            if let Some(s) = self.by_vehicle_norm.get(vk) {
+                v_union.extend(s.iter().copied());
+            }
+            if let Some(s) = self.by_vehicle_norm.get(vk.to_ascii_lowercase().as_str()) {
+                v_union.extend(s.iter().copied());
+            }
+            if let Some(norm) = normalize_vehicle_number(vk) {
+                if let Some(s) = self.by_vehicle_norm.get(norm.as_str()) {
+                    v_union.extend(s.iter().copied());
+                }
+            }
+            sets.push(v_union);
+        }
+
+        if sets.is_empty() {
+            return None;
+        }
+
+        sets.sort_by_key(|s| s.len());
+        let mut iter = sets.into_iter();
+        let mut acc = iter.next().unwrap_or_default();
+        for other in iter {
+            if acc.is_empty() {
+                break;
+            }
+            acc.retain(|id| other.contains(id));
+        }
+        Some(acc)
+    }
+
+    pub fn resolve_category_for_tenant(
+        &self,
+        tenant_slug: Option<&str>,
+        vehicle_type: &str,
+    ) -> String {
+        let norm = normalize_key(vehicle_type);
+        if norm.is_empty() {
+            return "वर्ग उपलब्ध छैन".to_string();
+        }
+        if let Some(cat) = self.category_lookup.resolve_for_tenant(tenant_slug, vehicle_type) {
+            return cat.name.clone();
+        }
+        if tenant_slug.is_none() {
+            if let Some(c) = self.category_by_vehicle_type.get(norm.as_str()) {
+                return c.clone();
+            }
+        }
+        "वर्गीकृत नभएको".to_string()
     }
 
     pub fn rebuild_dimensions<'a>(
@@ -782,8 +891,10 @@ impl ReportIndex {
                 .then_with(|| a.name.cmp(&b.name))
         });
 
+        let categories_vec: Vec<&DatabaseResource> = categories.into_iter().collect();
+        self.category_lookup = VehicleCategoryLookup::build(categories_vec.iter().copied());
         let mut seen_cats = HashSet::new();
-        for cat in categories {
+        for cat in categories_vec {
             let Some(inner) = cat.inner_content.as_ref() else {
                 continue;
             };

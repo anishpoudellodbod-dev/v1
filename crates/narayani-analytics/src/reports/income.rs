@@ -51,7 +51,13 @@ pub struct IncomeReportRow {
     pub customer_name: String,
     pub operator_name: String,
     pub vehicle_number: String,
+    #[serde(default)]
+    pub current_vehicle_number: String,
     pub vehicle_type: String,
+    #[serde(default)]
+    pub billing_category: String,
+    #[serde(default)]
+    pub tqms_vehicle_type: String,
     pub branch_name: String,
     pub user_name: String,
     pub fiscal_year: String,
@@ -81,7 +87,10 @@ pub struct AmdaniExportRow {
     pub date: String,
     pub receipt_number: String,
     pub vehicle_number: String,
+    pub current_vehicle_number: String,
     pub vehicle_type: String,
+    pub billing_category: String,
+    pub tqms_vehicle_type: String,
     pub owner_operator_display: String,
     pub membership_amount: f64,
     pub other_amount: f64,
@@ -125,9 +134,16 @@ pub(crate) fn filter_and_sort_income<'a>(
     let user_match: Option<UserFilterAliases> =
         build_user_filter_aliases(query.user.as_deref(), index, extra_users);
 
-    let mut matched: Vec<&'a ProjectedReceipt> = index
-        .receipts
-        .values()
+    let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
+        .then_some(caller.tenant_sangh_branch.as_deref())
+        .flatten();
+    let cand_ids = index.candidate_ids(candidate_tenant, fy_canon.as_deref(), None, None, None);
+    let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
+        Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
+        None => Box::new(index.receipts.values()),
+    };
+
+    let mut matched: Vec<&'a ProjectedReceipt> = iter_receipts
         .filter(|r| {
             if !matches_status_filter(r, query.status.as_deref(), true) {
                 return false;
@@ -191,6 +207,8 @@ pub(crate) fn filter_and_sort_income<'a>(
 
 fn to_income_row(
     r: &ProjectedReceipt,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> IncomeReportRow {
     let first = r.items.first();
@@ -203,6 +221,9 @@ fn to_income_row(
     } else {
         r.created_by_username.clone()
     };
+    let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
+    let billing_category =
+        index.resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
 
     IncomeReportRow {
         id: format!("{}-0", r.receipt_id),
@@ -215,8 +236,11 @@ fn to_income_row(
         billing_months: r.billing_months,
         customer_name: r.customer_name.clone(),
         operator_name: r.operator_name.clone(),
-        vehicle_number: resolve_receipt_display_vehicle_number(r, latest_plates),
+        vehicle_number: r.vehicle_number.clone(),
+        current_vehicle_number,
         vehicle_type: r.vehicle_type.clone(),
+        billing_category,
+        tqms_vehicle_type: r.vehicle_type.clone(),
         branch_name: r.branch_name.clone(),
         user_name,
         fiscal_year: r.fiscal_year_canonical.clone(),
@@ -283,11 +307,13 @@ pub fn compute_income_report_with_latest_plates(
         }
     }
 
-    let all_rows: Vec<IncomeReportRow> = matched
+    let (_, pagination) = paginate(&matched, page, page_size, 200);
+    let page_offset = (pagination.page - 1).saturating_mul(pagination.page_size);
+    let page_end = page_offset.saturating_add(pagination.page_size).min(matched.len());
+    let rows: Vec<IncomeReportRow> = matched[page_offset..page_end]
         .iter()
-        .map(|r| to_income_row(r, latest_plates))
+        .map(|r| to_income_row(r, caller, index, latest_plates))
         .collect();
-    let (rows, pagination) = paginate(&all_rows, page, page_size, 200);
 
     IncomeReportResponse {
         summary: IncomeSummary {
@@ -342,12 +368,18 @@ pub fn build_amdani_export_rows_with_latest_plates(
         } else {
             r.created_by_username.clone()
         };
+        let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
+        let billing_category =
+            index.resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
         out.push(AmdaniExportRow {
             sn: idx + 1,
             date,
             receipt_number: r.receipt_number.clone(),
-            vehicle_number: resolve_receipt_display_vehicle_number(r, latest_plates),
+            vehicle_number: r.vehicle_number.clone(),
+            current_vehicle_number,
             vehicle_type: r.vehicle_type.clone(),
+            billing_category,
+            tqms_vehicle_type: r.vehicle_type.clone(),
             owner_operator_display: format_owner_operator_lines(
                 &r.customer_name,
                 &r.operator_name,

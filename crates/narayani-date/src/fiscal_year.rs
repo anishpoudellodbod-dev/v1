@@ -173,21 +173,21 @@ pub fn ad_date_str_to_bs_ymd(raw: &str) -> Option<(i32, u32, u32)> {
     None
 }
 
-/// Parses an ISO/AD date string or BS date string (`year >= 2050`) into a Gregorian `NaiveDate`.
+/// Parses an ISO/AD date string or BS date string (`year >= 2050`, including BS days 29–32 and `/` separators) into a Gregorian `NaiveDate`.
 pub fn parse_naive_date_converting_bs_to_ad(raw: &str) -> Option<NaiveDate> {
-    let d = parse_ad_naive_date(raw)?;
-    if d.year() >= 2050 {
-        if let Some((ay, am, ad)) =
-            CompactDateTable::shared().lookup_bs_to_ad(d.year(), d.month(), d.day())
-        {
-            if let Some(ad_date) = NaiveDate::from_ymd_opt(ay, am, ad) {
-                return Some(ad_date);
+    if let Some((y, m, d)) = parse_ymd_parts(raw) {
+        if y >= 2050 {
+            if let Some((ay, am, ad)) = CompactDateTable::shared().lookup_bs_to_ad(y, m, d) {
+                if let Some(ad_date) = NaiveDate::from_ymd_opt(ay, am, ad) {
+                    return Some(ad_date);
+                }
             }
+            let approx_year = y - 57;
+            return NaiveDate::from_ymd_opt(approx_year, m, d.min(28));
         }
-        let approx_year = d.year() - 57;
-        return NaiveDate::from_ymd_opt(approx_year, d.month(), d.day().min(28));
+        return NaiveDate::from_ymd_opt(y, m, d);
     }
-    Some(d)
+    parse_ad_naive_date(raw)
 }
 
 pub fn bs_ymd_to_ad_date_str(year: i32, month: u32, day: u32) -> Option<String> {
@@ -1226,5 +1226,21 @@ mod tests {
             crate::DateParams::from("2027-08-01").into(),
         );
         assert_eq!(dyn_target, "2084/2085");
+    }
+
+    #[test]
+    fn test_parse_naive_date_converting_bs_to_ad_handles_days_29_to_32_and_slashes() {
+        let bs_32 = parse_naive_date_converting_bs_to_ad("2082-02-32");
+        assert!(bs_32.is_some(), "BS day 32 must parse instead of returning None");
+
+        let bs_slash = parse_naive_date_converting_bs_to_ad("2082/03/31");
+        assert!(bs_slash.is_some(), "BS slash separator date must parse");
+
+        let bs_iso = parse_naive_date_converting_bs_to_ad("2082-04-32T10:15:00Z");
+        assert!(bs_iso.is_some(), "BS day 32 with ISO time must parse");
+
+        let ad_ok = parse_naive_date_converting_bs_to_ad("2026-02-28");
+        assert_eq!(ad_ok, NaiveDate::from_ymd_opt(2026, 2, 28));
+        assert_eq!(parse_naive_date_converting_bs_to_ad("2026-02-30"), None);
     }
 }

@@ -37,8 +37,14 @@ pub struct VehicleCategoryRow {
     pub receipt_id: String,
     pub receipt_number: String,
     pub vehicle_number: String,
+    #[serde(default)]
+    pub current_vehicle_number: String,
     pub category: String,
     pub vehicle_type: String,
+    #[serde(default)]
+    pub billing_category: String,
+    #[serde(default)]
+    pub tqms_vehicle_type: String,
     pub route: String,
     pub route_permit_expiry: String,
     pub owner_name: String,
@@ -95,6 +101,17 @@ pub fn build_vehicle_category_rows_with_latest_plates(
     aliases: &VehicleAliasMap,
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> (Vec<VehicleCategoryRow>, VehicleCategoryTotals, bool) {
+    build_vehicle_category_rows_with_users(query, caller, index, aliases, latest_plates, &[])
+}
+
+pub fn build_vehicle_category_rows_with_users(
+    query: &VehicleCategoryQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    extra_users: &[narayani_core::DatabaseResource],
+) -> (Vec<VehicleCategoryRow>, VehicleCategoryTotals, bool) {
     let dr = DateRangeFilter::parse(query.date_from.as_deref(), query.date_to.as_deref());
     if dr.invalid_range {
         return (Vec::new(), VehicleCategoryTotals::default(), true);
@@ -121,10 +138,19 @@ pub fn build_vehicle_category_rows_with_latest_plates(
         .map(normalize_key);
 
     let user_match: Option<UserFilterAliases> =
-        build_user_filter_aliases(query.user.as_deref(), index, &[]);
+        build_user_filter_aliases(query.user.as_deref(), index, extra_users);
+
+    let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
+        .then_some(caller.tenant_sangh_branch.as_deref())
+        .flatten();
+    let cand_ids = index.candidate_ids(candidate_tenant, fy_canon.as_deref(), None, None, None);
+    let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
+        Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
+        None => Box::new(index.receipts.values()),
+    };
 
     let mut matched: Vec<(&ProjectedReceipt, String, String)> = Vec::new();
-    for r in index.receipts.values() {
+    for r in iter_receipts {
         if !matches_status_filter(r, query.status.as_deref(), true) {
             continue;
         }
@@ -160,7 +186,8 @@ pub fn build_vehicle_category_rows_with_latest_plates(
                 .map(|res| res.target.vehicle_type.clone())
                 .unwrap_or_default()
         };
-        let category = index.resolve_category(&effective_vt);
+        let category =
+            index.resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &effective_vt);
 
         if let Some(ref cf) = cat_filter {
             if normalize_key(&category) != *cf {
@@ -182,23 +209,33 @@ pub fn build_vehicle_category_rows_with_latest_plates(
     });
 
     let mut total_mem = 0.0;
+    let mut total_other = 0.0;
     let mut rows = Vec::with_capacity(matched.len());
     for (r, category, effective_vt) in matched {
         let paid = if r.is_paid { round2(r.total_amount) } else { 0.0 };
-        total_mem += paid;
+        let is_general = r.billing_type.eq_ignore_ascii_case("GENERAL");
+        let mem_inc = if !is_general { paid } else { 0.0 };
+        let oth_inc = if is_general { paid } else { 0.0 };
+        total_mem += mem_inc;
+        total_other += oth_inc;
+        let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
+        let billing_category = category.clone();
         rows.push(VehicleCategoryRow {
             receipt_id: r.receipt_id.to_string(),
             receipt_number: r.receipt_number.clone(),
-            vehicle_number: resolve_receipt_display_vehicle_number(r, latest_plates),
+            vehicle_number: r.vehicle_number.clone(),
+            current_vehicle_number,
             category,
-            vehicle_type: effective_vt,
+            vehicle_type: effective_vt.clone(),
+            billing_category,
+            tqms_vehicle_type: effective_vt,
             route: r.route.clone(),
             route_permit_expiry: r.route_permit_expiry.clone(),
             owner_name: r.customer_name.clone(),
             operator_name: r.operator_name.clone(),
             note: r.note.clone(),
-            membership_income: paid,
-            other_income: 0.0,
+            membership_income: mem_inc,
+            other_income: oth_inc,
             total: paid,
             period_months: r.billing_months,
             payment_method: r.payment_method.clone(),
@@ -210,8 +247,8 @@ pub fn build_vehicle_category_rows_with_latest_plates(
 
     let totals = VehicleCategoryTotals {
         membership: round2(total_mem),
-        other: 0.0,
-        total: round2(total_mem),
+        other: round2(total_other),
+        total: round2(total_mem + total_other),
     };
     (rows, totals, false)
 }
@@ -232,10 +269,27 @@ pub fn compute_vehicle_category_report_with_latest_plates(
     aliases: &VehicleAliasMap,
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> VehicleCategoryResponse {
+    compute_vehicle_category_report_with_users(query, caller, index, aliases, latest_plates, &[])
+}
+
+pub fn compute_vehicle_category_report_with_users(
+    query: &VehicleCategoryQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    extra_users: &[narayani_core::DatabaseResource],
+) -> VehicleCategoryResponse {
     let page = query.page.unwrap_or(1);
     let page_size = allowed_page_size(query.page_size);
-    let (all_rows, filtered_totals, invalid) =
-        build_vehicle_category_rows_with_latest_plates(query, caller, index, aliases, latest_plates);
+    let (all_rows, filtered_totals, invalid) = build_vehicle_category_rows_with_users(
+        query,
+        caller,
+        index,
+        aliases,
+        latest_plates,
+        extra_users,
+    );
     if invalid {
         return VehicleCategoryResponse {
             rows: Vec::new(),
@@ -252,15 +306,17 @@ pub fn compute_vehicle_category_report_with_latest_plates(
 
     let (rows, pagination) = paginate(&all_rows, page, page_size, 200);
     let mut p_mem = 0.0;
+    let mut p_other = 0.0;
     for r in &rows {
         p_mem += r.membership_income;
+        p_other += r.other_income;
     }
     VehicleCategoryResponse {
         rows,
         page_totals: VehicleCategoryTotals {
             membership: round2(p_mem),
-            other: 0.0,
-            total: round2(p_mem),
+            other: round2(p_other),
+            total: round2(p_mem + p_other),
         },
         filtered_totals,
         pagination,

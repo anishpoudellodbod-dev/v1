@@ -1,0 +1,17 @@
+/target
+/.git
+/.env
+/.env.*
+!/.env.docker.example
+/*.pem
+/logs
+/uploads
+/d5d572ee-4bff-4c85-ab72-9a64ec1b4433.pdf
+/backend.md
+/NarayaniReceiptTemplate*
+/openapi.yaml
+/*.postman_collection.json
+/deploy.sh
+/code_deploy.*
+/logrotate-*
+/haproxy-*

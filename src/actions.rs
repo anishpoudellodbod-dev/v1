@@ -90,12 +90,15 @@ fn find_user_branch_state_in_cache(
 }
 
 fn requested_branch_filter(req: &actix_web::HttpRequest, query_branch: Option<&str>) -> Option<String> {
-    if let Some(hdr) = req
+    let sangh_hdr = req
         .headers()
         .get("X-Sangh-Branch")
-        .or_else(|| req.headers().get("X-Tenant-Id"))
-        .and_then(|v| v.to_str().ok())
-    {
+        .and_then(|v| v.to_str().ok());
+    let tenant_hdr = req
+        .headers()
+        .get("X-Tenant-Id")
+        .and_then(|v| v.to_str().ok());
+    if let Some(hdr) = narayani_core::resolve_tenant_header_pair(sangh_hdr, tenant_hdr) {
         let trimmed = hdr.trim();
         if !trimmed.is_empty() && !is_all_branches_token(trimmed) {
             return Some(trimmed.to_string());
@@ -248,6 +251,64 @@ pub(crate) fn redact_sms_secrets_on_resource(res: &mut DatabaseResource, allow_s
     }
     if let Some(ref mut inner) = res.inner_content {
         redact_value(inner);
+    }
+}
+
+/// Preserves existing unredacted SMS `apiKey`/`apiSecret` fields whenever an incoming
+/// `SettingResource` update echoes back literal `"[REDACTED]"`.
+pub(crate) fn preserve_redacted_sms_secrets(
+    incoming: &mut serde_json::Value,
+    existing: &serde_json::Value,
+) {
+    fn walk(inc: &mut serde_json::Value, ext: &serde_json::Value) {
+        let (Some(inc_map), Some(ext_map)) = (inc.as_object_mut(), ext.as_object()) else {
+            return;
+        };
+        for (k, v) in inc_map.iter_mut() {
+            let kl = k.to_ascii_lowercase();
+            let is_secret_key = matches!(
+                kl.as_str(),
+                "apikey" | "api_key" | "smsapikey" | "apisecret" | "api_secret" | "smsapisecret"
+            );
+            if is_secret_key {
+                let is_redacted_placeholder = v
+                    .as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("[REDACTED]"));
+                if is_redacted_placeholder {
+                    if let Some(orig) = ext_map.get(k).or_else(|| {
+                        ext_map
+                            .iter()
+                            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                            .map(|(_, ev)| ev)
+                    }) {
+                        if orig
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("[REDACTED]"))
+                        {
+                            *v = orig.clone();
+                        }
+                    }
+                }
+            } else if v.is_object() {
+                if let Some(ext_child) = ext_map.get(k).or_else(|| {
+                    ext_map
+                        .iter()
+                        .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                        .map(|(_, ev)| ev)
+                }) {
+                    walk(v, ext_child);
+                }
+            }
+        }
+    }
+    walk(incoming, existing);
+}
+
+pub(crate) fn sanitize_user_search_results(res: &mut DatabaseResource) {
+    if let Some(serde_json::Value::Object(ref mut map)) = res.inner_content {
+        map.remove("password");
+        map.remove("passwordHash");
+        map.remove("password_hash");
     }
 }
 
@@ -621,6 +682,21 @@ async fn search_inner(
     if resource_name == ResourceName::SettingResource && !is_super_admin_caller {
         for r in &mut db_resources.0 {
             redact_sms_secrets_on_resource(r, false);
+        }
+    }
+    if resource_name == ResourceName::UserResource {
+        if !is_super_admin_caller {
+            let before_len = db_resources.0.len();
+            db_resources.0.retain(|r| {
+                !r.inner_content
+                    .as_ref()
+                    .is_some_and(user_payload_targets_super_admin)
+            });
+            let removed = before_len.saturating_sub(db_resources.0.len());
+            db_resources.1 = db_resources.1.saturating_sub(removed);
+        }
+        for r in &mut db_resources.0 {
+            sanitize_user_search_results(r);
         }
     }
     let result_count = db_resources.1;
@@ -1267,20 +1343,167 @@ async fn update_inner(
         );
     }
 
-    if let Err(err) = s_data
+    if resource_name == ResourceName::BranchResource {
+        if let Some(ref inner) = db_resource
+            .inner_content
+            .as_ref()
+            .filter(|v| !v.is_null())
+        {
+            if let Err(msg) = narayani_core::validate_branch_resource_payload(inner) {
+                return (
+                    HttpResponse::BadRequest().json(serde_json::json!({
+                        "error": "VALIDATION_ERROR",
+                        "message": msg,
+                    })),
+                    Some(msg),
+                    before_state,
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+            if let Some(conflict) = s_data
+                .cache
+                .read()
+                .await
+                .find_branch_conflict(&db_resource, Some(id))
+            {
+                let msg = conflict.to_string();
+                return (
+                    HttpResponse::Conflict().json(serde_json::json!({
+                        "error": "CONFLICT",
+                        "message": msg,
+                        "existingId": conflict.existing_id,
+                        "matchedCode": conflict.matched_code,
+                        "matchedName": conflict.matched_name,
+                    })),
+                    Some(msg),
+                    before_state,
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+        }
+    }
+
+    if resource_name == ResourceName::SettingResource {
+        if let Some(ref inner) = db_resource
+            .inner_content
+            .as_ref()
+            .filter(|v| !v.is_null())
+        {
+            if narayani_core::setting_has_explicit_empty_sangh_code(inner) {
+                let msg = "SettingResource 'sanghCode' cannot be null or empty".to_string();
+                return (
+                    HttpResponse::BadRequest().json(serde_json::json!({
+                        "error": "VALIDATION_ERROR",
+                        "message": msg,
+                    })),
+                    Some(msg),
+                    before_state,
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+        }
+        if let (Some(serde_json::Value::Object(ref mut map)), Some(ref prev)) =
+            (&mut db_resource.inner_content, &before_state)
+        {
+            let incoming_has_code = map.keys().any(|k| {
+                matches!(k.as_str(), "sanghCode" | "sangh_code" | "SANGH_CODE")
+            });
+            if !incoming_has_code {
+                if let Some(prev_code) = narayani_core::extract_setting_sangh_code(prev) {
+                    map.insert(
+                        "sanghCode".to_string(),
+                        serde_json::Value::String(prev_code),
+                    );
+                }
+            }
+        }
+        if resource_name == ResourceName::SettingResource {
+            if let Some(ref mut incoming_inner) = db_resource.inner_content {
+                let existing_inner_opt = if let Some(prev) = before_state.as_ref() {
+                    Some(prev.clone())
+                } else {
+                    s_data
+                        .db
+                        .read_resource(ResourceName::SettingResource, id)
+                        .await
+                        .ok()
+                        .and_then(|r| r.inner_content)
+                };
+                if let Some(ref existing_inner) = existing_inner_opt {
+                    preserve_redacted_sms_secrets(incoming_inner, existing_inner);
+                }
+            }
+        }
+        if let Some(conflict) = s_data
+            .cache
+            .read()
+            .await
+            .find_setting_sangh_code_conflict(&db_resource, Some(id))
+        {
+            let msg = conflict.to_string();
+            return (
+                HttpResponse::Conflict().json(serde_json::json!({
+                    "error": "CONFLICT",
+                    "message": msg,
+                    "existingId": conflict.existing_id,
+                    "sanghCode": conflict.sangh_code,
+                })),
+                Some(msg),
+                before_state,
+                None,
+                false,
+                audit_required,
+            );
+        }
+    }
+
+    match s_data
         .db
-        .update_resource_scoped(resource_name, id, &db_resource, &tenant_ctx)
+        .update_resource_scoped_db_checked(resource_name, id, &db_resource, &tenant_ctx)
         .await
     {
-        let msg = format!("Failed to update resource: {:?}", err);
-        return (
-            HttpResponse::InternalServerError().body(msg.clone()),
-            Some(msg),
-            before_state,
-            None,
-            false,
-            audit_required,
-        );
+        Ok(0) => {
+            let msg = format!("Resource not found for id: {}", id);
+            return (
+                HttpResponse::NotFound().body(msg.clone()),
+                Some(msg),
+                before_state,
+                None,
+                false,
+                audit_required,
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            let msg = err.to_string();
+            let resp = if err.is_invalid_input() {
+                HttpResponse::BadRequest().json(serde_json::json!({
+                    "error": "VALIDATION_ERROR",
+                    "message": msg,
+                }))
+            } else if err.is_conflict() {
+                HttpResponse::Conflict().json(serde_json::json!({
+                    "error": "CONFLICT",
+                    "message": msg,
+                }))
+            } else {
+                HttpResponse::InternalServerError().body(format!("Failed to update resource: {msg}"))
+            };
+            return (
+                resp,
+                Some(msg),
+                before_state,
+                None,
+                false,
+                audit_required,
+            );
+        }
     }
 
     let updated_resource = DatabaseResource {
@@ -1305,9 +1528,12 @@ async fn update_inner(
 
     if !is_uncached_resource(resource_name) {
         let mut cache = s_data.cache.write().await;
-        cache.write(resource_name, id, updated_resource);
+        cache.write(resource_name, id, updated_resource.clone());
+    } else if resource_name == ResourceName::UserResource {
+        let mut cache = s_data.cache.write().await;
+        cache.upsert_user_in_directory(updated_resource.clone());
     }
-    crate::reports::sync_report_projection(&s_data, resource_name, id, false).await;
+    s_data.after_cache_mutated(resource_name, id, Some(&updated_resource), false);
 
     if resource_name == ResourceName::VehicleResource {
         if let Err(err) = crate::vehicle_history::record_vehicle_change(
@@ -2052,6 +2278,25 @@ async fn write_inner(
             );
         }
         if resource_name == ResourceName::BranchResource {
+            if let Some(ref inner) = db_resource
+                .inner_content
+                .as_ref()
+                .filter(|v| !v.is_null())
+            {
+                if let Err(msg) = narayani_core::validate_branch_resource_payload(inner) {
+                    return (
+                        HttpResponse::BadRequest().json(serde_json::json!({
+                            "error": "VALIDATION_ERROR",
+                            "message": msg,
+                        })),
+                        None,
+                        Some(msg),
+                        None,
+                        false,
+                        audit_required,
+                    );
+                }
+            }
             if let Some(conflict) = s_data
                 .cache
                 .read()
@@ -2075,6 +2320,65 @@ async fn write_inner(
                 );
             }
         }
+        if resource_name == ResourceName::SettingResource {
+            if let Some(ref inner) = db_resource
+                .inner_content
+                .as_ref()
+                .filter(|v| !v.is_null())
+            {
+                if narayani_core::setting_has_explicit_empty_sangh_code(inner) {
+                    let msg = "SettingResource 'sanghCode' cannot be null or empty".to_string();
+                    return (
+                        HttpResponse::BadRequest().json(serde_json::json!({
+                            "error": "VALIDATION_ERROR",
+                            "message": msg,
+                        })),
+                        None,
+                        Some(msg),
+                        None,
+                        false,
+                        audit_required,
+                    );
+                }
+                if crate::settings::is_structured_setting_object(inner)
+                    && narayani_core::extract_setting_sangh_code(inner).is_none()
+                {
+                    let msg = "SettingResource requires a unique non-empty 'sanghCode'".to_string();
+                    return (
+                        HttpResponse::BadRequest().json(serde_json::json!({
+                            "error": "VALIDATION_ERROR",
+                            "message": msg,
+                        })),
+                        None,
+                        Some(msg),
+                        None,
+                        false,
+                        audit_required,
+                    );
+                }
+            }
+            if let Some(conflict) = s_data
+                .cache
+                .read()
+                .await
+                .find_setting_sangh_code_conflict(&db_resource, None)
+            {
+                let msg = conflict.to_string();
+                return (
+                    HttpResponse::Conflict().json(serde_json::json!({
+                        "error": "CONFLICT",
+                        "message": msg,
+                        "existingId": conflict.existing_id,
+                        "sanghCode": conflict.sangh_code,
+                    })),
+                    None,
+                    Some(msg),
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+        }
         match s_data
             .db
             .create_resource_scoped_db(resource_name, &db_resource, &tenant_ctx)
@@ -2083,7 +2387,12 @@ async fn write_inner(
             Ok(id) => id,
             Err(err) => {
                 let msg = err.to_string();
-                let resp = if err.is_conflict() {
+                let resp = if err.is_invalid_input() {
+                    HttpResponse::BadRequest().json(serde_json::json!({
+                        "error": "VALIDATION_ERROR",
+                        "message": msg,
+                    }))
+                } else if err.is_conflict() {
                     HttpResponse::Conflict().json(serde_json::json!({
                         "error": "CONFLICT",
                         "message": msg,
@@ -2127,7 +2436,13 @@ async fn write_inner(
         ..db_resource
     };
 
-    let response = HttpResponse::Ok().json(&created_res);
+    let response = if resource_name == ResourceName::SettingResource && !is_super_admin(req) {
+        let mut resp_res = created_res.clone();
+        redact_sms_secrets_on_resource(&mut resp_res, false);
+        HttpResponse::Ok().json(&resp_res)
+    } else {
+        HttpResponse::Ok().json(&created_res)
+    };
     let after_state = created_res.inner_content.clone();
 
     if resource_name == ResourceName::VehicleResource {
@@ -2155,11 +2470,18 @@ async fn write_inner(
         }
     }
 
+    let bill_for_member_number = (resource_name == ResourceName::BillResource).then(|| created_res.clone());
     if !is_uncached_resource(resource_name) {
         let mut cache = s_data.cache.write().await;
-        let _ = cache.try_write(resource_name, id, created_res);
+        let _ = cache.try_write(resource_name, id, created_res.clone());
+    } else if resource_name == ResourceName::UserResource {
+        let mut cache = s_data.cache.write().await;
+        cache.upsert_user_in_directory(created_res.clone());
     }
-    crate::reports::sync_report_projection(&s_data, resource_name, id, false).await;
+    s_data.after_cache_mutated(resource_name, id, Some(&created_res), false);
+    if let Some(ref bill_res) = bill_for_member_number {
+        let _ = crate::views::ensure_member_number_for_bill(&s_data, bill_res).await;
+    }
 
     (
         response,
@@ -2438,6 +2760,17 @@ async fn read_inner(
                             false,
                         );
                     }
+                    // Fully loaded cache already contains all tenants' rows; 0 scoped rows means empty for this tenant.
+                    return (
+                        HttpResponse::NotFound().body(format!(
+                            "No resources found for resource name: {:?} in database",
+                            resource_name
+                        )),
+                        resource_label,
+                        resource_id_log,
+                        Some("No tenant-scoped resources found in cache".to_string()),
+                        false,
+                    );
                 }
             }
         }
@@ -2589,7 +2922,7 @@ async fn read_inner(
         }
     }
 
-    let mut db_resource = match s_data
+    let db_resource = match s_data
         .db
         .read_resource_scoped(resource_name, parsed_id, &tenant_ctx)
         .await
@@ -2617,10 +2950,13 @@ async fn read_inner(
         );
     }
 
-    redact_sms_secrets_on_resource(&mut db_resource, allow_sms_secrets);
+    let mut response_resource = db_resource.clone();
+    redact_sms_secrets_on_resource(&mut response_resource, allow_sms_secrets);
     let response = {
         let mut cache = s_data.cache.write().await;
-        cache.write(resource_name, parsed_id, db_resource.clone());
+        if !is_uncached_resource(resource_name) {
+            cache.write(resource_name, parsed_id, db_resource);
+        }
         let res_ver = cache.resource_version(resource_name).to_string();
         let etag = crate::http_cache::make_etag(&[
             &resource_label,
@@ -2629,7 +2965,7 @@ async fn read_inner(
             &format!("{tenant_ctx:?}"),
             &allow_sms_secrets.to_string(),
         ]);
-        crate::http_cache::json_response_with_etag(req, &etag, &db_resource)
+        crate::http_cache::json_response_with_etag(req, &etag, &response_resource)
     };
 
     (
@@ -2853,31 +3189,65 @@ async fn delete_inner(
         }
     };
 
-    if let Err(err) = s_data
+    match s_data
         .db
-        .delete_resource_scoped(resource_name, id, &tenant_ctx)
+        .delete_resource_scoped_checked(resource_name, id, &tenant_ctx)
         .await
     {
-        let msg = format!("Failed to delete resource: {:?}", err);
-        return (
-            HttpResponse::InternalServerError().body(msg.clone()),
-            Some(msg),
-            before_state,
-            false,
-            audit_required,
-        );
+        Ok(0) => {
+            let msg = format!("Resource not found for id: {}", id);
+            return (
+                HttpResponse::NotFound().body(msg.clone()),
+                Some(msg),
+                before_state,
+                false,
+                audit_required,
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            let msg = format!("Failed to delete resource: {:?}", err);
+            return (
+                HttpResponse::InternalServerError().body(msg.clone()),
+                Some(msg),
+                before_state,
+                false,
+                audit_required,
+            );
+        }
     }
 
-    {
+    let removed_snapshot = {
         let mut cache = s_data.cache.write().await;
-
-        //delete from cache
-        cache.remove(resource_name, id);
+        let rem = cache.remove(resource_name, id);
         if resource_name == ResourceName::PermissionResource {
             cache.remove_role_policy_by_id(id);
         }
+        rem
+    };
+    let snap_for_hub = removed_snapshot.or_else(|| {
+        before_state.as_ref().map(|inner| DatabaseResource {
+            id: Some(id),
+            resource_name: Some(resource_name),
+            inner_content: Some(inner.clone()),
+            external_content: None,
+            sangh_branch: None,
+        })
+    });
+    s_data.after_cache_mutated(resource_name, id, snap_for_hub.as_ref(), true);
+
+    if resource_name == ResourceName::FileResource {
+        if let Some(stored_name) = before_state
+            .as_ref()
+            .and_then(|v| v.get("storedName").and_then(serde_json::Value::as_str))
+        {
+            let cfg = req
+                .app_data::<web::Data<narayani_file_upload::FileUploadConfig>>()
+                .map(|c| c.get_ref().clone())
+                .unwrap_or_else(narayani_file_upload::FileUploadConfig::from_env);
+            narayani_file_upload::delete_file_from_disk(&cfg, stored_name).await;
+        }
     }
-    crate::reports::sync_report_projection(&s_data, resource_name, id, true).await;
 
     if resource_name == ResourceName::UserResource {
         if let Err(err) = crate::access::delete_permission_for_user(&s_data, id).await {
@@ -4103,7 +4473,11 @@ mod tests {
             web::Json(DatabaseResource {
                 id: None,
                 resource_name: None,
-                inner_content: Some(serde_json::json!({ "name": "Branch 3" })),
+                inner_content: Some(serde_json::json!({
+                    "code": "B3",
+                    "name": "Branch 3",
+                    "billingEntityIds": [1]
+                })),
                 external_content: None,
                 sangh_branch: None,
             }),
@@ -4147,7 +4521,11 @@ mod tests {
             web::Json(DatabaseResource {
                 id: None,
                 resource_name: None,
-                inner_content: Some(serde_json::json!({ "name": "Branch 4" })),
+                inner_content: Some(serde_json::json!({
+                    "code": "B4",
+                    "name": "Branch 4",
+                    "billingEntityIds": [1]
+                })),
                 external_content: None,
                 sangh_branch: None,
             }),
@@ -4479,7 +4857,7 @@ mod tests {
             web::Json(DatabaseResource {
                 id: None,
                 resource_name: None,
-                inner_content: Some(serde_json::json!({ "name": "Old Branch Name" })),
+                inner_content: Some(serde_json::json!({ "code": "AUDIT-BR-1", "name": "Old Branch Name", "billingEntityIds": [1] })),
                 external_content: None,
                 sangh_branch: None,
             }),
@@ -4497,7 +4875,7 @@ mod tests {
                 web::Json(DatabaseResource {
                     id: Some(branch_id),
                     resource_name: Some(ResourceName::BranchResource),
-                    inner_content: Some(serde_json::json!({ "name": "New Branch Name" })),
+                    inner_content: Some(serde_json::json!({ "code": "AUDIT-BR-1", "name": "New Branch Name", "billingEntityIds": [1] })),
                     external_content: None,
                     sangh_branch: None,
                 }),
@@ -5420,6 +5798,230 @@ mod tests {
                 .map(|r| r.len())
                 .unwrap_or(0),
             3
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_branch_resource_billing_entities_and_tenant_scoped_uniqueness_and_setting_sangh_code()
+    {
+        let state = crate::access::test_helpers::MockDbState::default();
+        let (s_data, _db_guard) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+        let super_req = make_req_with_role(Some(crate::roles::Roles::SuperAdmin));
+
+        let branch_res = |code: &str, name: &str, branch: &str, entities: serde_json::Value| {
+            DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(serde_json::json!({
+                    "code": code,
+                    "name": name,
+                    "status": "ACTIVE",
+                    "sanghBranch": branch,
+                    "billingEntityIds": entities
+                })),
+                external_content: None,
+                sangh_branch: Some(branch.to_string()),
+            }
+        };
+
+        // 1. BranchResource create rejects null, empty, and missing billingEntityIds -> 400 Bad Request
+        for invalid_entities in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!([null]),
+        ] {
+            let resp = write(
+                web::Path::from(ResourceName::BranchResource),
+                web::Json(branch_res("4", "Pathlaiya", "Loadboard sthaniya", invalid_entities)),
+                super_req.clone(),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), actix_web::http::StatusCode::BAD_REQUEST);
+        }
+        let resp_missing_be = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(serde_json::json!({
+                    "code": "4",
+                    "name": "Pathlaiya",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_missing_be.status(), actix_web::http::StatusCode::BAD_REQUEST);
+
+        // 2. Valid BranchResource create succeeds in Loadboard sthaniya
+        let resp_lb = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(branch_res("4", "Pathlaiya", "Loadboard sthaniya", serde_json::json!([1]))),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_lb.status(), actix_web::http::StatusCode::OK);
+        let created_lb: DatabaseResource = parse_http_json(resp_lb).await;
+        let lb_id = created_lb.id.unwrap();
+
+        // 3. Same code "4" in the SAME tenant -> 409 Conflict
+        let resp_same_tenant = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(branch_res("4", "Other Name", "Loadboard sthaniya", serde_json::json!([1]))),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_same_tenant.status(), actix_web::http::StatusCode::CONFLICT);
+
+        // 4. Same code "4" AND same name in a DIFFERENT tenant -> 200 OK!
+        let resp_other_tenant = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(branch_res("4", "Pathlaiya", "Pokhara sthaniya", serde_json::json!([2]))),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_other_tenant.status(), actix_web::http::StatusCode::OK);
+        let created_pkr: DatabaseResource = parse_http_json(resp_other_tenant).await;
+        let pkr_id = created_pkr.id.unwrap();
+
+        // 5. Create another branch in Loadboard sthaniya ("5"), then update validation checks:
+        let resp_lb_2 = write(
+            web::Path::from(ResourceName::BranchResource),
+            web::Json(branch_res("5", "Birgunj", "Loadboard sthaniya", serde_json::json!([1]))),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_lb_2.status(), actix_web::http::StatusCode::OK);
+        let lb_2_id = parse_http_json::<DatabaseResource>(resp_lb_2).await.id.unwrap();
+
+        // Update with empty billingEntityIds -> 400 Bad Request
+        let upd_empty_be = update(
+            web::Path::from((ResourceName::BranchResource, lb_id)),
+            web::Json(branch_res("4", "Pathlaiya Updated", "Loadboard sthaniya", serde_json::json!([]))),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(upd_empty_be.status(), actix_web::http::StatusCode::BAD_REQUEST);
+
+        // Update colliding with same-tenant branch "5" -> 409 Conflict
+        let upd_dup = update(
+            web::Path::from((ResourceName::BranchResource, lb_id)),
+            web::Json(branch_res("5", "Pathlaiya", "Loadboard sthaniya", serde_json::json!([1]))),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(upd_dup.status(), actix_web::http::StatusCode::CONFLICT);
+
+        // Update keeping own code "4" in different tenant -> 200 OK
+        let upd_self_pkr = update(
+            web::Path::from((ResourceName::BranchResource, pkr_id)),
+            web::Json(branch_res("4", "Pathlaiya PKR", "Pokhara sthaniya", serde_json::json!([2, 3]))),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(upd_self_pkr.status(), actix_web::http::StatusCode::OK);
+        let _ = lb_2_id;
+
+        // 6. SettingResource structured create requires sanghCode -> 400; unique across tenants -> 409; partial update preserves it
+        let setting_no_code = write(
+            web::Path::from(ResourceName::SettingResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            }),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(setting_no_code.status(), actix_web::http::StatusCode::BAD_REQUEST);
+
+        let setting_lb = write(
+            web::Path::from(ResourceName::SettingResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghCode": "NYS",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            }),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(setting_lb.status(), actix_web::http::StatusCode::OK);
+        let setting_lb_id = parse_http_json::<DatabaseResource>(setting_lb).await.id.unwrap();
+
+        let setting_dup_code = write(
+            web::Path::from(ResourceName::SettingResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghCode": "nys",
+                    "sanghBranch": "Pokhara sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Pokhara sthaniya".into()),
+            }),
+            super_req.clone(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(setting_dup_code.status(), actix_web::http::StatusCode::CONFLICT);
+
+        // Partial update omitting sanghCode preserves "NYS"
+        let setting_partial_upd = update(
+            web::Path::from((ResourceName::SettingResource, setting_lb_id)),
+            web::Json(DatabaseResource {
+                id: Some(setting_lb_id),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghBranch": "Loadboard sthaniya",
+                    "billing": { "vat": { "enabled": true, "rate": 13.0 } }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            }),
+            super_req,
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(setting_partial_upd.status(), actix_web::http::StatusCode::OK);
+        let cached_setting = s_data
+            .cache
+            .read()
+            .await
+            .read(ResourceName::SettingResource, setting_lb_id)
+            .unwrap();
+        assert_eq!(
+            narayani_core::extract_setting_sangh_code(cached_setting.inner_content.as_ref().unwrap())
+                .as_deref(),
+            Some("NYS")
         );
     }
 }

@@ -632,6 +632,57 @@ async fn persist_audit_batch_to_db(sink: &AuditTrailDbSink, batch: &[AuditTrailE
     }
 }
 
+static AUDIT_24H: OnceLock<std::sync::Mutex<std::collections::VecDeque<i64>>> = OnceLock::new();
+
+fn record_audit_24h_ts(ts_sec: i64) {
+    let lock = AUDIT_24H.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    if let Ok(mut q) = lock.lock() {
+        let cutoff = Utc::now().timestamp() - 86_400;
+        if ts_sec >= cutoff {
+            q.push_back(ts_sec);
+        }
+        while let Some(&front) = q.front() {
+            if front < cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+pub fn recent_audit_entries_24h_count() -> usize {
+    let cutoff = Utc::now().timestamp() - 86_400;
+    let lock = AUDIT_24H.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    if let Ok(mut q) = lock.lock() {
+        while let Some(&front) = q.front() {
+            if front < cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        return q.len();
+    }
+    0
+}
+
+fn seed_audit_24h_from_entries(entries: &[AuditTrailEntry]) {
+    let cutoff = Utc::now().timestamp() - 86_400;
+    let lock = AUDIT_24H.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    if let Ok(mut q) = lock.lock() {
+        q.clear();
+        for e in entries {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(e.timestamp.trim()) {
+                let ts = dt.timestamp();
+                if ts >= cutoff {
+                    q.push_back(ts);
+                }
+            }
+        }
+    }
+}
+
 async fn process_audit_batch(
     batch: &mut [AuditTrailEntry],
     worker_store: &RwLock<Vec<AuditTrailEntry>>,
@@ -639,6 +690,10 @@ async fn process_audit_batch(
 ) {
     for entry in batch.iter_mut() {
         prepare_and_sanitize_entry(entry);
+        let ts = chrono::DateTime::parse_from_rfc3339(entry.timestamp.trim())
+            .map(|d| d.timestamp())
+            .unwrap_or_else(|_| Utc::now().timestamp());
+        record_audit_24h_ts(ts);
     }
 
     {
@@ -1036,6 +1091,7 @@ impl AsyncAuditTrailLogger {
                         let excess = merged.len() - MAX_IN_MEMORY_AUDIT_ENTRIES;
                         merged.drain(..excess);
                     }
+                    seed_audit_24h_from_entries(&merged);
                     *guard = merged;
                 }
 
@@ -1086,6 +1142,19 @@ impl AsyncAuditTrailLogger {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn store_summary(&self) -> (usize, Option<String>) {
+        let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
+        let last = guard
+            .iter()
+            .filter_map(|e| {
+                let t = e.timestamp.trim();
+                (!t.is_empty()).then_some(t)
+            })
+            .max()
+            .map(String::from);
+        (guard.len(), last)
     }
 
     /// Queries audit entries (newest first) with structured filters and pagination.

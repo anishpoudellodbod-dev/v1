@@ -52,6 +52,25 @@ fn write_csv_bytes(headers: &[&str], rows: &[Vec<String>]) -> Result<Vec<u8>, Ex
         .map_err(|e| ExportError::GenerationFailed(e.to_string()))
 }
 
+fn try_parse_excel_number(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('+') {
+        return None;
+    }
+    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    let first = unsigned.as_bytes().first().copied()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    if trimmed.contains('.') {
+        return trimmed.parse::<f64>().ok().filter(|n| n.is_finite());
+    }
+    if unsigned.len() <= 7 && (!unsigned.starts_with('0') || unsigned == "0") {
+        return trimmed.parse::<f64>().ok().filter(|n| n.is_finite());
+    }
+    None
+}
+
 fn build_xlsx_table(
     sheet_name: &str,
     headers: &[&str],
@@ -69,8 +88,13 @@ fn build_xlsx_table(
     for (r_idx, row) in rows.iter().enumerate() {
         let excel_row = (r_idx + 1) as u32;
         for (c_idx, val) in row.iter().enumerate() {
-            ws.write_string(excel_row, c_idx as u16, val)
-                .map_err(|e| ExportError::GenerationFailed(e.to_string()))?;
+            if let Some(num) = try_parse_excel_number(val) {
+                ws.write_number(excel_row, c_idx as u16, num)
+                    .map_err(|e| ExportError::GenerationFailed(e.to_string()))?;
+            } else {
+                ws.write_string(excel_row, c_idx as u16, val)
+                    .map_err(|e| ExportError::GenerationFailed(e.to_string()))?;
+            }
         }
     }
     wb.save_to_buffer()

@@ -1,0 +1,60 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: narayani-billing-backend
+    restart: unless-stopped
+    mem_limit: 1g
+    memswap_limit: 1g
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 256M
+    ports:
+      - "127.0.0.1:${APP_PORT:-5001}:${APP_PORT:-5001}"
+    env_file:
+      - path: .env.docker
+        required: false
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: ${APP_PORT:-5001}
+      ACTIX_WORKERS: ${ACTIX_WORKERS:-2}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-8}
+      PDF_WORKER_THREADS: ${PDF_WORKER_THREADS:-2}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-changeme}@${POSTGRES_HOST:-postgres}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-billing_db}}
+      JWT_USER_SECRET: ${JWT_USER_SECRET:-change-me-user-secret}
+      JWT_ADMIN_SECRET: ${JWT_ADMIN_SECRET:-change-me-admin-secret}
+      JWT_OPERATOR_SECRET: ${JWT_OPERATOR_SECRET:-change-me-operator-secret}
+      JWT_SUPER_ADMIN_SECRET: ${JWT_SUPER_ADMIN_SECRET:-change-me-super-admin-secret}
+      SUPER_ADMIN_EMAIL: ${SUPER_ADMIN_EMAIL:-superadmin@narayanisangh.com}
+      SUPER_ADMIN_PASSWORD: ${SUPER_ADMIN_PASSWORD:-SuperAdmin@123}
+      TQMS_BASE_URL: ${TQMS_BASE_URL:-https://tqms.bitspanda.com/}
+      TQMS_SEARCH_TIMEOUT_SECS: ${TQMS_SEARCH_TIMEOUT_SECS:-15}
+      LODBOD_BASE_URL: ${LODBOD_BASE_URL:-}
+      LODBOD_SERVICE_TOKEN: ${LODBOD_SERVICE_TOKEN:-}
+      LODBOD_WEBHOOK_SERVICE_TOKEN: ${LODBOD_WEBHOOK_SERVICE_TOKEN:-}
+      ECHO_LODBOD_BILL_WEBHOOK: ${ECHO_LODBOD_BILL_WEBHOOK:-true}
+      UPLOAD_DIR: /app/uploads
+      MAX_UPLOAD_SIZE_BYTES: ${MAX_UPLOAD_SIZE_BYTES:-10485760}
+      PUBLIC_FILES_BASE_PATH: ${PUBLIC_FILES_BASE_PATH:-/files}
+      ACTION_LOG_FILE: /app/logs/action_logs.ndjson
+      RUST_BACKTRACE: ${RUST_BACKTRACE:-0}
+    volumes:
+      - backend_keys:/app/keys
+      - backend_uploads:/app/uploads
+      - backend_logs:/app/logs
+    networks:
+      - postgres_net
+
+volumes:
+  backend_keys:
+  backend_uploads:
+  backend_logs:
+
+networks:
+  postgres_net:
+    external: true
+    name: ${DOCKER_POSTGRES_NETWORK:-postgres-network}

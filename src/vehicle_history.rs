@@ -14,32 +14,29 @@ pub fn expand_vehicle_search_from_cache(cache: &crate::cache::Cache, query: &str
     }
 }
 
-async fn load_vehicle_histories(s_data: &ServerData) -> Vec<DatabaseResource> {
+async fn ensure_vehicle_histories_loaded(s_data: &ServerData) {
     {
         let cache = s_data.cache.read().await;
         if let Ok(items) = cache.read_all(ResourceName::VehicleHistoryResource) {
             if !items.is_empty() || cache.is_fully_loaded(ResourceName::VehicleHistoryResource) {
-                return items.into_iter().cloned().collect();
+                return;
             }
         }
     }
 
-    match s_data
+    if let Ok(rows) = s_data
         .db
         .read_all_resource(ResourceName::VehicleHistoryResource)
         .await
     {
-        Ok(rows) => {
-            let mut cache = s_data.cache.write().await;
-            for row in &rows {
-                if let Some(id) = row.id {
-                    cache.write(ResourceName::VehicleHistoryResource, id, row.clone());
-                }
+        let mut cache = s_data.cache.write().await;
+        for row in rows {
+            if let Some(id) = row.id {
+                cache.write(ResourceName::VehicleHistoryResource, id, row);
             }
-            cache.mark_fully_loaded(ResourceName::VehicleHistoryResource);
-            rows
         }
-        Err(_) => Vec::new(),
+        cache.mark_fully_loaded(ResourceName::VehicleHistoryResource);
+        cache.ensure_reports_fresh();
     }
 }
 
@@ -55,6 +52,34 @@ pub async fn record_vehicle_change(
     changed_by: Option<String>,
     reason: Option<String>,
     explicit_vehicle_uid: Option<&str>,
+) -> Result<DatabaseResource, String> {
+    record_vehicle_change_scoped(
+        s_data,
+        change_type,
+        db_id,
+        before_state,
+        after_state,
+        changed_by,
+        reason,
+        explicit_vehicle_uid,
+        None,
+    )
+    .await
+}
+
+/// Tenant-aware variant of [`record_vehicle_change`] that prevents cross-tenant chain merging
+/// when both caller/payload and an existing chain specify different `sangh_branch` tenants.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_vehicle_change_scoped(
+    s_data: &ServerData,
+    change_type: VehicleChangeType,
+    db_id: Option<i32>,
+    before_state: Option<&Value>,
+    after_state: Option<&Value>,
+    changed_by: Option<String>,
+    reason: Option<String>,
+    explicit_vehicle_uid: Option<&str>,
+    explicit_sangh_branch: Option<&str>,
 ) -> Result<DatabaseResource, String> {
     let (b_vid, b_num, b_norm) = before_state
         .map(extract_vehicle_identifiers)
@@ -81,33 +106,64 @@ pub async fn record_vehicle_change(
         (change_type, reason)
     };
 
-    let existing_histories = load_vehicle_histories(s_data).await;
+    let effective_tenant = explicit_sangh_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .map(String::from)
+        .or_else(|| after_state.and_then(narayani_core::extract_sangh_branch_from_value))
+        .or_else(|| before_state.and_then(narayani_core::extract_sangh_branch_from_value));
+    let match_tenant_ctx = effective_tenant
+        .as_deref()
+        .map(narayani_core::TenantContext::tenant);
 
-    let matched = existing_histories.into_iter().find_map(|res| {
-        let inner = res.inner_content.as_ref()?;
-        let chain = VehicleHistoryChain::from_json_value(inner).ok()?;
-        let hit = chain.matches_identifier(
-            db_id,
-            b_vid.as_deref(),
-            b_norm.as_deref(),
-            explicit_vehicle_uid,
-        ) || chain.matches_identifier(
-            db_id,
-            a_vid.as_deref(),
-            a_norm.as_deref(),
-            explicit_vehicle_uid,
-        ) || b_num
-            .as_deref()
-            .is_some_and(|n| chain.matches_vehicle_number_raw(n))
-            || a_num
-                .as_deref()
-                .is_some_and(|n| chain.matches_vehicle_number_raw(n));
-        if hit {
-            Some((res, chain))
-        } else {
-            None
-        }
-    });
+    ensure_vehicle_histories_loaded(s_data).await;
+
+    let matched = {
+        let cache = s_data.cache.read().await;
+        cache
+            .read_all(ResourceName::VehicleHistoryResource)
+            .ok()
+            .into_iter()
+            .flat_map(|items| items.into_iter())
+            .find_map(|res| {
+                if let Some(ref ctx) = match_tenant_ctx {
+                    if let Some(existing_sb) = res
+                        .sangh_branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "*")
+                    {
+                        let _ = existing_sb;
+                        if !ctx.allows_resource(res) {
+                            return None;
+                        }
+                    }
+                }
+                let inner = res.inner_content.as_ref()?;
+                let chain = VehicleHistoryChain::from_json_value(inner).ok()?;
+                let hit = chain.matches_identifier(
+                    db_id,
+                    b_vid.as_deref(),
+                    b_norm.as_deref(),
+                    explicit_vehicle_uid,
+                ) || chain.matches_identifier(
+                    db_id,
+                    a_vid.as_deref(),
+                    a_norm.as_deref(),
+                    explicit_vehicle_uid,
+                ) || b_num
+                    .as_deref()
+                    .is_some_and(|n| chain.matches_vehicle_number_raw(n))
+                    || a_num
+                        .as_deref()
+                        .is_some_and(|n| chain.matches_vehicle_number_raw(n));
+                if hit {
+                    Some(((*res).clone(), chain))
+                } else {
+                    None
+                }
+            })
+    };
 
     if let Some((existing_res, mut chain)) = matched {
         if matches!(
@@ -132,10 +188,7 @@ pub async fn record_vehicle_change(
             effective_reason,
         );
 
-        let derived_sangh_branch = after_state
-            .and_then(narayani_core::extract_sangh_branch_from_value)
-            .or_else(|| before_state.and_then(narayani_core::extract_sangh_branch_from_value))
-            .or(existing_res.sangh_branch);
+        let derived_sangh_branch = effective_tenant.or(existing_res.sangh_branch);
 
         let updated_res = DatabaseResource {
             id: Some(hist_id),
@@ -155,11 +208,17 @@ pub async fn record_vehicle_change(
             .await
             .map_err(|e| format!("Failed to update VehicleHistoryResource {}: {:?}", hist_id, e))?;
 
-        s_data
-            .cache
-            .write()
-            .await
-            .write(ResourceName::VehicleHistoryResource, hist_id, updated_res.clone());
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(ResourceName::VehicleHistoryResource, hist_id, updated_res.clone());
+            cache.ensure_reports_fresh();
+        }
+        s_data.after_cache_mutated(
+            ResourceName::VehicleHistoryResource,
+            hist_id,
+            Some(&updated_res),
+            false,
+        );
 
         return Ok(updated_res);
     }
@@ -198,16 +257,12 @@ pub async fn record_vehicle_change(
         effective_reason,
     );
 
-    let derived_sangh_branch = after_state
-        .and_then(narayani_core::extract_sangh_branch_from_value)
-        .or_else(|| before_state.and_then(narayani_core::extract_sangh_branch_from_value));
-
     let mut new_res = DatabaseResource {
         id: None,
         resource_name: Some(ResourceName::VehicleHistoryResource),
         inner_content: Some(chain.to_json_value()),
         external_content: None,
-        sangh_branch: derived_sangh_branch,
+        sangh_branch: effective_tenant,
     };
 
     let created_id = s_data
@@ -217,11 +272,17 @@ pub async fn record_vehicle_change(
         .map_err(|e| format!("Failed to create VehicleHistoryResource: {:?}", e))?;
 
     new_res.id = Some(created_id);
-    s_data
-        .cache
-        .write()
-        .await
-        .write(ResourceName::VehicleHistoryResource, created_id, new_res.clone());
+    {
+        let mut cache = s_data.cache.write().await;
+        cache.write(ResourceName::VehicleHistoryResource, created_id, new_res.clone());
+        cache.ensure_reports_fresh();
+    }
+    s_data.after_cache_mutated(
+        ResourceName::VehicleHistoryResource,
+        created_id,
+        Some(&new_res),
+        false,
+    );
 
     Ok(new_res)
 }
@@ -241,8 +302,95 @@ pub struct RecordVehicleHistoryRequest {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VehicleHistoryListQuery {
+    pub page: Option<usize>,
+    pub page_size: Option<usize>,
+    pub include_snapshots: Option<bool>,
+}
+
+fn strip_snapshots_from_history(res: &mut DatabaseResource) {
+    let Some(Value::Object(ref mut map)) = res.inner_content else {
+        return;
+    };
+    if let Some(Value::Array(ref mut nodes)) = map.get_mut("nodes") {
+        for node in nodes {
+            if let Value::Object(ref mut n_map) = node {
+                n_map.remove("beforeState");
+                n_map.remove("afterState");
+                n_map.remove("snapshot");
+            }
+        }
+    }
+}
+
+fn history_matches_metadata_or_chain(
+    inner: &Value,
+    parsed_db_id: Option<i32>,
+    trimmed: &str,
+    norm_num: Option<&str>,
+) -> bool {
+    if let Some(uid) = inner.get("vehicleUid").and_then(Value::as_str) {
+        if uid.eq_ignore_ascii_case(trimmed) {
+            return true;
+        }
+    }
+    if let Some(db_id) = parsed_db_id {
+        if inner
+            .get("knownDbIds")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_i64() == Some(db_id as i64)))
+        {
+            return true;
+        }
+    }
+    if inner
+        .get("knownVehicleIds")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|v| v.eq_ignore_ascii_case(trimmed))
+        })
+    {
+        return true;
+    }
+    if let Some(norm) = norm_num {
+        if inner
+            .get("knownNormalizedVehicleNumbers")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|v| v.eq_ignore_ascii_case(norm))
+            })
+        {
+            return true;
+        }
+    }
+    if inner
+        .get("knownVehicleNumbers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|v| v.trim().eq_ignore_ascii_case(trimmed))
+        })
+    {
+        return true;
+    }
+    VehicleHistoryChain::from_json_value(inner)
+        .ok()
+        .is_some_and(|chain| {
+            chain.matches_identifier(parsed_db_id, Some(trimmed), norm_num, Some(trimmed))
+                || chain.matches_vehicle_number_raw(trimmed)
+        })
+}
+
 pub async fn list_vehicle_histories(
     req: HttpRequest,
+    query: web::Query<VehicleHistoryListQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     if let Some(denied_body) = crate::permissions::enforce_request_permission(
@@ -258,13 +406,79 @@ pub async fn list_vehicle_histories(
         return crate::permissions::forbidden_response(denied_body);
     }
 
-    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
-    let histories: Vec<DatabaseResource> = load_vehicle_histories(&s_data)
-        .await
+    ensure_vehicle_histories_loaded(&s_data).await;
+
+    let include_snapshots = query.include_snapshots.unwrap_or(true);
+    let paginated_mode = query.page.is_some() || query.page_size.is_some();
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(50).clamp(1, 500);
+
+    let cache = s_data.cache.read().await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+    let hist_ver = cache.resource_version(ResourceName::VehicleHistoryResource);
+    let etag = crate::http_cache::make_etag(&[
+        "vehicle-history/list/v1",
+        &hist_ver.to_string(),
+        tenant_ctx.sangh_branch().unwrap_or(""),
+        &query.page.map(|p| p.to_string()).unwrap_or_default(),
+        &query.page_size.map(|s| s.to_string()).unwrap_or_default(),
+        if include_snapshots { "full" } else { "lite" },
+    ]);
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_etag(
+            &req,
+            &etag,
+            &serde_json::Value::Null,
+        );
+    }
+
+    let mut refs: Vec<&DatabaseResource> = cache
+        .read_all_scoped(ResourceName::VehicleHistoryResource, &tenant_ctx)
+        .unwrap_or_default();
+    refs.sort_by_key(|h| h.id.unwrap_or(i32::MAX));
+
+    if !paginated_mode {
+        let mut histories: Vec<DatabaseResource> = refs.into_iter().cloned().collect();
+        if !include_snapshots {
+            for h in &mut histories {
+                strip_snapshots_from_history(h);
+            }
+        }
+        return crate::http_cache::json_response_with_etag(&req, &etag, &histories);
+    }
+
+    let total_items = refs.len();
+    let total_pages = if total_items == 0 {
+        0
+    } else {
+        total_items.div_ceil(page_size)
+    };
+    let offset = page.saturating_sub(1).saturating_mul(page_size);
+    let mut items: Vec<DatabaseResource> = refs
         .into_iter()
-        .filter(|h| tenant_ctx.allows_resource(h))
+        .skip(offset)
+        .take(page_size)
+        .cloned()
         .collect();
-    HttpResponse::Ok().json(histories)
+    if !include_snapshots {
+        for h in &mut items {
+            strip_snapshots_from_history(h);
+        }
+    }
+
+    crate::http_cache::json_response_with_etag(
+        &req,
+        &etag,
+        &json!({
+            "items": items,
+            "pagination": {
+                "page": page,
+                "pageSize": page_size,
+                "totalItems": total_items,
+                "totalPages": total_pages,
+            }
+        }),
+    )
 }
 
 pub async fn get_vehicle_history_by_identifier(
@@ -295,30 +509,40 @@ pub async fn get_vehicle_history_by_identifier(
         }));
     }
 
+    ensure_vehicle_histories_loaded(&s_data).await;
+
     let parsed_db_id = trimmed.parse::<i32>().ok();
     let norm_num = normalize_vehicle_number(trimmed);
-    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
-    let histories = load_vehicle_histories(&s_data).await;
+    let cache = s_data.cache.read().await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+    let hist_ver = cache.resource_version(ResourceName::VehicleHistoryResource);
+    let etag = crate::http_cache::make_etag(&[
+        "vehicle-history/by-id/v1",
+        &hist_ver.to_string(),
+        tenant_ctx.sangh_branch().unwrap_or(""),
+        trimmed,
+    ]);
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_etag(
+            &req,
+            &etag,
+            &serde_json::Value::Null,
+        );
+    }
 
-    let found = histories
+    let found = cache
+        .read_all_scoped(ResourceName::VehicleHistoryResource, &tenant_ctx)
+        .unwrap_or_default()
         .into_iter()
-        .filter(|h| tenant_ctx.allows_resource(h))
         .find(|res| {
-        res.inner_content
-            .as_ref()
-            .and_then(|inner| VehicleHistoryChain::from_json_value(inner).ok())
-            .is_some_and(|chain| {
-                chain.matches_identifier(
-                    parsed_db_id,
-                    Some(trimmed),
-                    norm_num.as_deref(),
-                    Some(trimmed),
-                ) || chain.matches_vehicle_number_raw(trimmed)
+            res.inner_content.as_ref().is_some_and(|inner| {
+                history_matches_metadata_or_chain(inner, parsed_db_id, trimmed, norm_num.as_deref())
             })
-    });
+        })
+        .cloned();
 
     match found {
-        Some(res) => HttpResponse::Ok().json(res),
+        Some(res) => crate::http_cache::json_response_with_etag(&req, &etag, &res),
         None => HttpResponse::NotFound().json(json!({
             "success": false,
             "message": format!("No VehicleHistoryResource found for identifier '{}'", trimmed)
@@ -403,11 +627,14 @@ pub async fn record_vehicle_history_endpoint(
         }));
     }
 
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let explicit_sangh = tenant_ctx.sangh_branch().map(str::to_string);
+
     // If previous_db_id was provided alongside a different new_db_id, match using previous_db_id first
     // so both DB IDs get registered on the same chain.
     if let (Some(prev_db), Some(new_db)) = (payload.previous_db_id, payload.new_db_id) {
         if prev_db != new_db {
-            if let Ok(mut existing) = record_vehicle_change(
+            if let Ok(mut existing) = record_vehicle_change_scoped(
                 &s_data,
                 VehicleChangeType::Update,
                 Some(prev_db),
@@ -416,6 +643,7 @@ pub async fn record_vehicle_history_endpoint(
                 actor.clone(),
                 None,
                 payload.vehicle_uid.as_deref(),
+                explicit_sangh.as_deref(),
             )
             .await
             {
@@ -426,7 +654,7 @@ pub async fn record_vehicle_history_endpoint(
                     .and_then(Value::as_str)
                     .map(String::from);
                 let _ = &mut existing;
-                return match record_vehicle_change(
+                return match record_vehicle_change_scoped(
                     &s_data,
                     payload
                         .change_type
@@ -437,6 +665,7 @@ pub async fn record_vehicle_history_endpoint(
                     actor,
                     payload.reason,
                     uid.as_deref().or(payload.vehicle_uid.as_deref()),
+                    explicit_sangh.as_deref(),
                 )
                 .await
                 {
@@ -458,7 +687,7 @@ pub async fn record_vehicle_history_endpoint(
         }
     });
 
-    match record_vehicle_change(
+    match record_vehicle_change_scoped(
         &s_data,
         change_type,
         effective_db_id,
@@ -467,6 +696,7 @@ pub async fn record_vehicle_history_endpoint(
         actor,
         payload.reason,
         payload.vehicle_uid.as_deref(),
+        explicit_sangh.as_deref(),
     )
     .await
     {

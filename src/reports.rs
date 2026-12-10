@@ -21,14 +21,15 @@ use narayani_analytics::reports::{
         MahasangActiveContext, MahasangReportRequest,
     },
     member_transactions::{
-        compute_member_transactions_with_latest_plates,
+        compute_member_transactions_with_context,
         search_member_transactions_with_latest_plates, MemberSearchQuery, MemberTransactionsQuery,
     },
     resolve_caller_branch_context,
     vehicle_category::{
-        build_vehicle_category_rows_with_latest_plates,
-        compute_vehicle_category_report_with_latest_plates, VehicleCategoryQuery,
+        build_vehicle_category_rows_with_users, compute_vehicle_category_report_with_users,
+        VehicleCategoryQuery,
     },
+    CallerBranchContext,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -49,59 +50,203 @@ pub struct MahasangExportRequest {
     pub format: Option<String>,
 }
 
-/// Keeps `report_receipts` / `report_receipt_items` / `report_vehicle_aliases` synced on mutations.
-pub async fn sync_report_projection(
-    s_data: &ServerData,
+struct ProjectionSyncTask {
+    db: Arc<crate::db::Database>,
+    cache: Arc<tokio::sync::RwLock<crate::cache::Cache>>,
     resource_name: ResourceName,
     id: i32,
     deleted: bool,
-) {
+    deleted_snapshot: Option<DatabaseResource>,
+}
+
+fn projection_worker_tx() -> &'static tokio::sync::mpsc::UnboundedSender<ProjectionSyncTask> {
+    static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<ProjectionSyncTask>> =
+        std::sync::OnceLock::new();
+    WORKER_TX.get_or_init(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProjectionSyncTask>();
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                execute_projection_sync_task(job).await;
+            }
+        });
+        tx
+    })
+}
+
+async fn execute_projection_sync_task(job: ProjectionSyncTask) {
+    let ProjectionSyncTask {
+        db,
+        cache,
+        resource_name,
+        id,
+        deleted,
+        deleted_snapshot,
+    } = job;
     match resource_name {
         ResourceName::BillResource => {
             if deleted {
-                if let Err(e) = s_data.db.delete_report_receipt(id).await {
-                    eprintln!("Warning: failed to delete report_receipts row {id}: {e}");
-                }
+                let _ = db.delete_report_receipt(id).await;
             } else {
                 let projected_opt = {
-                    let mut cache = s_data.cache.write().await;
-                    cache.ensure_reports_fresh();
-                    cache.report_index.receipts.get(&id).cloned()
+                    let mut guard = cache.write().await;
+                    guard.ensure_reports_fresh();
+                    guard.report_index.receipts.get(&id).cloned()
                 };
                 if let Some(proj) = projected_opt {
-                    if let Err(e) = s_data.db.upsert_report_receipt(&proj).await {
-                        eprintln!("Warning: failed to upsert report_receipts row {id}: {e}");
-                    }
+                    let _ = db.upsert_report_receipt(&proj).await;
                 }
             }
         }
-        ResourceName::VehicleResource | ResourceName::VehicleHistoryResource => {
-            let target_opt = {
-                let mut cache = s_data.cache.write().await;
-                cache.ensure_reports_fresh();
-                cache.vehicle_aliases.get_by_db_id(id).cloned()
-            };
-            if let Some(target) = target_opt {
-                if let Err(e) = s_data.db.upsert_report_vehicle_alias(&target).await {
-                    eprintln!("Warning: failed to upsert report_vehicle_aliases row {id}: {e}");
+        ResourceName::VehicleResource => {
+            if deleted {
+                if let Some(snap) = deleted_snapshot {
+                    if let Some(inner) = snap.inner_content.as_ref() {
+                        let (vid_opt, vnum_opt) = narayani_core::extract_bill_vehicle(inner);
+                        let mut norms = Vec::new();
+                        if let Some(n) = vnum_opt.and_then(narayani_core::normalize_vehicle_number) {
+                            norms.push(n);
+                        }
+                        let _ = db
+                            .delete_report_vehicle_alias(vid_opt.as_deref().unwrap_or(""), &norms)
+                            .await;
+                    }
                 }
+            } else {
+                let target_opt = {
+                    let mut guard = cache.write().await;
+                    guard.ensure_reports_fresh();
+                    guard.vehicle_aliases.get_by_db_id(id).cloned()
+                };
+                if let Some(target) = target_opt {
+                    let _ = db.upsert_report_vehicle_alias(&target).await;
+                }
+            }
+        }
+        ResourceName::VehicleHistoryResource => {
+            let targets = {
+                let mut guard = cache.write().await;
+                guard.ensure_reports_fresh();
+                let hist_opt = guard
+                    .read_ref(ResourceName::VehicleHistoryResource, id)
+                    .cloned()
+                    .or(deleted_snapshot);
+                let mut found = Vec::new();
+                if let Some(hist) = hist_opt {
+                    if let Some(inner) = hist.inner_content.as_ref() {
+                        let (db_ids, vids, norm_nums) =
+                            narayani_vehicle_history::extract_all_identifiers_from_history(inner);
+                        for did in db_ids {
+                            if let Some(t) = guard.vehicle_aliases.get_by_db_id(did) {
+                                if !found.iter().any(|x: &narayani_vehicle_history::VehicleAliasTarget| x.vehicle_id == t.vehicle_id) {
+                                    found.push((**t).clone());
+                                }
+                            }
+                        }
+                        for vid in vids {
+                            if let Some(resolved) = guard.vehicle_aliases.resolve(Some(&vid), None) {
+                                if !found.iter().any(|x| x.vehicle_id == resolved.target.vehicle_id) {
+                                    found.push((**resolved.target).clone());
+                                }
+                            }
+                        }
+                        for num in norm_nums {
+                            if let Some(resolved) = guard.vehicle_aliases.resolve(None, Some(&num)) {
+                                if !found.iter().any(|x| x.vehicle_id == resolved.target.vehicle_id) {
+                                    found.push((**resolved.target).clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            for target in targets {
+                let _ = db.upsert_report_vehicle_alias(&target).await;
             }
         }
         _ => {}
     }
 }
 
+/// Enqueues a non-blocking `report_receipts` / `report_vehicle_aliases` projection sync.
+pub fn enqueue_report_projection_sync(
+    db: Arc<crate::db::Database>,
+    cache: Arc<tokio::sync::RwLock<crate::cache::Cache>>,
+    resource_name: ResourceName,
+    id: i32,
+    deleted: bool,
+    deleted_snapshot: Option<DatabaseResource>,
+) {
+    if !matches!(
+        resource_name,
+        ResourceName::BillResource
+            | ResourceName::VehicleResource
+            | ResourceName::VehicleHistoryResource
+    ) {
+        return;
+    }
+    let _ = projection_worker_tx().send(ProjectionSyncTask {
+        db,
+        cache,
+        resource_name,
+        id,
+        deleted,
+        deleted_snapshot,
+    });
+}
+
+/// Keeps `report_receipts` / `report_receipt_items` / `report_vehicle_aliases` synced on mutations
+/// without blocking HTTP request handlers on SQL writes.
+pub async fn sync_report_projection(
+    s_data: &ServerData,
+    resource_name: ResourceName,
+    id: i32,
+    deleted: bool,
+) {
+    enqueue_report_projection_sync(
+        Arc::clone(&s_data.db),
+        Arc::clone(&s_data.cache),
+        resource_name,
+        id,
+        deleted,
+        None,
+    );
+}
+
 async fn load_users_for_reports(s_data: &ServerData) -> Vec<DatabaseResource> {
-    if let Ok(db_users) = s_data.db.read_all_resource(ResourceName::UserResource).await {
-        if !db_users.is_empty() {
-            return db_users;
+    crate::views::ensure_user_directory_loaded(s_data).await
+}
+
+fn resolve_report_caller(
+    cache: &crate::cache::Cache,
+    tenant_ctx: &narayani_core::TenantContext,
+    claims: Option<&Claims>,
+    users: &[DatabaseResource],
+) -> CallerBranchContext {
+    let mut caller = resolve_caller_branch_context(claims, users, &cache.report_index);
+    if !caller.is_super_admin {
+        if let Some(c) = claims {
+            let role_name = c.effective_role_name();
+            let tenant_id = tenant_ctx
+                .sangh_branch()
+                .map(narayani_auth::normalize_tenant_id)
+                .or_else(|| c.tenant_id.as_deref().map(narayani_auth::normalize_tenant_id))
+                .unwrap_or_default();
+            if !tenant_id.is_empty() {
+                if let Some(pol) = cache.get_role_policy(&tenant_id, &role_name) {
+                    if !pol.inner_content.branch_ids.is_empty() {
+                        caller.allowed_branch_ids = pol
+                            .inner_content
+                            .branch_ids
+                            .iter()
+                            .map(|id| id.to_string())
+                            .collect();
+                    }
+                }
+            }
         }
     }
-    let cache = s_data.cache.read().await;
-    cache
-        .read_all(ResourceName::UserResource)
-        .map(|v| v.into_iter().cloned().collect())
-        .unwrap_or_default()
+    caller
 }
 
 fn export_result_to_response(res: Result<ExportOutput, ExportError>) -> HttpResponse {
@@ -139,23 +284,30 @@ fn export_result_to_response(res: Result<ExportOutput, ExportError>) -> HttpResp
 
 fn report_etag(
     cache: &crate::cache::Cache,
-    caller: &narayani_analytics::reports::CallerBranchContext,
+    caller: &CallerBranchContext,
     endpoint_tag: &str,
     req: &HttpRequest,
 ) -> String {
-    let ver = format!(
-        "v{}:{}:{}:{}:{}",
-        cache.global_version(),
-        cache.resource_version(ResourceName::BillResource),
-        cache.resource_version(ResourceName::VehicleResource),
-        cache.resource_version(ResourceName::BillingRuleResource),
-        cache.resource_version(ResourceName::VehicleHistoryResource),
-    );
+    let ver = cache.resources_version_fingerprint(&[
+        ResourceName::BillResource,
+        ResourceName::VehicleResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::VehicleHistoryResource,
+        ResourceName::SettingResource,
+        ResourceName::BranchResource,
+        ResourceName::VehicleCategoryResource,
+        ResourceName::MemberResource,
+    ]);
+    let branches_fp = caller.allowed_branch_ids.join(",");
     let caller_key = format!(
-        "{}:{}:{}",
+        "{}:{}:{}:{}:{}:u{}:{}",
         caller.is_admin,
         caller.is_super_admin,
-        caller.assigned_branch_name.as_deref().unwrap_or("")
+        caller.all_branches,
+        caller.tenant_sangh_branch.as_deref().unwrap_or(""),
+        caller.assigned_branch_name.as_deref().unwrap_or(""),
+        cache.user_version(),
+        branches_fp,
     );
     let qfp = crate::http_cache::query_fingerprint(req);
     crate::http_cache::make_etag(&[endpoint_tag, &ver, &caller_key, &qfp])
@@ -179,22 +331,15 @@ pub async fn get_filter_options_handler(
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let etag_tag = format!("reports/filter-options/v2|{tenant_ctx:?}");
+    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+    let etag_tag = format!("reports/filter-options/v3|{tenant_ctx:?}");
     let etag = report_etag(&cache, &caller, &etag_tag, &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
     }
-    let scoped_settings_rows: Vec<&DatabaseResource> = cache
-        .read_all_scoped(ResourceName::SettingResource, &tenant_ctx)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| crate::http_cache::is_non_null_tombstone(s))
-        .collect();
-    let settings = narayani_settings::load_settings_from_resources(scoped_settings_rows)
-        .unwrap_or_else(|| (*cache.cached_settings_ref()).clone());
+    let settings = cache.cached_settings_for_tenant(&tenant_ctx);
     let vehicles = cache
-        .read_all(ResourceName::VehicleResource)
+        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
         .unwrap_or_default();
     let resp = compute_filter_options(
         &query.into_inner(),
@@ -218,22 +363,20 @@ pub async fn get_income_report_handler(
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let etag = report_etag(&cache, &caller, "reports/income/v2", &req);
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+    let etag = report_etag(&cache, &caller, "reports/income/v3", &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
     }
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index =
-        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
     let resp = compute_income_report_with_latest_plates(
         &query.into_inner(),
         &caller,
         &cache.report_index,
         &users,
-        Some(&latest_plate_index),
+        Some(latest_plate_index),
     );
     crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
@@ -253,21 +396,26 @@ pub async fn export_income_report_handler(
         .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index =
-        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
-    let (rows, m, o, g) = build_amdani_export_rows_with_latest_plates(
-        &query.into_inner(),
-        &caller,
-        &cache.report_index,
-        &users,
-        Some(&latest_plate_index),
-    );
-    export_result_to_response(export_income(fmt, &rows, m, o, g))
+    let (rows, m, o, g) = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let derived = cache.derived();
+        let latest_plate_index =
+            derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+        build_amdani_export_rows_with_latest_plates(
+            &query.into_inner(),
+            &caller,
+            &cache.report_index,
+            &users,
+            Some(latest_plate_index),
+        )
+    };
+    let res = web::block(move || export_income(fmt, &rows, m, o, g))
+        .await
+        .unwrap_or_else(|e| Err(ExportError::GenerationFailed(e.to_string())));
+    export_result_to_response(res)
 }
 
 pub async fn get_fee_head_wise_handler(
@@ -281,22 +429,20 @@ pub async fn get_fee_head_wise_handler(
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let etag = report_etag(&cache, &caller, "reports/fee-head-wise/v2", &req);
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+    let etag = report_etag(&cache, &caller, "reports/fee-head-wise/v3", &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
     }
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index =
-        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
     let resp = compute_fee_head_wise_report_with_latest_plates(
         &query.into_inner(),
         &caller,
         &cache.report_index,
         &users,
-        Some(&latest_plate_index),
+        Some(latest_plate_index),
     );
     crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
@@ -316,21 +462,26 @@ pub async fn export_fee_head_wise_handler(
         .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index =
-        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
-    let data = compute_fee_head_wise_all_rows_with_latest_plates(
-        &query.into_inner(),
-        &caller,
-        &cache.report_index,
-        &users,
-        Some(&latest_plate_index),
-    );
-    export_result_to_response(export_fee_head_wise(fmt, &data))
+    let data = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let derived = cache.derived();
+        let latest_plate_index =
+            derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+        compute_fee_head_wise_all_rows_with_latest_plates(
+            &query.into_inner(),
+            &caller,
+            &cache.report_index,
+            &users,
+            Some(latest_plate_index),
+        )
+    };
+    let res = web::block(move || export_fee_head_wise(fmt, &data))
+        .await
+        .unwrap_or_else(|e| Err(ExportError::GenerationFailed(e.to_string())));
+    export_result_to_response(res)
 }
 
 pub async fn get_vehicle_category_handler(
@@ -344,22 +495,21 @@ pub async fn get_vehicle_category_handler(
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let etag = report_etag(&cache, &caller, "reports/vehicle-category/v2", &req);
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+    let etag = report_etag(&cache, &caller, "reports/vehicle-category/v3", &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
     }
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index =
-        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
-    let resp = compute_vehicle_category_report_with_latest_plates(
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+    let resp = compute_vehicle_category_report_with_users(
         &query.into_inner(),
         &caller,
         &cache.report_index,
         &cache.vehicle_aliases,
-        Some(&latest_plate_index),
+        Some(latest_plate_index),
+        &users,
     );
     crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
@@ -379,21 +529,27 @@ pub async fn export_vehicle_category_handler(
         .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index =
-        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(history_refs.iter().copied());
-    let (rows, totals, _) = build_vehicle_category_rows_with_latest_plates(
-        &query.into_inner(),
-        &caller,
-        &cache.report_index,
-        &cache.vehicle_aliases,
-        Some(&latest_plate_index),
-    );
-    export_result_to_response(export_vehicle_category(fmt, &rows, &totals))
+    let (rows, totals, _) = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let derived = cache.derived();
+        let latest_plate_index =
+            derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+        build_vehicle_category_rows_with_users(
+            &query.into_inner(),
+            &caller,
+            &cache.report_index,
+            &cache.vehicle_aliases,
+            Some(latest_plate_index),
+            &users,
+        )
+    };
+    let res = web::block(move || export_vehicle_category(fmt, &rows, &totals))
+        .await
+        .unwrap_or_else(|e| Err(ExportError::GenerationFailed(e.to_string())));
+    export_result_to_response(res)
 }
 
 async fn run_mahasang_with_active_context<T>(
@@ -416,20 +572,13 @@ async fn run_mahasang_with_active_context<T>(
     let db_vehicles = crate::dashboard_statistics::get_cached_db_vehicles(s_data).await;
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(req, &cache, None);
-    let scoped_settings_rows: Vec<&DatabaseResource> = cache
-        .read_all_scoped(ResourceName::SettingResource, &tenant_ctx)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| crate::http_cache::is_non_null_tombstone(s))
-        .collect();
-    let settings = narayani_settings::load_settings_from_resources(scoped_settings_rows)
-        .unwrap_or_else(|| (*cache.cached_settings_ref()).clone());
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
+    let settings = cache.cached_settings_for_tenant(&tenant_ctx);
+    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
     let history_refs: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
-    let latest_plate_index =
-        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(history_refs.clone());
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
     let valid_bill_cache =
         crate::views::build_valid_bill_cache_plate_index(&cache, &tenant_ctx, &history_refs);
 
@@ -489,10 +638,11 @@ async fn run_mahasang_with_active_context<T>(
         active_vehicle_ids,
         active_plates,
         effective_fiscal_year,
-        latest_plate_index: Some(&latest_plate_index),
+        latest_plate_index: Some(latest_plate_index),
         valid_bill_cache_by_db_id: Some(&valid_bill_cache.by_db_id),
         valid_bill_cache_by_vid: Some(&valid_bill_cache.by_vid),
         valid_bill_cache_by_plate: Some(&valid_bill_cache.by_plate),
+        extra_users: Some(&users),
     };
     f(
         &caller,
@@ -509,11 +659,35 @@ pub async fn post_mahasang_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let filter_req = body.map(|b| b.into_inner()).unwrap_or_default();
+    let claims = req.extensions().get::<Claims>().cloned();
+    let users = load_users_for_reports(&s_data).await;
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    let etag = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let body_json = serde_json::to_string(&filter_req).unwrap_or_default();
+        let body_etag = crate::http_cache::make_etag(&[
+            "reports/mahasang/post/v2",
+            tenant_ctx.sangh_branch().unwrap_or(""),
+            &body_json,
+        ]);
+        let etag = report_etag(&cache, &caller, &body_etag, &req);
+        if crate::http_cache::if_none_match_matches(&req, &etag) {
+            return crate::http_cache::json_response_with_etag(
+                &req,
+                &etag,
+                &serde_json::Value::Null,
+            );
+        }
+        etag
+    };
     let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, |caller, index, aliases, settings, active_ctx| {
         compute_mahasang_report_with_context(&filter_req, caller, index, aliases, settings, active_ctx)
     })
     .await;
-    HttpResponse::Ok().json(resp)
+    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
 
 pub async fn get_mahasang_handler(
@@ -529,8 +703,8 @@ pub async fn get_mahasang_handler(
         let cache = s_data.cache.read().await;
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-        let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-        let etag_tag = format!("reports/mahasang/v2|{tenant_ctx:?}");
+        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let etag_tag = format!("reports/mahasang/v3|{tenant_ctx:?}");
         let etag = report_etag(&cache, &caller, &etag_tag, &req);
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(
@@ -566,12 +740,11 @@ pub async fn post_mahasang_export_handler(
         build_mahasang_rows_with_context(&payload.filters, caller, index, aliases, settings, active_ctx)
     })
     .await;
-    export_result_to_response(export_mahasang(
-        fmt,
-        &rows,
-        &summary,
-        payload.visible_columns.as_deref(),
-    ))
+    let visible = payload.visible_columns;
+    let res = web::block(move || export_mahasang(fmt, &rows, &summary, visible.as_deref()))
+        .await
+        .unwrap_or_else(|e| Err(ExportError::GenerationFailed(e.to_string())));
+    export_result_to_response(res)
 }
 
 pub async fn search_member_transactions_handler(
@@ -592,18 +765,19 @@ pub async fn search_member_transactions_handler(
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
     let members = cache
-        .read_all(ResourceName::MemberResource)
+        .read_all_scoped(ResourceName::MemberResource, &tenant_ctx)
         .unwrap_or_default();
     let vehicles = cache
-        .read_all(ResourceName::VehicleResource)
+        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
         .unwrap_or_default();
     let histories = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
-    let latest_plate_index =
-        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(histories.iter().copied());
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
     let resp = search_member_transactions_with_latest_plates(
         &query.into_inner(),
         &caller,
@@ -611,7 +785,7 @@ pub async fn search_member_transactions_handler(
         &cache.vehicle_aliases,
         &members,
         &vehicles,
-        Some(&latest_plate_index),
+        Some(latest_plate_index),
         &histories,
     );
     HttpResponse::Ok().json(resp)
@@ -637,24 +811,25 @@ pub async fn get_member_transactions_handler(
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let ep_tag = format!("reports/member-transactions/v2/{vehicle_key}");
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+    let ep_tag = format!("reports/member-transactions/v3/{vehicle_key}");
     let etag = report_etag(&cache, &caller, &ep_tag, &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
     }
     let members = cache
-        .read_all(ResourceName::MemberResource)
+        .read_all_scoped(ResourceName::MemberResource, &tenant_ctx)
         .unwrap_or_default();
     let vehicles = cache
-        .read_all(ResourceName::VehicleResource)
+        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
         .unwrap_or_default();
     let histories = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
-    let latest_plate_index =
-        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(histories.iter().copied());
-    let resp = compute_member_transactions_with_latest_plates(
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+    let resp = compute_member_transactions_with_context(
         &vehicle_key,
         &query.into_inner(),
         &caller,
@@ -662,8 +837,10 @@ pub async fn get_member_transactions_handler(
         &cache.vehicle_aliases,
         &members,
         &vehicles,
-        Some(&latest_plate_index),
+        Some(latest_plate_index),
         &histories,
+        Some(&cache.member_number_assignments),
+        true,
     );
     crate::http_cache::json_response_with_etag(&req, &etag, &resp)
 }
@@ -691,34 +868,44 @@ pub async fn export_member_transactions_handler(
     .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let caller = resolve_caller_branch_context(claims.as_ref(), &users, &cache.report_index);
-    let members = cache
-        .read_all(ResourceName::MemberResource)
-        .unwrap_or_default();
-    let vehicles = cache
-        .read_all(ResourceName::VehicleResource)
-        .unwrap_or_default();
-    let histories = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let latest_plate_index =
-        narayani_vehicle_history::VehicleHistoryLatestNumberIndex::build(histories.iter().copied());
-    let data = compute_member_transactions_with_latest_plates(
-        &vehicle_key,
-        &MemberTransactionsQuery {
-            page: Some(1),
-            page_size: Some(200),
-        },
-        &caller,
-        &cache.report_index,
-        &cache.vehicle_aliases,
-        &members,
-        &vehicles,
-        Some(&latest_plate_index),
-        &histories,
-    );
-    export_result_to_response(export_member_transactions(fmt, &data))
+    let data = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let members = cache
+            .read_all_scoped(ResourceName::MemberResource, &tenant_ctx)
+            .unwrap_or_default();
+        let vehicles = cache
+            .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+            .unwrap_or_default();
+        let histories = cache
+            .read_all(ResourceName::VehicleHistoryResource)
+            .unwrap_or_default();
+        let derived = cache.derived();
+        let latest_plate_index =
+            derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+        compute_member_transactions_with_context(
+            &vehicle_key,
+            &MemberTransactionsQuery {
+                page: Some(1),
+                page_size: Some(200),
+            },
+            &caller,
+            &cache.report_index,
+            &cache.vehicle_aliases,
+            &members,
+            &vehicles,
+            Some(latest_plate_index),
+            &histories,
+            Some(&cache.member_number_assignments),
+            false,
+        )
+    };
+    let res = web::block(move || export_member_transactions(fmt, &data))
+        .await
+        .unwrap_or_else(|e| Err(ExportError::GenerationFailed(e.to_string())));
+    export_result_to_response(res)
 }
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
@@ -1508,7 +1695,8 @@ mod tests {
         let xlsx_bytes = actix_test::read_body(exp_resp).await;
         assert!(xlsx_bytes.starts_with(b"PK"));
 
-        // 4. All other report & member-transaction endpoints resolve latest plate from VehicleHistoryResource
+        // 4. Mahasang & member-transactions.profile/search resolve latest plate;
+        //    income, fee-head-wise, vehicle-category preserve historical vehicleNumber + currentVehicleNumber.
         let inc_body: serde_json::Value = actix_test::read_body_json(
             actix_test::call_service(
                 &app,
@@ -1524,7 +1712,8 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .all(|r| r["vehicleNumber"] == "LATEST-HIST-7001"));
+            .all(|r| r["vehicleNumber"] == "OLD-7001"
+                && r["currentVehicleNumber"] == "LATEST-HIST-7001"));
 
         let fhw_body: serde_json::Value = actix_test::read_body_json(
             actix_test::call_service(
@@ -1541,7 +1730,8 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .all(|r| r["vehicleNumber"] == "LATEST-HIST-7001"));
+            .all(|r| r["vehicleNumber"] == "OLD-7001"
+                && r["currentVehicleNumber"] == "LATEST-HIST-7001"));
 
         let vc_body: serde_json::Value = actix_test::read_body_json(
             actix_test::call_service(
@@ -1558,7 +1748,8 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .all(|r| r["vehicleNumber"] == "LATEST-HIST-7001"));
+            .all(|r| r["vehicleNumber"] == "OLD-7001"
+                && r["currentVehicleNumber"] == "LATEST-HIST-7001"));
 
         for q in ["OLD-7001", "LATEST-HIST-7001"] {
             let search_body: serde_json::Value = actix_test::read_body_json(

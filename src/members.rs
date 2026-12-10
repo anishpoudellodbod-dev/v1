@@ -1,28 +1,102 @@
-use crate::dashboard_statistics::{current_date, get_cached_db_vehicles, DashboardQuery};
-use crate::resource::DatabaseResource;
+use crate::dashboard_statistics::{get_cached_db_vehicles, DashboardQuery};
+use crate::resource::ResourceName;
+use crate::views::MemberRowDto;
 use crate::ServerData;
 use actix_web::{web, HttpRequest, HttpResponse};
 pub use narayani_analytics::members::*;
+use narayani_date::{Date, FiscalYearDateRange};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardMemberRows {
+    pub fiscal_year: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fiscal_year_range: Option<FiscalYearDateRange>,
+    pub total_users: Vec<MemberRowDto>,
+    pub total_active_users: Vec<MemberRowDto>,
+    pub new_users: Vec<MemberRowDto>,
+    pub displaced_users: Vec<MemberRowDto>,
+    pub inactive_year: Vec<MemberRowDto>,
+    pub total_inactive_users: Vec<MemberRowDto>,
+    pub date: Date,
+}
+
+#[derive(Clone, Copy)]
+enum MemberBucketKind {
+    Total,
+    Active,
+    New,
+    Displaced,
+    Inactive,
+}
+
+async fn load_enrichment_context(
+    query: &DashboardQuery,
+    req: &HttpRequest,
+    s_data: &Arc<ServerData>,
+) -> crate::views::MemberEnrichmentContext {
+    crate::views::ensure_cache_buckets_loaded(
+        s_data,
+        &[
+            ResourceName::SettingResource,
+            ResourceName::BillingRuleResource,
+            ResourceName::BillResource,
+            ResourceName::VehicleResource,
+            ResourceName::MemberResource,
+            ResourceName::VehicleHistoryResource,
+            ResourceName::VehicleCategoryResource,
+            ResourceName::BranchResource,
+        ],
+    )
+    .await;
+    crate::views::ensure_reports_fresh_if_needed(s_data).await;
+    let db_vehicles = get_cached_db_vehicles(s_data).await;
+    let tenant_ctx = {
+        let cache = s_data.cache.read().await;
+        crate::actions::resolve_request_tenant_context_from_cache(
+            req,
+            &cache,
+            query.requested_sangh_branch(),
+        )
+    };
+    crate::views::prepare_member_enrichment_context(
+        s_data,
+        query,
+        &db_vehicles,
+        &tenant_ctx,
+        None,
+    )
+    .await
+}
 
 async fn load_members_for_query(
     query: &DashboardQuery,
     req: &HttpRequest,
     s_data: &Arc<ServerData>,
-) -> DashboardMembers {
-    crate::views::ensure_cache_buckets_loaded(
-        s_data,
-        &[crate::resource::ResourceName::VehicleHistoryResource],
-    )
-    .await;
-    let db_vehicles = get_cached_db_vehicles(s_data).await;
-    let cache = s_data.cache.read().await;
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-        req,
-        &cache,
-        query.requested_sangh_branch(),
-    );
-    compute_members_with_query_and_tenant(query, &cache, &db_vehicles, current_date(), &tenant_ctx)
+) -> DashboardMemberRows {
+    let ctx = load_enrichment_context(query, req, s_data).await;
+    let total_users = crate::views::materialize_member_rows(s_data, &ctx, &ctx.total_users, false).await;
+    let total_active_users =
+        crate::views::materialize_member_rows(s_data, &ctx, &ctx.total_active_users, false).await;
+    let new_users = crate::views::materialize_member_rows(s_data, &ctx, &ctx.new_users, false).await;
+    let displaced_users =
+        crate::views::materialize_member_rows(s_data, &ctx, &ctx.scoped_displaced, false).await;
+    let inactive_year =
+        crate::views::materialize_member_rows(s_data, &ctx, &ctx.inactive_year, false).await;
+    let total_inactive_users = inactive_year.clone();
+
+    DashboardMemberRows {
+        fiscal_year: ctx.fiscal_year,
+        fiscal_year_range: ctx.fiscal_year_range,
+        total_users,
+        total_active_users,
+        new_users,
+        displaced_users,
+        inactive_year,
+        total_inactive_users,
+        date: ctx.date,
+    }
 }
 
 fn normalize_path_fy(path: web::Path<String>) -> Option<String> {
@@ -35,14 +109,155 @@ fn normalize_path_fy(path: web::Path<String>) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MemberPaginationQuery {
+    pub page: Option<usize>,
+    #[serde(alias = "page_size")]
+    pub page_size: Option<usize>,
+}
+
+async fn compute_members_etag(
+    req: &HttpRequest,
+    s_data: &Arc<ServerData>,
+    tag_prefix: &str,
+    requested_sangh: Option<&str>,
+) -> String {
+    let cache = s_data.cache.read().await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+        req,
+        &cache,
+        requested_sangh,
+    );
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::SettingResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::BillResource,
+        ResourceName::VehicleResource,
+        ResourceName::MemberResource,
+        ResourceName::VehicleHistoryResource,
+        ResourceName::VehicleCategoryResource,
+        ResourceName::BranchResource,
+    ]);
+    let today = crate::dashboard_statistics::current_date();
+    let today_str = format!(
+        "{}-{}-{}",
+        today.date.year, today.date.month, today.date.day
+    );
+    let assign_fp = cache.member_number_assignments.len().to_string();
+    let qfp = crate::http_cache::query_fingerprint(req);
+    crate::http_cache::make_etag(&[
+        tag_prefix,
+        &ver_fp,
+        &assign_fp,
+        &today_str,
+        &format!("{tenant_ctx:?}"),
+        &qfp,
+    ])
+}
+
 async fn respond_member_list(
     query: &DashboardQuery,
     req: &HttpRequest,
     s_data: &Arc<ServerData>,
-    select: fn(&DashboardMembers) -> &[DatabaseResource],
+    kind: MemberBucketKind,
 ) -> HttpResponse {
-    let members = load_members_for_query(query, req, s_data).await;
-    HttpResponse::Ok().json(select(&members))
+    crate::views::ensure_cache_buckets_loaded(
+        s_data,
+        &[
+            ResourceName::SettingResource,
+            ResourceName::BillingRuleResource,
+            ResourceName::BillResource,
+            ResourceName::VehicleResource,
+            ResourceName::MemberResource,
+            ResourceName::VehicleHistoryResource,
+            ResourceName::VehicleCategoryResource,
+            ResourceName::BranchResource,
+        ],
+    )
+    .await;
+    crate::views::ensure_reports_fresh_if_needed(s_data).await;
+
+    let etag = compute_members_etag(
+        req,
+        s_data,
+        "members/bucket/v1",
+        query.requested_sangh_branch(),
+    )
+    .await;
+    if crate::http_cache::if_none_match_matches(req, &etag) {
+        return crate::http_cache::json_response_with_etag(
+            req,
+            &etag,
+            &serde_json::Value::Null,
+        );
+    }
+
+    let ctx = load_enrichment_context(query, req, s_data).await;
+    let sources = match kind {
+        MemberBucketKind::Total => &ctx.total_users,
+        MemberBucketKind::Active => &ctx.total_active_users,
+        MemberBucketKind::New => &ctx.new_users,
+        MemberBucketKind::Displaced => &ctx.scoped_displaced,
+        MemberBucketKind::Inactive => &ctx.inactive_year,
+    };
+
+    let page_q = web::Query::<MemberPaginationQuery>::from_query(req.query_string())
+        .map(|q| q.into_inner())
+        .unwrap_or_default();
+    if page_q.page.is_some() || page_q.page_size.is_some() {
+        let total = sources.len();
+        let page = page_q.page.unwrap_or(1).max(1);
+        let page_size = page_q.page_size.unwrap_or(50).clamp(1, 500);
+        let offset = (page - 1).saturating_mul(page_size).min(total);
+        let end = offset.saturating_add(page_size).min(total);
+        let slice = &sources[offset..end];
+        let rows = crate::views::materialize_member_rows(s_data, &ctx, slice, false).await;
+        return crate::http_cache::json_response_with_etag(req, &etag, &rows);
+    }
+
+    let rows = crate::views::materialize_member_rows(s_data, &ctx, sources, false).await;
+    crate::http_cache::json_response_with_etag(req, &etag, &rows)
+}
+
+async fn respond_members_all(
+    query: DashboardQuery,
+    req: HttpRequest,
+    s_data: Arc<ServerData>,
+) -> HttpResponse {
+    crate::views::ensure_cache_buckets_loaded(
+        &s_data,
+        &[
+            ResourceName::SettingResource,
+            ResourceName::BillingRuleResource,
+            ResourceName::BillResource,
+            ResourceName::VehicleResource,
+            ResourceName::MemberResource,
+            ResourceName::VehicleHistoryResource,
+            ResourceName::VehicleCategoryResource,
+            ResourceName::BranchResource,
+        ],
+    )
+    .await;
+    crate::views::ensure_reports_fresh_if_needed(&s_data).await;
+
+    let etag = compute_members_etag(
+        &req,
+        &s_data,
+        "members/all/v1",
+        query.requested_sangh_branch(),
+    )
+    .await;
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::json_response_with_etag(
+            &req,
+            &etag,
+            &serde_json::Value::Null,
+        );
+    }
+
+    let members = load_members_for_query(&query, &req, &s_data).await;
+    crate::http_cache::json_response_with_etag(&req, &etag, &members)
 }
 
 pub async fn get_members(
@@ -50,8 +265,7 @@ pub async fn get_members(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let members = load_members_for_query(&query.into_inner(), &req, &s_data).await;
-    HttpResponse::Ok().json(members)
+    respond_members_all(query.into_inner(), req, Arc::clone(&s_data)).await
 }
 
 pub async fn get_members_by_fy(
@@ -61,8 +275,7 @@ pub async fn get_members_by_fy(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    let members = load_members_for_query(&effective, &req, &s_data).await;
-    HttpResponse::Ok().json(members)
+    respond_members_all(effective, req, Arc::clone(&s_data)).await
 }
 
 pub async fn get_total_users(
@@ -70,7 +283,7 @@ pub async fn get_total_users(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(&query.into_inner(), &req, &s_data, |m| &m.total_users).await
+    respond_member_list(&query.into_inner(), &req, &s_data, MemberBucketKind::Total).await
 }
 
 pub async fn get_total_users_by_fy(
@@ -80,7 +293,7 @@ pub async fn get_total_users_by_fy(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    respond_member_list(&effective, &req, &s_data, |m| &m.total_users).await
+    respond_member_list(&effective, &req, &s_data, MemberBucketKind::Total).await
 }
 
 pub async fn get_total_active_users(
@@ -88,7 +301,7 @@ pub async fn get_total_active_users(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(&query.into_inner(), &req, &s_data, |m| &m.total_active_users).await
+    respond_member_list(&query.into_inner(), &req, &s_data, MemberBucketKind::Active).await
 }
 
 pub async fn get_total_active_users_by_fy(
@@ -98,7 +311,7 @@ pub async fn get_total_active_users_by_fy(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    respond_member_list(&effective, &req, &s_data, |m| &m.total_active_users).await
+    respond_member_list(&effective, &req, &s_data, MemberBucketKind::Active).await
 }
 
 pub async fn get_new_users(
@@ -106,7 +319,7 @@ pub async fn get_new_users(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(&query.into_inner(), &req, &s_data, |m| &m.new_users).await
+    respond_member_list(&query.into_inner(), &req, &s_data, MemberBucketKind::New).await
 }
 
 pub async fn get_new_users_by_fy(
@@ -116,7 +329,7 @@ pub async fn get_new_users_by_fy(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    respond_member_list(&effective, &req, &s_data, |m| &m.new_users).await
+    respond_member_list(&effective, &req, &s_data, MemberBucketKind::New).await
 }
 
 pub async fn get_displaced_users(
@@ -124,7 +337,7 @@ pub async fn get_displaced_users(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(&query.into_inner(), &req, &s_data, |m| &m.displaced_users).await
+    respond_member_list(&query.into_inner(), &req, &s_data, MemberBucketKind::Displaced).await
 }
 
 pub async fn get_displaced_users_by_fy(
@@ -134,7 +347,7 @@ pub async fn get_displaced_users_by_fy(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    respond_member_list(&effective, &req, &s_data, |m| &m.displaced_users).await
+    respond_member_list(&effective, &req, &s_data, MemberBucketKind::Displaced).await
 }
 
 pub async fn get_inactive_year(
@@ -142,7 +355,7 @@ pub async fn get_inactive_year(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    respond_member_list(&query.into_inner(), &req, &s_data, |m| &m.inactive_year).await
+    respond_member_list(&query.into_inner(), &req, &s_data, MemberBucketKind::Inactive).await
 }
 
 pub async fn get_inactive_year_by_fy(
@@ -152,7 +365,7 @@ pub async fn get_inactive_year_by_fy(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let effective = query.into_inner().with_path_fiscal_year(normalize_path_fy(path));
-    respond_member_list(&effective, &req, &s_data, |m| &m.inactive_year).await
+    respond_member_list(&effective, &req, &s_data, MemberBucketKind::Inactive).await
 }
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
@@ -198,7 +411,7 @@ mod tests {
     use super::*;
     use crate::cache::Cache;
     use crate::dashboard_statistics::compute_statistics;
-    use crate::resource::ResourceName;
+    use crate::resource::{DatabaseResource, ResourceName};
     use narayani_date::{Date, DateParams};
     use actix_web::{http::StatusCode, test as actix_test, App};
     use serde_json::json;
@@ -496,7 +709,7 @@ mod tests {
         )
         .await;
 
-        // 1. Combined endpoint returns DashboardMembers JSON object
+        // 1. Combined endpoint returns DashboardMemberRows JSON object
         let resp_all = actix_test::call_service(
             &app,
             actix_test::TestRequest::get()
@@ -505,7 +718,7 @@ mod tests {
         )
         .await;
         assert_eq!(resp_all.status(), StatusCode::OK);
-        let parsed_all: DashboardMembers = actix_test::read_body_json(resp_all).await;
+        let parsed_all: DashboardMemberRows = actix_test::read_body_json(resp_all).await;
         assert_eq!(parsed_all.fiscal_year, "2083/84");
         assert_eq!(parsed_all.total_users.len(), 4);
         assert_eq!(parsed_all.total_active_users.len(), 3);
@@ -513,7 +726,7 @@ mod tests {
         assert_eq!(parsed_all.displaced_users.len(), 1);
         assert_eq!(parsed_all.inactive_year.len(), 1);
 
-        // 2. Each individual array route returns its JSON array (`Vec<DatabaseResource>`)
+        // 2. Each individual array route returns its JSON array (`Vec<MemberRowDto>`)
         for (path, expected_len) in [
             ("/api/v1/members/total_users", 4usize),
             ("/api/v1/members/total_users/2083%2F84", 4),
@@ -529,7 +742,7 @@ mod tests {
                 actix_test::call_service(&app, actix_test::TestRequest::get().uri(path).to_request())
                     .await;
             assert_eq!(resp.status(), StatusCode::OK, "failed route: {}", path);
-            let list: Vec<DatabaseResource> = actix_test::read_body_json(resp).await;
+            let list: Vec<MemberRowDto> = actix_test::read_body_json(resp).await;
             assert_eq!(list.len(), expected_len, "length mismatch for route: {}", path);
         }
 
@@ -542,9 +755,9 @@ mod tests {
         )
         .await;
         assert_eq!(resp_2081.status(), StatusCode::OK);
-        let list_2081: Vec<DatabaseResource> = actix_test::read_body_json(resp_2081).await;
+        let list_2081: Vec<MemberRowDto> = actix_test::read_body_json(resp_2081).await;
         assert_eq!(list_2081.len(), 2);
-        let ids_2081: Vec<i32> = list_2081.iter().filter_map(|r| r.id).collect();
+        let ids_2081: Vec<i32> = list_2081.iter().map(|r| r.id).collect();
         assert!(ids_2081.contains(&1));
         assert!(ids_2081.contains(&5));
     }
@@ -733,9 +946,9 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let members: DashboardMembers = actix_test::read_body_json(resp).await;
+        let members: DashboardMemberRows = actix_test::read_body_json(resp).await;
         assert_eq!(members.total_users.len(), 1);
-        assert_eq!(members.total_users[0].id, Some(2));
+        assert_eq!(members.total_users[0].id, 2);
         assert_eq!(members.total_active_users.len(), 1);
         assert_eq!(members.inactive_year.len(), 0);
     }
@@ -798,7 +1011,7 @@ mod tests {
             )
             .await;
             assert_eq!(resp.status(), StatusCode::OK, "failed route {uri}");
-            let members: DashboardMembers = actix_test::read_body_json(resp).await;
+            let members: DashboardMemberRows = actix_test::read_body_json(resp).await;
             assert_eq!(members.total_users.len(), expected_total, "total mismatch for {uri}");
             assert_eq!(
                 members.total_active_users.len(),
@@ -1036,7 +1249,7 @@ mod tests {
             )
             .await;
             assert_eq!(m_resp.status(), StatusCode::OK);
-            let members: DashboardMembers = actix_test::read_body_json(m_resp).await;
+            let members: DashboardMemberRows = actix_test::read_body_json(m_resp).await;
 
             let s_resp = actix_test::call_service(
                 &app,
@@ -1074,7 +1287,7 @@ mod tests {
         )
         .await;
         assert_eq!(custom_resp.status(), StatusCode::OK);
-        let custom_members: DashboardMembers = actix_test::read_body_json(custom_resp).await;
+        let custom_members: DashboardMemberRows = actix_test::read_body_json(custom_resp).await;
         assert_eq!(custom_members.total_users.len(), 3);
         assert_eq!(custom_members.total_active_users.len(), 3);
         assert_eq!(custom_members.new_users.len(), 1); // 526 was billed earlier on 2026-11-26 (2083-08-10 BS)
@@ -1204,17 +1417,8 @@ mod tests {
         )
         .unwrap();
 
-        let extract_nums = |list: &[DatabaseResource]| -> Vec<String> {
-            list.iter()
-                .filter_map(|r| {
-                    let inner = r.inner_content.as_ref()?;
-                    inner
-                        .get("VehicleNumber")
-                        .or_else(|| inner.get("vehicleNumber"))
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                })
-                .collect()
+        let extract_nums = |list: &[MemberRowDto]| -> Vec<String> {
+            list.iter().map(|r| r.vehicle_number.clone()).collect()
         };
 
         // Combined /api/v1/members
@@ -1227,7 +1431,7 @@ mod tests {
         )
         .await;
         assert_eq!(resp_all.status(), StatusCode::OK);
-        let body_all: DashboardMembers = actix_test::read_body_json(resp_all).await;
+        let body_all: DashboardMemberRows = actix_test::read_body_json(resp_all).await;
         let total_nums = extract_nums(&body_all.total_users);
         assert!(total_nums.contains(&"Province-3-01-PA-1001".to_string()));
         assert!(total_nums.contains(&"Province-3-01-PA-1002".to_string()));
@@ -1270,7 +1474,7 @@ mod tests {
             )
             .await;
             assert_eq!(resp.status(), StatusCode::OK, "failed route {path}");
-            let list: Vec<DatabaseResource> = actix_test::read_body_json(resp).await;
+            let list: Vec<MemberRowDto> = actix_test::read_body_json(resp).await;
             let got = extract_nums(&list);
             for exp in expected_nums {
                 assert!(
@@ -1367,11 +1571,8 @@ mod tests {
         )
         .await;
         assert_eq!(resp_all.status(), StatusCode::OK);
-        let dm: DashboardMembers = actix_test::read_body_json(resp_all).await;
-        assert_eq!(
-            dm.total_users[0].inner_content.as_ref().unwrap()["currentTags"],
-            json!(["swoyam", "vip"])
-        );
+        let dm: DashboardMemberRows = actix_test::read_body_json(resp_all).await;
+        assert_eq!(dm.total_users[0].current_tags, vec!["swoyam", "vip"]);
 
         for uri in [
             "/api/v1/members/total_users?fiscal_year=2083/84",
@@ -1386,11 +1587,8 @@ mod tests {
             )
             .await;
             assert_eq!(resp.status(), StatusCode::OK);
-            let list: Vec<DatabaseResource> = actix_test::read_body_json(resp).await;
-            assert_eq!(
-                list[0].inner_content.as_ref().unwrap()["currentTags"],
-                json!(["swoyam", "vip"])
-            );
+            let list: Vec<MemberRowDto> = actix_test::read_body_json(resp).await;
+            assert_eq!(list[0].current_tags, vec!["swoyam", "vip"]);
         }
     }
 }

@@ -9,14 +9,58 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+fn partition_tenant_and_global_settings<'a, I>(
+    all: I,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> (
+    Vec<&'a crate::resource::DatabaseResource>,
+    Vec<&'a crate::resource::DatabaseResource>,
+)
+where
+    I: IntoIterator<Item = &'a crate::resource::DatabaseResource>,
+{
+    let mut tenant_rows = Vec::new();
+    let mut global_rows = Vec::new();
+    for res in all {
+        if tenant_ctx.allows_resource(res) {
+            tenant_rows.push(res);
+        } else {
+            let is_global = res
+                .sangh_branch
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|s| s.is_empty() || s == "*")
+                && narayani_core::extract_sangh_branch_from_resource(res).is_none();
+            if is_global {
+                global_rows.push(res);
+            }
+        }
+    }
+    (tenant_rows, global_rows)
+}
+
 pub async fn generate_templates_from_server_data(
     s_data: &ServerData,
 ) -> Vec<GeneratedSmsTemplate> {
+    generate_templates_from_server_data_for_tenant(s_data, &narayani_core::TenantContext::super_admin(None)).await
+}
+
+pub async fn generate_templates_from_server_data_for_tenant(
+    s_data: &ServerData,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> Vec<GeneratedSmsTemplate> {
     {
         let cache = s_data.cache.read().await;
-        let cached = generate_templates_from_cache(&cache);
-        if !cached.is_empty() {
-            return cached;
+        if let Ok(settings) = cache.read_all(ResourceName::SettingResource) {
+            let (tenant_rows, global_rows) = partition_tenant_and_global_settings(settings, tenant_ctx);
+            let tenant_tpls = generate_templates_from_settings(tenant_rows);
+            if !tenant_tpls.is_empty() {
+                return tenant_tpls;
+            }
+            let global_tpls = generate_templates_from_settings(global_rows);
+            if !global_tpls.is_empty() || cache.is_fully_loaded(ResourceName::SettingResource) {
+                return global_tpls;
+            }
         }
     }
 
@@ -27,9 +71,14 @@ pub async fn generate_templates_from_server_data(
     else {
         return Vec::new();
     };
-    generate_templates_from_settings(db_settings.iter())
+    let (tenant_rows, global_rows) =
+        partition_tenant_and_global_settings(db_settings.iter(), tenant_ctx);
+    let tenant_tpls = generate_templates_from_settings(tenant_rows);
+    if !tenant_tpls.is_empty() {
+        return tenant_tpls;
+    }
+    generate_templates_from_settings(global_rows)
 }
-
 
 /// Looks up the matching SMS template from `s_data.cache` (`ResourceName::SettingResource`),
 /// falling back to `s_data.db.read_all_resource(ResourceName::SettingResource)` when cache misses.
@@ -38,10 +87,35 @@ pub async fn find_sms_template_in_server_data(
     sms_type: &SmsType,
     template_id_override: Option<&str>,
 ) -> Option<SettingSmsTemplate> {
+    find_sms_template_in_server_data_for_tenant(
+        s_data,
+        sms_type,
+        template_id_override,
+        &narayani_core::TenantContext::super_admin(None),
+    )
+    .await
+}
+
+pub async fn find_sms_template_in_server_data_for_tenant(
+    s_data: &ServerData,
+    sms_type: &SmsType,
+    template_id_override: Option<&str>,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> Option<SettingSmsTemplate> {
     {
         let cache = s_data.cache.read().await;
-        if let Some(tpl) = find_sms_template_in_cache(&cache, sms_type, template_id_override) {
-            return Some(tpl);
+        if let Ok(settings) = cache.read_all(ResourceName::SettingResource) {
+            let (tenant_rows, global_rows) = partition_tenant_and_global_settings(settings, tenant_ctx);
+            if let Some(tpl) =
+                find_sms_template_in_settings(tenant_rows, sms_type, template_id_override)
+            {
+                return Some(tpl);
+            }
+            let global_tpl =
+                find_sms_template_in_settings(global_rows, sms_type, template_id_override);
+            if global_tpl.is_some() || cache.is_fully_loaded(ResourceName::SettingResource) {
+                return global_tpl;
+            }
         }
     }
 
@@ -50,18 +124,36 @@ pub async fn find_sms_template_in_server_data(
         .read_all_resource(ResourceName::SettingResource)
         .await
         .ok()?;
-    find_sms_template_in_settings(db_settings.iter(), sms_type, template_id_override)
+    let (tenant_rows, global_rows) =
+        partition_tenant_and_global_settings(db_settings.iter(), tenant_ctx);
+    find_sms_template_in_settings(tenant_rows, sms_type, template_id_override)
+        .or_else(|| find_sms_template_in_settings(global_rows, sms_type, template_id_override))
 }
-
 
 pub async fn find_sms_notification_settings_in_server_data(
     s_data: &ServerData,
 ) -> Option<crate::settings::SmsNotificationSettings> {
+    find_sms_notification_settings_in_server_data_for_tenant(
+        s_data,
+        &narayani_core::TenantContext::super_admin(None),
+    )
+    .await
+}
+
+pub async fn find_sms_notification_settings_in_server_data_for_tenant(
+    s_data: &ServerData,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> Option<crate::settings::SmsNotificationSettings> {
     {
         let cache = s_data.cache.read().await;
         if let Ok(settings) = cache.read_all(ResourceName::SettingResource) {
-            if let Some(found) = extract_sms_notification_settings(settings) {
+            let (tenant_rows, global_rows) = partition_tenant_and_global_settings(settings, tenant_ctx);
+            if let Some(found) = extract_sms_notification_settings(tenant_rows) {
                 return Some(found);
+            }
+            let global_found = extract_sms_notification_settings(global_rows);
+            if global_found.is_some() || cache.is_fully_loaded(ResourceName::SettingResource) {
+                return global_found;
             }
         }
     }
@@ -70,25 +162,44 @@ pub async fn find_sms_notification_settings_in_server_data(
         .read_all_resource(ResourceName::SettingResource)
         .await
         .ok()?;
-    extract_sms_notification_settings(db_settings.iter())
+    let (tenant_rows, global_rows) =
+        partition_tenant_and_global_settings(db_settings.iter(), tenant_ctx);
+    extract_sms_notification_settings(tenant_rows)
+        .or_else(|| extract_sms_notification_settings(global_rows))
 }
-
 
 pub async fn send_template_with_server_data(
     client: &SmsClient,
     template: &SmsTemplate,
     s_data: &ServerData,
 ) -> Result<SmsSendResult> {
-        let setting_sms = find_sms_notification_settings_in_server_data(s_data).await;
+    send_template_with_server_data_for_tenant(
+        client,
+        template,
+        s_data,
+        &narayani_core::TenantContext::super_admin(None),
+    )
+    .await
+}
+
+pub async fn send_template_with_server_data_for_tenant(
+    client: &SmsClient,
+    template: &SmsTemplate,
+    s_data: &ServerData,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> Result<SmsSendResult> {
+        let setting_sms =
+            find_sms_notification_settings_in_server_data_for_tenant(s_data, tenant_ctx).await;
         if let Some(ref sms_cfg) = setting_sms {
             if !sms_cfg.enabled {
                 bail!("SMS notifications are disabled in SettingResource");
             }
         }
-        let setting_tpl = find_sms_template_in_server_data(
+        let setting_tpl = find_sms_template_in_server_data_for_tenant(
             s_data,
             &template.sms_type,
             template.template_id.as_deref(),
+            tenant_ctx,
         )
         .await
         .ok_or_else(|| {
@@ -411,8 +522,10 @@ pub async fn list_sms_templates(
     req: actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let templates = generate_templates_from_server_data(&s_data).await;
-    let setting_sms = find_sms_notification_settings_in_server_data(&s_data).await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let templates = generate_templates_from_server_data_for_tenant(&s_data, &tenant_ctx).await;
+    let setting_sms =
+        find_sms_notification_settings_in_server_data_for_tenant(&s_data, &tenant_ctx).await;
     let resolved_cfg = SmsConfig::from_setting_or_env(setting_sms.as_ref());
     let settings_ver = s_data
         .cache
@@ -431,13 +544,18 @@ pub async fn list_sms_templates(
         "defaultCountryCode": resolved_cfg.default_country_code.unwrap_or_default(),
         "templates": templates,
     });
-    let etag = crate::http_cache::json_value_etag(&format!("sms/templates/v{settings_ver}"), &payload);
+    let etag_prefix = format!(
+        "sms/templates/v{settings_ver}/{}",
+        tenant_ctx.sangh_branch().unwrap_or("")
+    );
+    let etag = crate::http_cache::json_value_etag(&etag_prefix, &payload);
     crate::http_cache::json_response_with_cache_control(&req, &etag, "private, max-age=120", &payload)
 }
 
 /// GET /api/v1/sms/templates/{template_id} — Returns a generated SMS template by ID or alias.
 pub async fn get_sms_template_by_id(
     path: web::Path<String>,
+    req: actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let raw_id = path.into_inner();
@@ -448,7 +566,8 @@ pub async fn get_sms_template_by_id(
         }));
     }
 
-    let templates = generate_templates_from_server_data(&s_data).await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let templates = generate_templates_from_server_data_for_tenant(&s_data, &tenant_ctx).await;
     let requested_type = SmsType::from_id(trimmed_id);
     let found = templates
         .iter()
@@ -470,10 +589,13 @@ pub async fn get_sms_template_by_id(
 /// POST /api/v1/sms/preview — Renders and validates an `SmsTemplate` using `SettingResource` without sending.
 pub async fn preview_sms_template(
     template: web::Json<SmsTemplate>,
+    req: actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let tpl = template.into_inner();
-    let setting_sms = find_sms_notification_settings_in_server_data(&s_data).await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let setting_sms =
+        find_sms_notification_settings_in_server_data_for_tenant(&s_data, &tenant_ctx).await;
     let default_cc = setting_sms
         .as_ref()
         .map(|s| s.default_country_code.as_str())
@@ -483,8 +605,13 @@ pub async fn preview_sms_template(
         Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({ "error": e.to_string() })),
     };
 
-    let Some(setting_tpl) =
-        find_sms_template_in_server_data(&s_data, &tpl.sms_type, tpl.template_id.as_deref()).await
+    let Some(setting_tpl) = find_sms_template_in_server_data_for_tenant(
+        &s_data,
+        &tpl.sms_type,
+        tpl.template_id.as_deref(),
+        &tenant_ctx,
+    )
+    .await
     else {
         return HttpResponse::NotFound().json(serde_json::json!({
             "error": format!("SMS template for {:?} not found in SettingResource", tpl.sms_type)
@@ -545,12 +672,16 @@ pub async fn send_template_sms(
         }
     }
     let tpl = template.into_inner();
-    let setting_sms = find_sms_notification_settings_in_server_data(&s_data).await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&http_req, &s_data).await;
+    let setting_sms =
+        find_sms_notification_settings_in_server_data_for_tenant(&s_data, &tenant_ctx).await;
     let cfg = SmsConfig::from_setting_or_env(setting_sms.as_ref());
     let provider = cfg.provider.clone();
     let client = SmsClient::new(cfg);
 
-    let (response, summary, meta) = match send_template_with_server_data(&client, &tpl, &s_data).await
+    let (response, summary, meta) =
+        match send_template_with_server_data_for_tenant(&client, &tpl, &s_data, &tenant_ctx)
+            .await
     {
         Ok(result) => {
             let meta = serde_json::json!({
@@ -648,7 +779,9 @@ pub async fn send_raw_sms(
         }
     }
     let body = req.into_inner();
-    let setting_sms = find_sms_notification_settings_in_server_data(&s_data).await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&http_req, &s_data).await;
+    let setting_sms =
+        find_sms_notification_settings_in_server_data_for_tenant(&s_data, &tenant_ctx).await;
     let cfg = SmsConfig::from_setting_or_env(setting_sms.as_ref());
     let provider = cfg.provider.clone();
     let client = SmsClient::new(cfg);
@@ -855,7 +988,9 @@ pub async fn send_bulk_vehicle_sms(
         }
     }
 
-    let setting_sms = find_sms_notification_settings_in_server_data(&s_data).await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&http_req, &s_data).await;
+    let setting_sms =
+        find_sms_notification_settings_in_server_data_for_tenant(&s_data, &tenant_ctx).await;
     let cfg = SmsConfig::from_setting_or_env(setting_sms.as_ref());
     let provider = cfg.provider.clone();
     let branch_override = body
@@ -919,10 +1054,11 @@ pub async fn send_bulk_vehicle_sms(
     });
 
     let setting_tpl = if has_template {
-        let Some(tpl) = find_sms_template_in_server_data(
+        let Some(tpl) = find_sms_template_in_server_data_for_tenant(
             &s_data,
             &requested_sms_type,
             template_id_trimmed.as_deref(),
+            &tenant_ctx,
         )
         .await
         else {
@@ -1456,8 +1592,8 @@ mod tests {
         let raw_http = req_rx.await.unwrap();
         assert!(raw_http.starts_with("POST /smsapi/index.php HTTP/1.1"));
         assert!(raw_http.contains("key=366979AD75A35B"));
-        assert!(raw_http.contains("campaign=8572"));
-        assert!(raw_http.contains("routeid=10244"));
+        assert!(raw_http.contains(&format!("campaign={DEFAULT_SMS_CAMPAIGN_ID}")));
+        assert!(raw_http.contains(&format!("routeid={DEFAULT_SMS_ROUTE_ID}")));
         assert!(raw_http.contains("type=unicode"));
         assert!(raw_http.contains("contacts=9841111111"));
         assert!(raw_http.contains("senderid=NARAYANI"));

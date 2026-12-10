@@ -146,19 +146,24 @@ pub fn compute_filter_options(
     vehicles: &[&DatabaseResource],
     settings: &AppSettings,
 ) -> FilterOptionsResponse {
-    // 1. branches
+    // 1. branches (scoped to caller tenant/branch)
     let branches: Vec<String> = if !caller.is_admin {
         caller.assigned_branch_name.iter().cloned().collect()
     } else {
         let mut seen_b: HashSet<String> = HashSet::new();
         let mut out_b: Vec<String> = Vec::new();
-        for b in index.branches_by_id.values() {
-            let trimmed = b.name.trim();
-            if !trimmed.is_empty() && trimmed != "—" && seen_b.insert(b.name_lower.clone()) {
-                out_b.push(trimmed.to_string());
+        if caller.is_super_admin || caller.all_branches {
+            for b in index.branches_by_id.values() {
+                let trimmed = b.name.trim();
+                if !trimmed.is_empty() && trimmed != "—" && seen_b.insert(b.name_lower.clone()) {
+                    out_b.push(trimmed.to_string());
+                }
             }
         }
         for r in index.receipts.values() {
+            if !caller.matches_receipt(r, None) {
+                continue;
+            }
             let trimmed = r.branch_name.trim();
             if !trimmed.is_empty()
                 && trimmed != "—"
@@ -207,6 +212,9 @@ pub fn compute_filter_options(
             })
             .or_else(|| {
                 index.receipts.values().find_map(|r| {
+                    if !caller.matches_receipt(r, None) {
+                        return None;
+                    }
                     r.items.iter().find_map(|item| {
                         (item.fee_head_id.trim() == fid && !item.fee_title.trim().is_empty())
                             .then(|| item.fee_title.trim().to_string())
@@ -250,6 +258,9 @@ pub fn compute_filter_options(
             if let Some(receipt_ids) = index.by_fiscal_year.get(fy.as_str()) {
                 for rid in receipt_ids {
                     if let Some(r) = index.receipts.get(rid) {
+                        if !caller.matches_receipt(r, None) {
+                            continue;
+                        }
                         for item in &r.items {
                             add_fh(&item.fee_head_id, &item.fee_title);
                         }
@@ -261,6 +272,9 @@ pub fn compute_filter_options(
                 add_fh(&fh.id, &fh.name);
             }
             for r in index.receipts.values() {
+                if !caller.matches_receipt(r, None) {
+                    continue;
+                }
                 for item in &r.items {
                     add_fh(&item.fee_head_id, &item.fee_title);
                 }
@@ -316,6 +330,20 @@ pub fn compute_filter_options(
     };
 
     for u in extra_users {
+        if !caller.is_super_admin && !caller.all_branches {
+            if let Some(ref allowed_t) = caller.tenant_sangh_branch {
+                let (u_branches, u_all) = narayani_core::extract_user_sthaniya_branches(u);
+                let tenant_ok = u_all
+                    || u_branches
+                        .iter()
+                        .any(|b| narayani_core::sangh_branch_list_matches(allowed_t, b))
+                    || narayani_core::extract_sangh_branch_from_resource(u)
+                        .is_some_and(|b| narayani_core::sangh_branch_list_matches(allowed_t, &b));
+                if !tenant_ok {
+                    continue;
+                }
+            }
+        }
         if let Some(inner) = u.inner_content.as_ref() {
             let name = inner.get("name").and_then(Value::as_str).unwrap_or("");
             let email = inner
@@ -415,6 +443,15 @@ pub fn compute_filter_options(
                 push_vt(k);
             }
             for v in vehicles {
+                if !caller.is_super_admin && !caller.all_branches {
+                    if let Some(ref allowed_t) = caller.tenant_sangh_branch {
+                        let ok = narayani_core::extract_sangh_branch_from_resource(v)
+                            .is_some_and(|b| narayani_core::sangh_branch_list_matches(allowed_t, &b));
+                        if !ok {
+                            continue;
+                        }
+                    }
+                }
                 if let Some(inner) = v.inner_content.as_ref() {
                     if let Some(vt) = inner
                         .get("VehicleType")
@@ -426,7 +463,9 @@ pub fn compute_filter_options(
                 }
             }
             for r in index.receipts.values() {
-                push_vt(&r.vehicle_type);
+                if caller.matches_receipt(r, None) {
+                    push_vt(&r.vehicle_type);
+                }
             }
             for dt in &settings.reports.mahasang.default_vehicle_types {
                 push_vt(dt);
@@ -460,8 +499,27 @@ pub fn compute_filter_options(
             (None, None, None, None)
         };
 
+    let scoped_fiscal_years: Vec<String> = if caller.is_super_admin || caller.all_branches {
+        index.all_fiscal_years.clone()
+    } else {
+        let mut fys: Vec<String> = index
+            .receipts
+            .values()
+            .filter(|r| caller.matches_receipt(r, None) && !r.fiscal_year_canonical.is_empty())
+            .map(|r| r.fiscal_year_canonical.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        fys.sort();
+        if fys.is_empty() {
+            index.all_fiscal_years.clone()
+        } else {
+            fys
+        }
+    };
+
     FilterOptionsResponse {
-        fiscal_years: index.all_fiscal_years.clone(),
+        fiscal_years: scoped_fiscal_years,
         branches,
         users: users_out,
         fee_heads,

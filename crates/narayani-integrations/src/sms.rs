@@ -831,10 +831,15 @@ impl SmsClient {
     }
 
     pub fn new(config: SmsConfig) -> Self {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_default();
+        static SHARED_SMS_HTTP_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+        let http = SHARED_SMS_HTTP_CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                    .unwrap_or_default()
+            })
+            .clone();
 
         Self {
             http,

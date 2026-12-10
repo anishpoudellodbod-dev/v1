@@ -15,6 +15,7 @@ pub struct CallerBranchContext {
     pub assigned_branch_id: Option<String>,
     pub assigned_branch_name: Option<String>,
     pub assigned_branch_lower: Option<String>,
+    pub allowed_branch_ids: Vec<String>,
 }
 
 pub fn resolve_caller_branch_context(
@@ -75,7 +76,7 @@ pub fn resolve_caller_branch_context(
             tenant_sangh_branch: if all_branches {
                 None
             } else {
-                Some(tenant_sangh_branch.unwrap_or_default())
+                tenant_sangh_branch.filter(|s| !s.trim().is_empty())
             },
             ..Default::default()
         };
@@ -115,10 +116,15 @@ pub fn resolve_caller_branch_context(
         is_admin: false,
         is_super_admin: false,
         all_branches,
-        tenant_sangh_branch,
+        tenant_sangh_branch: if all_branches {
+            None
+        } else {
+            tenant_sangh_branch.filter(|s| !s.trim().is_empty())
+        },
         assigned_branch_id: branch_id,
         assigned_branch_name: branch_name,
         assigned_branch_lower: branch_lower,
+        allowed_branch_ids: Vec::new(),
     }
 }
 
@@ -162,7 +168,16 @@ impl CallerBranchContext {
                 if !sangh_branch_list_matches(allowed_tenant, receipt_tenant) {
                     return false;
                 }
-            } else if self.is_admin {
+            } else if self.is_admin || !r.sangh_branch.trim().is_empty() {
+                return false;
+            }
+        }
+        if !self.is_super_admin && !self.allowed_branch_ids.is_empty() {
+            let policy_match = self.allowed_branch_ids.iter().any(|bid| {
+                (!r.branch_id.is_empty() && r.branch_id.eq_ignore_ascii_case(bid.trim()))
+                    || (!r.branch_name_lower.is_empty() && r.branch_name_lower == normalize_key(bid))
+            });
+            if !policy_match {
                 return false;
             }
         }
@@ -180,7 +195,7 @@ impl CallerBranchContext {
         let Some(target) = effective_lower else {
             return true;
         };
-        if r.branch_name_lower == target {
+        if r.branch_name_lower == target || (!r.branch_id.is_empty() && r.branch_id.eq_ignore_ascii_case(target)) {
             return true;
         }
         false

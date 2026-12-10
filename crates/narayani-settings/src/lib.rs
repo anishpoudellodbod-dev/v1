@@ -471,6 +471,15 @@ pub struct ReportsSettings {
 pub struct AppSettings {
     #[serde(rename = "schemaVersion", default = "default_schema_version")]
     pub schema_version: u32,
+    #[serde(
+        rename = "sanghCode",
+        alias = "sangh_code",
+        alias = "SANGH_CODE",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_id"
+    )]
+    pub sangh_code: Option<String>,
     #[serde(default)]
     pub billing: BillingSettings,
     #[serde(default)]
@@ -493,6 +502,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             schema_version: default_schema_version(),
+            sangh_code: None,
             billing: BillingSettings::default(),
             receipts: ReceiptsSettings::default(),
             insurance: InsuranceSettings::default(),
@@ -510,6 +520,9 @@ impl AppSettings {
     pub fn from_inner_value(inner: &Value) -> Self {
         let mut settings: AppSettings = AppSettings::deserialize(inner).unwrap_or_default();
 
+        if settings.sangh_code.is_none() {
+            settings.sangh_code = extract_sangh_code_from_value(inner);
+        }
         if inner.pointer("/billing/vat").is_none() {
             if let Some(v) = inner.get("vat") {
                 if let Ok(parsed) = VatSettings::deserialize(v) {
@@ -567,10 +580,17 @@ impl AppSettings {
     }
 }
 
-fn is_structured_setting_object(inner: &Value) -> bool {
+pub fn is_structured_setting_object(inner: &Value) -> bool {
     let Some(map) = inner.as_object() else {
         return false;
     };
+    if let Some(key) = map.get("key").and_then(Value::as_str).map(str::trim) {
+        if key.eq_ignore_ascii_case("fiscal-year-management")
+            || key.eq_ignore_ascii_case("pdf-template")
+        {
+            return false;
+        }
+    }
     [
         "schemaVersion",
         "billing",
@@ -590,6 +610,50 @@ fn is_structured_setting_object(inner: &Value) -> bool {
     ]
     .iter()
     .any(|k| map.contains_key(*k))
+}
+
+pub fn extract_sangh_code_from_value(inner: &Value) -> Option<String> {
+    if let Some(code) = narayani_core::extract_setting_sangh_code(inner) {
+        return Some(code);
+    }
+    for ptr in [
+        "/integrations/tqms/sanghCode",
+        "/integrations/tqms/SANGH_CODE",
+    ] {
+        if let Some(val) = inner.pointer(ptr) {
+            if let Some(code) = extract_string_or_int(Some(val)) {
+                if !code.is_empty() {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_sangh_code_from_resources<'a, I>(resources: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    let mut best: Option<(bool, i32, String)> = None;
+    for res in resources {
+        let Some(inner) = res.inner_content.as_ref() else {
+            continue;
+        };
+        let Some(code) = extract_sangh_code_from_value(inner) else {
+            continue;
+        };
+        let res_id = res.id.unwrap_or(0);
+        let structured = is_structured_setting_object(inner);
+        let should_replace = match &best {
+            None => true,
+            Some((best_structured, best_id, _)) => (structured, res_id) > (*best_structured, *best_id),
+        };
+        if should_replace {
+            best = Some((structured, res_id, code));
+        }
+    }
+    best.map(|(_, _, code)| code)
 }
 
 /// Loads the highest-priority `AppSettings` from a slice/iterator of `SettingResource` items.
@@ -616,6 +680,60 @@ where
         }
     }
     best.map(|(_, _, s)| s)
+}
+
+/// Loads `AppSettings` strictly scoped to `tenant_ctx` with deterministic `id` ordering.
+pub fn load_settings_for_tenant<'a, I>(
+    resources: I,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> Option<AppSettings>
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    let mut scoped: Vec<&DatabaseResource> = resources
+        .into_iter()
+        .filter(|r| tenant_ctx.allows_resource(r))
+        .collect();
+    scoped.sort_by_key(|r| r.id.unwrap_or(0));
+    load_settings_from_resources(scoped)
+}
+
+/// Builds a map of `tenant_slug -> Arc<AppSettings>` and fallback global default settings
+/// from all `SettingResource` rows in deterministic `id ASC` order.
+pub fn build_tenant_settings_map<'a, I>(
+    resources: I,
+) -> (
+    std::collections::HashMap<String, std::sync::Arc<AppSettings>>,
+    std::sync::Arc<AppSettings>,
+)
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    let mut sorted: Vec<&DatabaseResource> = resources.into_iter().collect();
+    sorted.sort_by_key(|r| r.id.unwrap_or(0));
+
+    let mut by_tenant_rows: std::collections::HashMap<String, Vec<&DatabaseResource>> =
+        std::collections::HashMap::new();
+    for res in &sorted {
+        if let Some(branch) = narayani_core::extract_sangh_branch_from_resource(res) {
+            for tok in narayani_core::split_sangh_branches(&branch) {
+                let slug = narayani_core::normalize_tenant_slug(&tok);
+                if !slug.is_empty() {
+                    by_tenant_rows.entry(slug).or_default().push(*res);
+                }
+            }
+        }
+    }
+
+    let mut out = std::collections::HashMap::with_capacity(by_tenant_rows.len());
+    for (slug, rows) in by_tenant_rows {
+        if let Some(s) = load_settings_from_resources(rows) {
+            out.insert(slug, std::sync::Arc::new(s));
+        }
+    }
+    let default_settings =
+        std::sync::Arc::new(load_settings_from_resources(sorted).unwrap_or_default());
+    (out, default_settings)
 }
 
 

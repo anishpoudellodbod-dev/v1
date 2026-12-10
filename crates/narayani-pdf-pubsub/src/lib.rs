@@ -127,34 +127,53 @@ fn sanitized_receipt_filename(receipt_number: &str, bill_id: i32) -> String {
 /// template, branding, and layout assets (defaulting to `"Loadboard sthaniya"`).
 #[derive(Debug, Clone)]
 pub struct BranchPdfRenderer {
-    registry: Arc<BranchTemplateRegistry>,
+    registry: Arc<std::sync::RwLock<BranchTemplateRegistry>>,
 }
 
 impl BranchPdfRenderer {
     pub fn new(registry: Arc<BranchTemplateRegistry>) -> Self {
+        Self::new_shared(Arc::new(std::sync::RwLock::new((*registry).clone())))
+    }
+
+    pub fn new_shared(registry: Arc<std::sync::RwLock<BranchTemplateRegistry>>) -> Self {
         Self { registry }
     }
 
     pub fn default_renderer() -> Self {
-        Self::new(Arc::new(BranchTemplateRegistry::default_registry()))
+        Self::new_shared(Arc::new(std::sync::RwLock::new(
+            BranchTemplateRegistry::default_registry(),
+        )))
     }
 
-    pub fn registry(&self) -> &BranchTemplateRegistry {
+    pub fn register_template(&self, template: BranchReceiptTemplate) -> Result<usize, String> {
+        let mut guard = self
+            .registry
+            .write()
+            .map_err(|_| "PDF template registry lock poisoned".to_string())?;
+        Ok(guard.register_or_replace(template))
+    }
+
+    pub fn registry_handle(&self) -> &Arc<std::sync::RwLock<BranchTemplateRegistry>> {
         &self.registry
     }
 }
 
 impl PdfRenderer for BranchPdfRenderer {
     fn render(&self, job: &PdfRenderJob) -> Result<RenderedPdf, String> {
-        let template = self
-            .registry
-            .resolve_for_branch(job.sangh_branch.as_deref())
-            .ok_or_else(|| {
-                format!(
-                    "No receipt PDF template registered for sanghBranch {:?}",
-                    job.sangh_branch
-                )
-            })?;
+        let template = {
+            let guard = self
+                .registry
+                .read()
+                .map_err(|_| "PDF template registry lock poisoned".to_string())?;
+            guard
+                .resolve_arc_for_branch(job.sangh_branch.as_deref())
+                .ok_or_else(|| {
+                    format!(
+                        "No receipt PDF template registered for sanghBranch {:?}",
+                        job.sangh_branch
+                    )
+                })?
+        };
 
         let data = ReceiptRenderData::from_job(job, &template.manifest.branding);
         let logo_ref = template
@@ -880,5 +899,21 @@ mod tests {
 
         broker.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_branch_pdf_renderer_hot_registers_and_replaces_templates() {
+        let renderer = BranchPdfRenderer::default_renderer();
+        let mut custom = BranchReceiptTemplate::loadboard_sthaniya_default();
+        custom.manifest.branch_name = "Custom Tenant Sangh".to_string();
+        custom.manifest.branch_slug = "custom-tenant-sangh".to_string();
+        custom.manifest.aliases = vec!["custom".to_string()];
+        custom.manifest.branding.organization_name = "Custom Sangh Ltd".to_string();
+        renderer.register_template(custom).expect("register template");
+
+        let mut job = sample_job(601, "C.601");
+        job.sangh_branch = Some("Custom Tenant Sangh".to_string());
+        let pdf = renderer.render(&job).expect("render with registered template");
+        assert!(pdf.bytes.starts_with(b"%PDF-1.4\n"));
     }
 }

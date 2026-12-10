@@ -883,21 +883,47 @@ pub fn render_narayani_receipt_pdf(
     assemble_pdf_document(stream.as_bytes(), logo_jpeg)
 }
 
+struct StaticPdfFontAssets {
+    tounicode_cmap: Vec<u8>,
+    compressed_font: Vec<u8>,
+    widths_str: String,
+}
+
+impl StaticPdfFontAssets {
+    fn shared() -> Result<&'static Self, String> {
+        static ASSETS: std::sync::OnceLock<Result<StaticPdfFontAssets, String>> =
+            std::sync::OnceLock::new();
+        ASSETS
+            .get_or_init(|| {
+                let ttf = ParsedTtfFont::shared();
+                let tounicode_cmap = compress_zlib(&ttf.build_tounicode_cmap())?;
+                let compressed_font = compress_zlib(FONTASY_TTF_BYTES)?;
+                let mut widths_str = String::from("[ 0 [ ");
+                for w in &ttf.widths_1000 {
+                    let _ = write!(widths_str, "{} ", pt(*w));
+                }
+                widths_str.push_str("] ]");
+                Ok(StaticPdfFontAssets {
+                    tounicode_cmap,
+                    compressed_font,
+                    widths_str,
+                })
+            })
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+}
+
 fn assemble_pdf_document(
     content_stream: &[u8],
     logo_jpeg: Option<(&[u8], u32, u32)>,
 ) -> Result<Vec<u8>, String> {
     let ttf = ParsedTtfFont::shared();
+    let assets = StaticPdfFontAssets::shared()?;
     let compressed_content = compress_zlib(content_stream)?;
-    let tounicode_cmap = compress_zlib(&ttf.build_tounicode_cmap())?;
-    let compressed_font = compress_zlib(FONTASY_TTF_BYTES)?;
-
-    // Format CID /W array [ 0 [ w0 w1 ... ] ]
-    let mut widths_str = String::from("[ 0 [ ");
-    for w in &ttf.widths_1000 {
-        let _ = write!(widths_str, "{} ", pt(*w));
-    }
-    widths_str.push_str("] ]");
+    let tounicode_cmap = &assets.tounicode_cmap;
+    let compressed_font = &assets.compressed_font;
+    let widths_str = &assets.widths_str;
 
     let has_logo = logo_jpeg.is_some();
     let font_file_obj_num = if has_logo { 12 } else { 11 };

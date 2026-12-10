@@ -15,6 +15,14 @@ pub fn load_settings_from_cache(cache: &Cache) -> Option<AppSettings> {
     load_settings_from_resources(settings)
 }
 
+pub fn load_settings_for_tenant_from_cache(
+    cache: &Cache,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> Option<AppSettings> {
+    let settings = cache.read_all_scoped(ResourceName::SettingResource, tenant_ctx).ok()?;
+    load_settings_from_resources(settings)
+}
+
 pub async fn load_settings_from_server_data(s_data: &ServerData) -> Option<AppSettings> {
     {
         let cache = s_data.cache.read().await;
@@ -28,6 +36,26 @@ pub async fn load_settings_from_server_data(s_data: &ServerData) -> Option<AppSe
         .await
         .ok()?;
     load_settings_from_resources(db_settings.iter())
+}
+
+pub async fn load_settings_for_tenant_from_server_data(
+    s_data: &ServerData,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> Option<AppSettings> {
+    {
+        let cache = s_data.cache.read().await;
+        if cache.is_fully_loaded(ResourceName::SettingResource)
+            || cache.read_all(ResourceName::SettingResource).is_ok()
+        {
+            return Some((*cache.cached_settings_for_tenant(tenant_ctx)).clone());
+        }
+    }
+    let db_settings = s_data
+        .db
+        .read_all_resource_scoped(ResourceName::SettingResource, tenant_ctx)
+        .await
+        .ok()?;
+    load_settings_for_tenant(db_settings.iter(), tenant_ctx)
 }
 
 
@@ -92,15 +120,51 @@ pub struct InsuranceEligibilityQuery {
     pub fiscal_year: Option<String>,
 }
 
+fn settings_etag(
+    cache: &Cache,
+    tenant_ctx: &narayani_core::TenantContext,
+    endpoint: &str,
+    extra: &str,
+    allow_secrets: bool,
+) -> String {
+    let ver = format!(
+        "s{}:b{}",
+        cache.resource_version(ResourceName::SettingResource),
+        cache.resource_version(ResourceName::BillingRuleResource),
+    );
+    crate::http_cache::make_etag(&[
+        endpoint,
+        &ver,
+        &format!("{tenant_ctx:?}"),
+        extra,
+        &allow_secrets.to_string(),
+    ])
+}
+
 pub async fn get_resolved_settings_handler(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let mut settings = load_settings_from_server_data(&s_data)
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let allow_secrets = crate::actions::is_super_admin(&req);
+    {
+        let cache = s_data.cache.read().await;
+        let etag = settings_etag(&cache, &tenant_ctx, "settings/resolved", "", allow_secrets);
+        if crate::http_cache::if_none_match_matches(&req, &etag) {
+            return crate::http_cache::json_response_with_cache_control(
+                &req,
+                &etag,
+                "private, max-age=60, must-revalidate",
+                &Value::Null,
+            );
+        }
+    }
+
+    let mut settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
 
-    if !crate::actions::is_super_admin(&req) {
+    if !allow_secrets {
         if !settings.notifications.sms.api_key.trim().is_empty() {
             settings.notifications.sms.api_key = "[REDACTED]".to_string();
         }
@@ -109,14 +173,23 @@ pub async fn get_resolved_settings_handler(
         }
     }
 
-    HttpResponse::Ok().json(settings)
+    let cache = s_data.cache.read().await;
+    let etag = settings_etag(&cache, &tenant_ctx, "settings/resolved", "", allow_secrets);
+    crate::http_cache::json_response_with_cache_control(
+        &req,
+        &etag,
+        "private, max-age=60, must-revalidate",
+        &settings,
+    )
 }
 
 pub async fn calculate_vat_handler(
     body: web::Json<VatRequest>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let settings = load_settings_from_server_data(&s_data)
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
     let payload = body.into_inner();
@@ -131,10 +204,10 @@ pub async fn evaluate_vehicle_arrears_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let vehicle = path.into_inner();
-    let settings = load_settings_from_server_data(&s_data)
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
-    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
 
     let as_of_ad = query
         .as_of_date
@@ -147,7 +220,7 @@ pub async fn evaluate_vehicle_arrears_handler(
         .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
         .unwrap_or_default();
     let billing_rules = cache
-        .read_all(ResourceName::BillingRuleResource)
+        .read_all_scoped(ResourceName::BillingRuleResource, &tenant_ctx)
         .unwrap_or_default();
 
     let result = evaluate_vehicle_arrears(
@@ -166,18 +239,18 @@ pub async fn evaluate_linked_fees_handler(
     req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let settings = load_settings_from_server_data(&s_data)
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
     let payload = body.into_inner();
-    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
 
     let cache = s_data.cache.read().await;
     let all_bills = cache
         .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
         .unwrap_or_default();
     let billing_rules = cache
-        .read_all(ResourceName::BillingRuleResource)
+        .read_all_scoped(ResourceName::BillingRuleResource, &tenant_ctx)
         .unwrap_or_default();
 
     let mut requested = payload.requested_fee_head_ids;
@@ -220,20 +293,26 @@ pub async fn evaluate_linked_fees_handler(
 
 pub async fn check_receipt_cancellation_handler(
     path: web::Path<i32>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let bill_id = path.into_inner();
-    let settings = load_settings_from_server_data(&s_data)
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
 
     let bill_opt = {
         let cache = s_data.cache.read().await;
-        cache.read(ResourceName::BillResource, bill_id)
+        cache.read_scoped(ResourceName::BillResource, bill_id, &tenant_ctx)
     };
     let bill = match bill_opt {
         Some(b) => b,
-        None => match s_data.db.read_resource(ResourceName::BillResource, bill_id).await {
+        None => match s_data
+            .db
+            .read_resource_scoped(ResourceName::BillResource, bill_id, &tenant_ctx)
+            .await
+        {
             Ok(b) if b.id.is_some() => b,
             _ => {
                 return HttpResponse::NotFound().json(serde_json::json!({
@@ -255,10 +334,10 @@ pub async fn evaluate_insurance_eligibility_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let vehicle = path.into_inner();
-    let settings = load_settings_from_server_data(&s_data)
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
-    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
 
     let cache = s_data.cache.read().await;
     let bills = cache
@@ -276,38 +355,125 @@ pub async fn evaluate_insurance_eligibility_handler(
 }
 
 pub async fn get_fiscal_year_selector_handler(
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let settings = load_settings_from_server_data(&s_data)
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let current_start = current_bs_fiscal_year_start_year();
+    {
+        let cache = s_data.cache.read().await;
+        let etag = settings_etag(
+            &cache,
+            &tenant_ctx,
+            "settings/fy-selector",
+            &current_start.to_string(),
+            false,
+        );
+        if crate::http_cache::if_none_match_matches(&req, &etag) {
+            return crate::http_cache::json_response_with_cache_control(
+                &req,
+                &etag,
+                "private, max-age=60, must-revalidate",
+                &Value::Null,
+            );
+        }
+    }
+    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
-    let current_start = current_bs_fiscal_year_start_year();
     let result = generate_fiscal_year_selector(&settings.fiscal_year.selector, current_start);
-    HttpResponse::Ok().json(result)
+    let cache = s_data.cache.read().await;
+    let etag = settings_etag(
+        &cache,
+        &tenant_ctx,
+        "settings/fy-selector",
+        &current_start.to_string(),
+        false,
+    );
+    crate::http_cache::json_response_with_cache_control(
+        &req,
+        &etag,
+        "private, max-age=60, must-revalidate",
+        &result,
+    )
 }
 
 pub async fn check_fiscal_year_access_handler(
     path: web::Path<String>,
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let fy = path.into_inner();
-    let settings = load_settings_from_server_data(&s_data)
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    let current_start = current_bs_fiscal_year_start_year();
+    {
+        let cache = s_data.cache.read().await;
+        let etag = settings_etag(
+            &cache,
+            &tenant_ctx,
+            "settings/fy-access",
+            &format!("{current_start}:{fy}"),
+            false,
+        );
+        if crate::http_cache::if_none_match_matches(&req, &etag) {
+            return crate::http_cache::json_response_with_cache_control(
+                &req,
+                &etag,
+                "private, max-age=60, must-revalidate",
+                &Value::Null,
+            );
+        }
+    }
+    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
-    let current_start = current_bs_fiscal_year_start_year();
     let result = check_fiscal_year_billing_access(&settings.fiscal_year, &fy, current_start);
-    HttpResponse::Ok().json(result)
+    let cache = s_data.cache.read().await;
+    let etag = settings_etag(
+        &cache,
+        &tenant_ctx,
+        "settings/fy-access",
+        &format!("{current_start}:{fy}"),
+        false,
+    );
+    crate::http_cache::json_response_with_cache_control(
+        &req,
+        &etag,
+        "private, max-age=60, must-revalidate",
+        &result,
+    )
 }
 
 pub async fn get_displaced_tagging_status_handler(
+    req: HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let settings = load_settings_from_server_data(&s_data)
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    {
+        let cache = s_data.cache.read().await;
+        let etag = settings_etag(&cache, &tenant_ctx, "settings/displaced-tagging", "", false);
+        if crate::http_cache::if_none_match_matches(&req, &etag) {
+            return crate::http_cache::json_response_with_cache_control(
+                &req,
+                &etag,
+                "private, max-age=60, must-revalidate",
+                &Value::Null,
+            );
+        }
+    }
+    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
-    HttpResponse::Ok().json(serde_json::json!({
-        "enabled": settings.vehicle_management.displaced_tagging.enabled
-    }))
+    let cache = s_data.cache.read().await;
+    let etag = settings_etag(&cache, &tenant_ctx, "settings/displaced-tagging", "", false);
+    crate::http_cache::json_response_with_cache_control(
+        &req,
+        &etag,
+        "private, max-age=60, must-revalidate",
+        &serde_json::json!({
+            "enabled": settings.vehicle_management.displaced_tagging.enabled
+        }),
+    )
 }
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {

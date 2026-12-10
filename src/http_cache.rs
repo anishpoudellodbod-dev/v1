@@ -68,15 +68,18 @@ pub fn json_response_with_cache_control<T: Serialize>(
     cache_control: &str,
     body: &T,
 ) -> HttpResponse {
+    let vary_val = "Authorization, X-Sangh-Branch, X-Tenant-Id";
     if if_none_match_matches(req, etag) {
         return HttpResponse::NotModified()
             .insert_header((header::ETAG, etag))
             .insert_header((header::CACHE_CONTROL, cache_control))
+            .insert_header((header::VARY, vary_val))
             .finish();
     }
     HttpResponse::Ok()
         .insert_header((header::ETAG, etag))
         .insert_header((header::CACHE_CONTROL, cache_control))
+        .insert_header((header::VARY, vary_val))
         .json(body)
 }
 
@@ -254,6 +257,30 @@ pub fn project_resource_fields(res: &DatabaseResource, fields: &[String]) -> Val
     }
 
     Value::Object(top)
+}
+
+/// Projects arbitrary JSON object fields using comma-separated top-level or nested keys
+/// (e.g. `["id", "vehicleNumber", "vehicleType"]`). Falls back to returning `val` unchanged
+/// if `val` is not a JSON object or `fields` is empty.
+pub fn project_json_fields(val: &Value, fields: &[String]) -> Value {
+    if fields.is_empty() || !val.is_object() {
+        return val.clone();
+    }
+    let mut out = Map::new();
+    for raw_field in fields {
+        let field = raw_field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        let segs: Vec<&str> = field.split('.').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        if let Some(found) = lookup_nested_path(val, &segs) {
+            insert_nested_path(&mut out, &segs, found.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 /// Builds a canonical key for ETag scoping from query string + tenant context.

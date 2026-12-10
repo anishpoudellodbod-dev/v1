@@ -104,8 +104,15 @@ impl TQMSClient {
             .build()
             .unwrap_or_default();
 
+        // Use a short 3s probe timeout at startup so an unreachable TQMS host never blocks server bind
         let token = match base_url.as_deref() {
-            Some(url) => fetch_token(&http, url).await.ok(),
+            Some(url) => {
+                let startup_http = Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .unwrap_or_else(|_| http.clone());
+                fetch_token(&startup_http, url).await.ok()
+            }
             None => None,
         };
 

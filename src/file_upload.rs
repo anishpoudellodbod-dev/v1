@@ -1,9 +1,10 @@
 use crate::auth;
 use crate::resource::ResourceName;
 use crate::ServerData;
-use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
+use actix_files::NamedFile;
+use actix_web::{http::header, web, HttpMessage, HttpRequest, HttpResponse};
 use narayani_file_upload::{
-    parse_upload_payload, read_file_from_disk, save_file_to_disk, FileUploadConfig,
+    parse_upload_payload, resolve_existing_file_path, save_file_to_disk, FileUploadConfig,
     FileUploadError,
 };
 use std::sync::Arc;
@@ -140,19 +141,65 @@ pub async fn upload_file(
     }))
 }
 
+fn should_force_attachment(filename: &str, content_type: &str) -> bool {
+    let lower = filename.trim().to_ascii_lowercase();
+    lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".svg")
+        || content_type.eq_ignore_ascii_case("text/html")
+        || content_type.eq_ignore_ascii_case("image/svg+xml")
+}
+
 pub async fn serve_public_file(req: HttpRequest, path: web::Path<String>) -> HttpResponse {
     let filename = path.into_inner();
     let config = resolve_upload_config(&req);
 
-    match read_file_from_disk(&config, &filename).await {
-        Ok((bytes, content_type)) => HttpResponse::Ok()
-            .content_type(content_type)
-            .insert_header((
-                "Content-Disposition",
-                format!("inline; filename=\"{}\"", filename),
-            ))
-            .insert_header(("Cache-Control", "public, max-age=31536000, immutable"))
-            .body(bytes),
+    match resolve_existing_file_path(&config, &filename).await {
+        Ok((disk_path, content_type)) => match NamedFile::open_async(&disk_path).await {
+            Ok(named) => {
+                let disposition = if should_force_attachment(&filename, content_type) {
+                    header::ContentDisposition {
+                        disposition: header::DispositionType::Attachment,
+                        parameters: vec![header::DispositionParam::Filename(filename.clone())],
+                    }
+                } else {
+                    header::ContentDisposition {
+                        disposition: header::DispositionType::Inline,
+                        parameters: vec![header::DispositionParam::Filename(filename.clone())],
+                    }
+                };
+                let mut resp = named
+                    .set_content_disposition(disposition)
+                    .into_response(&req);
+                if let Ok(ct) = header::HeaderValue::from_str(content_type) {
+                    resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+                }
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+                resp.headers_mut().insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    header::HeaderValue::from_static("nosniff"),
+                );
+                // Prevent Compress middleware from re-compressing binary/image/PDF assets
+                resp.headers_mut().insert(
+                    header::CONTENT_ENCODING,
+                    header::HeaderValue::from_static("identity"),
+                );
+                resp
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                HttpResponse::NotFound().json(serde_json::json!({
+                    "success": false,
+                    "message": "File not found"
+                }))
+            }
+            Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+                "success": false,
+                "message": format!("Failed to read file: {err}")
+            })),
+        },
         Err(FileUploadError::InvalidFilename(msg)) => {
             HttpResponse::BadRequest().json(serde_json::json!({
                 "success": false,
