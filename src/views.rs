@@ -445,6 +445,7 @@ fn extract_vehicle_summary_fields(res: &DatabaseResource) -> VehicleProjectedFie
     }
 }
 
+#[derive(Clone)]
 struct VehicleProjectedFields {
     id: i32,
     vehicle_id: String,
@@ -5373,7 +5374,7 @@ pub async fn bills_by_vehicle_handler(
             let curr_vnum = latest_plate_index
                 .resolve_latest_vehicle_number(
                     None,
-                    b_vid_opt,
+                    b_vid_opt.as_deref(),
                     (!hist_vnum.is_empty()).then_some(hist_vnum),
                 )
                 .unwrap_or(hist_vnum)
