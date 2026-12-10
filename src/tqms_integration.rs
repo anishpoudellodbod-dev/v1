@@ -160,34 +160,8 @@ fn tqms_cache_key_scoped(
     Some((base, tenant_slug, norm_key))
 }
 
-#[allow(dead_code)]
-pub fn get_cached_compliance_for_plate(s_data: &ServerData, plate: &str) -> Option<Value> {
-    get_cached_compliance_for_plate_scoped(s_data, plate, None)
-}
-
-pub fn get_cached_documents_for_plate_scoped(
-    s_data: &ServerData,
-    plate: &str,
-    tenant_branch: Option<&str>,
-) -> Option<Value> {
-    let key = tqms_cache_key_scoped(s_data, plate, tenant_branch)?;
-    if let Ok(guard) = tqms_compliance_cache().try_read() {
-        if let Some(entry) = guard.get(&key) {
-            if !entry.is_negative && entry.is_fresh() {
-                if let Some(ref docs) = entry.documents {
-                    return Some(docs.clone());
-                }
-            }
-        }
-    }
-    if let Ok(guard) = tqms_documents_cache().try_read() {
-        if let Some(entry) = guard.get(&key) {
-            if !entry.is_negative && entry.is_fresh(TQMS_COMPLIANCE_TTL) {
-                return Some(extract_vehicle_documents_data(&entry.payload));
-            }
-        }
-    }
-    None
+fn tqms_cache_key(s_data: &ServerData, plate: &str) -> Option<TqmsCacheKey> {
+    tqms_cache_key_scoped(s_data, plate, None)
 }
 
 pub fn extract_vehicle_documents_data(docs_val: &Value) -> Value {
@@ -219,7 +193,35 @@ pub fn get_cached_compliance_for_plate_scoped(
     }
 }
 
-#[allow(dead_code)]
+pub fn get_cached_compliance_for_plate(s_data: &ServerData, plate: &str) -> Option<Value> {
+    get_cached_compliance_for_plate_scoped(s_data, plate, None)
+}
+
+pub fn get_cached_documents_for_plate_scoped(
+    s_data: &ServerData,
+    plate: &str,
+    tenant_branch: Option<&str>,
+) -> Option<Value> {
+    let key = tqms_cache_key_scoped(s_data, plate, tenant_branch)?;
+    if let Ok(guard) = tqms_compliance_cache().try_read() {
+        if let Some(entry) = guard.get(&key) {
+            if !entry.is_negative && entry.is_fresh() {
+                if let Some(ref docs) = entry.documents {
+                    return Some(docs.clone());
+                }
+            }
+        }
+    }
+    if let Ok(guard) = tqms_documents_cache().try_read() {
+        if let Some(entry) = guard.get(&key) {
+            if !entry.is_negative && entry.is_fresh(TQMS_COMPLIANCE_TTL) {
+                return Some(extract_vehicle_documents_data(&entry.payload));
+            }
+        }
+    }
+    None
+}
+
 pub fn get_cached_documents_for_plate(s_data: &ServerData, plate: &str) -> Option<Value> {
     get_cached_documents_for_plate_scoped(s_data, plate, None)
 }
@@ -466,15 +468,8 @@ fn search_cache_vehicles_with_id_lookup_scoped(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|q| narayani_vehicle_history::VehicleSearchExpansion::from_histories(histories_list.iter().copied(), q));
-    let fallback_history_index;
-    let derived_guard = cache.derived();
-    let latest_plate_index = if cache.is_reports_dirty() {
-        fallback_history_index =
-            crate::vehicle_history::VehicleHistoryLatestNumberIndex::build(histories_list);
-        &fallback_history_index
-    } else {
-        derived_guard.history_latest_for_tenant(tenant.and_then(|t| t.sangh_branch()))
-    };
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(tenant.and_then(|t| t.sangh_branch()));
     let query_parsed = expansion.as_ref().and_then(|e| e.query_parsed.as_ref());
 
     let mut matched_resources: Vec<DatabaseResource> = Vec::new();
@@ -1524,15 +1519,9 @@ fn merge_and_annotate_vehicle_results_scoped(
     let histories = cache
         .read_all(crate::resource::ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
-    let fallback_history_index;
-    let derived_guard = cache.derived();
-    let latest_plate_index = if cache.is_reports_dirty() {
-        fallback_history_index =
-            crate::vehicle_history::VehicleHistoryLatestNumberIndex::build(histories.iter().copied());
-        &fallback_history_index
-    } else {
-        derived_guard.history_latest_for_tenant(tenant.and_then(|t| t.sangh_branch()))
-    };
+    let derived = cache.derived();
+    let latest_plate_index =
+        derived.history_latest_for_tenant(tenant.and_then(|t| t.sangh_branch()));
     for hist in histories {
         let Some(inner) = hist.inner_content.as_ref() else {
             continue;
@@ -3062,7 +3051,6 @@ pub async fn hydrate_vehicle_compliance_and_documents_batch_scoped(
     out
 }
 
-#[allow(dead_code)]
 pub async fn hydrate_vehicle_compliance_and_documents_batch(
     s_data: &ServerData,
     plates: &[String],
@@ -3082,7 +3070,6 @@ pub async fn hydrate_vehicle_compliance_batch_scoped(
         .collect()
 }
 
-#[allow(dead_code)]
 pub async fn hydrate_vehicle_compliance_batch(
     s_data: &ServerData,
     plates: &[String],
