@@ -34,12 +34,28 @@ impl DbError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::NotFound(_))
     }
+
+    pub fn is_undefined_sangh_branch_slugs_column(&self) -> bool {
+        match self {
+            Self::Postgres(err) => err.as_db_error().is_some_and(|db_err| {
+                db_err.code() == &tokio_postgres::error::SqlState::UNDEFINED_COLUMN
+                    && db_err.message().contains("sangh_branch_slugs")
+            }),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Postgres(err) => write!(f, "{err}"),
+            Self::Postgres(err) => {
+                if let Some(db_err) = err.as_db_error() {
+                    write!(f, "db error [{}]: {}", db_err.code().code(), db_err)
+                } else {
+                    write!(f, "{err}")
+                }
+            }
             Self::Pool(msg) => write!(f, "PostgreSQL pool error: {msg}"),
             Self::Conflict(msg) => write!(f, "{msg}"),
             Self::InvalidInput(msg) => write!(f, "{msg}"),
@@ -269,10 +285,14 @@ pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String
              ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sangh_branch_slugs TEXT[];\
              CREATE INDEX IF NOT EXISTS idx_{table}_sangh_branch ON {table} (lower(btrim(sangh_branch)));\
              CREATE INDEX IF NOT EXISTS idx_{table}_sangh_branch_slugs ON {table} USING GIN (sangh_branch_slugs);\
-             CREATE INDEX IF NOT EXISTS idx_{table}_nonnull_inner ON {table} (id) WHERE inner_content IS NOT NULL;\
+             CREATE INDEX IF NOT EXISTS idx_{table}_nonnull_inner ON {table} (id) WHERE inner_content IS NOT NULL;",
+            table = table
+        ));
+        statements.push(format!(
+            "SELECT set_config('app.is_super_admin', 'true', true);\
              UPDATE {table} SET sangh_branch_slugs = ARRAY(\
                  SELECT DISTINCT btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-') \
-                 FROM regexp_split_to_table(COALESCE(sangh_branch, ''), '[,;]') AS tok \
+                 FROM regexp_split_to_table(COALESCE(sangh_branch, ''), '[,;]') AS split_tok(tok) \
                  WHERE btrim(tok) <> ''\
              ) WHERE sangh_branch IS NOT NULL AND btrim(sangh_branch) <> '' \
                AND (sangh_branch_slugs IS NULL OR array_length(sangh_branch_slugs, 1) IS NULL);",
@@ -847,6 +867,31 @@ impl Database {
             .collect())
     }
 
+    fn sangh_branch_slugs_case_expr(param: &str) -> String {
+        format!(
+            "CASE WHEN COALESCE(btrim({param}::text), '') = '' THEN NULL ELSE ARRAY(\
+                SELECT DISTINCT btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-') \
+                FROM regexp_split_to_table({param}::text, '[,;]') AS split_tok(tok) WHERE btrim(tok) <> ''\
+            ) END"
+        )
+    }
+
+    fn single_insert_sql(table: &str) -> String {
+        let slugs_expr = Self::sangh_branch_slugs_case_expr("$3");
+        format!(
+            "INSERT INTO {table} (inner_content, external_content, sangh_branch, sangh_branch_slugs) \
+             VALUES ($1::jsonb, $2::jsonb, $3::text, {slugs_expr}) RETURNING id;"
+        )
+    }
+
+    fn single_update_sql(table: &str) -> String {
+        let slugs_expr = Self::sangh_branch_slugs_case_expr("$3");
+        format!(
+            "UPDATE {table} SET inner_content = $1::jsonb, external_content = $2::jsonb, sangh_branch = $3::text, \
+             sangh_branch_slugs = {slugs_expr} WHERE id = $4::int4;"
+        )
+    }
+
     async fn create_resource_with_ctx(
         &self,
         resource_name: ResourceName,
@@ -858,15 +903,8 @@ impl Database {
             let existing = self.find_conflict_candidates(resource_name, resource).await?;
             Self::check_write_conflict(resource_name, resource, None, &existing)?;
         }
-        let query = format!(
-            "INSERT INTO {} (inner_content, external_content, sangh_branch, sangh_branch_slugs) \
-             VALUES ($1, $2, $3, \
-             CASE WHEN $3 IS NULL OR btrim($3) = '' THEN NULL ELSE ARRAY(\
-                 SELECT DISTINCT btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-') \
-                 FROM regexp_split_to_table($3, '[,;]') AS tok WHERE btrim(tok) <> ''\
-             ) END) RETURNING id;",
-            resource_name.table_name()
-        );
+        let table = resource_name.table_name();
+        let query = Self::single_insert_sql(&table);
         let external_content = Self::prepare_external_content_for_create(&resource.external_content);
         let sangh_branch = extract_sangh_branch_from_resource(resource);
         let conn = self.acquire_for_ctx(ctx).await?;
@@ -877,15 +915,37 @@ impl Database {
                 &[&resource.inner_content, &external_content, &sangh_branch],
             )
             .await;
-        let rows = conn.finish(rows_res).await.map_err(|err| {
-            if err.is_conflict() {
-                DbError::Conflict(format!("{resource_name:?} conflict: {err}"))
-            } else {
-                err
-            }
-        })?;
-        let id: i32 = rows[0].get(0);
-        Ok(id)
+        let err = match conn.finish(rows_res).await {
+            Ok(rows) => return Ok(rows[0].get(0)),
+            Err(err) => err,
+        };
+        if err.is_undefined_sangh_branch_slugs_column() {
+            let legacy_q = format!(
+                "INSERT INTO {table} (inner_content, external_content, sangh_branch) \
+                 VALUES ($1::jsonb, $2::jsonb, $3::text) RETURNING id;"
+            );
+            let fallback_conn = self.acquire_for_ctx(ctx).await?;
+            let fallback_res = fallback_conn
+                .client()
+                .query(
+                    &legacy_q[..],
+                    &[&resource.inner_content, &external_content, &sangh_branch],
+                )
+                .await;
+            let rows = fallback_conn.finish(fallback_res).await.map_err(|e| {
+                if e.is_conflict() {
+                    DbError::Conflict(format!("{resource_name:?} conflict: {e}"))
+                } else {
+                    e
+                }
+            })?;
+            return Ok(rows[0].get(0));
+        }
+        Err(if err.is_conflict() {
+            DbError::Conflict(format!("{resource_name:?} conflict: {err}"))
+        } else {
+            err
+        })
     }
 
     pub async fn create_resource_scoped_db(
@@ -1111,14 +1171,8 @@ impl Database {
             let existing = self.find_conflict_candidates(resource_name, resource).await?;
             Self::check_write_conflict(resource_name, resource, Some(id), &existing)?;
         }
-        let query = format!(
-            "UPDATE {} SET inner_content = $1, external_content = $2, sangh_branch = $3, \
-             sangh_branch_slugs = CASE WHEN $3 IS NULL OR btrim($3) = '' THEN NULL ELSE ARRAY(\
-                 SELECT DISTINCT btrim(regexp_replace(lower(btrim(tok)), '[^a-z0-9]+', '-', 'g'), '-') \
-                 FROM regexp_split_to_table($3, '[,;]') AS tok WHERE btrim(tok) <> ''\
-             ) END WHERE id = $4;",
-            resource_name.table_name()
-        );
+        let table = resource_name.table_name();
+        let query = Self::single_update_sql(&table);
         let sangh_branch = extract_sangh_branch_from_resource(resource);
         let conn = self.acquire_for_ctx(ctx).await?;
         let exec_res = conn
@@ -1133,14 +1187,40 @@ impl Database {
                 ],
             )
             .await;
-        let affected = conn.finish(exec_res).await.map_err(|err| {
-            if err.is_conflict() {
-                DbError::Conflict(format!("{resource_name:?} conflict: {err}"))
-            } else {
-                err
-            }
-        })?;
-        Ok(affected)
+        let err = match conn.finish(exec_res).await {
+            Ok(affected) => return Ok(affected),
+            Err(err) => err,
+        };
+        if err.is_undefined_sangh_branch_slugs_column() {
+            let legacy_q = format!(
+                "UPDATE {table} SET inner_content = $1::jsonb, external_content = $2::jsonb, sangh_branch = $3::text WHERE id = $4::int4;"
+            );
+            let fallback_conn = self.acquire_for_ctx(ctx).await?;
+            let fallback_res = fallback_conn
+                .client()
+                .execute(
+                    &legacy_q[..],
+                    &[
+                        &resource.inner_content,
+                        &resource.external_content,
+                        &sangh_branch,
+                        &id,
+                    ],
+                )
+                .await;
+            return fallback_conn.finish(fallback_res).await.map_err(|e| {
+                if e.is_conflict() {
+                    DbError::Conflict(format!("{resource_name:?} conflict: {e}"))
+                } else {
+                    e
+                }
+            });
+        }
+        Err(if err.is_conflict() {
+            DbError::Conflict(format!("{resource_name:?} conflict: {err}"))
+        } else {
+            err
+        })
     }
 
     pub async fn update_resource_scoped_db_checked(
@@ -1777,5 +1857,20 @@ mod tests {
         let db = Database::from_pool(pool, 12);
         assert!(db.is_pooled());
         assert_eq!(db.pool_max_size(), 12);
+    }
+
+    #[test]
+    fn test_single_insert_and_update_sql_cast_params_explicitly_and_avoid_untyped_is_null() {
+        let ins = Database::single_insert_sql("vehicleresource");
+        let upd = Database::single_update_sql("vehicleresource");
+        for sql in [&ins, &upd] {
+            assert!(sql.contains("$1::jsonb"));
+            assert!(sql.contains("$2::jsonb"));
+            assert!(sql.contains("$3::text"));
+            assert!(sql.contains("COALESCE(btrim($3::text), '') = ''"));
+            assert!(sql.contains("AS split_tok(tok)"));
+            assert!(!sql.contains("$3 IS NULL"));
+        }
+        assert!(upd.contains("WHERE id = $4::int4;"));
     }
 }

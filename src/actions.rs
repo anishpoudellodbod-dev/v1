@@ -1493,6 +1493,7 @@ async fn update_inner(
                     "message": msg,
                 }))
             } else {
+                eprintln!("DB update failed for {:?} id {}: {}", resource_name, id, msg);
                 HttpResponse::InternalServerError().body(format!("Failed to update resource: {msg}"))
             };
             return (
