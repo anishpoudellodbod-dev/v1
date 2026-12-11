@@ -5322,10 +5322,13 @@ pub async fn bills_by_vehicle_handler(
         };
         // Include ALL valid and invalid/cancelled/voided/deleted/amended/rolled-back bills
         let (b_vid_opt, b_vnum_opt) = narayani_core::extract_bill_vehicle(inner);
-        let vid_matched = b_vid_opt
-            .as_deref()
-            .is_some_and(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(v.trim())))
-            || ["/vehicle/tqmsVehicleId", "/tqmsVehicleId", "/VehicleId"]
+        let vid_matched = b_vid_opt.as_deref().is_some_and(|v| {
+            let norm = narayani_core::normalize_ascii_digits(v.trim());
+            target_vids.contains(&norm)
+                || norm
+                    .parse::<i32>()
+                    .is_ok_and(|db_id| target_db_ids.contains(&db_id))
+        }) || ["/vehicle/tqmsVehicleId", "/tqmsVehicleId", "/VehicleId"]
                 .iter()
                 .filter_map(|ptr| extract_string_or_int(inner.pointer(ptr)))
                 .any(|v| target_vids.contains(&narayani_core::normalize_ascii_digits(v.trim())))
