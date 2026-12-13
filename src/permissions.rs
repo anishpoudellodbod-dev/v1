@@ -1796,8 +1796,12 @@ mod tests {
     #[test]
     fn test_action_catalog_covers_all_15_resources_and_custom_domain_actions() {
         let catalog = action_catalog();
-        assert_eq!(catalog.len(), 16);
+        assert_eq!(catalog.len(), 17);
         assert!(is_valid_action_for_resource("FileResource", "CREATE"));
+        assert!(is_system_immutable_blocked("ArchivedBillResource", "DELETE"));
+        assert!(is_system_immutable_blocked("ArchivedBillResource", "UPDATE"));
+        assert!(is_system_immutable_blocked("ArchivedBillResource", "CREATE"));
+        assert!(!is_system_immutable_blocked("ArchivedBillResource", "READ"));
         assert!(is_valid_action_for_resource(
             "VehicleResource",
             "CONFIRM_NUMBER_CHANGE"
@@ -2041,7 +2045,7 @@ mod tests {
             allowed_routes: None,
         });
 
-        // 0. Catalog endpoint returns all 16 resources
+        // 0. Catalog endpoint returns all 17 resources
         let cat_resp = get_action_catalog().await;
         assert_eq!(cat_resp.status(), StatusCode::OK);
         let cat_body: Value = serde_json::from_slice(
@@ -2049,7 +2053,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cat_body["schemaVersion"], PERMISSION_SCHEMA_VERSION);
-        assert_eq!(cat_body["resources"].as_array().unwrap().len(), 16);
+        assert_eq!(cat_body["resources"].as_array().unwrap().len(), 17);
 
         // Tenant Admin is denied (403) seeding/mutating role policies; SuperAdmin succeeds (200)
         let denied_seed = seed_default_role_policies(

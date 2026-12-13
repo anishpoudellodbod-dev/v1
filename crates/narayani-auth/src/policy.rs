@@ -206,6 +206,13 @@ pub const ACTION_CATALOG: &[ResourceActionCatalogEntry] = &[
         internal_only: false,
         immutable_write_blocked: false,
     },
+    ResourceActionCatalogEntry {
+        resource: "ArchivedBillResource",
+        basic_actions: READ_ONLY_BASIC,
+        domain_actions: &[action::EXPORT],
+        internal_only: false,
+        immutable_write_blocked: true,
+    },
 ];
 
 /// Returns PascalCase canonical resource name (fixes `VehicleResource::to_string()` returning `"vehicleresource"`).
@@ -227,6 +234,7 @@ pub fn canonical_resource_name(resource_name: ResourceName) -> &'static str {
         ResourceName::AuditTrailResource => "AuditTrailResource",
         ResourceName::VehicleHistoryResource => "VehicleHistoryResource",
         ResourceName::FileResource => "FileResource",
+        ResourceName::ArchivedBillResource => "ArchivedBillResource",
     }
 }
 
@@ -783,6 +791,10 @@ pub fn default_admin_policy(tenant_id: &str, actor_id: Option<i32>) -> RolePermi
     allow.insert(
         "FileResource".to_string(),
         svec(&[action::READ, action::CREATE, action::UPDATE]),
+    );
+    allow.insert(
+        "ArchivedBillResource".to_string(),
+        svec(&[action::READ, action::EXPORT]),
     );
 
     let mut deny = BTreeMap::new();

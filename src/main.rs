@@ -1,8 +1,8 @@
 use actix_cors::Cors;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use dotenv::dotenv;
-use rustls::{Certificate, PrivateKey, ServerConfig};
-use rustls_pemfile::{certs, pkcs8_private_keys, rsa_private_keys};
+use rustls::ServerConfig;
+use rustls_pemfile::{certs, private_key};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufReader};
@@ -621,6 +621,29 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
             "body": first_sample_inner(&samples_map, BillResource, serde_json::json!({ "total": 500 }))
         }),
         serde_json::json!({ "success": true, "id": ctx.bill_id, "bill": sample_bill }),
+    );
+    push_route(
+        &mut routes,
+        "PUT",
+        "/api/v1/bills/repair/{id}",
+        "Bearer JWT (Admin|Operator|SuperAdmin)",
+        serde_json::json!({
+            "pathParams": { "id": ctx.bill_id },
+            "body": {
+                "paymentMethod": "eSewa",
+                "billingDate": "2026-12-13",
+                "periodEnd": "2027-02-10",
+                "items": [{ "title": "Updated Fee", "amount": 2000 }]
+            }
+        }),
+        serde_json::json!({
+            "success": true,
+            "billId": ctx.bill_id,
+            "archivedBillId": 1,
+            "changedFields": ["paymentMethod", "billingDate", "periodEnd", "items"],
+            "bill": sample_bill,
+            "archivedBill": sample_bill
+        }),
     );
     push_route(
         &mut routes,
@@ -2544,38 +2567,22 @@ pub async fn run_migrations_handler(s_data: web::Data<Arc<ServerData>>) -> HttpR
 }
 
 fn load_tls_config() -> io::Result<ServerConfig> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
     let cert_path = env::var("TLS_CERT_PATH").unwrap_or_else(|_| "cert.pem".to_owned());
     let key_path = env::var("TLS_KEY_PATH").unwrap_or_else(|_| "key.pem".to_owned());
 
     let cert_chain = certs(&mut BufReader::new(File::open(cert_path)?))
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-        .into_iter()
-        .map(Certificate)
-        .collect();
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
-    let mut key_reader = BufReader::new(File::open(&key_path)?);
-    let pkcs8_key = pkcs8_private_keys(&mut key_reader)
+    let key = private_key(&mut BufReader::new(File::open(&key_path)?))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-        .into_iter()
-        .next()
-        .map(PrivateKey);
-    let key = match pkcs8_key {
-        Some(key) => key,
-        None => {
-            let mut key_reader = BufReader::new(File::open(&key_path)?);
-            rsa_private_keys(&mut key_reader)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-                .into_iter()
-                .next()
-                .map(PrivateKey)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "no private key found")
-                })?
-        }
-    };
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no private key found"))?;
 
     ServerConfig::builder()
-        .with_safe_defaults()
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
@@ -3048,6 +3055,15 @@ async fn main() -> std::io::Result<()> {
                     .service(
                         web::resource("/modify/{id}")
                             .route(web::put().to(billing_actions::modify_bill))
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::Admin,
+                                roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
+                            ])),
+                    )
+                    .service(
+                        web::resource("/repair/{id}")
+                            .route(web::put().to(billing_actions::repair_bill))
                             .wrap(middleware::AuthMiddleware::with_roles(&[
                                 roles::Roles::Admin,
                                 roles::Roles::Operator,

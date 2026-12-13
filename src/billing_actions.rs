@@ -3729,6 +3729,558 @@ pub async fn modify_bill(
     HttpResponse::Ok().json(new_resource)
 }
 
+fn api_bad_request_error(
+    code: &str,
+    message: impl Into<String>,
+    details: Vec<String>,
+    req: &HttpRequest,
+) -> HttpResponse {
+    HttpResponse::BadRequest().json(ApiErrorResponse {
+        success: false,
+        error: ApiErrorDetails {
+            code: code.to_string(),
+            message: message.into(),
+            details,
+        },
+        request_id: extract_request_id(req),
+    })
+}
+
+fn validate_bill_repair_patch<'a>(
+    raw_body: &'a Value,
+    bill_id: i32,
+    original: &DatabaseResource,
+    orig_inner: &Value,
+) -> Result<&'a serde_json::Map<String, Value>, (&'static str, String, Vec<String>)> {
+    const ALLOWED_REPAIR_FIELDS: &[&str] = &["paymentMethod", "billingDate", "periodEnd", "items"];
+    const ALLOWED_WRAPPER_KEYS: &[&str] =
+        &["inner_content", "id", "resource_name", "sanghBranch", "sangh_branch"];
+
+    let Some(root_obj) = raw_body.as_object() else {
+        return Err((
+            "INVALID_REPAIR_PAYLOAD",
+            "Repair payload must be a JSON object".to_string(),
+            Vec::new(),
+        ));
+    };
+
+    let patch_obj = if let Some(inner_val) = root_obj.get("inner_content") {
+        let disallowed_outer: Vec<String> = root_obj
+            .keys()
+            .filter(|k| !ALLOWED_WRAPPER_KEYS.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        if !disallowed_outer.is_empty() {
+            return Err((
+                "UNALLOWED_REPAIR_FIELDS",
+                "Only inner_content (and matching metadata id, resource_name, sanghBranch) is allowed in bill repair wrapper".to_string(),
+                disallowed_outer,
+            ));
+        }
+        if let Some(id_val) = root_obj.get("id").filter(|v| !v.is_null()) {
+            if id_val.as_i64() != Some(i64::from(bill_id)) {
+                return Err((
+                    "UNALLOWED_REPAIR_FIELDS",
+                    format!("Wrapper id must match path bill id {}", bill_id),
+                    vec!["id".to_string()],
+                ));
+            }
+        }
+        if let Some(rn_val) = root_obj.get("resource_name").filter(|v| !v.is_null()) {
+            let valid_rn = rn_val
+                .as_str()
+                .and_then(ResourceName::from_str_case_insensitive)
+                == Some(ResourceName::BillResource);
+            if !valid_rn {
+                return Err((
+                    "UNALLOWED_REPAIR_FIELDS",
+                    "Wrapper resource_name must be BillResource".to_string(),
+                    vec!["resource_name".to_string()],
+                ));
+            }
+        }
+        if let Some(sb_val) = root_obj
+            .get("sanghBranch")
+            .or_else(|| root_obj.get("sangh_branch"))
+            .filter(|v| !v.is_null())
+        {
+            let req_sb = sb_val.as_str().map(str::trim).unwrap_or("");
+            let orig_sb = narayani_core::extract_sangh_branch_from_resource(original)
+                .unwrap_or_default();
+            if req_sb.is_empty()
+                || (!orig_sb.is_empty() && !narayani_core::sangh_branch_list_matches(&orig_sb, req_sb))
+            {
+                return Err((
+                    "UNALLOWED_REPAIR_FIELDS",
+                    "sanghBranch cannot be modified during bill repair".to_string(),
+                    vec!["sanghBranch".to_string()],
+                ));
+            }
+        }
+        let Some(inner_obj) = inner_val.as_object() else {
+            return Err((
+                "INVALID_REPAIR_PAYLOAD",
+                "inner_content must be a JSON object".to_string(),
+                Vec::new(),
+            ));
+        };
+        inner_obj
+    } else {
+        root_obj
+    };
+
+    if patch_obj.is_empty() {
+        return Err((
+            "EMPTY_REPAIR_PAYLOAD",
+            "Provide at least one editable field: paymentMethod, billingDate, periodEnd, or items"
+                .to_string(),
+            Vec::new(),
+        ));
+    }
+
+    let mut disallowed: Vec<String> = patch_obj
+        .keys()
+        .filter(|k| !ALLOWED_REPAIR_FIELDS.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    if !disallowed.is_empty() {
+        disallowed.sort();
+        return Err((
+            "UNALLOWED_REPAIR_FIELDS",
+            "Only paymentMethod, billingDate, periodEnd, and items can be edited in bill repair"
+                .to_string(),
+            disallowed,
+        ));
+    }
+
+    if let Some(pm_val) = patch_obj.get("paymentMethod") {
+        let valid = pm_val.as_str().is_some_and(|s| !s.trim().is_empty());
+        if !valid {
+            return Err((
+                "INVALID_REPAIR_PAYLOAD",
+                "paymentMethod must be a non-empty string".to_string(),
+                vec!["paymentMethod".to_string()],
+            ));
+        }
+    }
+
+    if let Some(bd_val) = patch_obj.get("billingDate") {
+        let parsed = bd_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| {
+                narayani_date::parse_ad_naive_date(s)
+                    .or_else(|| narayani_date::parse_naive_date_converting_bs_to_ad(s))
+            });
+        if parsed.is_none() {
+            return Err((
+                "INVALID_REPAIR_PAYLOAD",
+                "billingDate must be a valid AD or BS date string (YYYY-MM-DD)".to_string(),
+                vec!["billingDate".to_string()],
+            ));
+        }
+    }
+
+    if let Some(pe_val) = patch_obj.get("periodEnd") {
+        let pe_parsed = pe_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| {
+                narayani_date::parse_ad_naive_date(s)
+                    .or_else(|| narayani_date::parse_naive_date_converting_bs_to_ad(s))
+            });
+        let Some(pe_date) = pe_parsed else {
+            return Err((
+                "INVALID_REPAIR_PAYLOAD",
+                "periodEnd must be a valid AD or BS date string (YYYY-MM-DD)".to_string(),
+                vec!["periodEnd".to_string()],
+            ));
+        };
+        let orig_ps_date = orig_inner
+            .get("periodStart")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| {
+                narayani_date::parse_ad_naive_date(s)
+                    .or_else(|| narayani_date::parse_naive_date_converting_bs_to_ad(s))
+            });
+        if let Some(ps_date) = orig_ps_date {
+            if pe_date < ps_date {
+                return Err((
+                    "INVALID_REPAIR_PAYLOAD",
+                    "periodEnd cannot be earlier than original periodStart".to_string(),
+                    vec!["periodEnd".to_string()],
+                ));
+            }
+        }
+    }
+
+    if let Some(items_val) = patch_obj.get("items") {
+        let Some(items_arr) = items_val.as_array() else {
+            return Err((
+                "INVALID_REPAIR_PAYLOAD",
+                "items must be a non-empty JSON array".to_string(),
+                vec!["items".to_string()],
+            ));
+        };
+        if items_arr.is_empty() {
+            return Err((
+                "INVALID_REPAIR_PAYLOAD",
+                "items cannot be empty".to_string(),
+                vec!["items".to_string()],
+            ));
+        }
+        for (idx, item) in items_arr.iter().enumerate() {
+            let Some(item_obj) = item.as_object() else {
+                return Err((
+                    "INVALID_REPAIR_PAYLOAD",
+                    format!("items[{idx}] must be a JSON object"),
+                    vec![format!("items[{idx}]")],
+                ));
+            };
+            let has_title = ["title", "name", "feeTitle"].iter().any(|k| {
+                item_obj
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
+            if !has_title {
+                return Err((
+                    "INVALID_REPAIR_PAYLOAD",
+                    format!("items[{idx}] must include a non-empty title"),
+                    vec![format!("items[{idx}].title")],
+                ));
+            }
+            let amount_opt = item_obj.get("amount").and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            });
+            if !amount_opt.is_some_and(|a| a.is_finite() && a >= 0.0) {
+                return Err((
+                    "INVALID_REPAIR_PAYLOAD",
+                    format!("items[{idx}].amount must be a finite non-negative number"),
+                    vec![format!("items[{idx}].amount")],
+                ));
+            }
+        }
+    }
+
+    Ok(patch_obj)
+}
+
+fn json_number_from_money(v: f64) -> Value {
+    let rounded = (v * 100.0).round() / 100.0;
+    if (rounded.fract()).abs() < 1e-9 && rounded >= 0.0 && rounded <= (i64::MAX as f64) {
+        serde_json::json!(rounded as i64)
+    } else {
+        serde_json::json!(rounded)
+    }
+}
+
+/// Repair an existing bill with strict field guardrails while archiving the pre-repair snapshot
+/// to `ArchivedBillResource` without soft-deleting or amending the original `BillResource`.
+/// PUT /api/v1/bills/repair/{id}
+pub async fn repair_bill(
+    path: web::Path<i32>,
+    payload: web::Json<Value>,
+    req: HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let started_at = std::time::Instant::now();
+    let bill_id = path.into_inner();
+    let raw_body = payload.into_inner();
+
+    // Read existing bill before permission & guardrail checks so branch scoping is exact
+    let original = {
+        let cache = s_data.cache.read().await;
+        cache.read(ResourceName::BillResource, bill_id)
+    };
+    let original = match original {
+        Some(o) if o.inner_content.is_some() => o,
+        _ => match s_data.db.read_resource(ResourceName::BillResource, bill_id).await {
+            Ok(o) if o.id.is_some() && o.inner_content.is_some() => o,
+            _ => {
+                return HttpResponse::NotFound().json(ApiErrorResponse {
+                    success: false,
+                    error: ApiErrorDetails {
+                        code: "BILL_NOT_FOUND".to_string(),
+                        message: format!("Bill {} not found", bill_id),
+                        details: Vec::new(),
+                    },
+                    request_id: extract_request_id(&req),
+                });
+            }
+        },
+    };
+
+    let branch_id = original
+        .inner_content
+        .as_ref()
+        .and_then(crate::permissions::extract_branch_id_from_value)
+        .or_else(|| crate::permissions::extract_branch_id_from_req(&req));
+    let perm_check = crate::permissions::enforce_request_permission(
+        &req,
+        &s_data,
+        "BillResource",
+        crate::permissions::action::CORRECT,
+        branch_id,
+    )
+    .await;
+    if let Some(denied_body) = perm_check.denied_body() {
+        return api_forbidden_from_body("PERMISSION_DENIED", denied_body, &req);
+    }
+    let audit_required = match perm_check {
+        crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
+            audit_required
+        }
+        crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
+    };
+
+    let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    if !tenant_ctx.allows_resource(&original) {
+        let orig_b = narayani_core::extract_sangh_branch_from_resource(&original);
+        let denied = crate::permissions::build_tenant_denied_body(
+            &format!(
+                "Forbidden: cannot repair bill {} from another sanghBranch tenant ({}).",
+                bill_id,
+                orig_b.as_deref().unwrap_or("unassigned")
+            ),
+            Some("BillResource"),
+            Some(crate::permissions::action::CORRECT),
+            orig_b,
+            Vec::new(),
+            false,
+        );
+        return api_forbidden_from_body("TENANT_FORBIDDEN", denied, &req);
+    }
+
+    let orig_inner = original.inner_content.clone().unwrap_or(Value::Null);
+    let patch_obj = match validate_bill_repair_patch(&raw_body, bill_id, &original, &orig_inner) {
+        Ok(obj) => obj,
+        Err((code, msg, details)) => {
+            return api_bad_request_error(code, msg, details, &req);
+        }
+    };
+
+    let changed_fields: Vec<String> = ["paymentMethod", "billingDate", "periodEnd", "items"]
+        .iter()
+        .filter(|k| patch_obj.contains_key(**k))
+        .map(|k| (*k).to_string())
+        .collect();
+
+    let performed_by = req
+        .extensions()
+        .get::<crate::auth::Claims>()
+        .map(|c| c.sub.clone());
+    let now_rfc3339 = Utc::now().to_rfc3339();
+
+    // Guardrail 2: Archive untouched pre-repair snapshot into ArchivedBillResource BEFORE updating BillResource
+    let mut archived_external = match original.external_content.clone() {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    archived_external.insert("originalBillId".to_string(), Value::Number(bill_id.into()));
+    archived_external.insert("archivedAt".to_string(), Value::String(now_rfc3339.clone()));
+    if let Some(ref actor) = performed_by {
+        archived_external.insert("archivedBy".to_string(), Value::String(actor.clone()));
+    }
+    archived_external.insert(
+        "archiveAction".to_string(),
+        Value::String("BILL_REPAIR".to_string()),
+    );
+    archived_external.insert(
+        "changedFields".to_string(),
+        serde_json::json!(changed_fields),
+    );
+
+    let mut archived_bill = DatabaseResource {
+        id: None,
+        resource_name: Some(ResourceName::ArchivedBillResource),
+        inner_content: Some(orig_inner.clone()),
+        external_content: Some(Value::Object(archived_external)),
+        sangh_branch: original.sangh_branch.clone(),
+    };
+    let archived_id = match s_data
+        .db
+        .create_resource(ResourceName::ArchivedBillResource, &archived_bill)
+        .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            return HttpResponse::InternalServerError().json(ApiErrorResponse {
+                success: false,
+                error: ApiErrorDetails {
+                    code: "ARCHIVE_BILL_FAILED".to_string(),
+                    message: format!("Failed to archive original bill {}: {:?}", bill_id, err),
+                    details: Vec::new(),
+                },
+                request_id: extract_request_id(&req),
+            });
+        }
+    };
+    archived_bill.id = Some(archived_id);
+    s_data.cache.write().await.write(
+        ResourceName::ArchivedBillResource,
+        archived_id,
+        archived_bill.clone(),
+    );
+
+    // Guardrail 2 & 3: Update ONLY allowed fields on the original BillResource in place
+    let mut repaired_inner = orig_inner.clone();
+    if let Some(repaired_map) = repaired_inner.as_object_mut() {
+        if let Some(pm) = patch_obj.get("paymentMethod").and_then(Value::as_str) {
+            repaired_map.insert(
+                "paymentMethod".to_string(),
+                Value::String(pm.trim().to_string()),
+            );
+        }
+        if let Some(bd) = patch_obj.get("billingDate").and_then(Value::as_str) {
+            repaired_map.insert(
+                "billingDate".to_string(),
+                Value::String(bd.trim().to_string()),
+            );
+        }
+        if let Some(pe) = patch_obj.get("periodEnd").and_then(Value::as_str) {
+            repaired_map.insert(
+                "periodEnd".to_string(),
+                Value::String(pe.trim().to_string()),
+            );
+        }
+        if let Some(items_val) = patch_obj.get("items") {
+            let items_slice = items_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let discount = orig_inner
+                .get("discount")
+                .and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                })
+                .unwrap_or(0.0);
+            let orig_vat_rate = orig_inner
+                .get("vatRatePct")
+                .and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                })
+                .unwrap_or(0.0);
+            let orig_vat_entities: Vec<String> = orig_inner
+                .get("vatBillingEntityIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let vat_cfg = narayani_settings::VatSettings {
+                rate: orig_vat_rate,
+                enabled: orig_vat_rate > 0.0 && !orig_vat_entities.is_empty(),
+                billing_entity_ids: orig_vat_entities,
+            };
+            let vat_res = narayani_settings::calculate_vat(&vat_cfg, items_slice, discount);
+            repaired_map.insert("items".to_string(), items_val.clone());
+            repaired_map.insert("subtotal".to_string(), json_number_from_money(vat_res.subtotal));
+            repaired_map.insert(
+                "vatAmount".to_string(),
+                json_number_from_money(vat_res.vat_amount),
+            );
+            repaired_map.insert("total".to_string(), json_number_from_money(vat_res.total));
+        }
+    }
+
+    let repaired_bill = DatabaseResource {
+        id: Some(bill_id),
+        resource_name: Some(ResourceName::BillResource),
+        inner_content: Some(repaired_inner.clone()),
+        external_content: original.external_content,
+        sangh_branch: original.sangh_branch,
+    };
+    if let Err(err) = s_data
+        .db
+        .update_resource(ResourceName::BillResource, bill_id, &repaired_bill)
+        .await
+    {
+        return HttpResponse::InternalServerError().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "REPAIR_BILL_UPDATE_FAILED".to_string(),
+                message: format!("Failed to update bill {}: {:?}", bill_id, err),
+                details: Vec::new(),
+            },
+            request_id: extract_request_id(&req),
+        });
+    }
+
+    s_data.cache.write().await.write(
+        ResourceName::BillResource,
+        bill_id,
+        repaired_bill.clone(),
+    );
+    crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, bill_id, false)
+        .await;
+
+    crate::log::add_log(crate::log::BillLogEntry {
+        id: crate::log::generate_log_id(),
+        action: crate::log::ActionType::Modify,
+        bill_id,
+        performed_by: performed_by.clone(),
+        performed_at: now_rfc3339,
+        previous_state: Some(orig_inner.clone()),
+        new_state: Some(repaired_inner.clone()),
+        details: Some(format!(
+            "Repaired bill {} (fields: {}; archived copy: {})",
+            bill_id,
+            changed_fields.join(", "),
+            archived_id
+        )),
+        is_rolled_back: false,
+        rolled_back_at: None,
+        rolled_back_by: None,
+    });
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: Some(&req),
+        category: crate::audit::AuditCategory::Billing,
+        action: crate::audit::AuditAction::Modify,
+        status_code: StatusCode::OK.as_u16(),
+        started_at: Some(started_at),
+        resource_name: Some("BillResource".to_string()),
+        resource_id: Some(bill_id.to_string()),
+        summary: format!(
+            "Repaired bill {} (archived snapshot id {})",
+            bill_id, archived_id
+        ),
+        before_state: Some(orig_inner),
+        after_state: Some(repaired_inner),
+        metadata: Some(serde_json::json!({
+            "billId": bill_id,
+            "archivedBillId": archived_id,
+            "changedFields": changed_fields,
+            "auditRequired": audit_required,
+        })),
+        ..Default::default()
+    });
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "billId": bill_id,
+        "archivedBillId": archived_id,
+        "changedFields": changed_fields,
+        "bill": repaired_bill,
+        "archivedBill": archived_bill,
+    }))
+}
+
 /// Soft delete a bill resource by updating status to DELETED without removing from DB
 /// DELETE /api/v1/bills/delete/{id}
 pub async fn delete_bill(
@@ -11785,5 +12337,370 @@ mod tests {
         .unwrap();
         assert_eq!(parsed_after.data[0].fees[0].periods.len(), 8);
         assert_eq!(parsed_after.data[0].fees[0].periods[0].period_id, "2082-08");
+    }
+
+    #[actix_web::test]
+    async fn test_repair_bill_guardrails_archive_and_inplace_update() {
+        use crate::access::test_helpers::{create_mock_server_data_with_state, MockDbState};
+        use crate::auth::create_jwt_with_tenant_context;
+        use crate::middleware::AuthMiddleware;
+        use crate::permissions::{
+            default_admin_policy, default_cashier_policy, RolePermissionResource,
+        };
+        use crate::roles::Roles;
+        use actix_web::{test as actix_test, App};
+        use serde_json::json;
+
+        let tenant_a = "Loadboard sthaniya";
+        let tenant_b = "Pokhara Sangh";
+        let mut mock_db = MockDbState::default();
+
+        let original_bill_inner = json!({
+            "receiptNumber": "LB-01.524",
+            "status": "PAID",
+            "paymentMethod": "नगद",
+            "billingDate": "2026-12-13",
+            "periodStart": "2026-12-13",
+            "periodEnd": "2027-02-10",
+            "billingMonths": 2,
+            "fiscalYear": "2083/84",
+            "billingType": "MEMBERSHIP",
+            "sanghBranch": tenant_a,
+            "discount": 0,
+            "subtotal": 2000,
+            "vatAmount": 260,
+            "vatRatePct": 13,
+            "vatBillingEntityIds": ["10"],
+            "total": 2260,
+            "branch": {
+                "id": "13",
+                "name": "Mukhya sakha",
+                "BranchCode": "LB-01"
+            },
+            "vehicle": {
+                "id": "36071",
+                "vehicleNumber": "Ko Pra-90-99-PHA-78",
+                "ownerName": "Yuijan",
+                "vehicleType": "Container 10 Wheeler 17 Ton"
+            },
+            "items": [
+                {
+                    "title": "नामसरी तथा नम्बर परीवर्तन वापत",
+                    "amount": 2000,
+                    "feeHeadId": "137",
+                    "billingEntityId": "10"
+                }
+            ],
+            "note": "original immutable note"
+        });
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(524),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(original_bill_inner.clone()),
+                external_content: Some(json!({ "source": "counter" })),
+                sangh_branch: Some(tenant_a.to_string()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::PermissionResource,
+            RolePermissionResource {
+                id: Some(1),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: default_admin_policy("loadboard-sthaniya", Some(1)),
+                external_content: None,
+            }
+            .to_database_resource(),
+        );
+        mock_db.seed(
+            ResourceName::PermissionResource,
+            RolePermissionResource {
+                id: Some(2),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: default_cashier_policy("loadboard-sthaniya", vec![13], Some(1)),
+                external_content: None,
+            }
+            .to_database_resource(),
+        );
+        mock_db.seed(
+            ResourceName::PermissionResource,
+            RolePermissionResource {
+                id: Some(3),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: default_admin_policy("pokhara-sangh", Some(1)),
+                external_content: None,
+            }
+            .to_database_resource(),
+        );
+
+        let (s_data, db_state) = create_mock_server_data_with_state(mock_db).await;
+        crate::permissions::hydrate_role_policies(&s_data).await;
+        crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, 524, false)
+            .await;
+
+        let admin_a_tok = create_jwt_with_tenant_context(
+            "admin@narayanisangh.com",
+            &Roles::Admin,
+            Some(22),
+            Some("Admin".to_string()),
+            Some("loadboard-sthaniya".to_string()),
+            Some(tenant_a.to_string()),
+        )
+        .unwrap();
+        let cashier_a_tok = create_jwt_with_tenant_context(
+            "cashier@narayanisangh.com",
+            &Roles::User,
+            Some(23),
+            Some("Cashier".to_string()),
+            Some("loadboard-sthaniya".to_string()),
+            Some(tenant_a.to_string()),
+        )
+        .unwrap();
+        let admin_b_tok = create_jwt_with_tenant_context(
+            "admin@pokhara.test",
+            &Roles::Admin,
+            Some(24),
+            Some("Admin".to_string()),
+            Some("pokhara-sangh".to_string()),
+            Some(tenant_b.to_string()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/bills").service(
+                        web::resource("/repair/{id}")
+                            .route(web::put().to(repair_bill))
+                            .wrap(AuthMiddleware::with_roles(&[
+                                Roles::Admin,
+                                Roles::Operator,
+                                Roles::SuperAdmin,
+                            ])),
+                    ),
+                )
+                .service(
+                    web::scope("/api/v1")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/read/{resource_name}/{id}", web::get().to(crate::actions::read))
+                        .route(
+                            "/delete/{resource_name}/{id}",
+                            web::delete().to(crate::actions::delete),
+                        ),
+                ),
+        )
+        .await;
+
+        // 1. Disallowed fields (e.g. status, vehicle, fiscalYear, total, note, periodStart) -> 400
+        for bad_body in [
+            json!({ "status": "CANCELLED" }),
+            json!({ "paymentMethod": "eSewa", "total": 9999 }),
+            json!({ "vehicle": { "vehicleNumber": "BA-1-PA-1" } }),
+            json!({ "periodStart": "2026-12-01" }),
+            json!({ "note": "changed" }),
+            json!({ "inner_content": { "paymentMethod": "eSewa" }, "external_content": { "x": 1 } }),
+            json!({ "id": 999, "inner_content": { "paymentMethod": "eSewa" } }),
+        ] {
+            let resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::put()
+                    .uri("/api/v1/bills/repair/524")
+                    .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                    .set_json(bad_body)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body: Value = actix_test::read_body_json(resp).await;
+            assert_eq!(body["error"]["code"], "UNALLOWED_REPAIR_FIELDS");
+        }
+
+        // Empty payload, periodEnd < periodStart, and invalid items -> 400
+        let empty_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::put()
+                .uri("/api/v1/bills/repair/524")
+                .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                .set_json(json!({}))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            actix_test::read_body_json::<Value, _>(empty_resp).await["error"]["code"],
+            "EMPTY_REPAIR_PAYLOAD"
+        );
+
+        let bad_period_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::put()
+                .uri("/api/v1/bills/repair/524")
+                .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                .set_json(json!({ "periodEnd": "2026-12-01" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(bad_period_resp.status(), StatusCode::BAD_REQUEST);
+
+        let bad_items_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::put()
+                .uri("/api/v1/bills/repair/524")
+                .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                .set_json(json!({ "items": [] }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(bad_items_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Unauthorized role (Cashier) and cross-tenant Admin -> 403
+        assert!(actix_test::try_call_service(
+            &app,
+            actix_test::TestRequest::put()
+                .uri("/api/v1/bills/repair/524")
+                .insert_header(("Authorization", format!("Bearer {cashier_a_tok}")))
+                .set_json(json!({ "paymentMethod": "eSewa" }))
+                .to_request(),
+        )
+        .await
+        .is_err());
+
+        let cross_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::put()
+                .uri("/api/v1/bills/repair/524")
+                .insert_header(("Authorization", format!("Bearer {admin_b_tok}")))
+                .set_json(json!({ "paymentMethod": "eSewa" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(cross_resp.status(), StatusCode::FORBIDDEN);
+
+        // Missing bill -> 404
+        let missing_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::put()
+                .uri("/api/v1/bills/repair/999999")
+                .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                .set_json(json!({ "paymentMethod": "eSewa" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // Ensure zero ArchivedBillResource created during rejected calls
+        {
+            let guard = db_state.lock().await;
+            assert!(guard
+                .tables
+                .get("archivedbillresource")
+                .is_none_or(|rows| rows.is_empty()));
+        }
+
+        // 2. Valid repair updating paymentMethod, billingDate, periodEnd, and items
+        let repair_payload = json!({
+            "paymentMethod": "eSewa",
+            "billingDate": "2026-12-14",
+            "periodEnd": "2027-03-12",
+            "items": [
+                {
+                    "title": "नामसरी तथा नम्बर परीवर्तन वापत (Repaired)",
+                    "amount": 3000,
+                    "feeHeadId": "137",
+                    "billingEntityId": "10"
+                }
+            ]
+        });
+        let ok_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::put()
+                .uri("/api/v1/bills/repair/524")
+                .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                .set_json(repair_payload)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json: Value = actix_test::read_body_json(ok_resp).await;
+        assert_eq!(ok_json["success"], true);
+        assert_eq!(ok_json["billId"], 524);
+        let archived_id = ok_json["archivedBillId"].as_i64().unwrap() as i32;
+        assert_eq!(
+            ok_json["changedFields"],
+            json!(["paymentMethod", "billingDate", "periodEnd", "items"])
+        );
+
+        // Original BillResource updated in place (same ID, NOT soft-deleted/amended, untouched fields preserved)
+        {
+            let guard = db_state.lock().await;
+            let live_bills = guard.tables.get("billresource").unwrap();
+            assert_eq!(live_bills.len(), 1);
+            let live_inner = live_bills[0].inner_content.as_ref().unwrap();
+            assert_eq!(live_bills[0].id, Some(524));
+            assert_eq!(live_inner["status"], "PAID");
+            assert_eq!(live_inner["paymentMethod"], "eSewa");
+            assert_eq!(live_inner["billingDate"], "2026-12-14");
+            assert_eq!(live_inner["periodEnd"], "2027-03-12");
+            assert_eq!(live_inner["subtotal"], 3000);
+            assert_eq!(live_inner["vatAmount"], 390);
+            assert_eq!(live_inner["total"], 3390);
+            assert_eq!(live_inner["periodStart"], "2026-12-13");
+            assert_eq!(live_inner["receiptNumber"], "LB-01.524");
+            assert_eq!(live_inner["note"], "original immutable note");
+            assert_eq!(live_inner["vehicle"]["vehicleNumber"], "Ko Pra-90-99-PHA-78");
+
+            // ArchivedBillResource has the exact untouched pre-repair snapshot
+            let archived_rows = guard.tables.get("archivedbillresource").unwrap();
+            assert_eq!(archived_rows.len(), 1);
+            assert_eq!(archived_rows[0].id, Some(archived_id));
+            assert_eq!(archived_rows[0].inner_content.as_ref().unwrap(), &original_bill_inner);
+            let ext = archived_rows[0].external_content.as_ref().unwrap();
+            assert_eq!(ext["originalBillId"], 524);
+            assert_eq!(ext["archiveAction"], "BILL_REPAIR");
+            assert_eq!(ext["archivedBy"], "admin@narayanisangh.com");
+        }
+
+        // Report index reflects repaired bill totals & paymentMethod
+        {
+            let cache = s_data.cache.read().await;
+            let proj = cache
+                .report_index
+                .receipts
+                .get(&524)
+                .expect("repaired bill in report index");
+            assert_eq!(proj.payment_method, "eSewa");
+            assert_eq!(proj.total_amount, 3390.0);
+            assert_eq!(proj.billing_date_str, "2026-12-14");
+        }
+
+        // ArchivedBillResource is readable via generic read and protected against generic delete
+        let read_arch_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&format!("/api/v1/read/ArchivedBillResource/{archived_id}"))
+                .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(read_arch_resp.status(), StatusCode::OK);
+        let read_arch_json: Value = actix_test::read_body_json(read_arch_resp).await;
+        assert_eq!(read_arch_json["inner_content"], original_bill_inner);
+
+        let del_arch_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::delete()
+                .uri(&format!("/api/v1/delete/ArchivedBillResource/{archived_id}"))
+                .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(del_arch_resp.status(), StatusCode::FORBIDDEN);
     }
 }

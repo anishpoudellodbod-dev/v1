@@ -272,6 +272,7 @@ fn default_resource_names() -> Vec<ResourceName> {
         ResourceName::AuditTrailResource,
         ResourceName::VehicleHistoryResource,
         ResourceName::FileResource,
+        ResourceName::ArchivedBillResource,
     ]
 }
 

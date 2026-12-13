@@ -21,28 +21,28 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace.dependencies]
-actix-web = { version = "4.3.0", features = ["rustls-0_21"] }
-actix-cors = "0.6"
-actix-files = "0.6"
-arc-swap = "1"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
-tokio = { version = "1.32", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
-dotenv = "0.15"
-jsonwebtoken = "9.2"
-chrono = { version = "0.4", features = ["serde"] }
-tokio-postgres = { version = "0.7.8", features = ["with-serde_json-1"] }
-deadpool-postgres = "0.14"
-reqwest = { version = "0.12", features = ["json"] }
+actix-web = { version = "4.23.0", default-features = false, features = ["macros", "compress-gzip", "compress-zstd", "cookies", "http2", "unicode", "compat", "ws", "rustls-0_23"] }
+actix-cors = "0.7.2"
+actix-files = "0.7.8"
+arc-swap = "1.9.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+dotenv = "0.15.0"
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto", "use_pem"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+tokio-postgres = { version = "0.7.19", features = ["with-serde_json-1"] }
+deadpool-postgres = "0.15.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query", "form"] }
 futures-util = "0.3.34"
-anyhow = "1.0.104"
-bytes = "1"
-rustls = "0.21"
-rustls-pemfile = "1"
+anyhow = "1.0.105"
+bytes = "1.12.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pemfile = "2.2.0"
 unicode-normalization = "0.1.26"
-rust_xlsxwriter = "0.104.0"
+rust_xlsxwriter = "0.105.0"
 csv = "1.4.0"
-flate2 = "1"
+flate2 = "1.1.11"
 narayani-core = { path = "crates/narayani-core" }
 narayani-plate = { path = "crates/narayani-plate" }
 narayani-date = { path = "crates/narayani-date" }

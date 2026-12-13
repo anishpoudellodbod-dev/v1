@@ -16,6 +16,7 @@ pub enum ResourceName {
     AuditTrailResource,
     VehicleHistoryResource,
     FileResource,
+    ArchivedBillResource,
 }
 
 impl ResourceName {
@@ -38,6 +39,7 @@ impl ResourceName {
             Self::AuditTrailResource => "audittrailresource",
             Self::VehicleHistoryResource => "vehiclehistoryresource",
             Self::FileResource => "fileresource",
+            Self::ArchivedBillResource => "archivedbillresource",
         }
     }
 
@@ -76,6 +78,8 @@ impl ResourceName {
             Some(Self::VehicleHistoryResource)
         } else if trimmed.eq_ignore_ascii_case("FileResource") {
             Some(Self::FileResource)
+        } else if trimmed.eq_ignore_ascii_case("ArchivedBillResource") {
+            Some(Self::ArchivedBillResource)
         } else {
             None
         }
@@ -128,6 +132,7 @@ impl ToString for ResourceName {
             ResourceName::AuditTrailResource => "AuditTrailResource".into(),
             ResourceName::VehicleHistoryResource => "VehicleHistoryResource".into(),
             ResourceName::FileResource => "FileResource".into(),
+            ResourceName::ArchivedBillResource => "ArchivedBillResource".into(),
         }
     }
 }
@@ -529,6 +534,7 @@ mod tests {
         assert_eq!(ResourceName::AuditTrailResource.to_string(), "AuditTrailResource");
         assert_eq!(ResourceName::VehicleHistoryResource.to_string(), "VehicleHistoryResource");
         assert_eq!(ResourceName::FileResource.to_string(), "FileResource");
+        assert_eq!(ResourceName::ArchivedBillResource.to_string(), "ArchivedBillResource");
     }
 
     #[test]
@@ -550,6 +556,7 @@ mod tests {
         assert_eq!(ResourceName::from("AuditTrailResource".to_string()), ResourceName::AuditTrailResource);
         assert_eq!(ResourceName::from("VehicleHistoryResource".to_string()), ResourceName::VehicleHistoryResource);
         assert_eq!(ResourceName::from("FileResource".to_string()), ResourceName::FileResource);
+        assert_eq!(ResourceName::from("ArchivedBillResource".to_string()), ResourceName::ArchivedBillResource);
     }
 
     #[test]
@@ -571,6 +578,7 @@ mod tests {
             ("AuditTrailResource", ResourceName::AuditTrailResource),
             ("VehicleHistoryResource", ResourceName::VehicleHistoryResource),
             ("FileResource", ResourceName::FileResource),
+            ("ArchivedBillResource", ResourceName::ArchivedBillResource),
         ];
 
         for (pascal, expected) in variants {
@@ -634,6 +642,7 @@ mod tests {
             ResourceName::AuditTrailResource,
             ResourceName::VehicleHistoryResource,
             ResourceName::FileResource,
+            ResourceName::ArchivedBillResource,
         ];
         for r in all {
             assert_eq!(r.table_name(), r.to_string().to_lowercase());

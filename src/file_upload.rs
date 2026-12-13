@@ -155,7 +155,12 @@ pub async fn serve_public_file(req: HttpRequest, path: web::Path<String>) -> Htt
     let config = resolve_upload_config(&req);
 
     match resolve_existing_file_path(&config, &filename).await {
-        Ok((disk_path, content_type)) => match NamedFile::open_async(&disk_path).await {
+        Ok((disk_path, content_type)) => {
+            let named_res = match tokio::fs::File::open(&disk_path).await {
+                Ok(file) => NamedFile::from_file(file.into_std().await, &disk_path),
+                Err(err) => Err(err),
+            };
+            match named_res {
             Ok(named) => {
                 let disposition = if should_force_attachment(&filename, content_type) {
                     header::ContentDisposition {
@@ -199,6 +204,7 @@ pub async fn serve_public_file(req: HttpRequest, path: web::Path<String>) -> Htt
                 "success": false,
                 "message": format!("Failed to read file: {err}")
             })),
+        }
         },
         Err(FileUploadError::InvalidFilename(msg)) => {
             HttpResponse::BadRequest().json(serde_json::json!({
