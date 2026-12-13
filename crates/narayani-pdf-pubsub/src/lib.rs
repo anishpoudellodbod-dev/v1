@@ -916,4 +916,25 @@ mod tests {
         let pdf = renderer.render(&job).expect("render with registered template");
         assert!(pdf.bytes.starts_with(b"%PDF-1.4\n"));
     }
+
+    #[test]
+    fn perf_narayani_pdf_pubsub_hot_paths() {
+        let renderer = BranchPdfRenderer::default_renderer();
+        let job = sample_job(701, "C.701");
+        let iters = 200usize;
+        let t0 = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..iters {
+            let pdf = renderer.render(&job).expect("render");
+            total_bytes += pdf.bytes.len();
+        }
+        let elapsed = t0.elapsed();
+        assert!(total_bytes > 0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-pdf-pubsub] receipt_pdf_render iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
+    }
 }

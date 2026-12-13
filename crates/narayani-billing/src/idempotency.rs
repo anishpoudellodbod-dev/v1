@@ -156,5 +156,45 @@ mod tests {
         map.insert_pair("k3".into(), 3, "r3");
         assert!(map.len() <= 2);
         assert_eq!(map.get_pair("k3"), Some((&3, &"r3")));
+
+        // Explicit prune at future timestamp clears all entries
+        let far_future = Utc::now().timestamp() + 120;
+        map.prune_expired_at(far_future);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn idempotency_cache_threadsafe_roundtrip() {
+        let cache = IdempotencyCache::with_ttl_and_capacity(30, 8);
+        {
+            let mut w = cache.write().expect("write lock");
+            w.insert("req-1".into(), ("payload".to_string(), 200u16));
+        }
+        let r = cache.read().expect("read lock");
+        assert_eq!(r.get_pair("req-1"), Some((&"payload".to_string(), &200u16)));
+    }
+
+    #[test]
+    fn perf_narayani_billing_idempotency_hot_paths() {
+        let mut map = BoundedIdempotencyMap::new(3600, 1024);
+        let iters = 10_000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0usize;
+        for i in 0..iters {
+            let k = format!("idem-key-{}", i & 511);
+            if i < 512 {
+                map.insert_pair(k, i, i * 2);
+            } else if let Some((_, v)) = map.get_pair(&k) {
+                sink = sink.wrapping_add(*v);
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(std::hint::black_box(sink) > 0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-billing] idempotency_cache iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
     }
 }

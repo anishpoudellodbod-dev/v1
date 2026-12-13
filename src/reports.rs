@@ -21,8 +21,8 @@ use narayani_analytics::reports::{
         MahasangActiveContext, MahasangReportRequest,
     },
     member_transactions::{
-        compute_member_transactions_with_context,
-        search_member_transactions_with_latest_plates, MemberSearchQuery, MemberTransactionsQuery,
+        compute_member_transactions_with_context, search_member_transactions_with_context,
+        MemberSearchQuery, MemberTransactionsQuery,
     },
     resolve_caller_branch_context,
     vehicle_category::{
@@ -88,9 +88,14 @@ async fn execute_projection_sync_task(job: ProjectionSyncTask) {
                 let _ = db.delete_report_receipt(id).await;
             } else {
                 let projected_opt = {
-                    let mut guard = cache.write().await;
-                    guard.ensure_reports_fresh();
-                    guard.report_index.receipts.get(&id).cloned()
+                    let dirty = cache.read().await.is_reports_dirty();
+                    if dirty {
+                        let mut guard = cache.write().await;
+                        guard.ensure_reports_fresh();
+                        guard.report_index.receipts.get(&id).cloned()
+                    } else {
+                        cache.read().await.report_index.receipts.get(&id).cloned()
+                    }
                 };
                 if let Some(proj) = projected_opt {
                     let _ = db.upsert_report_receipt(&proj).await;
@@ -113,9 +118,14 @@ async fn execute_projection_sync_task(job: ProjectionSyncTask) {
                 }
             } else {
                 let target_opt = {
-                    let mut guard = cache.write().await;
-                    guard.ensure_reports_fresh();
-                    guard.vehicle_aliases.get_by_db_id(id).cloned()
+                    let dirty = cache.read().await.is_reports_dirty();
+                    if dirty {
+                        let mut guard = cache.write().await;
+                        guard.ensure_reports_fresh();
+                        guard.vehicle_aliases.get_by_db_id(id).cloned()
+                    } else {
+                        cache.read().await.vehicle_aliases.get_by_db_id(id).cloned()
+                    }
                 };
                 if let Some(target) = target_opt {
                     let _ = db.upsert_report_vehicle_alias(&target).await;
@@ -124,8 +134,12 @@ async fn execute_projection_sync_task(job: ProjectionSyncTask) {
         }
         ResourceName::VehicleHistoryResource => {
             let targets = {
-                let mut guard = cache.write().await;
-                guard.ensure_reports_fresh();
+                let dirty = cache.read().await.is_reports_dirty();
+                if dirty {
+                    let mut w = cache.write().await;
+                    w.ensure_reports_fresh();
+                }
+                let guard = cache.read().await;
                 let hist_opt = guard
                     .read_ref(ResourceName::VehicleHistoryResource, id)
                     .cloned()
@@ -213,8 +227,8 @@ pub async fn sync_report_projection(
     );
 }
 
-async fn load_users_for_reports(s_data: &ServerData) -> Vec<DatabaseResource> {
-    crate::views::ensure_user_directory_loaded(s_data).await
+async fn load_users_for_reports(s_data: &ServerData) -> Arc<Vec<DatabaseResource>> {
+    crate::views::ensure_user_directory_loaded_arc(s_data).await
 }
 
 fn resolve_report_caller(
@@ -556,6 +570,7 @@ async fn run_mahasang_with_active_context<T>(
     req: &HttpRequest,
     s_data: &Arc<ServerData>,
     filter_req: &MahasangReportRequest,
+    preloaded_users: Option<&Arc<Vec<DatabaseResource>>>,
     f: impl FnOnce(
         &narayani_analytics::reports::CallerBranchContext,
         &narayani_storage::ReportIndex,
@@ -567,13 +582,20 @@ async fn run_mahasang_with_active_context<T>(
     let claims = req.extensions().get::<Claims>().cloned();
     crate::views::ensure_cache_buckets_loaded(s_data, &[ResourceName::VehicleHistoryResource])
         .await;
-    let users = load_users_for_reports(s_data).await;
-    ensure_reports_fresh_if_dirty(s_data).await;
+    let loaded_users;
+    let users: &Arc<Vec<DatabaseResource>> = match preloaded_users {
+        Some(u) => u,
+        None => {
+            loaded_users = load_users_for_reports(s_data).await;
+            ensure_reports_fresh_if_dirty(s_data).await;
+            &loaded_users
+        }
+    };
     let db_vehicles = crate::dashboard_statistics::get_cached_db_vehicles(s_data).await;
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(req, &cache, None);
     let settings = cache.cached_settings_for_tenant(&tenant_ctx);
-    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), users);
     let history_refs: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
@@ -610,15 +632,15 @@ async fn run_mahasang_with_active_context<T>(
                 fiscal_year: filter_req.fiscal_year.clone(),
                 ..Default::default()
             };
-            let buckets = narayani_analytics::dashboard::compute_member_bucket_refs_with_tenant(
-                &dash_query,
+            let buckets = crate::views::get_or_compute_member_buckets_cached(
                 &cache,
+                &dash_query,
                 &db_vehicles,
                 crate::dashboard_statistics::current_date(),
                 &tenant_ctx,
             );
             let (ids, vids, plates) = crate::views::collect_member_identity_sets(
-                buckets.total_active_users.iter().map(|c| c.as_ref()),
+                buckets.total_active_users.iter(),
             );
             let eff_fy = if filter_req.fiscal_year.is_none() {
                 Some(narayani_date::canonical_fiscal_year_short(
@@ -642,7 +664,7 @@ async fn run_mahasang_with_active_context<T>(
         valid_bill_cache_by_db_id: Some(&valid_bill_cache.by_db_id),
         valid_bill_cache_by_vid: Some(&valid_bill_cache.by_vid),
         valid_bill_cache_by_plate: Some(&valid_bill_cache.by_plate),
-        extra_users: Some(&users),
+        extra_users: Some(users.as_slice()),
     };
     f(
         &caller,
@@ -683,7 +705,7 @@ pub async fn post_mahasang_handler(
         }
         etag
     };
-    let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, |caller, index, aliases, settings, active_ctx| {
+    let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, Some(&users), |caller, index, aliases, settings, active_ctx| {
         compute_mahasang_report_with_context(&filter_req, caller, index, aliases, settings, active_ctx)
     })
     .await;
@@ -715,7 +737,7 @@ pub async fn get_mahasang_handler(
         }
         etag
     };
-    let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, |caller, index, aliases, settings, active_ctx| {
+    let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, Some(&users), |caller, index, aliases, settings, active_ctx| {
         compute_mahasang_report_with_context(&filter_req, caller, index, aliases, settings, active_ctx)
     })
     .await;
@@ -736,7 +758,7 @@ pub async fn post_mahasang_export_handler(
         Ok(f) => f,
         Err(e) => return export_result_to_response(Err(e)),
     };
-    let (rows, summary, _) = run_mahasang_with_active_context(&req, &s_data, &payload.filters, |caller, index, aliases, settings, active_ctx| {
+    let (rows, summary, _) = run_mahasang_with_active_context(&req, &s_data, &payload.filters, None, |caller, index, aliases, settings, active_ctx| {
         build_mahasang_rows_with_context(&payload.filters, caller, index, aliases, settings, active_ctx)
     })
     .await;
@@ -756,6 +778,9 @@ pub async fn search_member_transactions_handler(
     crate::views::ensure_cache_buckets_loaded(
         &s_data,
         &[
+            ResourceName::SettingResource,
+            ResourceName::BranchResource,
+            ResourceName::BillResource,
             ResourceName::VehicleResource,
             ResourceName::MemberResource,
             ResourceName::VehicleHistoryResource,
@@ -764,6 +789,7 @@ pub async fn search_member_transactions_handler(
     .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
+    crate::views::ensure_all_billed_member_numbers_assigned(&s_data).await;
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
@@ -778,7 +804,7 @@ pub async fn search_member_transactions_handler(
         .unwrap_or_default();
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-    let resp = search_member_transactions_with_latest_plates(
+    let resp = search_member_transactions_with_context(
         &query.into_inner(),
         &caller,
         &cache.report_index,
@@ -787,6 +813,7 @@ pub async fn search_member_transactions_handler(
         &vehicles,
         Some(latest_plate_index),
         &histories,
+        Some(&cache.member_number_assignments),
     );
     HttpResponse::Ok().json(resp)
 }
@@ -802,6 +829,9 @@ pub async fn get_member_transactions_handler(
     crate::views::ensure_cache_buckets_loaded(
         &s_data,
         &[
+            ResourceName::SettingResource,
+            ResourceName::BranchResource,
+            ResourceName::BillResource,
             ResourceName::VehicleResource,
             ResourceName::MemberResource,
             ResourceName::VehicleHistoryResource,
@@ -810,10 +840,11 @@ pub async fn get_member_transactions_handler(
     .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
+    crate::views::ensure_all_billed_member_numbers_assigned(&s_data).await;
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-    let ep_tag = format!("reports/member-transactions/v3/{vehicle_key}");
+    let ep_tag = format!("reports/member-transactions/v4/{vehicle_key}");
     let etag = report_etag(&cache, &caller, &ep_tag, &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
@@ -860,6 +891,9 @@ pub async fn export_member_transactions_handler(
     crate::views::ensure_cache_buckets_loaded(
         &s_data,
         &[
+            ResourceName::SettingResource,
+            ResourceName::BranchResource,
+            ResourceName::BillResource,
             ResourceName::VehicleResource,
             ResourceName::MemberResource,
             ResourceName::VehicleHistoryResource,
@@ -868,6 +902,7 @@ pub async fn export_member_transactions_handler(
     .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
+    crate::views::ensure_all_billed_member_numbers_assigned(&s_data).await;
     let data = {
         let cache = s_data.cache.read().await;
         let tenant_ctx =

@@ -1065,7 +1065,11 @@ fn compute_member_key_buckets<'a>(
         }
 
         let bill_fy = resolve_bill_fiscal_year(inner, &mut fy_config);
-        let bill_bs_date = extract_bill_bs_date(inner, bill.external_content.as_ref());
+        let bill_bs_date = if custom_range.is_some() {
+            extract_bill_bs_date(inner, bill.external_content.as_ref())
+        } else {
+            None
+        };
 
         if bill_fy.is_none() && custom_range.is_none() {
             continue;

@@ -6,15 +6,19 @@ use crate::report_index::ReportIndex;
 use arc_swap::{ArcSwap, Guard};
 use futures_util::future::join_all;
 use narayani_core::resource::{DatabaseResource, ResourceName};
-use narayani_core::{extract_sangh_branch_from_resource, TenantContext, VehicleCategoryLookup};
+use narayani_core::{extract_sangh_branch_from_resource, TenantContext};
 use narayani_date::FiscalYearConfig;
 use narayani_settings::{build_tenant_settings_map, load_settings_from_resources, AppSettings};
 use narayani_vehicle_history::VehicleAliasMap;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+static CACHE_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub struct Cache {
+    instance_id: u64,
     pub cache: HashMap<ResourceName, HashMap<i32, DatabaseResource>>,
     fully_loaded: HashSet<ResourceName>,
     /// v1.0 role-per-tenant permission policies keyed by `(normalized_tenant_id, role_lower)`,
@@ -28,6 +32,8 @@ pub struct Cache {
     pub member_number_assignments: HashMap<(String, String), String>,
     /// Independent serial sequence counters keyed by `(sangh_code_upper, branch_code_upper)`.
     pub member_number_sequences: HashMap<(String, String), i32>,
+    /// Fingerprint of inputs when global member-number backfill last ran.
+    pub member_number_backfill_fp: String,
     settings_cache: Option<Arc<AppSettings>>,
     derived: ArcSwap<DerivedReadIndexes>,
     vehicle_id_index: HashMap<(String, String), i32>,
@@ -50,6 +56,7 @@ pub struct Cache {
 impl Default for Cache {
     fn default() -> Self {
         Self {
+            instance_id: CACHE_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed),
             cache: HashMap::new(),
             fully_loaded: HashSet::new(),
             role_policies: HashMap::new(),
@@ -58,6 +65,7 @@ impl Default for Cache {
             vehicle_aliases: VehicleAliasMap::default(),
             member_number_assignments: HashMap::new(),
             member_number_sequences: HashMap::new(),
+            member_number_backfill_fp: String::new(),
             settings_cache: None,
             derived: ArcSwap::from_pointee(DerivedReadIndexes::default()),
             vehicle_id_index: HashMap::new(),
@@ -110,6 +118,11 @@ impl Cache {
     }
 
     #[inline]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    #[inline]
     pub fn user_version(&self) -> u64 {
         self.user_version
     }
@@ -124,17 +137,23 @@ impl Cache {
         self.derived.load_full()
     }
 
-    pub fn sync_user_directory(&mut self, users: Vec<DatabaseResource>) {
-        self.user_directory_raw = users;
+    fn refresh_user_directory_from_raw(&mut self) {
         self.user_version = self.user_version.wrapping_add(1);
         self.users_dirty = true;
         self.dimensions_dirty = true;
         self.branches_dirty = true;
         let current = self.derived.load();
         let mut next = (**current).clone();
-        next.user_directory =
-            UserDirectory::from_resources(self.user_directory_raw.clone(), self.user_version);
+        next.user_directory = Arc::new(UserDirectory::from_resources(
+            self.user_directory_raw.clone(),
+            self.user_version,
+        ));
         self.derived.store(Arc::new(next));
+    }
+
+    pub fn sync_user_directory(&mut self, users: Vec<DatabaseResource>) {
+        self.user_directory_raw = users;
+        self.refresh_user_directory_from_raw();
     }
 
     pub fn upsert_user_in_directory(&mut self, user: DatabaseResource) {
@@ -147,14 +166,14 @@ impl Cache {
         } else {
             self.user_directory_raw.push(user);
         }
-        self.sync_user_directory(self.user_directory_raw.clone());
+        self.refresh_user_directory_from_raw();
     }
 
     pub fn remove_user_from_directory(&mut self, id: i32) {
         let before = self.user_directory_raw.len();
         self.user_directory_raw.retain(|u| u.id != Some(id));
         if self.user_directory_raw.len() != before {
-            self.sync_user_directory(self.user_directory_raw.clone());
+            self.refresh_user_directory_from_raw();
         }
     }
 
@@ -176,9 +195,8 @@ impl Cache {
         let role_key = policy.inner_content.role.trim().to_ascii_lowercase();
         policy.inner_content.tenant_id = tenant_key.clone();
         if let Some(existing) = self.role_policies.get(&(tenant_key.clone(), role_key.clone())) {
-            let same_content = existing.id == policy.id
-                && serde_json::to_value(&existing.inner_content).ok()
-                    == serde_json::to_value(&policy.inner_content).ok();
+            let same_content =
+                existing.id == policy.id && existing.inner_content == policy.inner_content;
             if same_content {
                 return;
             }
@@ -509,6 +527,9 @@ impl Cache {
     }
 
     fn value_contains(value: &Value, search_lower: &str) -> bool {
+        if search_lower.is_empty() {
+            return true;
+        }
         match value {
             Value::String(s) => {
                 // Fast-path: zero-allocation check when string is ASCII
@@ -730,6 +751,56 @@ impl Cache {
             .map(String::as_str)
     }
 
+    pub fn resolve_member_number_for_candidates(
+        &self,
+        tenant_slug: &str,
+        candidate_keys: &[String],
+    ) -> Option<(String, String)> {
+        let t_key = tenant_slug.trim().to_ascii_lowercase();
+        for raw in candidate_keys {
+            let v_key = raw.trim();
+            if v_key.is_empty() {
+                continue;
+            }
+            if let Some(m_num) = self
+                .member_number_assignments
+                .get(&(t_key.clone(), v_key.to_string()))
+            {
+                return Some((v_key.to_string(), m_num.clone()));
+            }
+        }
+        None
+    }
+
+    pub fn rekey_member_number_assignment(
+        &mut self,
+        tenant_slug: &str,
+        old_key: &str,
+        new_key: &str,
+    ) -> Option<String> {
+        let t_key = tenant_slug.trim().to_ascii_lowercase();
+        let old_trimmed = old_key.trim();
+        let new_trimmed = new_key.trim();
+        if t_key.is_empty() || old_trimmed.is_empty() || new_trimmed.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self
+            .member_number_assignments
+            .get(&(t_key.clone(), new_trimmed.to_string()))
+        {
+            return Some(existing.clone());
+        }
+        if let Some(moved) = self
+            .member_number_assignments
+            .remove(&(t_key.clone(), old_trimmed.to_string()))
+        {
+            self.member_number_assignments
+                .insert((t_key, new_trimmed.to_string()), moved.clone());
+            return Some(moved);
+        }
+        None
+    }
+
     pub fn record_member_number_assignment(
         &mut self,
         tenant_slug: &str,
@@ -762,11 +833,43 @@ impl Cache {
         sangh_code: &str,
         branch_code: &str,
     ) -> String {
+        let keys = [vehicle_key.to_string()];
+        self.assign_member_number_in_memory_for_candidates(
+            tenant_slug,
+            &keys,
+            vehicle_key,
+            sangh_code,
+            branch_code,
+        )
+    }
+
+    pub fn assign_member_number_in_memory_for_candidates(
+        &mut self,
+        tenant_slug: &str,
+        candidate_keys: &[String],
+        primary_key: &str,
+        sangh_code: &str,
+        branch_code: &str,
+    ) -> String {
         let t_key = tenant_slug.trim().to_ascii_lowercase();
-        let v_key = vehicle_key.trim().to_string();
-        if let Some(existing) = self.member_number_assignments.get(&(t_key.clone(), v_key.clone())) {
-            return existing.clone();
+        let p_key = primary_key.trim().to_string();
+        if let Some((found_key, existing)) =
+            self.resolve_member_number_for_candidates(&t_key, candidate_keys)
+        {
+            if p_key.starts_with("vhist:") && found_key != p_key {
+                self.rekey_member_number_assignment(&t_key, &found_key, &p_key);
+            }
+            return existing;
         }
+        let target_key = if !p_key.is_empty() {
+            p_key
+        } else {
+            candidate_keys
+                .iter()
+                .find(|k| !k.trim().is_empty())
+                .map(|k| k.trim().to_string())
+                .unwrap_or_default()
+        };
         let s_disp = sangh_code.trim();
         let b_disp = branch_code.trim();
         let s_key = s_disp.to_ascii_uppercase();
@@ -780,8 +883,10 @@ impl Cache {
             *entry
         };
         let assigned = format!("{s_disp}-{b_disp}-{next_seq}");
-        self.member_number_assignments
-            .insert((t_key, v_key), assigned.clone());
+        if !target_key.is_empty() {
+            self.member_number_assignments
+                .insert((t_key, target_key), assigned.clone());
+        }
         assigned
     }
 
@@ -1368,17 +1473,20 @@ impl Cache {
             fy_config: fy,
             settings_by_tenant,
             default_settings,
-            category_lookup: VehicleCategoryLookup::build(categories_vec.iter().copied()),
-            user_directory: UserDirectory::from_resources(dir_users.clone(), self.user_version),
-            known_branches: KnownBranchesSet::build(
+            category_lookup: Arc::new(self.report_index.category_lookup.clone()),
+            user_directory: Arc::new(UserDirectory::from_resources(
+                dir_users.clone(),
+                self.user_version,
+            )),
+            known_branches: Arc::new(KnownBranchesSet::build(
                 branches_vec.iter().copied(),
                 settings_vec.iter().copied(),
                 dir_users.iter(),
-            ),
-            tenant_codes: TenantCodeRegistry::build(
+            )),
+            tenant_codes: Arc::new(TenantCodeRegistry::build(
                 settings_vec.iter().copied(),
                 branches_vec.iter().copied(),
-            ),
+            )),
             vehicle_aliases: Arc::new(self.vehicle_aliases.clone()),
             history_latest_number,
             history_latest_unscoped,
@@ -1386,7 +1494,9 @@ impl Cache {
             history_current_tags,
             history_current_tags_unscoped,
             history_current_tags_by_tenant,
-            valid_bill_plates: ValidBillCachePlateIndex::from_report_index(&self.report_index),
+            valid_bill_plates: Arc::new(ValidBillCachePlateIndex::from_report_index(
+                &self.report_index,
+            )),
         };
         self.derived.store(Arc::new(next_derived));
 
@@ -1411,6 +1521,7 @@ impl Cache {
             || self.categories_dirty
             || self.settings_dirty
             || self.branches_dirty
+            || self.bill_plate_index_dirty
             || self.users_dirty
             || (self.report_index.receipts.is_empty()
                 && self
@@ -1453,18 +1564,20 @@ impl Cache {
             next.default_settings = d_set;
         }
         if self.users_dirty {
-            next.user_directory =
-                UserDirectory::from_resources(dir_users.clone(), self.user_version);
+            next.user_directory = Arc::new(UserDirectory::from_resources(
+                dir_users.clone(),
+                self.user_version,
+            ));
         }
-        next.known_branches = KnownBranchesSet::build(
+        next.known_branches = Arc::new(KnownBranchesSet::build(
             branches_vec.iter().copied(),
             settings_vec.iter().copied(),
             dir_users.iter(),
-        );
-        next.tenant_codes = TenantCodeRegistry::build(
+        ));
+        next.tenant_codes = Arc::new(TenantCodeRegistry::build(
             settings_vec.iter().copied(),
             branches_vec.iter().copied(),
-        );
+        ));
         self.derived.store(Arc::new(next));
         self.settings_dirty = false;
         self.branches_dirty = false;
@@ -1545,24 +1658,26 @@ impl Cache {
         }
 
         if self.categories_dirty || self.dimensions_dirty {
-            next.category_lookup = VehicleCategoryLookup::build(categories_vec.iter().copied());
+            next.category_lookup = Arc::new(self.report_index.category_lookup.clone());
         }
 
         if self.users_dirty {
-            next.user_directory =
-                UserDirectory::from_resources(dir_users.clone(), self.user_version);
+            next.user_directory = Arc::new(UserDirectory::from_resources(
+                dir_users.clone(),
+                self.user_version,
+            ));
         }
 
         if self.branches_dirty || self.settings_dirty || self.users_dirty {
-            next.known_branches = KnownBranchesSet::build(
+            next.known_branches = Arc::new(KnownBranchesSet::build(
                 branches_vec.iter().copied(),
                 settings_vec.iter().copied(),
                 dir_users.iter(),
-            );
-            next.tenant_codes = TenantCodeRegistry::build(
+            ));
+            next.tenant_codes = Arc::new(TenantCodeRegistry::build(
                 settings_vec.iter().copied(),
                 branches_vec.iter().copied(),
-            );
+            ));
         }
 
         if self.aliases_dirty {
@@ -1579,7 +1694,7 @@ impl Cache {
             next.vehicle_aliases = Arc::new(self.vehicle_aliases.clone());
         }
 
-        if self.history_dirty || self.aliases_dirty {
+        if self.history_dirty {
             let histories_vec: Vec<&DatabaseResource> = self
                 .cache
                 .get(&ResourceName::VehicleHistoryResource)
@@ -1603,7 +1718,8 @@ impl Cache {
         }
 
         if self.bill_plate_index_dirty {
-            next.valid_bill_plates = ValidBillCachePlateIndex::from_report_index(&self.report_index);
+            next.valid_bill_plates =
+                Arc::new(ValidBillCachePlateIndex::from_report_index(&self.report_index));
         }
 
         self.derived.store(Arc::new(next));

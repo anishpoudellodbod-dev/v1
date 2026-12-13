@@ -6,30 +6,51 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// Compact single-instance AD <-> BS lookup table using packed `yyyymmdd` u32 keys.
-/// Replaces 6 redundant String-keyed date HashMaps across the workspace.
+/// Uses flat dense lookup tables for O(1) zero-hash queries, with a fallback map for exotic years.
 pub struct CompactDateTable {
-    ad_to_bs: HashMap<u32, u32>,
-    bs_to_ad: HashMap<u32, u32>,
+    ad_min_year: i32,
+    ad_table: Vec<u32>,
+    ad_fallback: HashMap<u32, u32>,
+    ad_count: usize,
+    bs_min_year: i32,
+    bs_table: Vec<u32>,
+    bs_fallback: HashMap<u32, u32>,
 }
 
 impl CompactDateTable {
+    const DENSE_STRIDE_YEAR: usize = 12 * 33;
+
     pub fn shared() -> &'static Self {
         static TABLE: OnceLock<CompactDateTable> = OnceLock::new();
         TABLE.get_or_init(Self::load_from_default_paths)
     }
 
+    #[inline]
     fn pack_ymd(y: i32, m: u32, d: u32) -> Option<u32> {
-        if y < 0 {
+        if y <= 0 {
             return None;
         }
         Some((y as u32) * 10_000 + m * 100 + d)
     }
 
+    #[inline]
     fn unpack_ymd(packed: u32) -> (i32, u32, u32) {
         let y = (packed / 10_000) as i32;
         let m = (packed / 100) % 100;
         let d = packed % 100;
         (y, m, d)
+    }
+
+    #[inline]
+    fn dense_index(min_year: i32, year_count: usize, y: i32, m: u32, d: u32) -> Option<usize> {
+        if y < min_year || !(1..=12).contains(&m) || !(1..=32).contains(&d) {
+            return None;
+        }
+        let dy = (y - min_year) as usize;
+        if dy >= year_count {
+            return None;
+        }
+        Some(dy * Self::DENSE_STRIDE_YEAR + (m as usize - 1) * 33 + (d as usize))
     }
 
     fn load_from_default_paths() -> Self {
@@ -51,34 +72,108 @@ impl CompactDateTable {
     }
 
     pub fn from_mapper(mapper: &crate::DateMapper) -> Self {
-        let mut ad_to_bs = HashMap::with_capacity(mapper.ad_to_bs.len());
-        let mut bs_to_ad = HashMap::with_capacity(mapper.ad_to_bs.len());
+        let mut pairs = Vec::with_capacity(mapper.ad_to_bs.len());
+        let mut ad_min = i32::MAX;
+        let mut ad_max = i32::MIN;
+        let mut bs_min = i32::MAX;
+        let mut bs_max = i32::MIN;
+
         for (ad_str, bs_str) in &mapper.ad_to_bs {
             if let (Some((ay, am, ad)), Some((by, bm, bd))) =
                 (parse_ymd_parts(ad_str), parse_ymd_parts(bs_str))
             {
                 if let (Some(ak), Some(bk)) = (Self::pack_ymd(ay, am, ad), Self::pack_ymd(by, bm, bd))
                 {
-                    ad_to_bs.insert(ak, bk);
-                    bs_to_ad.insert(bk, ak);
+                    if (1900..=2150).contains(&ay) {
+                        ad_min = ad_min.min(ay);
+                        ad_max = ad_max.max(ay);
+                    }
+                    if (1900..=2200).contains(&by) {
+                        bs_min = bs_min.min(by);
+                        bs_max = bs_max.max(by);
+                    }
+                    pairs.push(((ay, am, ad, ak), (by, bm, bd, bk)));
                 }
             }
         }
-        Self { ad_to_bs, bs_to_ad }
+
+        let ad_year_count = if ad_min <= ad_max {
+            (ad_max - ad_min + 1) as usize
+        } else {
+            ad_min = 0;
+            0
+        };
+        let bs_year_count = if bs_min <= bs_max {
+            (bs_max - bs_min + 1) as usize
+        } else {
+            bs_min = 0;
+            0
+        };
+
+        let mut ad_table = vec![0u32; ad_year_count * Self::DENSE_STRIDE_YEAR];
+        let mut bs_table = vec![0u32; bs_year_count * Self::DENSE_STRIDE_YEAR];
+        let mut ad_fallback = HashMap::new();
+        let mut bs_fallback = HashMap::new();
+        let mut ad_count = 0usize;
+
+        for ((ay, am, ad, ak), (by, bm, bd, bk)) in pairs {
+            if let Some(idx) = Self::dense_index(ad_min, ad_year_count, ay, am, ad) {
+                if ad_table[idx] == 0 {
+                    ad_count += 1;
+                }
+                ad_table[idx] = bk;
+            } else if ad_fallback.insert(ak, bk).is_none() {
+                ad_count += 1;
+            }
+
+            if let Some(idx) = Self::dense_index(bs_min, bs_year_count, by, bm, bd) {
+                bs_table[idx] = ak;
+            } else {
+                bs_fallback.insert(bk, ak);
+            }
+        }
+
+        Self {
+            ad_min_year: ad_min,
+            ad_table,
+            ad_fallback,
+            ad_count,
+            bs_min_year: bs_min,
+            bs_table,
+            bs_fallback,
+        }
     }
 
+    #[inline]
     pub fn lookup_ad_to_bs(&self, year: i32, month: u32, day: u32) -> Option<(i32, u32, u32)> {
+        let year_count = self.ad_table.len() / Self::DENSE_STRIDE_YEAR;
+        if let Some(idx) = Self::dense_index(self.ad_min_year, year_count, year, month, day) {
+            let v = self.ad_table[idx];
+            if v != 0 {
+                return Some(Self::unpack_ymd(v));
+            }
+            return None;
+        }
         let key = Self::pack_ymd(year, month, day)?;
-        self.ad_to_bs.get(&key).copied().map(Self::unpack_ymd)
+        self.ad_fallback.get(&key).copied().map(Self::unpack_ymd)
     }
 
+    #[inline]
     pub fn lookup_bs_to_ad(&self, year: i32, month: u32, day: u32) -> Option<(i32, u32, u32)> {
+        let year_count = self.bs_table.len() / Self::DENSE_STRIDE_YEAR;
+        if let Some(idx) = Self::dense_index(self.bs_min_year, year_count, year, month, day) {
+            let v = self.bs_table[idx];
+            if v != 0 {
+                return Some(Self::unpack_ymd(v));
+            }
+            return None;
+        }
         let key = Self::pack_ymd(year, month, day)?;
-        self.bs_to_ad.get(&key).copied().map(Self::unpack_ymd)
+        self.bs_fallback.get(&key).copied().map(Self::unpack_ymd)
     }
 
     pub fn ad_len(&self) -> usize {
-        self.ad_to_bs.len()
+        self.ad_count
     }
 }
 
@@ -137,9 +232,25 @@ pub fn parse_ymd_parts(raw: &str) -> Option<(i32, u32, u32)> {
 }
 
 /// Strictly parses a Gregorian `YYYY-MM-DD` (or ISO timestamp prefix) into `NaiveDate`.
+#[inline]
 pub fn parse_ad_naive_date(raw: &str) -> Option<NaiveDate> {
-    let trimmed = normalize_ascii_digits(raw.trim());
-    let date_part = trimmed.split(&['T', ' '][..]).next()?;
+    let trimmed = raw.trim();
+    if trimmed.is_ascii() {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 10
+            && bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && (bytes.len() == 10 || bytes[10] == b'T' || bytes[10] == b' ')
+        {
+            let y = parse_ascii_digits_u32(&bytes[0..4])? as i32;
+            let m = parse_ascii_digits_u32(&bytes[5..7])?;
+            let d = parse_ascii_digits_u32(&bytes[8..10])?;
+            return NaiveDate::from_ymd_opt(y, m, d);
+        }
+        return None;
+    }
+    let normalized = normalize_ascii_digits(trimmed);
+    let date_part = normalized.split(&['T', ' '][..]).next()?;
     let bytes = date_part.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
@@ -164,8 +275,10 @@ pub fn ad_date_str_to_bs_ymd(raw: &str) -> Option<(i32, u32, u32)> {
         // Fallback arithmetic conversion when date_range.json is not present
         let (bs_year, bs_month, bs_day) = if month > 4 || (month == 4 && day >= 14) {
             (year + 57, month - 3, day)
-        } else {
+        } else if month <= 3 {
             (year + 56, month + 9, day)
+        } else {
+            (year + 56, 12, day)
         };
         return Some((bs_year, bs_month, bs_day));
     }
@@ -1006,13 +1119,15 @@ impl FiscalYearConfig {
     }
 
     pub fn infer_fiscal_year_from_date_str(&self, raw: &str) -> Option<String> {
-        if let Some((by, bm, bd)) = ad_date_str_to_bs_ymd(raw) {
-            let bs_str = format!("{:04}-{:02}-{:02}", by, bm, bd);
-            for (gid, range_opt) in self.group_ranges.iter().enumerate() {
-                if let Some(range) = range_opt {
-                    if bs_str >= range.start_bs && bs_str <= range.end_bs {
-                        if let Some(label) = self.group_display.get(gid) {
-                            return Some(label.clone());
+        if self.group_ranges.iter().any(Option::is_some) {
+            if let Some((by, bm, bd)) = ad_date_str_to_bs_ymd(raw) {
+                let bs_str = format!("{:04}-{:02}-{:02}", by, bm, bd);
+                for (gid, range_opt) in self.group_ranges.iter().enumerate() {
+                    if let Some(range) = range_opt {
+                        if bs_str >= range.start_bs && bs_str <= range.end_bs {
+                            if let Some(label) = self.group_display.get(gid) {
+                                return Some(label.clone());
+                            }
                         }
                     }
                 }
@@ -1124,7 +1239,16 @@ pub fn resolve_bill_fiscal_year(
                         .get(&y)
                         .is_some_and(|sid| !sid.eq_ignore_ascii_case(fy_id));
                     if !conflicting_setting {
-                        fy_config.register_group(fy_label, &[fy_id.as_str(), fy_label.as_str()]);
+                        let already_same_group = matches!(
+                            (
+                                fy_config.lookup_group_id(fy_id.trim()),
+                                fy_config.lookup_group_id(fy_label.trim()),
+                            ),
+                            (Some(g1), Some(g2)) if g1 == g2
+                        );
+                        if !already_same_group {
+                            fy_config.register_group(fy_label, &[fy_id.as_str(), fy_label.as_str()]);
+                        }
                     }
                 }
             }
@@ -1135,7 +1259,9 @@ pub fn resolve_bill_fiscal_year(
 
     if let Some(fy) = bill_fy_raw {
         if parse_fiscal_year_start(&fy).is_some() {
-            fy_config.register_group(&fy, &[fy.as_str()]);
+            if !fy_config.has_ranked_group(&fy) {
+                fy_config.register_group(&fy, &[fy.as_str()]);
+            }
             return Some(fy);
         }
 
@@ -1242,5 +1368,75 @@ mod tests {
         let ad_ok = parse_naive_date_converting_bs_to_ad("2026-02-28");
         assert_eq!(ad_ok, NaiveDate::from_ymd_opt(2026, 2, 28));
         assert_eq!(parse_naive_date_converting_bs_to_ad("2026-02-30"), None);
+    }
+
+    #[test]
+    fn test_dense_date_table_april_fallback_and_fast_parsers() {
+        let tbl = CompactDateTable::shared();
+        if tbl.ad_len() > 0 {
+            assert!(tbl.lookup_ad_to_bs(2026, 7, 17).is_some());
+        }
+        // Empty mapper fallback: April 1..13 must map to Chaitra (month 12), never month 13
+        let empty_tbl = CompactDateTable::from_mapper(&crate::DateMapper::empty());
+        assert_eq!(empty_tbl.ad_len(), 0);
+        assert_eq!(empty_tbl.lookup_ad_to_bs(2026, 4, 10), None);
+        if let Some((_, m, _)) = ad_date_str_to_bs_ymd("2026-04-10") {
+            assert!((1..=12).contains(&m), "BS month must stay in 1..=12, got {m}");
+        }
+
+        // Fast ASCII vs Unicode digit parsing
+        assert_eq!(
+            parse_ad_naive_date("2026-10-28T11:45:00+05:45"),
+            NaiveDate::from_ymd_opt(2026, 10, 28)
+        );
+        assert_eq!(
+            parse_ad_naive_date("२०२६-१०-२८"),
+            NaiveDate::from_ymd_opt(2026, 10, 28)
+        );
+        assert_eq!(parse_ad_naive_date("invalid"), None);
+
+        // Cached group short-circuit in resolve_bill_fiscal_year
+        let mut cfg = FiscalYearConfig::default();
+        let bill = serde_json::json!({
+            "fiscalYearId": "12",
+            "fiscalYear": "2083/84",
+            "billingDate": "2026-10-28"
+        });
+        assert_eq!(resolve_bill_fiscal_year(&bill, &mut cfg).as_deref(), Some("2083/84"));
+        assert!(cfg.has_ranked_group("2083/84"));
+        assert_eq!(resolve_bill_fiscal_year(&bill, &mut cfg).as_deref(), Some("2083/84"));
+    }
+
+    #[test]
+    fn perf_narayani_date_hot_paths() {
+        let mut cfg = FiscalYearConfig::default();
+        let bill = serde_json::json!({
+            "fiscalYearId": "12",
+            "fiscalYear": "2083/84",
+            "billingDate": "2026-10-28"
+        });
+        let iters = 20_000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0i64;
+        for i in 0..iters {
+            let ds = if i & 1 == 0 { "2026-10-28" } else { "2025-07-17" };
+            if let Some(d) = parse_ad_naive_date(ds) {
+                sink = sink.wrapping_add(d.year() as i64);
+            }
+            if let Some((by, bm, bd)) = ad_date_str_to_bs_ymd(ds) {
+                sink = sink.wrapping_add(by as i64 + bm as i64 + bd as i64);
+            }
+            if let Some(fy) = resolve_bill_fiscal_year(&bill, &mut cfg) {
+                sink = sink.wrapping_add(fy.len() as i64);
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(std::hint::black_box(sink) != 0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-date] parse_lookup_resolve iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
     }
 }

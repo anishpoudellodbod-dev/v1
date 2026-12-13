@@ -1,4 +1,4 @@
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use narayani_core::{
     extract_bill_vehicle, extract_bill_vehicle_type, extract_sangh_branch_from_resource,
     extract_string_or_int, normalize_key, normalize_tenant_slug, normalize_vehicle_number,
@@ -7,10 +7,11 @@ use narayani_core::{
 };
 use narayani_date::{
     ad_date_str_to_bs_ymd, canonical_fiscal_year_short, parse_naive_date_converting_bs_to_ad,
-    resolve_bill_fiscal_year, FiscalYearConfig,
+    resolve_bill_fiscal_year, CompactDateTable, FiscalYearConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -383,8 +384,26 @@ impl ProjectedReceipt {
                 }
             }
             parsed.and_then(|d| {
-                let iso = d.format("%Y-%m-%d").to_string();
-                ad_date_str_to_bs_ymd(&iso).map(|(y, m, _)| (y, m))
+                let y = d.year();
+                let m = d.month();
+                let day = d.day();
+                if (2051..=2095).contains(&y) {
+                    return Some((y, m));
+                }
+                if (1970..=2050).contains(&y) {
+                    if let Some((by, bm, _)) = CompactDateTable::shared().lookup_ad_to_bs(y, m, day) {
+                        return Some((by, bm));
+                    }
+                    let (by, bm) = if m > 4 || (m == 4 && day >= 14) {
+                        (y + 57, m - 3)
+                    } else if m <= 3 {
+                        (y + 56, m + 9)
+                    } else {
+                        (y + 56, 12)
+                    };
+                    return Some((by, bm));
+                }
+                None
             })
         };
         let payment_bs_ym = compute_bs_ym(&payment_date_str, payment_date);
@@ -525,7 +544,13 @@ fn push_set_idx(map: &mut HashMap<Box<str>, BTreeSet<i32>>, key: &str, id: i32) 
     if key.is_empty() {
         return;
     }
-    map.entry(key.into()).or_default().insert(id);
+    if let Some(set) = map.get_mut(key) {
+        set.insert(id);
+    } else {
+        let mut set = BTreeSet::new();
+        set.insert(id);
+        map.insert(key.into(), set);
+    }
 }
 
 fn remove_set_idx(map: &mut HashMap<Box<str>, BTreeSet<i32>>, key: &str, id: i32) {
@@ -631,6 +656,118 @@ impl ReportIndex {
         }
     }
 
+    fn candidate_slices<'a>(
+        &'a self,
+        tenant_sangh_branch: Option<&str>,
+        fiscal_year_canonical: Option<&str>,
+        branch_lower: Option<&str>,
+        fee_head_id: Option<&str>,
+        vehicle_key: Option<&str>,
+    ) -> Option<Vec<Cow<'a, BTreeSet<i32>>>> {
+        let mut sets: Vec<Cow<'a, BTreeSet<i32>>> = Vec::with_capacity(5);
+        static EMPTY_SET: std::sync::OnceLock<BTreeSet<i32>> = std::sync::OnceLock::new();
+        let empty = || EMPTY_SET.get_or_init(BTreeSet::new);
+
+        if let Some(raw_t) = tenant_sangh_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut single: Option<&BTreeSet<i32>> = None;
+            let mut tenant_union: Option<BTreeSet<i32>> = None;
+            let mut push_slice = |s: &'a BTreeSet<i32>| {
+                if let Some(ref mut u) = tenant_union {
+                    u.extend(s.iter().copied());
+                } else if let Some(first) = single {
+                    let mut u = first.clone();
+                    u.extend(s.iter().copied());
+                    tenant_union = Some(u);
+                } else {
+                    single = Some(s);
+                }
+            };
+            for tok in split_sangh_branches(raw_t) {
+                let slug = normalize_tenant_slug(&tok);
+                if !slug.is_empty() {
+                    if let Some(s) = self.by_sangh_branch_slug.get(slug.as_str()) {
+                        push_slice(s);
+                    }
+                    // Legacy bills may match by branch_name_lower when sangh_branch column was empty
+                    if let Some(s) = self.by_branch_lower.get(normalize_key(&tok).as_str()) {
+                        push_slice(s);
+                    }
+                }
+            }
+            if let Some(u) = tenant_union {
+                sets.push(Cow::Owned(u));
+            } else if let Some(s) = single {
+                sets.push(Cow::Borrowed(s));
+            } else {
+                sets.push(Cow::Borrowed(empty()));
+            }
+        }
+
+        if let Some(fy) = fiscal_year_canonical.map(str::trim).filter(|s| !s.is_empty()) {
+            let s = self
+                .by_fiscal_year
+                .get(canonical_fiscal_year_short(fy).as_str())
+                .unwrap_or_else(empty);
+            sets.push(Cow::Borrowed(s));
+        }
+
+        if let Some(bl) = branch_lower.map(str::trim).filter(|s| !s.is_empty()) {
+            let s = self.by_branch_lower.get(bl).unwrap_or_else(empty);
+            sets.push(Cow::Borrowed(s));
+        }
+
+        if let Some(fhid) = fee_head_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let s = self.by_fee_head_id.get(fhid).unwrap_or_else(empty);
+            sets.push(Cow::Borrowed(s));
+        }
+
+        if let Some(vk) = vehicle_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut single: Option<&BTreeSet<i32>> = None;
+            let mut v_union: Option<BTreeSet<i32>> = None;
+            let mut push_slice = |s: &'a BTreeSet<i32>| {
+                if let Some(ref mut u) = v_union {
+                    u.extend(s.iter().copied());
+                } else if let Some(first) = single {
+                    let mut u = first.clone();
+                    u.extend(s.iter().copied());
+                    v_union = Some(u);
+                } else {
+                    single = Some(s);
+                }
+            };
+            if let Some(s) = self.by_vehicle_norm.get(vk) {
+                push_slice(s);
+            }
+            let vk_lower = vk.to_ascii_lowercase();
+            if vk_lower != vk {
+                if let Some(s) = self.by_vehicle_norm.get(vk_lower.as_str()) {
+                    push_slice(s);
+                }
+            }
+            if let Some(norm) = normalize_vehicle_number(vk) {
+                if norm != vk && norm != vk_lower {
+                    if let Some(s) = self.by_vehicle_norm.get(norm.as_str()) {
+                        push_slice(s);
+                    }
+                }
+            }
+            if let Some(u) = v_union {
+                sets.push(Cow::Owned(u));
+            } else if let Some(s) = single {
+                sets.push(Cow::Borrowed(s));
+            } else {
+                sets.push(Cow::Borrowed(empty()));
+            }
+        }
+
+        if sets.is_empty() {
+            None
+        } else {
+            sets.sort_by_key(|s| s.len());
+            Some(sets)
+        }
+    }
+
     /// Computes a pruned candidate set by intersecting active secondary index slices
     /// (`tenant_slugs`, `fiscal_year_canonical`, `branch_lower`, `fee_head_id`, `vehicle_norm`).
     /// Returns `None` when no selective filter is active.
@@ -642,67 +779,50 @@ impl ReportIndex {
         fee_head_id: Option<&str>,
         vehicle_key: Option<&str>,
     ) -> Option<BTreeSet<i32>> {
-        let mut sets: Vec<BTreeSet<i32>> = Vec::with_capacity(5);
-
-        if let Some(raw_t) = tenant_sangh_branch.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut tenant_union = BTreeSet::new();
-            for tok in split_sangh_branches(raw_t) {
-                let slug = normalize_tenant_slug(&tok);
-                if !slug.is_empty() {
-                    if let Some(s) = self.by_sangh_branch_slug.get(slug.as_str()) {
-                        tenant_union.extend(s.iter().copied());
-                    }
-                    // Legacy bills may match by branch_name_lower when sangh_branch column was empty
-                    if let Some(s) = self.by_branch_lower.get(normalize_key(&tok).as_str()) {
-                        tenant_union.extend(s.iter().copied());
-                    }
-                }
-            }
-            sets.push(tenant_union);
-        }
-
-        if let Some(fy) = fiscal_year_canonical.map(str::trim).filter(|s| !s.is_empty()) {
-            let s = self
-                .by_fiscal_year
-                .get(canonical_fiscal_year_short(fy).as_str())
-                .cloned()
-                .unwrap_or_default();
-            sets.push(s);
-        }
-
-        if let Some(bl) = branch_lower.map(str::trim).filter(|s| !s.is_empty()) {
-            let s = self.by_branch_lower.get(bl).cloned().unwrap_or_default();
-            sets.push(s);
-        }
-
-        if let Some(fhid) = fee_head_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let s = self.by_fee_head_id.get(fhid).cloned().unwrap_or_default();
-            sets.push(s);
-        }
-
-        if let Some(vk) = vehicle_key.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut v_union = BTreeSet::new();
-            if let Some(s) = self.by_vehicle_norm.get(vk) {
-                v_union.extend(s.iter().copied());
-            }
-            if let Some(s) = self.by_vehicle_norm.get(vk.to_ascii_lowercase().as_str()) {
-                v_union.extend(s.iter().copied());
-            }
-            if let Some(norm) = normalize_vehicle_number(vk) {
-                if let Some(s) = self.by_vehicle_norm.get(norm.as_str()) {
-                    v_union.extend(s.iter().copied());
-                }
-            }
-            sets.push(v_union);
-        }
-
-        if sets.is_empty() {
-            return None;
-        }
-
-        sets.sort_by_key(|s| s.len());
+        let sets = self.candidate_slices(
+            tenant_sangh_branch,
+            fiscal_year_canonical,
+            branch_lower,
+            fee_head_id,
+            vehicle_key,
+        )?;
         let mut iter = sets.into_iter();
-        let mut acc = iter.next().unwrap_or_default();
+        let first = iter.next()?;
+        if first.is_empty() {
+            return Some(BTreeSet::new());
+        }
+        let mut acc = first.into_owned();
+        for other in iter {
+            if acc.is_empty() {
+                break;
+            }
+            acc.retain(|id| other.contains(id));
+        }
+        Some(acc)
+    }
+
+    /// Computes a sorted `Vec<i32>` of candidate bill IDs without constructing a `BTreeSet` on the heap.
+    pub fn candidate_ids_vec(
+        &self,
+        tenant_sangh_branch: Option<&str>,
+        fiscal_year_canonical: Option<&str>,
+        branch_lower: Option<&str>,
+        fee_head_id: Option<&str>,
+        vehicle_key: Option<&str>,
+    ) -> Option<Vec<i32>> {
+        let sets = self.candidate_slices(
+            tenant_sangh_branch,
+            fiscal_year_canonical,
+            branch_lower,
+            fee_head_id,
+            vehicle_key,
+        )?;
+        let mut iter = sets.into_iter();
+        let first = iter.next()?;
+        if first.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut acc: Vec<i32> = first.iter().copied().collect();
         for other in iter {
             if acc.is_empty() {
                 break;
@@ -1045,5 +1165,77 @@ mod tests {
         assert_eq!(idx.resolve_category(""), "वर्ग उपलब्ध छैन");
         assert_eq!(idx.resolve_category("UnknownType"), "वर्गीकृत नभएको");
         assert_eq!(idx.users[0].branch_name, "चितवन");
+    }
+
+    #[test]
+    fn test_candidate_ids_vec_parity_and_cache_instance_id() {
+        let mut idx = ReportIndex::new();
+        let fy = FiscalYearConfig::from_settings(&[]);
+        let mut fy_mut = fy.clone();
+        for i in 1..=20 {
+            let bill = DatabaseResource {
+                id: Some(i),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": format!("R-{i}"),
+                    "fiscalYear": "2083/84",
+                    "vehicle": { "id": format!("{}", i % 5 + 1), "vehicleNumber": format!("BA-1-PA-{}", 1000 + (i % 5)) },
+                    "total": 500,
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            };
+            idx.upsert_bill(&bill, &mut fy_mut);
+        }
+        let set = idx.candidate_ids(Some("Loadboard sthaniya"), Some("2083/84"), None, None, Some("ba1pa1001"));
+        let vec = idx.candidate_ids_vec(Some("Loadboard sthaniya"), Some("2083/84"), None, None, Some("ba1pa1001"));
+        assert_eq!(
+            set.map(|s| s.into_iter().collect::<Vec<_>>()),
+            vec
+        );
+
+        let c1 = crate::cache::Cache::new();
+        let c2 = crate::cache::Cache::new();
+        assert_ne!(c1.instance_id(), c2.instance_id());
+    }
+
+    #[test]
+    fn perf_narayani_storage_hot_paths() {
+        let mut idx = ReportIndex::new();
+        let mut fy = FiscalYearConfig::from_settings(&[]);
+        for i in 1..=200 {
+            let bill = DatabaseResource {
+                id: Some(i),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": format!("R-{i}"),
+                    "fiscalYear": "2083/84",
+                    "vehicle": { "id": format!("{}", i % 50 + 1), "vehicleNumber": format!("BA-1-PA-{}", 1000 + (i % 50)) },
+                    "total": 500,
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            };
+            idx.upsert_bill(&bill, &mut fy);
+        }
+        let iters = 10_000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0usize;
+        for i in 0..iters {
+            let vkey = format!("ba1pa{}", 1000 + (i % 50));
+            if let Some(ids) = idx.candidate_ids_vec(Some("Loadboard sthaniya"), Some("2083/84"), None, None, Some(&vkey)) {
+                sink += ids.len();
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(sink > 0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-storage] candidate_ids_vec iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
     }
 }

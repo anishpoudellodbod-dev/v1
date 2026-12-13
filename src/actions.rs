@@ -1536,6 +1536,10 @@ async fn update_inner(
     }
     s_data.after_cache_mutated(resource_name, id, Some(&updated_resource), false);
 
+    if resource_name == ResourceName::BillResource {
+        let _ = crate::views::ensure_member_number_for_bill(&s_data, &updated_resource).await;
+    }
+
     if resource_name == ResourceName::VehicleResource {
         if let Err(err) = crate::vehicle_history::record_vehicle_change(
             &s_data,

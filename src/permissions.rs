@@ -703,7 +703,7 @@ pub async fn enforce_request_permission(
 
     let tenant_id = resolve_request_tenant_id(Some(req), s_data).await;
 
-    let endpoint = Some(format!("{} {}", req.method(), req.path()));
+    let endpoint = || Some(format!("{} {}", req.method(), req.path()));
 
     // Platform SuperAdmin works across tenants in code, still respecting system immutable logs/audit
     if let Some(ref snap) = caller {
@@ -741,7 +741,7 @@ pub async fn enforce_request_permission(
                         tenant_id: Some(tenant_id),
                         requested_branch: branch.map(|b| b.to_string()),
                         allowed_branches: Vec::new(),
-                        endpoint,
+                        endpoint: endpoint(),
                         reason,
                     },
                     support_contact: contact,
@@ -757,213 +757,245 @@ pub async fn enforce_request_permission(
         }
     }
 
-    let (has_policies, policy_opt) = {
+    enum PolicyLookupResult {
+        FallbackLegacy,
+        MissingClaims,
+        MissingPolicy,
+        Denied(Box<narayani_auth::PolicyDenialDetail>),
+        Allowed(bool),
+    }
+
+    let lookup_res = {
         let cache = s_data.cache.read().await;
-        let has = cache.has_role_policies_for_tenant(&tenant_id);
-        let pol = caller
-            .as_ref()
-            .and_then(|c| cache.get_role_policy(&tenant_id, &c.role_name).cloned());
-        (has, pol)
-    };
-
-    if !has_policies {
-        return PermissionCheckOutcome::FallbackLegacy;
-    }
-
-    let Some(snap) = caller else {
-        let req_perm = format!("{}:{}", canon_res, norm_act);
-        let contact = support_contact_for_permission(canon_res, &norm_act, None).to_string();
-        let reason = format!(
-            "Missing authenticated session/claims for '{}' on tenant '{}'",
-            req_perm, tenant_id
-        );
-        let guidance = support_guidance_for(&contact, &format!("authenticated access with '{}'", req_perm));
-        let msg = format!("Access denied: {}. {}", reason, guidance);
-        emit_access_denied_audit(
-            req,
-            &tenant_id,
-            "Anonymous",
-            canon_res,
-            &norm_act,
-            branch,
-            &msg,
-        );
-        return PermissionCheckOutcome::Denied {
-            code: "MISSING_AUTH_CLAIMS".to_string(),
-            message: msg,
-            tenant_id: tenant_id.clone(),
-            role: "Anonymous".to_string(),
-            missing_access: MissingAccessInfo {
-                access_type: "authentication".to_string(),
-                required_permission: Some(req_perm),
-                resource: Some(canon_res.to_string()),
-                action: Some(norm_act),
-                current_role: Some("Anonymous".to_string()),
-                required_roles: Vec::new(),
-                tenant_id: Some(tenant_id),
-                requested_branch: branch.map(|b| b.to_string()),
-                allowed_branches: Vec::new(),
-                endpoint,
-                reason,
-            },
-            support_contact: contact,
-            support_guidance: guidance,
-        };
-    };
-
-    let Some(policy) = policy_opt else {
-        let req_perm = format!("{}:{}", canon_res, norm_act);
-        let contact = support_contact_for_permission(canon_res, &norm_act, None).to_string();
-        let reason = format!(
-            "No PermissionResource policy is configured for role '{}' on tenant '{}' (required for '{}')",
-            snap.role_name, tenant_id, req_perm
-        );
-        let guidance = support_guidance_for(
-            &contact,
-            &format!("a PermissionResource policy granting '{}' to role '{}'", req_perm, snap.role_name),
-        );
-        let msg = format!("Access denied: {}. {}", reason, guidance);
-        emit_access_denied_audit(
-            req,
-            &tenant_id,
-            &snap.role_name,
-            canon_res,
-            &norm_act,
-            branch,
-            &msg,
-        );
-        return PermissionCheckOutcome::Denied {
-            code: "MISSING_ROLE_POLICY".to_string(),
-            message: msg,
-            tenant_id: tenant_id.clone(),
-            role: snap.role_name.clone(),
-            missing_access: MissingAccessInfo {
-                access_type: "permission".to_string(),
-                required_permission: Some(req_perm),
-                resource: Some(canon_res.to_string()),
-                action: Some(norm_act),
-                current_role: Some(snap.role_name),
-                required_roles: Vec::new(),
-                tenant_id: Some(tenant_id),
-                requested_branch: branch.map(|b| b.to_string()),
-                allowed_branches: Vec::new(),
-                endpoint,
-                reason,
-            },
-            support_contact: contact,
-            support_guidance: guidance,
-        };
-    };
-
-    if let Some(denial) = evaluate_policy_denial(&policy.inner_content, &tenant_id, canon_res, &norm_act, branch) {
-        let contact = support_contact_for_permission(canon_res, &norm_act, Some(&denial.code)).to_string();
-        let allowed_branch_strs: Vec<String> = denial
-            .allowed_branch_ids
-            .iter()
-            .map(|b| b.to_string())
-            .collect();
-        let (code_str, reason, requested_help) = match denial.code {
-            PolicyDenialCode::PolicyInactive => (
-                "POLICY_INACTIVE".to_string(),
-                format!(
-                    "PermissionResource policy for role '{}' on tenant '{}' is INACTIVE (required for '{}')",
-                    denial.role, denial.tenant_id, denial.required_permission
-                ),
-                format!("reactivation of the '{}' role policy for '{}'", denial.role, denial.required_permission),
-            ),
-            PolicyDenialCode::TenantMismatch => (
-                "TENANT_MISMATCH".to_string(),
-                format!(
-                    "PermissionResource policy for role '{}' belongs to another tenant and does not cover tenant '{}' (required for '{}')",
-                    denial.role, denial.tenant_id, denial.required_permission
-                ),
-                format!("tenant access for '{}' on '{}'", denial.tenant_id, denial.required_permission),
-            ),
-            PolicyDenialCode::BranchNotAllowed => (
-                "BRANCH_NOT_ALLOWED".to_string(),
-                format!(
-                    "Role '{}' is only allowed on branch IDs [{}], not branch {} (required for '{}' on tenant '{}')",
-                    denial.role,
-                    allowed_branch_strs.join(", "),
-                    denial.branch_id.map(|b| b.to_string()).unwrap_or_else(|| "unknown".to_string()),
-                    denial.required_permission,
-                    denial.tenant_id
-                ),
-                format!(
-                    "branch {} access for '{}'",
-                    denial.branch_id.map(|b| b.to_string()).unwrap_or_else(|| "requested".to_string()),
-                    denial.required_permission
-                ),
-            ),
-            PolicyDenialCode::SystemImmutableResource => (
-                "SYSTEM_IMMUTABLE_RESOURCE".to_string(),
-                format!(
-                    "System resource '{}' forbids '{}' because audit/log records are immutable",
-                    denial.resource, denial.action
-                ),
-                format!("read/export access instead of '{}'", denial.required_permission),
-            ),
-            PolicyDenialCode::ExplicitlyDenied => (
-                "PERMISSION_EXPLICITLY_DENIED".to_string(),
-                format!(
-                    "Permission '{}' is explicitly listed under 'deny' for role '{}' on tenant '{}'",
-                    denial.required_permission, denial.role, denial.tenant_id
-                ),
-                format!("removal of '{}' from role '{}''s deny rules", denial.required_permission, denial.role),
-            ),
-            PolicyDenialCode::PermissionNotGranted => (
-                "PERMISSION_NOT_GRANTED".to_string(),
-                format!(
-                    "Role '{}' is missing permission '{}' on tenant '{}'",
-                    denial.role, denial.required_permission, denial.tenant_id
-                ),
-                format!("permission '{}' for role '{}'", denial.required_permission, denial.role),
-            ),
-        };
-        let guidance = support_guidance_for(&contact, &requested_help);
-        let msg = format!("Access denied: {}. {}", reason, guidance);
-        emit_access_denied_audit(
-            req,
-            &tenant_id,
-            &snap.role_name,
-            canon_res,
-            &norm_act,
-            branch,
-            &msg,
-        );
-        return PermissionCheckOutcome::Denied {
-            code: code_str,
-            message: msg,
-            tenant_id: tenant_id.clone(),
-            role: snap.role_name,
-            missing_access: MissingAccessInfo {
-                access_type: if denial.code == PolicyDenialCode::BranchNotAllowed {
-                    "branch_scope".to_string()
+        if !cache.has_role_policies_for_tenant(&tenant_id) {
+            PolicyLookupResult::FallbackLegacy
+        } else if let Some(ref snap) = caller {
+            if let Some(policy) = cache.get_role_policy(&tenant_id, &snap.role_name) {
+                if let Some(denial) = evaluate_policy_denial(
+                    &policy.inner_content,
+                    &tenant_id,
+                    canon_res,
+                    &norm_act,
+                    branch,
+                ) {
+                    PolicyLookupResult::Denied(Box::new(denial))
                 } else {
-                    "permission".to_string()
-                },
-                required_permission: Some(denial.required_permission),
-                resource: Some(denial.resource),
-                action: Some(denial.action),
-                current_role: Some(denial.role),
-                required_roles: Vec::new(),
-                tenant_id: Some(tenant_id),
-                requested_branch: denial.branch_id.map(|b| b.to_string()),
-                allowed_branches: allowed_branch_strs,
-                endpoint,
-                reason,
-            },
-            support_contact: contact,
-            support_guidance: guidance,
-        };
-    }
+                    PolicyLookupResult::Allowed(requires_audit(
+                        &policy.inner_content,
+                        canon_res,
+                        &norm_act,
+                    ))
+                }
+            } else {
+                PolicyLookupResult::MissingPolicy
+            }
+        } else {
+            PolicyLookupResult::MissingClaims
+        }
+    };
 
-    let audit_required = requires_audit(&policy.inner_content, canon_res, &norm_act);
-    PermissionCheckOutcome::Allowed {
-        audit_required,
-        tenant_id,
-        role: snap.role_name,
-        super_admin: false,
+    match lookup_res {
+        PolicyLookupResult::FallbackLegacy => PermissionCheckOutcome::FallbackLegacy,
+        PolicyLookupResult::Allowed(audit_required) => {
+            let role = caller.map(|c| c.role_name).unwrap_or_default();
+            PermissionCheckOutcome::Allowed {
+                audit_required,
+                tenant_id,
+                role,
+                super_admin: false,
+            }
+        }
+        PolicyLookupResult::MissingClaims => {
+            let req_perm = format!("{}:{}", canon_res, norm_act);
+            let contact = support_contact_for_permission(canon_res, &norm_act, None).to_string();
+            let reason = format!(
+                "Missing authenticated session/claims for '{}' on tenant '{}'",
+                req_perm, tenant_id
+            );
+            let guidance = support_guidance_for(
+                &contact,
+                &format!("authenticated access with '{}'", req_perm),
+            );
+            let msg = format!("Access denied: {}. {}", reason, guidance);
+            emit_access_denied_audit(
+                req,
+                &tenant_id,
+                "Anonymous",
+                canon_res,
+                &norm_act,
+                branch,
+                &msg,
+            );
+            PermissionCheckOutcome::Denied {
+                code: "MISSING_AUTH_CLAIMS".to_string(),
+                message: msg,
+                tenant_id: tenant_id.clone(),
+                role: "Anonymous".to_string(),
+                missing_access: MissingAccessInfo {
+                    access_type: "authentication".to_string(),
+                    required_permission: Some(req_perm),
+                    resource: Some(canon_res.to_string()),
+                    action: Some(norm_act),
+                    current_role: Some("Anonymous".to_string()),
+                    required_roles: Vec::new(),
+                    tenant_id: Some(tenant_id),
+                    requested_branch: branch.map(|b| b.to_string()),
+                    allowed_branches: Vec::new(),
+                    endpoint: endpoint(),
+                    reason,
+                },
+                support_contact: contact,
+                support_guidance: guidance,
+            }
+        }
+        PolicyLookupResult::MissingPolicy => {
+            let snap = caller.unwrap();
+            let req_perm = format!("{}:{}", canon_res, norm_act);
+            let contact = support_contact_for_permission(canon_res, &norm_act, None).to_string();
+            let reason = format!(
+                "No PermissionResource policy is configured for role '{}' on tenant '{}' (required for '{}')",
+                snap.role_name, tenant_id, req_perm
+            );
+            let guidance = support_guidance_for(
+                &contact,
+                &format!("a PermissionResource policy granting '{}' to role '{}'", req_perm, snap.role_name),
+            );
+            let msg = format!("Access denied: {}. {}", reason, guidance);
+            emit_access_denied_audit(
+                req,
+                &tenant_id,
+                &snap.role_name,
+                canon_res,
+                &norm_act,
+                branch,
+                &msg,
+            );
+            PermissionCheckOutcome::Denied {
+                code: "MISSING_ROLE_POLICY".to_string(),
+                message: msg,
+                tenant_id: tenant_id.clone(),
+                role: snap.role_name.clone(),
+                missing_access: MissingAccessInfo {
+                    access_type: "permission".to_string(),
+                    required_permission: Some(req_perm),
+                    resource: Some(canon_res.to_string()),
+                    action: Some(norm_act),
+                    current_role: Some(snap.role_name),
+                    required_roles: Vec::new(),
+                    tenant_id: Some(tenant_id),
+                    requested_branch: branch.map(|b| b.to_string()),
+                    allowed_branches: Vec::new(),
+                    endpoint: endpoint(),
+                    reason,
+                },
+                support_contact: contact,
+                support_guidance: guidance,
+            }
+        }
+        PolicyLookupResult::Denied(denial) => {
+            let snap = caller.unwrap();
+            let contact =
+                support_contact_for_permission(canon_res, &norm_act, Some(&denial.code)).to_string();
+            let allowed_branch_strs: Vec<String> = denial
+                .allowed_branch_ids
+                .iter()
+                .map(|b| b.to_string())
+                .collect();
+            let (code_str, reason, requested_help) = match denial.code {
+                PolicyDenialCode::PolicyInactive => (
+                    "POLICY_INACTIVE".to_string(),
+                    format!(
+                        "PermissionResource policy for role '{}' on tenant '{}' is INACTIVE (required for '{}')",
+                        denial.role, denial.tenant_id, denial.required_permission
+                    ),
+                    format!("reactivation of the '{}' role policy for '{}'", denial.role, denial.required_permission),
+                ),
+                PolicyDenialCode::TenantMismatch => (
+                    "TENANT_MISMATCH".to_string(),
+                    format!(
+                        "PermissionResource policy for role '{}' belongs to another tenant and does not cover tenant '{}' (required for '{}')",
+                        denial.role, denial.tenant_id, denial.required_permission
+                    ),
+                    format!("tenant access for '{}' on '{}'", denial.tenant_id, denial.required_permission),
+                ),
+                PolicyDenialCode::BranchNotAllowed => (
+                    "BRANCH_NOT_ALLOWED".to_string(),
+                    format!(
+                        "Role '{}' is only allowed on branch IDs [{}], not branch {} (required for '{}' on tenant '{}')",
+                        denial.role,
+                        allowed_branch_strs.join(", "),
+                        denial.branch_id.map(|b| b.to_string()).unwrap_or_else(|| "unknown".to_string()),
+                        denial.required_permission,
+                        denial.tenant_id
+                    ),
+                    format!(
+                        "branch {} access for '{}'",
+                        denial.branch_id.map(|b| b.to_string()).unwrap_or_else(|| "requested".to_string()),
+                        denial.required_permission
+                    ),
+                ),
+                PolicyDenialCode::SystemImmutableResource => (
+                    "SYSTEM_IMMUTABLE_RESOURCE".to_string(),
+                    format!(
+                        "System resource '{}' forbids '{}' because audit/log records are immutable",
+                        denial.resource, denial.action
+                    ),
+                    format!("read/export access instead of '{}'", denial.required_permission),
+                ),
+                PolicyDenialCode::ExplicitlyDenied => (
+                    "PERMISSION_EXPLICITLY_DENIED".to_string(),
+                    format!(
+                        "Permission '{}' is explicitly listed under 'deny' for role '{}' on tenant '{}'",
+                        denial.required_permission, denial.role, denial.tenant_id
+                    ),
+                    format!("removal of '{}' from role '{}''s deny rules", denial.required_permission, denial.role),
+                ),
+                PolicyDenialCode::PermissionNotGranted => (
+                    "PERMISSION_NOT_GRANTED".to_string(),
+                    format!(
+                        "Role '{}' is missing permission '{}' on tenant '{}'",
+                        denial.role, denial.required_permission, denial.tenant_id
+                    ),
+                    format!("permission '{}' for role '{}'", denial.required_permission, denial.role),
+                ),
+            };
+            let guidance = support_guidance_for(&contact, &requested_help);
+            let msg = format!("Access denied: {}. {}", reason, guidance);
+            emit_access_denied_audit(
+                req,
+                &tenant_id,
+                &snap.role_name,
+                canon_res,
+                &norm_act,
+                branch,
+                &msg,
+            );
+            PermissionCheckOutcome::Denied {
+                code: code_str,
+                message: msg,
+                tenant_id: tenant_id.clone(),
+                role: snap.role_name,
+                missing_access: MissingAccessInfo {
+                    access_type: if denial.code == PolicyDenialCode::BranchNotAllowed {
+                        "branch_scope".to_string()
+                    } else {
+                        "permission".to_string()
+                    },
+                    required_permission: Some(denial.required_permission),
+                    resource: Some(denial.resource),
+                    action: Some(denial.action),
+                    current_role: Some(denial.role),
+                    required_roles: Vec::new(),
+                    tenant_id: Some(tenant_id),
+                    requested_branch: denial.branch_id.map(|b| b.to_string()),
+                    allowed_branches: allowed_branch_strs,
+                    endpoint: endpoint(),
+                    reason,
+                },
+                support_contact: contact,
+                support_guidance: guidance,
+            }
+        }
     }
 }
 
@@ -1143,15 +1175,32 @@ pub async fn list_role_policies(
         Some(resolve_request_tenant_id(Some(&req), &s_data).await)
     };
 
-    let mut policies = find_all_role_policies_in_db(&s_data.db)
-        .await
-        .unwrap_or_else(|_| Vec::new());
-    if policies.is_empty() {
+    let cached_policies = {
         let cache = s_data.cache.read().await;
-        policies = cache.list_role_policies(tenant_filter.as_deref());
-    } else if let Some(ref tf) = tenant_filter {
-        policies.retain(|p| normalize_tenant_id(&p.inner_content.tenant_id) == *tf);
-    }
+        if !cache.role_policies.is_empty() || cache.is_fully_loaded(ResourceName::PermissionResource) {
+            Some(cache.list_role_policies(tenant_filter.as_deref()))
+        } else {
+            None
+        }
+    };
+    let policies = match cached_policies {
+        Some(items) => items,
+        None => {
+            let mut db_items = find_all_role_policies_in_db(&s_data.db)
+                .await
+                .unwrap_or_else(|_| Vec::new());
+            if !db_items.is_empty() {
+                let mut cache = s_data.cache.write().await;
+                for pol in &db_items {
+                    cache.upsert_role_policy(pol.clone());
+                }
+            }
+            if let Some(ref tf) = tenant_filter {
+                db_items.retain(|p| normalize_tenant_id(&p.inner_content.tenant_id) == *tf);
+            }
+            db_items
+        }
+    };
 
     HttpResponse::Ok().json(serde_json::json!({
         "total": policies.len(),

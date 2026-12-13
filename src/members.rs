@@ -70,32 +70,91 @@ async fn load_enrichment_context(
     .await
 }
 
+fn member_source_key(res: &crate::resource::DatabaseResource) -> (i32, String, String) {
+    let id = res.id.unwrap_or(0);
+    let inner = res.inner_content.as_ref();
+    let vid = inner
+        .and_then(|v| {
+            narayani_core::extract_string_or_int(v.get("VehicleId"))
+                .or_else(|| narayani_core::extract_string_or_int(v.get("vehicleId")))
+        })
+        .unwrap_or_default();
+    let vnum = inner
+        .and_then(|v| {
+            v.get("VehicleNumber")
+                .or_else(|| v.get("vehicleNumber"))
+                .or_else(|| v.get("NormalizedVehicleNumber"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    (id, vid, vnum)
+}
+
 async fn load_members_for_query(
     query: &DashboardQuery,
     req: &HttpRequest,
     s_data: &Arc<ServerData>,
 ) -> DashboardMemberRows {
     let ctx = load_enrichment_context(query, req, s_data).await;
-    let total_users = crate::views::materialize_member_rows(s_data, &ctx, &ctx.total_users, false).await;
-    let total_active_users =
-        crate::views::materialize_member_rows(s_data, &ctx, &ctx.total_active_users, false).await;
-    let new_users = crate::views::materialize_member_rows(s_data, &ctx, &ctx.new_users, false).await;
-    let displaced_users =
-        crate::views::materialize_member_rows(s_data, &ctx, &ctx.scoped_displaced, false).await;
-    let inactive_year =
-        crate::views::materialize_member_rows(s_data, &ctx, &ctx.inactive_year, false).await;
+    let mut combined_sources: Vec<crate::resource::DatabaseResource> =
+        Vec::with_capacity(ctx.total_users.len() + ctx.scoped_displaced.len());
+    let mut key_to_idx: std::collections::HashMap<(i32, String, String), usize> =
+        std::collections::HashMap::with_capacity(ctx.total_users.len() + ctx.scoped_displaced.len());
+
+    for src in &ctx.total_users {
+        let key = member_source_key(src);
+        let idx = combined_sources.len();
+        key_to_idx.entry(key).or_insert(idx);
+        combined_sources.push(src.clone());
+    }
+    for src in &ctx.scoped_displaced {
+        let key = member_source_key(src);
+        if let std::collections::hash_map::Entry::Vacant(e) = key_to_idx.entry(key) {
+            let idx = combined_sources.len();
+            e.insert(idx);
+            combined_sources.push(src.clone());
+        }
+    }
+
+    let combined_rows =
+        crate::views::materialize_member_rows(s_data, &ctx, &combined_sources, false).await;
+
+    let project_bucket = |bucket: &[crate::resource::DatabaseResource]| -> Vec<MemberRowDto> {
+        let mut out = Vec::with_capacity(bucket.len());
+        for src in bucket {
+            if let Some(&idx) = key_to_idx.get(&member_source_key(src)) {
+                if let Some(row) = combined_rows.get(idx) {
+                    out.push(row.clone());
+                }
+            }
+        }
+        out
+    };
+
+    let total_users = if combined_rows.len() >= ctx.total_users.len()
+        && ctx.total_users.len() == combined_sources.len()
+    {
+        combined_rows.clone()
+    } else {
+        project_bucket(&ctx.total_users)
+    };
+    let total_active_users = project_bucket(&ctx.total_active_users);
+    let new_users = project_bucket(&ctx.new_users);
+    let displaced_users = project_bucket(&ctx.scoped_displaced);
+    let inactive_year = project_bucket(&ctx.inactive_year);
     let total_inactive_users = inactive_year.clone();
 
     DashboardMemberRows {
-        fiscal_year: ctx.fiscal_year,
-        fiscal_year_range: ctx.fiscal_year_range,
+        fiscal_year: ctx.buckets.fiscal_year.clone(),
+        fiscal_year_range: ctx.buckets.fiscal_year_range.clone(),
         total_users,
         total_active_users,
         new_users,
         displaced_users,
         inactive_year,
         total_inactive_users,
-        date: ctx.date,
+        date: ctx.buckets.date.clone(),
     }
 }
 
@@ -177,11 +236,12 @@ async fn respond_member_list(
     )
     .await;
     crate::views::ensure_reports_fresh_if_needed(s_data).await;
+    crate::views::ensure_all_billed_member_numbers_assigned(s_data).await;
 
     let etag = compute_members_etag(
         req,
         s_data,
-        "members/bucket/v1",
+        "members/bucket/v2",
         query.requested_sangh_branch(),
     )
     .await;
@@ -240,11 +300,12 @@ async fn respond_members_all(
     )
     .await;
     crate::views::ensure_reports_fresh_if_needed(&s_data).await;
+    crate::views::ensure_all_billed_member_numbers_assigned(&s_data).await;
 
     let etag = compute_members_etag(
         &req,
         &s_data,
-        "members/all/v1",
+        "members/all/v2",
         query.requested_sangh_branch(),
     )
     .await;

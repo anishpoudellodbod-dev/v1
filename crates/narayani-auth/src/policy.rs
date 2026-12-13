@@ -310,13 +310,22 @@ pub fn normalize_tenant_id(raw: &str) -> String {
 }
 
 pub fn is_super_admin_role(role: &str) -> bool {
-    let norm: String = role
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, '_' | '-' | ' '))
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    norm == "superadmin"
+    const TARGET: &[u8] = b"superadmin";
+    let mut idx = 0usize;
+    for ch in role.trim().chars() {
+        if matches!(ch, '_' | '-' | ' ') {
+            continue;
+        }
+        if !ch.is_ascii() {
+            return false;
+        }
+        let b = (ch as u8).to_ascii_lowercase();
+        if idx >= TARGET.len() || b != TARGET[idx] {
+            return false;
+        }
+        idx += 1;
+    }
+    idx == TARGET.len()
 }
 
 fn default_schema_version() -> String {
@@ -571,15 +580,54 @@ pub struct PolicyDenialDetail {
     pub allowed_branch_ids: Vec<i64>,
 }
 
+#[inline]
+fn action_token_eq(candidate: &str, target_upper: &str) -> bool {
+    let c = candidate.trim();
+    c.eq_ignore_ascii_case(target_upper) || c == action::WILDCARD
+}
+
+#[inline]
+fn tenant_id_eq(a: &str, b: &str) -> bool {
+    let at = a.trim();
+    let bt = b.trim();
+    if at.is_empty() && bt.is_empty() {
+        return true;
+    }
+    narayani_core::sangh_branch_token_matches(at, bt)
+}
+
+#[inline]
+fn is_system_immutable_blocked_norm(canon_res: &str, norm_act_upper: &str) -> bool {
+    catalog_entry_for(canon_res).is_some_and(|entry| {
+        entry.immutable_write_blocked
+            && matches!(
+                norm_act_upper,
+                action::CREATE | action::UPDATE | action::DELETE
+            )
+    })
+}
+
 fn action_map_matches(m: &BTreeMap<String, Vec<String>>, canon_res: &str, norm_act: &str) -> bool {
+    if let Some(acts) = m.get(canon_res) {
+        if acts.iter().any(|x| action_token_eq(x, norm_act)) {
+            return true;
+        }
+    }
+    if canon_res != action::WILDCARD {
+        if let Some(acts) = m.get(action::WILDCARD) {
+            if acts.iter().any(|x| action_token_eq(x, norm_act)) {
+                return true;
+            }
+        }
+    }
+    // Fallback for non-canonical casing keys if policy map wasn't normalized
     m.iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case(canon_res) || k.as_str() == action::WILDCARD)
-        .any(|(_, acts)| {
-            acts.iter().any(|x| {
-                let up = normalize_action_token(x);
-                up == norm_act || up == action::WILDCARD
-            })
+        .filter(|(k, _)| {
+            k.as_str() != canon_res
+                && k.as_str() != action::WILDCARD
+                && k.eq_ignore_ascii_case(canon_res)
         })
+        .any(|(_, acts)| acts.iter().any(|x| action_token_eq(x, norm_act)))
 }
 
 /// Evaluates `RolePermissionPolicy` and returns `None` when allowed or the exact denial reason.
@@ -590,27 +638,28 @@ pub fn evaluate_policy_denial(
     action_name: &str,
     branch: Option<i64>,
 ) -> Option<PolicyDenialDetail> {
-    let canon_res = resolve_catalog_resource_name(resource)
-        .unwrap_or_else(|| resource.trim())
-        .to_string();
-    let norm_act = normalize_action_token(action_name);
-    let required_permission = format!("{}:{}", canon_res, norm_act);
+    let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
+    let norm_act_owned = normalize_action_token(action_name);
+    let norm_act = norm_act_owned.as_str();
 
-    let detail = |code: PolicyDenialCode| PolicyDenialDetail {
-        code,
-        resource: canon_res.clone(),
-        action: norm_act.clone(),
-        required_permission: required_permission.clone(),
-        tenant_id: normalize_tenant_id(tenant),
-        role: p.role.clone(),
-        branch_id: branch,
-        allowed_branch_ids: p.branch_ids.clone(),
+    let detail = |code: PolicyDenialCode| {
+        let required_permission = format!("{}:{}", canon_res, norm_act);
+        PolicyDenialDetail {
+            code,
+            resource: canon_res.to_string(),
+            action: norm_act_owned.clone(),
+            required_permission,
+            tenant_id: normalize_tenant_id(tenant),
+            role: p.role.clone(),
+            branch_id: branch,
+            allowed_branch_ids: p.branch_ids.clone(),
+        }
     };
 
     if !p.status.eq_ignore_ascii_case("ACTIVE") {
         return Some(detail(PolicyDenialCode::PolicyInactive));
     }
-    if normalize_tenant_id(&p.tenant_id) != normalize_tenant_id(tenant) {
+    if !tenant_id_eq(&p.tenant_id, tenant) {
         return Some(detail(PolicyDenialCode::TenantMismatch));
     }
     if let Some(b) = branch {
@@ -618,13 +667,13 @@ pub fn evaluate_policy_denial(
             return Some(detail(PolicyDenialCode::BranchNotAllowed));
         }
     }
-    if is_system_immutable_blocked(&canon_res, &norm_act) {
+    if is_system_immutable_blocked_norm(canon_res, norm_act) {
         return Some(detail(PolicyDenialCode::SystemImmutableResource));
     }
-    if action_map_matches(&p.deny, &canon_res, &norm_act) {
+    if action_map_matches(&p.deny, canon_res, norm_act) {
         return Some(detail(PolicyDenialCode::ExplicitlyDenied));
     }
-    if !action_map_matches(&p.allow, &canon_res, &norm_act) {
+    if !action_map_matches(&p.allow, canon_res, norm_act) {
         return Some(detail(PolicyDenialCode::PermissionNotGranted));
     }
     None
@@ -948,5 +997,39 @@ mod tests {
         let denied_inactive = evaluate_policy_denial(&pol, "loadboard-sthaniya", "BillResource", "CREATE", Some(1))
             .expect("inactive policy should be denied");
         assert_eq!(denied_inactive.code, PolicyDenialCode::PolicyInactive);
+
+        // Empty tenant_id normalization parity & super admin bypass
+        assert!(tenant_id_eq("  ", ""));
+        assert!(tenant_id_eq("Loadboard sthaniya", "loadboard-sthaniya"));
+        assert!(!tenant_id_eq("", "loadboard-sthaniya"));
+    }
+
+    #[test]
+    fn perf_narayani_auth_hot_paths() {
+        let token = crate::create_jwt_with_role("admin@test.com", &narayani_core::Roles::Admin)
+            .expect("create jwt");
+        let pol = default_cashier_policy("loadboard-sthaniya", vec![1, 2], Some(1));
+        let store = crate::RevokedTokenStore::new();
+        let iters = 10_000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..iters {
+            let claims = crate::verify_jwt(&token).expect("cached verify jwt");
+            let revoked = store.is_revoked(&token);
+            assert!(!revoked);
+            sink = sink.wrapping_add(claims.sub.len());
+            sink = sink.wrapping_add(usize::from(
+                evaluate_policy_denial(&pol, "loadboard-sthaniya", "BillResource", "CREATE", Some(1))
+                    .is_none(),
+            ));
+        }
+        let elapsed = t0.elapsed();
+        assert!(std::hint::black_box(sink) > 0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-auth] verify_and_policy iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
     }
 }

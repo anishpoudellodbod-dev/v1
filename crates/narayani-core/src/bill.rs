@@ -51,45 +51,74 @@ pub fn is_bill_ignored(inner: &Value) -> bool {
 
 /// Canonical bill status classifier shared across views, analytics, dashboard, and rollback.
 pub fn resolve_bill_status(inner: &Value) -> BillStatusInfo {
-    if is_bill_ignored(inner) {
-        let explicit = s_trimmed_non_empty(inner.get("status"));
-        let status = match explicit {
-            Some(s) => s.to_ascii_uppercase(),
-            None => inner
-                .get("auditHistory")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().rev().find_map(|e| {
-                        let a = e.get("action").and_then(Value::as_str)?.trim();
-                        if a.eq_ignore_ascii_case("CANCELLED")
-                            || a.eq_ignore_ascii_case("CANCELED")
-                            || a.eq_ignore_ascii_case("VOID")
-                        {
-                            Some(a.to_ascii_uppercase())
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or_else(|| "CANCELLED".to_string()),
-        };
-        return BillStatusInfo {
-            status,
-            is_paid: false,
-            is_ignored: true,
-            is_unpaid: false,
-        };
+    let explicit = s_trimmed_non_empty(inner.get("status"));
+    if let Some(s) = explicit {
+        if s.eq_ignore_ascii_case("DELETED")
+            || s.eq_ignore_ascii_case("AMENDED")
+            || s.eq_ignore_ascii_case("ROLLED_BACK")
+            || s.eq_ignore_ascii_case("CANCELLED")
+            || s.eq_ignore_ascii_case("CANCELED")
+            || s.eq_ignore_ascii_case("VOID")
+        {
+            return BillStatusInfo {
+                status: if s == "DELETED"
+                    || s == "AMENDED"
+                    || s == "ROLLED_BACK"
+                    || s == "CANCELLED"
+                    || s == "CANCELED"
+                    || s == "VOID"
+                {
+                    s.to_string()
+                } else {
+                    s.to_ascii_uppercase()
+                },
+                is_paid: false,
+                is_ignored: true,
+                is_unpaid: false,
+            };
+        }
     }
 
-    let raw_status = s_trimmed_non_empty(inner.get("status")).unwrap_or("PAID");
-    let up = raw_status.to_ascii_uppercase();
-    let is_paid = up == "PAID";
-    let is_unpaid = matches!(up.as_str(), "UNPAID" | "PENDING" | "DUE" | "PARTIAL" | "ACTIVE");
-    BillStatusInfo {
-        status: up,
-        is_paid,
-        is_ignored: false,
-        is_unpaid,
+    if let Some(history) = inner.get("auditHistory").and_then(Value::as_array) {
+        let audit_ignored = history.iter().rev().find_map(|entry| {
+            let a = entry.get("action").and_then(Value::as_str)?.trim();
+            if a.eq_ignore_ascii_case("CANCELLED")
+                || a.eq_ignore_ascii_case("CANCELED")
+                || a.eq_ignore_ascii_case("VOID")
+            {
+                Some(a.to_ascii_uppercase())
+            } else {
+                None
+            }
+        });
+        if let Some(audit_status) = audit_ignored {
+            return BillStatusInfo {
+                status: explicit.map(|s| s.to_ascii_uppercase()).unwrap_or(audit_status),
+                is_paid: false,
+                is_ignored: true,
+                is_unpaid: false,
+            };
+        }
+    }
+
+    match explicit {
+        None | Some("PAID") => BillStatusInfo {
+            status: "PAID".to_string(),
+            is_paid: true,
+            is_ignored: false,
+            is_unpaid: false,
+        },
+        Some(raw) => {
+            let up = raw.to_ascii_uppercase();
+            let is_paid = up == "PAID";
+            let is_unpaid = matches!(up.as_str(), "UNPAID" | "PENDING" | "DUE" | "PARTIAL" | "ACTIVE");
+            BillStatusInfo {
+                status: up,
+                is_paid,
+                is_ignored: false,
+                is_unpaid,
+            }
+        }
     }
 }
 

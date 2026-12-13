@@ -1896,5 +1896,63 @@ mod tests {
             vec!["Fallback Truck".to_string()]
         );
     }
+
+    #[test]
+    fn test_tenant_settings_map_and_vat_arrears_evaluation() {
+        let s1 = DatabaseResource {
+            id: Some(1),
+            resource_name: Some(narayani_core::ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "sanghBranch": "Loadboard sthaniya",
+                "billing": {
+                    "vat": { "enabled": true, "rate": 13.0, "billingEntityIds": ["1"] },
+                    "arrears": { "monthlyPaid": { "enabled": true, "fiscalYear": "2083/84", "feeHeadId": "148" } }
+                },
+                "fiscalYear": { "active": "2083/84" }
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        };
+        let (by_tenant, default_s) = build_tenant_settings_map([&s1]);
+        assert!(by_tenant.contains_key("loadboard-sthaniya"));
+        assert_eq!(default_s.billing.arrears.monthly_paid.fee_head_id.as_deref(), Some("148"));
+
+        let items = vec![serde_json::json!({ "amount": 1000.0, "billingEntityId": "1" })];
+        let vat = calculate_vat(&default_s.billing.vat, &items, 0.0);
+        assert_eq!(vat.vat_amount, 130.0);
+        assert_eq!(vat.total, 1130.0);
+    }
+
+    #[test]
+    fn perf_narayani_settings_hot_paths() {
+        let s1 = DatabaseResource {
+            id: Some(1),
+            resource_name: Some(narayani_core::ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "sanghBranch": "Loadboard sthaniya",
+                "billing": { "vat": { "enabled": true, "rate": 13.0, "billingEntityIds": ["1"] } },
+                "fiscalYear": { "active": "2083/84" }
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        };
+        let (_, cfg) = build_tenant_settings_map([&s1]);
+        let items = vec![serde_json::json!({ "amount": 1000.0, "billingEntityId": "1" })];
+        let iters = 10_000usize;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0.0f64;
+        for _ in 0..iters {
+            let v = calculate_vat(&cfg.billing.vat, &items, 0.0);
+            acc += v.total;
+        }
+        let elapsed = t0.elapsed();
+        assert!(acc > 0.0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-settings] vat_and_settings iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
+    }
 }
 

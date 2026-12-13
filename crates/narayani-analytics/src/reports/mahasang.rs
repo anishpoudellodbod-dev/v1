@@ -209,7 +209,7 @@ pub fn build_mahasang_rows_with_context(
                 .then_some(caller.tenant_sangh_branch.as_deref())
                 .flatten()
         });
-    let cand_ids = index.candidate_ids(candidate_tenant, effective_fy.as_deref(), None, None, None);
+    let cand_ids = index.candidate_ids_vec(candidate_tenant, effective_fy.as_deref(), None, None, None);
     let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<narayani_storage::ProjectedReceipt>>> =
         match &cand_ids {
             Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
@@ -541,22 +541,32 @@ pub fn build_mahasang_rows_with_context(
             let Some(ref sq) = search_q else {
                 return true;
             };
-            normalize_key(&agg.row.vehicle_number).contains(sq)
-                || normalize_key(&agg.row.previous_vehicle_number).contains(sq)
-                || normalize_key(&agg.row.owner_name).contains(sq)
-                || normalize_key(&agg.row.operator_name).contains(sq)
-                || normalize_key(&agg.row.owner_phone).contains(sq)
-                || normalize_key(&agg.row.receipt_number).contains(sq)
+            (!agg.row.vehicle_number.is_empty() && normalize_key(&agg.row.vehicle_number).contains(sq))
+                || (!agg.row.previous_vehicle_number.is_empty()
+                    && normalize_key(&agg.row.previous_vehicle_number).contains(sq))
+                || (!agg.row.owner_name.is_empty() && normalize_key(&agg.row.owner_name).contains(sq))
+                || (!agg.row.operator_name.is_empty()
+                    && normalize_key(&agg.row.operator_name).contains(sq))
+                || (!agg.row.owner_phone.is_empty()
+                    && normalize_key(&agg.row.owner_phone).contains(sq))
+                || (!agg.row.receipt_number.is_empty()
+                    && normalize_key(&agg.row.receipt_number).contains(sq))
                 || agg
                     .all_receipt_numbers
                     .iter()
-                    .any(|rn| normalize_key(rn).contains(sq))
-                || normalize_key(&agg.row.vehicle_type).contains(sq)
-                || normalize_key(&agg.row.note).contains(sq)
-                || agg.all_notes.iter().any(|n| normalize_key(n).contains(sq))
+                    .any(|rn| !rn.is_empty() && normalize_key(rn).contains(sq))
+                || (!agg.row.vehicle_type.is_empty()
+                    && normalize_key(&agg.row.vehicle_type).contains(sq))
+                || (!agg.row.note.is_empty() && normalize_key(&agg.row.note).contains(sq))
+                || agg
+                    .all_notes
+                    .iter()
+                    .any(|n| !n.is_empty() && normalize_key(n).contains(sq))
                 || search_plate.as_ref().is_some_and(|sp| {
-                    normalize_vehicle_search(&agg.row.vehicle_number).contains(sp)
-                        || normalize_vehicle_search(&agg.row.previous_vehicle_number).contains(sp)
+                    (!agg.row.vehicle_number.is_empty()
+                        && normalize_vehicle_search(&agg.row.vehicle_number).contains(sp))
+                        || (!agg.row.previous_vehicle_number.is_empty()
+                            && normalize_vehicle_search(&agg.row.previous_vehicle_number).contains(sp))
                 })
         })
         .collect();

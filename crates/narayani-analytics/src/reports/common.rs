@@ -131,12 +131,12 @@ pub struct PaginationMeta {
     pub total_pages: usize,
 }
 
-pub fn paginate<T: Clone>(
+pub fn paginate_slice<T>(
     items: &[T],
     page: usize,
     page_size: usize,
     max_page_size: usize,
-) -> (Vec<T>, PaginationMeta) {
+) -> (&[T], PaginationMeta) {
     let total = items.len();
     let page_size = page_size.clamp(1, max_page_size.max(1));
     let page = page.max(1);
@@ -147,10 +147,10 @@ pub fn paginate<T: Clone>(
     };
     let start = (page - 1).saturating_mul(page_size);
     let slice = if start >= total {
-        Vec::new()
+        &items[0..0]
     } else {
-        let end = (start + page_size).min(total);
-        items[start..end].to_vec()
+        let end = start.saturating_add(page_size).min(total);
+        &items[start..end]
     };
     (
         slice,
@@ -161,6 +161,16 @@ pub fn paginate<T: Clone>(
             total_pages,
         },
     )
+}
+
+pub fn paginate<T: Clone>(
+    items: &[T],
+    page: usize,
+    page_size: usize,
+    max_page_size: usize,
+) -> (Vec<T>, PaginationMeta) {
+    let (slice, meta) = paginate_slice(items, page, page_size, max_page_size);
+    (slice.to_vec(), meta)
 }
 
 #[inline]

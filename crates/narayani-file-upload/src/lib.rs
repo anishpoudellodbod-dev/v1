@@ -632,4 +632,27 @@ mod tests {
 
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
+
+    #[test]
+    fn perf_narayani_file_upload_hot_paths() {
+        let data = b"hello benchmark upload payload 0123456789";
+        let iters = 10_000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0usize;
+        for i in 0..iters {
+            let fname = if i & 1 == 0 { "receipt-1.pdf" } else { "photo-2.png" };
+            sink += usize::from(is_safe_stored_filename(fname));
+            if let Ok(parsed) = parse_upload_payload(Some("text/plain"), Some(fname), data) {
+                sink += parsed.data.len();
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(sink > 0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-file-upload] validate_and_parse iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
+    }
 }

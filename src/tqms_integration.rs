@@ -1058,11 +1058,98 @@ fn extract_vehicle_type_str(val: &Value) -> Option<String> {
     None
 }
 
-struct VehicleTypeLookups {
+struct VehicleTypeBaseLookups {
     by_type_name: HashMap<String, Value>,
     category_by_type_name: HashMap<String, (Option<Value>, Option<String>)>,
-    category_lookup: narayani_core::VehicleCategoryLookup,
+}
+
+struct VehicleTypeLookups {
+    tqms_by_type_name: HashMap<String, Value>,
+    base: Arc<VehicleTypeBaseLookups>,
+    category_lookup: Arc<narayani_core::VehicleCategoryLookup>,
     tenant_branch: Option<String>,
+}
+
+type VehicleTypeBaseCacheKey = (u64, String, u64, usize, u64, usize);
+static VEHICLE_TYPE_BASE_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<HashMap<VehicleTypeBaseCacheKey, Arc<VehicleTypeBaseLookups>>>,
+> = std::sync::OnceLock::new();
+
+struct TqmsHistAliasIndex {
+    chains: Vec<(Vec<String>, Vec<String>)>,
+    hist_vid_aliases: HashMap<String, HashSet<String>>,
+    hist_norm_aliases: HashMap<String, HashSet<String>>,
+}
+
+type TqmsHistAliasCacheKey = (u64, u64, usize);
+static TQMS_HIST_ALIAS_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<HashMap<TqmsHistAliasCacheKey, Arc<TqmsHistAliasIndex>>>,
+> = std::sync::OnceLock::new();
+
+fn get_or_build_tqms_hist_aliases(cache: &crate::cache::Cache) -> Arc<TqmsHistAliasIndex> {
+    let hist_len = cache
+        .cache
+        .get(&ResourceName::VehicleHistoryResource)
+        .map_or(0, |m| m.len());
+    let key: TqmsHistAliasCacheKey = (
+        cache.instance_id(),
+        cache.resource_version(ResourceName::VehicleHistoryResource),
+        hist_len,
+    );
+    let lock = TQMS_HIST_ALIAS_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    if let Ok(guard) = lock.read() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+
+    let mut chains = Vec::new();
+    let mut hist_vid_aliases: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut hist_norm_aliases: HashMap<String, HashSet<String>> = HashMap::new();
+    let histories = cache
+        .read_all(crate::resource::ResourceName::VehicleHistoryResource)
+        .unwrap_or_default();
+    for hist in histories {
+        let Some(inner) = hist.inner_content.as_ref() else {
+            continue;
+        };
+        let (_, h_vids, h_norms) =
+            crate::vehicle_history::extract_all_identifiers_from_history(inner);
+        for vid in &h_vids {
+            hist_vid_aliases
+                .entry(vid.clone())
+                .or_default()
+                .extend(h_vids.iter().cloned());
+            hist_norm_aliases
+                .entry(vid.clone())
+                .or_default()
+                .extend(h_norms.iter().cloned());
+        }
+        for n in &h_norms {
+            hist_vid_aliases
+                .entry(n.clone())
+                .or_default()
+                .extend(h_vids.iter().cloned());
+            hist_norm_aliases
+                .entry(n.clone())
+                .or_default()
+                .extend(h_norms.iter().cloned());
+        }
+        chains.push((h_vids, h_norms));
+    }
+
+    let built = Arc::new(TqmsHistAliasIndex {
+        chains,
+        hist_vid_aliases,
+        hist_norm_aliases,
+    });
+    if let Ok(mut guard) = lock.write() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&built));
+    }
+    built
 }
 
 fn build_vehicle_type_lookups(
@@ -1070,17 +1157,47 @@ fn build_vehicle_type_lookups(
     tenant: Option<&narayani_core::TenantContext>,
     tqms_items: &[Value],
 ) -> VehicleTypeLookups {
-    let mut by_type_name: HashMap<String, Value> = HashMap::new();
-    let mut category_by_type_name: HashMap<String, (Option<Value>, Option<String>)> = HashMap::new();
-
+    let mut tqms_by_type_name: HashMap<String, Value> = HashMap::new();
     for item in tqms_items {
         if let (Some(vt), Some(vtid)) = (
             extract_vehicle_type_str(item),
             extract_valid_vehicle_type_id(item),
         ) {
-            by_type_name.entry(vt.to_ascii_lowercase()).or_insert(vtid);
+            tqms_by_type_name.entry(vt.to_ascii_lowercase()).or_insert(vtid);
         }
     }
+
+    let veh_len = cache
+        .cache
+        .get(&ResourceName::VehicleResource)
+        .map_or(0, |m| m.len());
+    let cat_len = cache
+        .cache
+        .get(&ResourceName::VehicleCategoryResource)
+        .map_or(0, |m| m.len());
+    let cache_key: VehicleTypeBaseCacheKey = (
+        cache.instance_id(),
+        format!("{tenant:?}"),
+        cache.resource_version(ResourceName::VehicleResource),
+        veh_len,
+        cache.resource_version(ResourceName::VehicleCategoryResource),
+        cat_len,
+    );
+    let base_lock =
+        VEHICLE_TYPE_BASE_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    if let Ok(guard) = base_lock.read() {
+        if let Some(base) = guard.get(&cache_key) {
+            return VehicleTypeLookups {
+                tqms_by_type_name,
+                base: Arc::clone(base),
+                category_lookup: Arc::clone(&cache.derived().category_lookup),
+                tenant_branch: tenant.and_then(|ctx| ctx.sangh_branch().map(String::from)),
+            };
+        }
+    }
+
+    let mut by_type_name: HashMap<String, Value> = HashMap::new();
+    let mut category_by_type_name: HashMap<String, (Option<Value>, Option<String>)> = HashMap::new();
 
     let vehicles_res = match tenant {
         Some(ctx) => cache.read_all_scoped(VehicleResource, ctx),
@@ -1168,10 +1285,21 @@ fn build_vehicle_type_lookups(
         }
     }
 
-    VehicleTypeLookups {
+    let base = Arc::new(VehicleTypeBaseLookups {
         by_type_name,
         category_by_type_name,
-        category_lookup: cache.derived().category_lookup.clone(),
+    });
+    if let Ok(mut guard) = base_lock.write() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(cache_key, Arc::clone(&base));
+    }
+
+    VehicleTypeLookups {
+        tqms_by_type_name,
+        base,
+        category_lookup: Arc::clone(&cache.derived().category_lookup),
         tenant_branch: tenant.and_then(|ctx| ctx.sangh_branch().map(String::from)),
     }
 }
@@ -1185,14 +1313,18 @@ fn annotate_vehicle_type_and_category(
     let vt_lower = (!raw_vt.is_empty()).then(|| raw_vt.to_ascii_lowercase());
     let cat_entry = vt_lower
         .as_ref()
-        .and_then(|k| lookups.category_by_type_name.get(k));
+        .and_then(|k| lookups.base.category_by_type_name.get(k));
 
     let resolved_vtid = extract_valid_vehicle_type_id(item)
         .or_else(|| peer_type_id.cloned())
         .or_else(|| {
-            vt_lower
-                .as_ref()
-                .and_then(|k| lookups.by_type_name.get(k).cloned())
+            vt_lower.as_ref().and_then(|k| {
+                lookups
+                    .tqms_by_type_name
+                    .get(k)
+                    .or_else(|| lookups.base.by_type_name.get(k))
+                    .cloned()
+            })
         })
         .or_else(|| cat_entry.and_then(|(cid, _)| cid.clone()));
 
@@ -1259,10 +1391,32 @@ fn record_bill_stat(map: &mut HashMap<String, (i32, usize)>, key: String, bill_i
     }
 }
 
+type ValidBillIndexCacheKey = (u64, String, u64, usize);
+static VALID_BILL_INDEX_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<HashMap<ValidBillIndexCacheKey, Arc<ValidBillIndex>>>,
+> = std::sync::OnceLock::new();
+
 fn build_valid_bill_index(
     cache: &crate::cache::Cache,
     tenant: Option<&narayani_core::TenantContext>,
-) -> ValidBillIndex {
+) -> Arc<ValidBillIndex> {
+    let bill_len = cache
+        .cache
+        .get(&ResourceName::BillResource)
+        .map_or(0, |m| m.len());
+    let cache_key: ValidBillIndexCacheKey = (
+        cache.instance_id(),
+        format!("{tenant:?}"),
+        cache.resource_version(ResourceName::BillResource),
+        bill_len,
+    );
+    let lock = VALID_BILL_INDEX_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    if let Ok(guard) = lock.read() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return Arc::clone(hit);
+        }
+    }
+
     let mut by_vid: HashMap<String, (i32, usize)> = HashMap::new();
     let mut by_plate: HashMap<String, (i32, usize)> = HashMap::new();
 
@@ -1298,7 +1452,14 @@ fn build_valid_bill_index(
         }
     }
 
-    ValidBillIndex { by_vid, by_plate }
+    let built = Arc::new(ValidBillIndex { by_vid, by_plate });
+    if let Ok(mut guard) = lock.write() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(cache_key, Arc::clone(&built));
+    }
+    built
 }
 
 fn lookup_valid_bill_stats(
@@ -1513,21 +1674,13 @@ fn merge_and_annotate_vehicle_results_scoped(
         }
     }
 
-    // Broaden billing <-> TQMS cross-matching across cached VehicleHistoryResource links
-    let mut hist_vid_aliases: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut hist_norm_aliases: HashMap<String, HashSet<String>> = HashMap::new();
-    let histories = cache
-        .read_all(crate::resource::ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
+    let tqms_hist = get_or_build_tqms_hist_aliases(cache);
+    let hist_vid_aliases = &tqms_hist.hist_vid_aliases;
+    let hist_norm_aliases = &tqms_hist.hist_norm_aliases;
     let derived = cache.derived();
     let latest_plate_index =
         derived.history_latest_for_tenant(tenant.and_then(|t| t.sangh_branch()));
-    for hist in histories {
-        let Some(inner) = hist.inner_content.as_ref() else {
-            continue;
-        };
-        let (_, h_vids, h_norms) =
-            crate::vehicle_history::extract_all_identifiers_from_history(inner);
+    for (h_vids, h_norms) in &tqms_hist.chains {
         if h_vids.iter().any(|id| tqms_ids.contains(id))
             || h_norms.iter().any(|n| tqms_norms.contains(n))
         {
@@ -1539,26 +1692,6 @@ fn merge_and_annotate_vehicle_results_scoped(
         {
             cache_ids.extend(h_vids.iter().cloned());
             cache_norms.extend(h_norms.iter().cloned());
-        }
-        for vid in &h_vids {
-            hist_vid_aliases
-                .entry(vid.clone())
-                .or_default()
-                .extend(h_vids.iter().cloned());
-            hist_norm_aliases
-                .entry(vid.clone())
-                .or_default()
-                .extend(h_norms.iter().cloned());
-        }
-        for n in &h_norms {
-            hist_vid_aliases
-                .entry(n.clone())
-                .or_default()
-                .extend(h_vids.iter().cloned());
-            hist_norm_aliases
-                .entry(n.clone())
-                .or_default()
-                .extend(h_norms.iter().cloned());
         }
     }
 
@@ -1835,26 +1968,29 @@ pub async fn search_vehicles(
         ensure_tqms_vehicles_in_cache_and_db(&s_data, &tqms_items).await;
     }
 
-    for res_name in [
-        crate::resource::ResourceName::VehicleHistoryResource,
-        crate::resource::ResourceName::BillResource,
-        crate::resource::ResourceName::VehicleCategoryResource,
-    ] {
-        let needs_load = {
-            let cache_r = s_data.cache.read().await;
+    let cold_tables: Vec<crate::resource::ResourceName> = {
+        let cache_r = s_data.cache.read().await;
+        [
+            crate::resource::ResourceName::VehicleHistoryResource,
+            crate::resource::ResourceName::BillResource,
+            crate::resource::ResourceName::VehicleCategoryResource,
+        ]
+        .into_iter()
+        .filter(|&res_name| {
             let is_empty = cache_r.read_all(res_name).map(|v| v.is_empty()).unwrap_or(true);
             !cache_r.is_fully_loaded(res_name) && is_empty
-        };
-        if needs_load {
-            if let Ok(items) = s_data.db.read_all_resource(res_name).await {
-                let mut cache_w = s_data.cache.write().await;
-                for item in items {
-                    if let Some(id) = item.id {
-                        cache_w.write(res_name, id, item);
-                    }
+        })
+        .collect()
+    };
+    for res_name in cold_tables {
+        if let Ok(items) = s_data.db.read_all_resource(res_name).await {
+            let mut cache_w = s_data.cache.write().await;
+            for item in items {
+                if let Some(id) = item.id {
+                    cache_w.write(res_name, id, item);
                 }
-                cache_w.mark_fully_loaded(res_name);
             }
+            cache_w.mark_fully_loaded(res_name);
         }
     }
 

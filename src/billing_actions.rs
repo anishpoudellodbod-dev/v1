@@ -3684,6 +3684,7 @@ pub async fn modify_bill(
     new_resource.id = Some(new_id);
     s_data.cache.write().await.write(ResourceName::BillResource, new_id, new_resource.clone());
     crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, new_id, false).await;
+    let _ = crate::views::ensure_member_number_for_bill(&s_data, &new_resource).await;
     dispatch_bill_payment_webhook(&s_data, &new_resource, LODBOD_EVENT_PAYMENT_CHANGED, false).await;
 
     // Record audit log

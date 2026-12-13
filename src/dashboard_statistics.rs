@@ -49,6 +49,15 @@ fn compact_db_vehicle(resource: DatabaseResource) -> Option<DatabaseResource> {
     })
 }
 
+pub(crate) fn try_get_cached_db_vehicles(
+    s_data: &Arc<ServerData>,
+) -> Option<Arc<Vec<DatabaseResource>>> {
+    let db_key = Arc::as_ptr(&s_data.db) as usize;
+    DB_VEHICLES_CACHE
+        .get()
+        .and_then(|lock| lock.read().ok().and_then(|g| g.get(&db_key).cloned()))
+}
+
 pub(crate) async fn get_cached_db_vehicles(s_data: &Arc<ServerData>) -> Arc<Vec<DatabaseResource>> {
     let db_key = Arc::as_ptr(&s_data.db) as usize;
     let cache_lock = DB_VEHICLES_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
@@ -106,14 +115,14 @@ fn dashboard_stats_etag(
     req: &actix_web::HttpRequest,
     extra: &str,
 ) -> String {
-    let ver = format!(
-        "v{}:{}:{}:{}:{}",
-        cache.global_version(),
-        cache.resource_version(ResourceName::VehicleResource),
-        cache.resource_version(ResourceName::BillResource),
-        cache.resource_version(ResourceName::MemberResource),
-        cache.resource_version(ResourceName::SettingResource),
-    );
+    let ver = cache.resources_version_fingerprint(&[
+        ResourceName::VehicleResource,
+        ResourceName::BillResource,
+        ResourceName::MemberResource,
+        ResourceName::SettingResource,
+        ResourceName::VehicleHistoryResource,
+        ResourceName::BillingRuleResource,
+    ]);
     let today = current_date().to_string();
     let t_key = format!("{tenant_ctx:?}");
     let qfp = crate::http_cache::query_fingerprint(req);
@@ -126,6 +135,27 @@ pub async fn get_dashboard_statistics(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let q = query.into_inner();
+    if let Some(db_vehicles) = try_get_cached_db_vehicles(&s_data) {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+            &req,
+            &cache,
+            q.requested_sangh_branch(),
+        );
+        let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, "");
+        if crate::http_cache::if_none_match_matches(&req, &etag) {
+            return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
+        }
+        let stats = compute_statistics_with_query_and_tenant(
+            &q,
+            &cache,
+            &db_vehicles,
+            current_date(),
+            &tenant_ctx,
+        );
+        return crate::http_cache::json_response_with_etag(&req, &etag, &stats);
+    }
+
     {
         let cache = s_data.cache.read().await;
         let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
@@ -172,6 +202,27 @@ pub async fn get_dashboard_statistics_by_fy(
     };
     let effective_query = query.into_inner().with_path_fiscal_year(requested);
     let path_tag = effective_query.fiscal_year.as_deref().unwrap_or("").to_string();
+
+    if let Some(db_vehicles) = try_get_cached_db_vehicles(&s_data) {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+            &req,
+            &cache,
+            effective_query.requested_sangh_branch(),
+        );
+        let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, &path_tag);
+        if crate::http_cache::if_none_match_matches(&req, &etag) {
+            return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
+        }
+        let stats = compute_statistics_with_query_and_tenant(
+            &effective_query,
+            &cache,
+            &db_vehicles,
+            current_date(),
+            &tenant_ctx,
+        );
+        return crate::http_cache::json_response_with_etag(&req, &etag, &stats);
+    }
 
     {
         let cache = s_data.cache.read().await;

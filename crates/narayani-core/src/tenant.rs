@@ -22,6 +22,76 @@ pub fn normalize_tenant_slug(value: &str) -> String {
     slug
 }
 
+/// Streams canonical tenant slug bytes on the stack for zero-allocation slug equality checks.
+struct SlugByteIter<'a> {
+    chars: std::str::Chars<'a>,
+    prev_dash: bool,
+    emitted_any: bool,
+    pending_alnum: Option<u8>,
+}
+
+impl<'a> SlugByteIter<'a> {
+    fn new(raw: &'a str) -> Self {
+        let mut trimmed = raw.trim();
+        // Strip leading non-alphanumeric chars so trailing hyphens don't arise from leading noise,
+        // and strip trailing non-alphanumeric chars so trailing hyphens never get emitted!
+        trimmed = trimmed.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        Self {
+            chars: trimmed.chars(),
+            prev_dash: false,
+            emitted_any: false,
+            pending_alnum: None,
+        }
+    }
+}
+
+impl Iterator for SlugByteIter<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        if let Some(b) = self.pending_alnum.take() {
+            self.prev_dash = false;
+            self.emitted_any = true;
+            return Some(b);
+        }
+        for ch in self.chars.by_ref() {
+            if ch.is_ascii_alphanumeric() {
+                let lower = ch.to_ascii_lowercase() as u8;
+                if self.prev_dash {
+                    self.pending_alnum = Some(lower);
+                    self.prev_dash = false;
+                    self.emitted_any = true;
+                    return Some(b'-');
+                }
+                self.emitted_any = true;
+                return Some(lower);
+            } else if self.emitted_any && !self.prev_dash {
+                self.prev_dash = true;
+            }
+        }
+        None
+    }
+}
+
+/// Zero-allocation comparison equivalent to `normalize_tenant_slug(a) == normalize_tenant_slug(b)`.
+pub fn normalized_slug_eq(left: &str, right: &str) -> bool {
+    let mut a = SlugByteIter::new(left);
+    let mut b = SlugByteIter::new(right);
+    let mut non_empty = false;
+    loop {
+        match (a.next(), b.next()) {
+            (Some(ca), Some(cb)) => {
+                if ca != cb {
+                    return false;
+                }
+                non_empty = true;
+            }
+            (None, None) => return non_empty,
+            _ => return false,
+        }
+    }
+}
+
 /// Compare two single sanghBranch tokens using trimmed case-insensitive match or normalized slug match.
 pub fn sangh_branch_token_matches(left: &str, right: &str) -> bool {
     let left_trimmed = left.trim();
@@ -32,9 +102,7 @@ pub fn sangh_branch_token_matches(left: &str, right: &str) -> bool {
     if left_trimmed.eq_ignore_ascii_case(right_trimmed) {
         return true;
     }
-    let left_slug = normalize_tenant_slug(left_trimmed);
-    let right_slug = normalize_tenant_slug(right_trimmed);
-    !left_slug.is_empty() && left_slug == right_slug
+    normalized_slug_eq(left_trimmed, right_trimmed)
 }
 
 /// Check whether `candidate_branch` matches any comma/semicolon-separated entry in `allowed_branches`.
@@ -154,19 +222,31 @@ pub fn extract_sangh_branches_from_value(value: &Value) -> Vec<String> {
 /// Extract direct sanghBranch from a JSON payload case-insensitively (`sanghBranch`, `SanghBranch`, `sangh_branch`, `sthaniyaBranch`, `SthaniyaBranch`, `sthaniya_branch`, or nested `data` / `integrations.tqms`), without looking into `Owners`.
 pub fn extract_direct_sangh_branch_from_value(value: &Value) -> Option<String> {
     let obj = value.as_object()?;
-    for target_key in [
-        "sanghbranch",
+    for exact_key in [
+        "sanghBranch",
+        "SanghBranch",
         "sangh_branch",
-        "sthaniyabranch",
+        "sthaniyaBranch",
+        "SthaniyaBranch",
         "sthaniya_branch",
     ] {
-        for (k, v) in obj {
-            if k.eq_ignore_ascii_case(target_key) {
-                if let Some(s) = v.as_str() {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_string());
-                    }
+        if let Some(s) = obj.get(exact_key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    for (k, v) in obj {
+        if k.eq_ignore_ascii_case("sanghbranch")
+            || k.eq_ignore_ascii_case("sangh_branch")
+            || k.eq_ignore_ascii_case("sthaniyabranch")
+            || k.eq_ignore_ascii_case("sthaniya_branch")
+        {
+            if let Some(s) = v.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
                 }
             }
         }
@@ -557,8 +637,30 @@ impl TenantContext {
         if self.is_unrestricted_all_branches() {
             return true;
         }
+        if let Some(col_branch) = resource.sangh_branch.as_deref() {
+            let trimmed = col_branch.trim();
+            if !trimmed.is_empty() {
+                return self.allows_branch_list(trimmed);
+            }
+        }
         let branch = extract_sangh_branch_from_resource(resource);
-        self.allows_branch(branch.as_deref())
+        branch
+            .as_deref()
+            .is_some_and(|b| self.allows_branch_list(b))
+    }
+
+    #[inline]
+    fn allows_branch_list(&self, row_branches: &str) -> bool {
+        match self {
+            Self::SuperAdmin | Self::AllBranches => true,
+            Self::SuperAdminScoped(allowed)
+            | Self::AllBranchesScoped(allowed)
+            | Self::Tenant(allowed) => row_branches
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .any(|b| sangh_branch_list_matches(allowed, b)),
+        }
     }
 
     /// Resolve and validate the `sangh_branch` to stamp on a write/create/update payload.

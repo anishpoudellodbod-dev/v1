@@ -119,76 +119,123 @@ impl VehicleState {
         !self.is_provincial()
     }
 
-    /// Parses a province/state identifier (used when the plate has 5 components or explicit province markers).
-    pub fn parse_provincial(s: &str) -> Result<Self, VehicleParseError> {
-        let normalized = normalize_token(s)
-            .ok_or_else(|| VehicleParseError::InvalidStateOrZone(s.to_string()))?;
-        match normalized.as_str() {
-            // Province 1 / Koshi
+    /// Zero-allocation stack-buffer parser for provincial states.
+    fn parse_provincial_opt(s: &str) -> Option<Self> {
+        Self::parse_provincial_tokens_opt(&[s])
+    }
+
+    fn parse_provincial_tokens_opt(tokens: &[&str]) -> Option<Self> {
+        let mut buf = [0u8; 32];
+        let mut len = 0usize;
+        for part in tokens {
+            for c in part.trim().chars() {
+                if c.is_ascii_alphanumeric() {
+                    if len >= buf.len() {
+                        return None;
+                    }
+                    buf[len] = (c as u8).to_ascii_uppercase();
+                    len += 1;
+                } else if c == '-' || c.is_whitespace() {
+                    continue;
+                } else {
+                    return None;
+                }
+            }
+        }
+        if len == 0 {
+            return None;
+        }
+        let normalized = std::str::from_utf8(&buf[..len]).ok()?;
+        match normalized {
             "P1" | "PROVINCE1" | "PRADESH1" | "STATE1" | "PROVINCE01" | "PRADESH01" | "STATE01"
             | "KOPRA" | "KOSHIPRA" | "KOSHIPRADESH" | "KOSHIPROVINCE" | "KOSHISTATE" | "KOSHI" => {
-                Ok(Self::P1)
+                Some(Self::P1)
             }
-
-            // Province 2 / Madhesh
             "P2" | "PROVINCE2" | "PRADESH2" | "STATE2" | "PROVINCE02" | "PRADESH02" | "STATE02"
             | "MAPRA" | "MADHESHPRA" | "MADHESHPRADESH" | "MADHESHPROVINCE" | "MADHESHSTATE"
             | "MADHESH" | "MADESHPRA" | "MADESHPRADESH" | "MADESHPROVINCE" | "MADESH" => {
-                Ok(Self::P2)
+                Some(Self::P2)
             }
-
-            // Province 3 / Bagmati
             "P3" | "PROVINCE3" | "PRADESH3" | "STATE3" | "PROVINCE03" | "PRADESH03" | "STATE03"
             | "BAPRA" | "BAGMATIPRA" | "BAGMATIPRADESH" | "BAGMATIPROVINCE" | "BAGMATISTATE"
-            | "BAGMATI" => Ok(Self::P3),
-
-            // Province 4 / Gandaki
+            | "BAGMATI" => Some(Self::P3),
             "P4" | "PROVINCE4" | "PRADESH4" | "STATE4" | "PROVINCE04" | "PRADESH04" | "STATE04"
             | "GAPRA" | "GANDAKIPRA" | "GANDAKIPRADESH" | "GANDAKIPROVINCE" | "GANDAKISTATE"
-            | "GANDAKI" => Ok(Self::P4),
-
-            // Province 5 / Lumbini
+            | "GANDAKI" => Some(Self::P4),
             "P5" | "PROVINCE5" | "PRADESH5" | "STATE5" | "PROVINCE05" | "PRADESH05" | "STATE05"
             | "LUPRA" | "LUMBINIPRA" | "LUMBINIPRADESH" | "LUMBINIPROVINCE" | "LUMBINISTATE"
-            | "LUMBINI" => Ok(Self::P5),
-
-            // Province 6 / Karnali
+            | "LUMBINI" => Some(Self::P5),
             "P6" | "PROVINCE6" | "PRADESH6" | "STATE6" | "PROVINCE06" | "PRADESH06" | "STATE06"
             | "KAPRA" | "KARNALIPRA" | "KARNALIPRADESH" | "KARNALIPROVINCE" | "KARNALISTATE"
-            | "KARNALI" => Ok(Self::P6),
-
-            // Province 7 / Sudurpashchim
+            | "KARNALI" => Some(Self::P6),
             "P7" | "PROVINCE7" | "PRADESH7" | "STATE7" | "PROVINCE07" | "PRADESH07" | "STATE07"
             | "SUPAPRA" | "SUPRA" | "SUDURPASHCHIMPRA" | "SUDURPASHCHIMPRADESH"
             | "SUDURPASHCHIMPROVINCE" | "SUDURPASHCHIMSTATE" | "SUDURPASHCHIM"
             | "SUDURPASCHIMPRA" | "SUDURPASCHIMPRADESH" | "SUDURPASCHIMPROVINCE"
-            | "SUDURPASCHIM" => Ok(Self::P7),
-
-            _ => Err(VehicleParseError::InvalidStateOrZone(s.to_string())),
+            | "SUDURPASCHIM" => Some(Self::P7),
+            _ => None,
         }
+    }
+
+    fn parse_zonal_opt(s: &str) -> Option<Self> {
+        let mut buf = [0u8; 32];
+        let normalized = normalize_token_stack(s, &mut buf)?;
+        match normalized {
+            "ME" | "MECHI" => Some(Self::Mechi),
+            "KO" | "KOSHI" => Some(Self::Koshi),
+            "SA" | "SAGARMATHA" => Some(Self::Sagarmatha),
+            "JA" | "JANAKPUR" => Some(Self::Janakpur),
+            "BA" | "BAGMATI" => Some(Self::Bagmati),
+            "NA" | "NARAYANI" => Some(Self::Narayani),
+            "GA" | "GANDAKI" => Some(Self::Gandaki),
+            "LU" | "LUMBINI" => Some(Self::Lumbini),
+            "DHA" | "DHAU" | "DHAULAGIRI" => Some(Self::Dhaulagiri),
+            "RA" | "RAPTI" => Some(Self::Rapti),
+            "KA" | "KARNALI" => Some(Self::Karnali),
+            "BHE" | "BHERI" => Some(Self::Bheri),
+            "SE" | "SETI" => Some(Self::Seti),
+            "MA" | "MAHAKALI" => Some(Self::Mahakali),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn canonical_upper_key_str(&self) -> &'static str {
+        match self {
+            Self::P1 => "PROVINCE1",
+            Self::P2 => "PROVINCE2",
+            Self::P3 => "PROVINCE3",
+            Self::P4 => "PROVINCE4",
+            Self::P5 => "PROVINCE5",
+            Self::P6 => "PROVINCE6",
+            Self::P7 => "PROVINCE7",
+            Self::Mechi => "ME",
+            Self::Koshi => "KO",
+            Self::Sagarmatha => "SA",
+            Self::Janakpur => "JA",
+            Self::Bagmati => "BA",
+            Self::Narayani => "NA",
+            Self::Gandaki => "GA",
+            Self::Lumbini => "LU",
+            Self::Dhaulagiri => "DHA",
+            Self::Rapti => "RA",
+            Self::Karnali => "KA",
+            Self::Bheri => "BHE",
+            Self::Seti => "SE",
+            Self::Mahakali => "MA",
+        }
+    }
+
+    /// Parses a province/state identifier (used when the plate has 5 components or explicit province markers).
+    pub fn parse_provincial(s: &str) -> Result<Self, VehicleParseError> {
+        Self::parse_provincial_opt(s)
+            .ok_or_else(|| VehicleParseError::InvalidStateOrZone(s.to_string()))
     }
 
     /// Parses a zonal identifier (used when the plate has 4 components).
     pub fn parse_zonal(s: &str) -> Result<Self, VehicleParseError> {
-        let normalized = normalize_token(s)
-            .ok_or_else(|| VehicleParseError::InvalidStateOrZone(s.to_string()))?;
-        match normalized.as_str() {
-            "ME" | "MECHI" => Ok(Self::Mechi),
-            "KO" | "KOSHI" => Ok(Self::Koshi),
-            "SA" | "SAGARMATHA" => Ok(Self::Sagarmatha),
-            "JA" | "JANAKPUR" => Ok(Self::Janakpur),
-            "BA" | "BAGMATI" => Ok(Self::Bagmati),
-            "NA" | "NARAYANI" => Ok(Self::Narayani),
-            "GA" | "GANDAKI" => Ok(Self::Gandaki),
-            "LU" | "LUMBINI" => Ok(Self::Lumbini),
-            "DHA" | "DHAU" | "DHAULAGIRI" => Ok(Self::Dhaulagiri),
-            "RA" | "RAPTI" => Ok(Self::Rapti),
-            "KA" | "KARNALI" => Ok(Self::Karnali),
-            "BHE" | "BHERI" => Ok(Self::Bheri),
-            "SE" | "SETI" => Ok(Self::Seti),
-            "MA" | "MAHAKALI" => Ok(Self::Mahakali),
-            _ => Err(VehicleParseError::InvalidStateOrZone(s.to_string())),
-        }
+        Self::parse_zonal_opt(s)
+            .ok_or_else(|| VehicleParseError::InvalidStateOrZone(s.to_string()))
     }
 }
 
@@ -196,9 +243,10 @@ impl FromStr for VehicleState {
     type Err = VehicleParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let normalized = normalize_token(s)
+        let mut buf = [0u8; 32];
+        let normalized = normalize_token_stack(s, &mut buf)
             .ok_or_else(|| VehicleParseError::InvalidStateOrZone(s.to_string()))?;
-        match normalized.as_str() {
+        match normalized {
             "ME" | "MECHI" => Ok(Self::Mechi),
             "KO" => Ok(Self::Koshi),
             "SA" | "SAGARMATHA" => Ok(Self::Sagarmatha),
@@ -213,7 +261,9 @@ impl FromStr for VehicleState {
             "BHE" | "BHERI" => Ok(Self::Bheri),
             "SE" | "SETI" => Ok(Self::Seti),
             "MA" | "MAHAKALI" => Ok(Self::Mahakali),
-            _ => Self::parse_provincial(s).or_else(|_| Self::parse_zonal(s)),
+            _ => Self::parse_provincial_opt(s)
+                .or_else(|| Self::parse_zonal_opt(s))
+                .ok_or_else(|| VehicleParseError::InvalidStateOrZone(s.to_string())),
         }
     }
 }
@@ -323,42 +373,52 @@ pub enum VehicleCategory {
     UN,   // United Nations vehicle
 }
 
-impl FromStr for VehicleCategory {
-    type Err = VehicleParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "KA" => Ok(Self::KA),
-            "KHA" => Ok(Self::KHA),
-            "GA" => Ok(Self::GA),
-            "GHA" => Ok(Self::GHA),
-            "NGA" | "NA" => Ok(Self::NGA),
-            "CHA" => Ok(Self::CHA),
-            "CHHA" => Ok(Self::CHHA),
-            "JA" => Ok(Self::JA),
-            "JHA" => Ok(Self::JHA),
-            "NYA" => Ok(Self::NYA),
-            "PA" => Ok(Self::PA),
-            "PHA" | "FA" => Ok(Self::PHA),
-            "BA" => Ok(Self::BA),
-            "BHA" => Ok(Self::BHA),
-            "MA" => Ok(Self::MA),
-            "YA" => Ok(Self::YA),
-            "RA" => Ok(Self::RA),
-            "LA" => Ok(Self::LA),
-            "WA" | "VA" => Ok(Self::WA),
-            "SHA" | "SA" => Ok(Self::SHA),
-            "HA" => Ok(Self::HA),
-            "CD" => Ok(Self::CD),
-            "UN" => Ok(Self::UN),
-            _ => Err(VehicleParseError::InvalidCategory(s.to_string())),
+impl VehicleCategory {
+    #[inline]
+    fn from_str_opt(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() < 2 || bytes.len() > 4 {
+            return None;
+        }
+        let mut upper = [0u8; 4];
+        for (i, &b) in bytes.iter().enumerate() {
+            if !b.is_ascii_alphabetic() {
+                return None;
+            }
+            upper[i] = b.to_ascii_uppercase();
+        }
+        match &upper[..bytes.len()] {
+            b"KA" => Some(Self::KA),
+            b"KHA" => Some(Self::KHA),
+            b"GA" => Some(Self::GA),
+            b"GHA" => Some(Self::GHA),
+            b"NGA" | b"NA" => Some(Self::NGA),
+            b"CHA" => Some(Self::CHA),
+            b"CHHA" => Some(Self::CHHA),
+            b"JA" => Some(Self::JA),
+            b"JHA" => Some(Self::JHA),
+            b"NYA" => Some(Self::NYA),
+            b"PA" => Some(Self::PA),
+            b"PHA" | b"FA" => Some(Self::PHA),
+            b"BA" => Some(Self::BA),
+            b"BHA" => Some(Self::BHA),
+            b"MA" => Some(Self::MA),
+            b"YA" => Some(Self::YA),
+            b"RA" => Some(Self::RA),
+            b"LA" => Some(Self::LA),
+            b"WA" | b"VA" => Some(Self::WA),
+            b"SHA" | b"SA" => Some(Self::SHA),
+            b"HA" => Some(Self::HA),
+            b"CD" => Some(Self::CD),
+            b"UN" => Some(Self::UN),
+            _ => None,
         }
     }
-}
 
-impl fmt::Display for VehicleCategory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let code = match self {
+    #[inline]
+    fn as_upper_str(&self) -> &'static str {
+        match self {
             Self::KA => "KA",
             Self::KHA => "KHA",
             Self::GA => "GA",
@@ -382,8 +442,21 @@ impl fmt::Display for VehicleCategory {
             Self::HA => "HA",
             Self::CD => "CD",
             Self::UN => "UN",
-        };
-        write!(f, "{code}")
+        }
+    }
+}
+
+impl FromStr for VehicleCategory {
+    type Err = VehicleParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(s).ok_or_else(|| VehicleParseError::InvalidCategory(s.to_string()))
+    }
+}
+
+impl fmt::Display for VehicleCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_upper_str())
     }
 }
 
@@ -414,98 +487,153 @@ impl VehicleNumber {
     }
 }
 
-/// Normalizes a state/zone identifier by removing spaces and hyphens and uppercasing.
-/// Returns `None` if any non-ASCII-alphanumeric character (other than space or hyphen) is present.
-fn normalize_token(s: &str) -> Option<String> {
+fn normalize_token_stack<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let mut out = String::with_capacity(trimmed.len());
+    let mut len = 0usize;
     for c in trimmed.chars() {
         if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_uppercase());
+            if len >= buf.len() {
+                return None;
+            }
+            buf[len] = (c as u8).to_ascii_uppercase();
+            len += 1;
         } else if c == '-' || c.is_whitespace() {
             continue;
         } else {
             return None;
         }
     }
-    if out.is_empty() {
+    if len == 0 {
         None
     } else {
-        Some(out)
+        std::str::from_utf8(&buf[..len]).ok()
     }
 }
 
-/// Splits the vehicle string into tokens by single hyphens or whitespace,
-/// rejecting leading/trailing hyphens or consecutive hyphens (e.g. `"--"`).
-fn tokenize_plate(s: &str) -> Result<Vec<&str>, VehicleParseError> {
+/// Zero-allocation stack tokenization matching `tokenize_plate` rules exactly.
+fn tokenize_plate_stack(s: &str) -> Option<([&str; 12], usize)> {
     let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Err(VehicleParseError::EmptyInput);
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+        || trimmed.contains("--")
+    {
+        return None;
     }
-
-    if trimmed.starts_with('-') || trimmed.ends_with('-') || trimmed.contains("--") {
-        return Err(VehicleParseError::InvalidFormat(s.to_string()));
-    }
-
-    let mut tokens = Vec::new();
+    let mut tokens = [""; 12];
+    let mut count = 0usize;
     for segment in trimmed.split('-') {
         let segment = segment.trim();
         if segment.is_empty() {
-            // Happened if there was "- -" or similar empty hyphenated section
-            return Err(VehicleParseError::InvalidFormat(s.to_string()));
+            return None;
         }
         for word in segment.split_whitespace() {
-            tokens.push(word);
+            if count >= tokens.len() {
+                return None;
+            }
+            tokens[count] = word;
+            count += 1;
         }
     }
+    Some((tokens, count))
+}
 
-    Ok(tokens)
+#[inline]
+fn parse_u16_1_to_999(s: &str) -> Option<u16> {
+    let v = s.trim().parse::<u16>().ok()?;
+    (1..=999).contains(&v).then_some(v)
+}
+
+#[inline]
+fn parse_reg_number_opt(reg_str: &str) -> Option<u32> {
+    if reg_str.len() > 4 || !reg_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = reg_str.parse::<u32>().ok()?;
+    (1..=9999).contains(&n).then_some(n)
+}
+
+fn parse_vehicle_number_fast(raw: &str) -> Option<VehicleNumber> {
+    let (tokens, len) = tokenize_plate_stack(raw)?;
+    if len < 4 {
+        return None;
+    }
+    let reg_str = tokens[len - 1];
+    let cat_str = tokens[len - 2];
+    let group_str = tokens[len - 3];
+
+    let registration_number = parse_reg_number_opt(reg_str)?;
+    let vehicle_category = VehicleCategory::from_str_opt(cat_str)?;
+    let group_code = GroupCode(parse_u16_1_to_999(group_str)?);
+
+    let prefix_tokens = &tokens[..len - 3];
+    if prefix_tokens.is_empty() {
+        return None;
+    }
+    if prefix_tokens.len() == 1 {
+        let state = VehicleState::parse_zonal_opt(prefix_tokens[0])?;
+        return Some(VehicleNumber::new(
+            state,
+            None,
+            group_code,
+            vehicle_category,
+            registration_number,
+        ));
+    }
+    let office_str = prefix_tokens[prefix_tokens.len() - 1];
+    let state = VehicleState::parse_provincial_tokens_opt(&prefix_tokens[..prefix_tokens.len() - 1])?;
+    let office = TransportOffice(parse_u16_1_to_999(office_str)?);
+    Some(VehicleNumber::new(
+        state,
+        Some(office),
+        group_code,
+        vehicle_category,
+        registration_number,
+    ))
 }
 
 impl FromStr for VehicleNumber {
     type Err = VehicleParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let tokens = tokenize_plate(s)?;
-
-        // Minimum 4 tokens (e.g. ["BA", "23", "KHA", "5555"])
+        if let Some(vn) = parse_vehicle_number_fast(s) {
+            return Ok(vn);
+        }
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(VehicleParseError::EmptyInput);
+        }
+        if trimmed.starts_with('-') || trimmed.ends_with('-') || trimmed.contains("--") {
+            return Err(VehicleParseError::InvalidFormat(s.to_string()));
+        }
+        let mut tokens = Vec::with_capacity(8);
+        for segment in trimmed.split('-') {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                return Err(VehicleParseError::InvalidFormat(s.to_string()));
+            }
+            for word in segment.split_whitespace() {
+                tokens.push(word);
+            }
+        }
         if tokens.len() < 4 {
             return Err(VehicleParseError::InvalidFormat(s.to_string()));
         }
-
         let len = tokens.len();
         let reg_str = tokens[len - 1];
         let cat_str = tokens[len - 2];
         let group_str = tokens[len - 3];
-
-        // Registration number must be 1..=9999 and at most 4 digits
-        if reg_str.len() > 4 || !reg_str.chars().all(|c| c.is_ascii_digit()) {
-            return Err(VehicleParseError::InvalidRegistrationNumber(
-                reg_str.to_string(),
-            ));
-        }
-        let registration_number = reg_str
-            .parse::<u32>()
-            .map_err(|_| VehicleParseError::InvalidRegistrationNumber(reg_str.to_string()))?;
-        if registration_number == 0 || registration_number > 9999 {
-            return Err(VehicleParseError::InvalidRegistrationNumber(
-                reg_str.to_string(),
-            ));
-        }
-
+        let registration_number = parse_reg_number_opt(reg_str)
+            .ok_or_else(|| VehicleParseError::InvalidRegistrationNumber(reg_str.to_string()))?;
         let vehicle_category = VehicleCategory::from_str(cat_str)?;
         let group_code = GroupCode::from_str(group_str)?;
-
         let prefix_tokens = &tokens[..len - 3];
         if prefix_tokens.is_empty() {
             return Err(VehicleParseError::InvalidFormat(s.to_string()));
         }
-
-        // Case 1: Only 1 prefix token (4 tokens total, e.g., "BA-23-KHA-5555").
-        // This must be a Zonal plate (provincial plates require a transport office code).
         if prefix_tokens.len() == 1 {
             let state = VehicleState::parse_zonal(prefix_tokens[0])?;
             return Ok(VehicleNumber::new(
@@ -516,16 +644,10 @@ impl FromStr for VehicleNumber {
                 registration_number,
             ));
         }
-
-        // Case 2: 2 or more prefix tokens (e.g. ["Province", "4", "15"] or ["Ga", "Pra", "15"] or ["P4", "15"]).
-        // The last token of `prefix_tokens` is the transport office code, and the preceding tokens form the provincial state.
         let possible_office_str = prefix_tokens[prefix_tokens.len() - 1];
         let state_part = prefix_tokens[..prefix_tokens.len() - 1].join(" ");
-
-        // Validate the state part first, then the transport office code.
         let state = VehicleState::parse_provincial(&state_part)?;
         let office = TransportOffice::from_str(possible_office_str)?;
-
         Ok(VehicleNumber::new(
             state,
             Some(office),
@@ -577,25 +699,34 @@ impl fmt::Display for VehicleNumber {
 }
 
 /// Pure read-only parser helper returning `None` when a plate string is non-standard or unparseable.
+#[inline]
 pub fn parse_vehicle_number(raw: &str) -> Option<VehicleNumber> {
-    VehicleNumber::from_str(raw).ok()
+    parse_vehicle_number_fast(raw)
 }
 
 /// Returns the canonical plate representation (e.g. `"Province-4-15-23-KHA-5555"` or `"BA-23-KHA-5555"`).
 pub fn canonical_vehicle_number(raw: &str) -> Option<String> {
-    parse_vehicle_number(raw).map(|vn| vn.to_string())
+    parse_vehicle_number_fast(raw).map(|vn| vn.to_string())
 }
 
 /// Returns an uppercase alphanumeric key derived from the canonical `VehicleNumber`
 /// (e.g. `"Ga Pra 15-23-KHA-5555"` -> `"PROVINCE41523KHA5555"`).
 pub fn canonical_normalized_key(raw: &str) -> Option<String> {
-    canonical_vehicle_number(raw).map(|canon| {
-        canon
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_uppercase())
-            .collect()
-    })
+    use std::fmt::Write;
+    let vn = parse_vehicle_number_fast(raw)?;
+    let mut out = String::with_capacity(24);
+    out.push_str(vn.vehicle_state.canonical_upper_key_str());
+    if let Some(office) = vn.transport_office {
+        let _ = write!(out, "{}", office.0);
+    }
+    let _ = write!(
+        out,
+        "{}{}{}",
+        vn.group_code.0,
+        vn.vehicle_category.as_upper_str(),
+        vn.registration_number
+    );
+    Some(out)
 }
 
 /// Checks whether two plate strings represent the exact same structured `VehicleNumber`.
@@ -998,5 +1129,48 @@ mod tests {
         // Reversed plate order
         assert!(VehicleNumber::from_str("5555-KHA-23-15-Province-4").is_err());
         assert!(VehicleNumber::from_str("5555-KHA-23-BA").is_err());
+    }
+
+    #[test]
+    fn test_canonical_normalized_key_variants_and_whitespace() {
+        assert_eq!(
+            canonical_normalized_key("  Province - 3 - 01 - 23 - KHA - 0055 "),
+            Some("PROVINCE3123KHA55".to_string())
+        );
+        assert_eq!(
+            canonical_normalized_key("BA-1-PA-0001"),
+            Some("BA1PA1".to_string())
+        );
+        assert_eq!(canonical_normalized_key("   ---  "), None);
+    }
+
+    #[test]
+    fn perf_narayani_plate_hot_paths() {
+        let samples = [
+            "Province-4-15-23-KHA-5555",
+            "BA-12-PA-3456",
+            "Ga Pra-12-12-GHA-1223",
+            "लु-५४८-ग-६२३७",
+        ];
+        let iters = 15_000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0usize;
+        for i in 0..iters {
+            let s = samples[i & 3];
+            if let Some(parsed) = parse_vehicle_number(s) {
+                sink = sink.wrapping_add(parsed.registration_number as usize);
+            }
+            if let Some(k) = canonical_normalized_key(s) {
+                sink = sink.wrapping_add(k.len());
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(std::hint::black_box(sink) > 0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-plate] parse_and_canonical iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
     }
 }

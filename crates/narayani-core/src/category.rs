@@ -188,9 +188,14 @@ impl VehicleCategoryLookup {
                 .get(&slug)
                 .cloned()
                 .unwrap_or_default();
-            for cat in self.global.values() {
-                if cat.sangh_branch.is_none() {
-                    push_unique_ordered(&mut out, &cat.name);
+            for name in &self.ordered_global {
+                let norm = normalize_key(name);
+                if self
+                    .global
+                    .get(&norm)
+                    .is_some_and(|cat| cat.sangh_branch.is_none())
+                {
+                    push_unique_ordered(&mut out, name);
                 }
             }
             return out;

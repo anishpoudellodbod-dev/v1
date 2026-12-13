@@ -112,7 +112,7 @@ where
         *
         * Authorization: Bearer <token>
         */
-        let endpoint = format!("{} {}", req.method(), req.path());
+        let endpoint_str = || format!("{} {}", req.method(), req.path());
         let token = match req
             .headers()
             .get(AUTHORIZATION)
@@ -129,7 +129,7 @@ where
                     body: permissions::build_unauthorized_body(
                         "MISSING_AUTH_HEADER",
                         "Missing or invalid 'Authorization: Bearer <token>' header.",
-                        Some(endpoint),
+                        Some(endpoint_str()),
                         "authenticated Bearer token",
                     ),
                 };
@@ -143,7 +143,7 @@ where
                 body: permissions::build_unauthorized_body(
                     "TOKEN_REVOKED",
                     "Session token has been logged out or revoked.",
-                    Some(endpoint),
+                    Some(endpoint_str()),
                     "active authenticated session (please log in again)",
                 ),
             };
@@ -169,7 +169,7 @@ where
                     body: permissions::build_unauthorized_body(
                         "INVALID_OR_EXPIRED_TOKEN",
                         "Authentication token is invalid or has expired.",
-                        Some(endpoint),
+                        Some(endpoint_str()),
                         "valid non-expired Bearer token",
                     ),
                 };
@@ -182,7 +182,7 @@ where
             let allowed = claims.allowed_routes.clone().unwrap_or_default();
             let body = permissions::build_route_denied_body(
                 Some(&current_role),
-                &endpoint,
+                &endpoint_str(),
                 &allowed,
             );
             let err = MiddlewareAuthError {
@@ -204,7 +204,7 @@ where
                 let body = permissions::build_role_denied_body(
                     Some(&current_role),
                     required_roles,
-                    Some(endpoint),
+                    Some(endpoint_str()),
                     None,
                     None,
                     None,

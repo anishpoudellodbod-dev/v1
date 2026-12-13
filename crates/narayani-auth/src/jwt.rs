@@ -6,7 +6,7 @@ use jsonwebtoken::{
 use narayani_core::Roles;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 static JTI_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -109,8 +109,9 @@ impl Claims {
             if norm_path == pat_clean || norm_path == pat {
                 return true;
             }
-            let prefix_with_slash = format!("{}/", pat_clean);
-            norm_path.starts_with(&prefix_with_slash)
+            norm_path
+                .strip_prefix(pat_clean)
+                .is_some_and(|rest| rest.starts_with('/'))
         })
     }
 }
@@ -119,12 +120,14 @@ impl Claims {
 #[derive(Debug, Default)]
 pub struct RevokedTokenStore {
     entries: RwLock<HashMap<Box<str>, i64>>,
+    approx_len: AtomicUsize,
 }
 
 impl RevokedTokenStore {
     pub fn new() -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
+            approx_len: AtomicUsize::new(0),
         }
     }
 
@@ -139,6 +142,7 @@ impl RevokedTokenStore {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, v| *v > now);
         guard.insert(trimmed.into(), expiry);
+        self.approx_len.store(guard.len(), Ordering::Release);
     }
 
     pub fn revoke(&self, token: &str) {
@@ -147,6 +151,9 @@ impl RevokedTokenStore {
     }
 
     pub fn is_revoked(&self, token: &str) -> bool {
+        if self.approx_len.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return false;
@@ -161,7 +168,7 @@ impl RevokedTokenStore {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.approx_len.load(Ordering::Acquire) == 0 || self.len() == 0
     }
 }
 
@@ -182,12 +189,21 @@ fn decode_unverified_exp(token: &str) -> Option<i64> {
     serde_json::from_slice::<ExpOnly>(&bytes).ok().map(|e| e.exp)
 }
 
-fn base64_decode_simple(input: &str) -> Option<Vec<u8>> {
+const fn build_base64_rev_table() -> [u8; 256] {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut rev = [255u8; 256];
-    for (idx, &ch) in TABLE.iter().enumerate() {
-        rev[ch as usize] = idx as u8;
+    let mut i = 0;
+    while i < 64 {
+        rev[TABLE[i] as usize] = i as u8;
+        i += 1;
     }
+    rev
+}
+
+const BASE64_REV_TABLE: [u8; 256] = build_base64_rev_table();
+
+fn base64_decode_simple(input: &str) -> Option<Vec<u8>> {
+    let rev = &BASE64_REV_TABLE;
     let bytes = input.as_bytes();
     if bytes.len() % 4 != 0 {
         return None;
@@ -333,25 +349,62 @@ pub fn create_jwt_with_role(user_id: &str, role: &Roles) -> Result<String, JwtEr
     create_jwt_with_role_and_user_id(user_id, role, None)
 }
 
+static JWT_VALIDATION: OnceLock<Validation> = OnceLock::new();
+static VERIFIED_JWT_CACHE: OnceLock<RwLock<HashMap<Box<str>, Claims>>> = OnceLock::new();
+const MAX_VERIFIED_JWT_CACHE: usize = 4096;
+
+fn jwt_validation() -> &'static Validation {
+    JWT_VALIDATION.get_or_init(|| {
+        let mut validation = Validation::new(Algorithm::RS512);
+        validation.algorithms = vec![Algorithm::RS512, Algorithm::RS384, Algorithm::RS256];
+        validation
+    })
+}
+
+fn verified_jwt_cache() -> &'static RwLock<HashMap<Box<str>, Claims>> {
+    VERIFIED_JWT_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 pub fn verify_jwt(token: &str) -> Result<Claims, JwtError> {
-    if let Ok(header) = decode_header(token) {
-        if !matches!(
-            header.alg,
-            Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512
-        ) {
-            eprintln!(
-                "Warning: Token header uses non-RSA algorithm: {:?} (did the client send an old HS256 token?)",
-                header.alg
-            );
+    let now = Utc::now().timestamp();
+    if let Ok(guard) = verified_jwt_cache().read() {
+        if let Some(claims) = guard.get(token) {
+            if now + 1 < claims.exp {
+                return Ok(claims.clone());
+            }
         }
     }
 
-    let mut validation = Validation::new(Algorithm::RS512);
-    validation.algorithms = vec![Algorithm::RS512, Algorithm::RS384, Algorithm::RS256];
-
-    let token_data = decode::<Claims>(token, get_decoding_key(), &validation)?;
-
-    Ok(token_data.claims)
+    match decode::<Claims>(token, get_decoding_key(), jwt_validation()) {
+        Ok(token_data) => {
+            if now + 1 < token_data.claims.exp {
+                if let Ok(mut guard) = verified_jwt_cache().write() {
+                    if guard.len() >= MAX_VERIFIED_JWT_CACHE {
+                        guard.retain(|_, c| now + 1 < c.exp);
+                        if guard.len() >= MAX_VERIFIED_JWT_CACHE {
+                            guard.clear();
+                        }
+                    }
+                    guard.insert(token.into(), token_data.claims.clone());
+                }
+            }
+            Ok(token_data.claims)
+        }
+        Err(err) => {
+            if let Ok(header) = decode_header(token) {
+                if !matches!(
+                    header.alg,
+                    Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512
+                ) {
+                    eprintln!(
+                        "Warning: Token header uses non-RSA algorithm: {:?} (did the client send an old HS256 token?)",
+                        header.alg
+                    );
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 #[allow(dead_code)]

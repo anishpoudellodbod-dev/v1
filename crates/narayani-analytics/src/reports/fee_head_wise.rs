@@ -1,5 +1,5 @@
 use super::common::{
-    matches_payment_method_filter, matches_status_filter, paginate,
+    matches_payment_method_filter, matches_status_filter, paginate_slice,
     resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
@@ -165,7 +165,7 @@ fn compute_fee_head_wise_core(
     let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
         .then_some(caller.tenant_sangh_branch.as_deref())
         .flatten();
-    let cand_ids = index.candidate_ids(candidate_tenant, fy_canon.as_deref(), None, None, None);
+    let cand_ids = index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), None, None, None);
     let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
         Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
         None => Box::new(index.receipts.values()),
@@ -217,61 +217,39 @@ fn compute_fee_head_wise_core(
 
     let mut all_amounts: BTreeMap<String, f64> = BTreeMap::new();
     let mut all_total = 0.0f64;
-    let mut all_rows: Vec<FeeHeadWiseRow> = Vec::with_capacity(matched.len());
 
     for r in &matched {
-        let mut row_amounts: BTreeMap<String, f64> = BTreeMap::new();
         for item in &r.items {
             let key = if !item.fee_head_id.is_empty() {
-                item.fee_head_id.clone()
+                item.fee_head_id.as_str()
             } else {
-                item.fee_title_norm.clone()
+                item.fee_title_norm.as_str()
             };
             if key.is_empty() {
                 continue;
             }
-            if !cfg_ids.contains_key(&key) {
+            if !cfg_ids.contains_key(key) {
                 let idx = configured_fee_heads.len();
+                let owned_key = key.to_string();
                 configured_fee_heads.push(FeeHeadColumnDto {
-                    id: key.clone(),
+                    id: owned_key.clone(),
                     name: if !item.fee_title.is_empty() {
                         item.fee_title.clone()
                     } else {
-                        key.clone()
+                        owned_key.clone()
                     },
                     display_order: 10_000 + idx as i32,
                 });
-                cfg_ids.insert(key.clone(), idx);
+                cfg_ids.insert(owned_key, idx);
             }
             let item_val = if r.is_paid { item.amount } else { 0.0 };
-            *row_amounts.entry(key.clone()).or_insert(0.0) += item_val;
-            *all_amounts.entry(key).or_insert(0.0) += item_val;
+            if let Some(v) = all_amounts.get_mut(key) {
+                *v += item_val;
+            } else {
+                all_amounts.insert(key.to_string(), item_val);
+            }
         }
-        for v in row_amounts.values_mut() {
-            *v = round2(*v);
-        }
-        let r_total = if r.is_paid { round2(r.total_amount) } else { 0.0 };
-        all_total += r_total;
-        let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
-        let billing_category = index
-            .resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
-        all_rows.push(FeeHeadWiseRow {
-            receipt_id: r.receipt_id.to_string(),
-            receipt_number: r.receipt_number.clone(),
-            billing_date: r.billing_date_str.clone(),
-            vehicle_number: r.vehicle_number.clone(),
-            current_vehicle_number,
-            vehicle_type: r.vehicle_type.clone(),
-            billing_category,
-            tqms_vehicle_type: r.vehicle_type.clone(),
-            customer_name: r.customer_name.clone(),
-            operator_name: r.operator_name.clone(),
-            phone: r.customer_phone.clone(),
-            address: r.address.clone(),
-            note: r.note.clone(),
-            total_amount: r_total,
-            amounts: row_amounts,
-        });
+        all_total += if r.is_paid { round2(r.total_amount) } else { 0.0 };
     }
 
     for v in all_amounts.values_mut() {
@@ -300,12 +278,12 @@ fn compute_fee_head_wise_core(
         .cloned()
         .collect();
 
-    let (rows, pagination) = if paginate_rows {
-        paginate(&all_rows, page, page_size, 200)
+    let (page_slice, pagination): (&[&ProjectedReceipt], PaginationMeta) = if paginate_rows {
+        paginate_slice(&matched, page, page_size, 200)
     } else {
-        let total = all_rows.len();
+        let total = matched.len();
         (
-            all_rows,
+            &matched[..],
             PaginationMeta {
                 page: 1,
                 page_size: total.max(1),
@@ -314,6 +292,51 @@ fn compute_fee_head_wise_core(
             },
         )
     };
+
+    let mut rows: Vec<FeeHeadWiseRow> = Vec::with_capacity(page_slice.len());
+    for &r in page_slice {
+        let mut row_amounts: BTreeMap<String, f64> = BTreeMap::new();
+        for item in &r.items {
+            let key = if !item.fee_head_id.is_empty() {
+                item.fee_head_id.as_str()
+            } else {
+                item.fee_title_norm.as_str()
+            };
+            if key.is_empty() {
+                continue;
+            }
+            let item_val = if r.is_paid { item.amount } else { 0.0 };
+            if let Some(v) = row_amounts.get_mut(key) {
+                *v += item_val;
+            } else {
+                row_amounts.insert(key.to_string(), item_val);
+            }
+        }
+        for v in row_amounts.values_mut() {
+            *v = round2(*v);
+        }
+        let r_total = if r.is_paid { round2(r.total_amount) } else { 0.0 };
+        let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
+        let billing_category = index
+            .resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
+        rows.push(FeeHeadWiseRow {
+            receipt_id: r.receipt_id.to_string(),
+            receipt_number: r.receipt_number.clone(),
+            billing_date: r.billing_date_str.clone(),
+            vehicle_number: r.vehicle_number.clone(),
+            current_vehicle_number,
+            vehicle_type: r.vehicle_type.clone(),
+            billing_category,
+            tqms_vehicle_type: r.vehicle_type.clone(),
+            customer_name: r.customer_name.clone(),
+            operator_name: r.operator_name.clone(),
+            phone: r.customer_phone.clone(),
+            address: r.address.clone(),
+            note: r.note.clone(),
+            total_amount: r_total,
+            amounts: row_amounts,
+        });
+    }
     let mut page_amounts: BTreeMap<String, f64> = BTreeMap::new();
     let mut page_total = 0.0;
     for row in &rows {

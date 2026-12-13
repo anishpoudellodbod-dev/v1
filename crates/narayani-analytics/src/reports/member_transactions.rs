@@ -7,8 +7,9 @@ use narayani_core::{
 };
 use narayani_storage::{ProjectedReceipt, ReportIndex};
 use narayani_vehicle_history::{
-    extract_current_vehicle_number_field, pick_preferred_display_vehicle_number, VehicleAliasMap,
-    VehicleHistoryLatestNumberIndex, VehicleSearchExpansion,
+    extract_all_identifiers_from_history, extract_current_vehicle_number_field,
+    pick_preferred_display_vehicle_number, VehicleAliasMap, VehicleHistoryLatestNumberIndex,
+    VehicleSearchExpansion,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -225,6 +226,214 @@ pub fn search_member_transactions(
     )
 }
 
+#[derive(Default)]
+struct TenantAssignBucket<'a> {
+    by_vid: HashMap<String, &'a str>,
+    by_plate_norm: HashMap<String, &'a str>,
+    by_plate_canon: HashMap<String, &'a str>,
+    by_db: HashMap<i32, &'a str>,
+    by_raw_lower: HashMap<String, &'a str>,
+}
+
+impl<'a> TenantAssignBucket<'a> {
+    #[inline]
+    fn insert_norm_plate(&mut self, norm_or_raw: &str, m_no: &'a str) {
+        if let Some(n) = normalize_vehicle_number(norm_or_raw) {
+            self.by_plate_norm.entry(n).or_insert(m_no);
+        }
+        if let Some(c) = narayani_plate::canonical_normalized_key(norm_or_raw) {
+            self.by_plate_canon.entry(c).or_insert(m_no);
+        }
+    }
+
+    #[inline]
+    fn lookup(
+        &self,
+        db_id: Option<i32>,
+        vids: &[&str],
+        plates: &[&str],
+    ) -> Option<&'a str> {
+        if let Some(id) = db_id.filter(|i| *i > 0) {
+            if let Some(&m) = self.by_db.get(&id) {
+                return Some(m);
+            }
+        }
+        for &vid in vids {
+            let vt = vid.trim();
+            if vt.is_empty() {
+                continue;
+            }
+            let key = vt.to_ascii_lowercase();
+            if let Some(&m) = self.by_vid.get(&key).or_else(|| self.by_raw_lower.get(&key)) {
+                return Some(m);
+            }
+        }
+        for &plate in plates {
+            let pt = plate.trim();
+            if pt.is_empty() {
+                continue;
+            }
+            if let Some(n) = normalize_vehicle_number(pt) {
+                if let Some(&m) = self.by_plate_norm.get(&n).or_else(|| self.by_plate_canon.get(&n)) {
+                    return Some(m);
+                }
+            }
+            if let Some(c) = narayani_plate::canonical_normalized_key(pt) {
+                if let Some(&m) = self.by_plate_canon.get(&c).or_else(|| self.by_plate_norm.get(&c)) {
+                    return Some(m);
+                }
+            }
+            let lower = pt.to_ascii_lowercase();
+            if let Some(&m) = self.by_raw_lower.get(&lower) {
+                return Some(m);
+            }
+        }
+        None
+    }
+}
+
+struct AssignmentLookup<'a> {
+    by_tenant: HashMap<&'a str, TenantAssignBucket<'a>>,
+    wildcard: TenantAssignBucket<'a>,
+}
+
+impl<'a> AssignmentLookup<'a> {
+    fn build(
+        assigns_opt: Option<&'a HashMap<(String, String), String>>,
+        histories: &[&DatabaseResource],
+    ) -> Option<Self> {
+        let assigns = assigns_opt.filter(|a| !a.is_empty())?;
+        let mut by_tenant: HashMap<&'a str, TenantAssignBucket<'a>> = HashMap::new();
+        let mut wildcard = TenantAssignBucket::default();
+        let mut vhist_assigns: HashMap<String, Vec<(&'a str, &'a str)>> = HashMap::new();
+
+        for ((t_slug, v_key), m_no) in assigns {
+            let m_trim = m_no.trim();
+            if m_trim.is_empty() {
+                continue;
+            }
+            let bucket = if t_slug.is_empty() {
+                &mut wildcard
+            } else {
+                by_tenant.entry(t_slug.as_str()).or_default()
+            };
+            let key_trim = v_key.trim();
+            if let Some(uid) = key_trim
+                .strip_prefix("vhist:")
+                .or_else(|| key_trim.strip_prefix("VHIST:"))
+            {
+                let uid_lower = uid.trim().to_ascii_lowercase();
+                if !uid_lower.is_empty() {
+                    vhist_assigns
+                        .entry(uid_lower)
+                        .or_default()
+                        .push((t_slug.as_str(), m_trim));
+                }
+            } else if let Some(vid) = key_trim
+                .strip_prefix("vid:")
+                .or_else(|| key_trim.strip_prefix("VID:"))
+            {
+                let vid_lower = vid.trim().to_ascii_lowercase();
+                if !vid_lower.is_empty() {
+                    bucket.by_vid.entry(vid_lower).or_insert(m_trim);
+                }
+            } else if let Some(plate) = key_trim
+                .strip_prefix("plate:")
+                .or_else(|| key_trim.strip_prefix("PLATE:"))
+            {
+                let pt = plate.trim();
+                if !pt.is_empty() {
+                    bucket
+                        .by_raw_lower
+                        .entry(pt.to_ascii_lowercase())
+                        .or_insert(m_trim);
+                    bucket.insert_norm_plate(pt, m_trim);
+                }
+            } else if let Some(did) = key_trim
+                .strip_prefix("db:")
+                .or_else(|| key_trim.strip_prefix("DB:"))
+            {
+                if let Ok(id) = did.trim().parse::<i32>() {
+                    bucket.by_db.entry(id).or_insert(m_trim);
+                }
+            } else if !key_trim.is_empty() {
+                let lower = key_trim.to_ascii_lowercase();
+                bucket.by_vid.entry(lower.clone()).or_insert(m_trim);
+                bucket.by_raw_lower.entry(lower).or_insert(m_trim);
+                bucket.insert_norm_plate(key_trim, m_trim);
+            }
+        }
+
+        if !vhist_assigns.is_empty() {
+            for h in histories {
+                let Some(inner) = h.inner_content.as_ref() else {
+                    continue;
+                };
+                let Some(uid) = inner
+                    .get("vehicleUid")
+                    .or_else(|| inner.get("vehicle_uid"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some(entries) = vhist_assigns.get(&uid.to_ascii_lowercase()) else {
+                    continue;
+                };
+                let (h_db_ids, h_vids, h_nums) = extract_all_identifiers_from_history(inner);
+                for &(t_slug, m_no) in entries {
+                    let bucket = if t_slug.is_empty() {
+                        &mut wildcard
+                    } else {
+                        by_tenant.entry(t_slug).or_default()
+                    };
+                    for &did in &h_db_ids {
+                        bucket.by_db.entry(did).or_insert(m_no);
+                    }
+                    for v in &h_vids {
+                        let vt = v.trim().to_ascii_lowercase();
+                        if !vt.is_empty() {
+                            bucket.by_vid.entry(vt).or_insert(m_no);
+                        }
+                    }
+                    for num in &h_nums {
+                        bucket.insert_norm_plate(num, m_no);
+                    }
+                }
+            }
+        }
+
+        Some(Self { by_tenant, wildcard })
+    }
+
+    fn lookup(
+        &self,
+        tenant_slug_opt: Option<&str>,
+        db_id: Option<i32>,
+        vids: &[&str],
+        plates: &[&str],
+    ) -> Option<&'a str> {
+        if let Some(ts) = tenant_slug_opt.filter(|s| !s.is_empty()) {
+            if let Some(bucket) = self.by_tenant.get(ts) {
+                if let Some(m) = bucket.lookup(db_id, vids, plates) {
+                    return Some(m);
+                }
+            }
+            return self.wildcard.lookup(db_id, vids, plates);
+        }
+        if let Some(m) = self.wildcard.lookup(db_id, vids, plates) {
+            return Some(m);
+        }
+        for bucket in self.by_tenant.values() {
+            if let Some(m) = bucket.lookup(db_id, vids, plates) {
+                return Some(m);
+            }
+        }
+        None
+    }
+}
+
 pub fn search_member_transactions_with_latest_plates(
     query: &MemberSearchQuery,
     caller: &CallerBranchContext,
@@ -235,6 +444,30 @@ pub fn search_member_transactions_with_latest_plates(
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
     histories: &[&DatabaseResource],
 ) -> Vec<MemberSearchCandidate> {
+    search_member_transactions_with_context(
+        query,
+        caller,
+        index,
+        aliases,
+        members,
+        vehicles,
+        latest_plates,
+        histories,
+        None,
+    )
+}
+
+pub fn search_member_transactions_with_context(
+    query: &MemberSearchQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    members: &[&DatabaseResource],
+    vehicles: &[&DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    histories: &[&DatabaseResource],
+    member_number_assignments: Option<&HashMap<(String, String), String>>,
+) -> Vec<MemberSearchCandidate> {
     let q_raw = query.q.as_deref().map(str::trim).unwrap_or("");
     if q_raw.is_empty() {
         return Vec::new();
@@ -242,6 +475,12 @@ pub fn search_member_transactions_with_latest_plates(
     let q_key = normalize_key(q_raw);
     let q_plate = normalize_vehicle_search(q_raw);
     let search_expansion = VehicleSearchExpansion::from_histories(histories.iter().copied(), q_raw);
+    let assignment_lookup = AssignmentLookup::build(member_number_assignments, histories);
+    let caller_tenant_slug = caller
+        .tenant_sangh_branch
+        .as_deref()
+        .and_then(primary_sangh_branch)
+        .map(|b| normalize_tenant_slug(&b));
 
     struct GroupAcc<'a> {
         db_id: Option<i32>,
@@ -308,8 +547,25 @@ pub fn search_member_transactions_with_latest_plates(
         }
     }
 
+    let candidate_receipt_ids = if !caller.is_super_admin && !caller.all_branches {
+        index.candidate_ids_vec(
+            caller.tenant_sangh_branch.as_deref(),
+            None,
+            None,
+            None,
+            None,
+        )
+    } else {
+        None
+    };
+    let receipt_iter: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>> + '_> =
+        match candidate_receipt_ids.as_ref() {
+            Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
+            None => Box::new(index.receipts.values()),
+        };
+
     let mut groups: HashMap<String, GroupAcc<'_>> = HashMap::new();
-    for r in index.receipts.values() {
+    for r in receipt_iter {
         if r.billing_type.eq_ignore_ascii_case("GENERAL") {
             continue;
         }
@@ -421,13 +677,48 @@ pub fn search_member_transactions_with_latest_plates(
             continue;
         }
 
-        let mno = normalize_vehicle_number(&display_vnum)
+        let mut mno = normalize_vehicle_number(&display_vnum)
             .and_then(|n| member_by_norm.get(&n).cloned())
             .or_else(|| {
                 normalize_vehicle_number(&raw_vnum).and_then(|n| member_by_norm.get(&n).cloned())
             })
             .or_else(|| member_by_vid.get(&vid.to_ascii_lowercase()).cloned())
             .unwrap_or_default();
+        if mno.is_empty() {
+            if let Some(ref lookup) = assignment_lookup {
+                let mut vids_buf: Vec<&str> = Vec::with_capacity(4);
+                if !vid.is_empty() {
+                    vids_buf.push(vid.as_str());
+                }
+                if !r.vehicle_id.is_empty() && r.vehicle_id != vid {
+                    vids_buf.push(r.vehicle_id.as_str());
+                }
+                let mut plates_buf: Vec<&str> = Vec::with_capacity(4);
+                plates_buf.push(display_vnum.as_str());
+                plates_buf.push(raw_vnum.as_str());
+                plates_buf.push(r.vehicle_number.as_str());
+                if let Some(res) = resolved {
+                    for pid in &res.target.previous_vehicle_ids {
+                        vids_buf.push(pid.as_str());
+                    }
+                    for pnum in &res.target.previous_vehicle_numbers {
+                        plates_buf.push(pnum.as_str());
+                    }
+                }
+                let dynamic_branch_slug;
+                let tenant_slug_opt = if let Some(ref ts) = caller_tenant_slug {
+                    Some(ts.as_str())
+                } else if !r.sangh_branch.trim().is_empty() {
+                    dynamic_branch_slug = normalize_tenant_slug(&r.sangh_branch);
+                    Some(dynamic_branch_slug.as_str())
+                } else {
+                    None
+                };
+                if let Some(m) = lookup.lookup(tenant_slug_opt, target_db_id, &vids_buf, &plates_buf) {
+                    mno = m.to_string();
+                }
+            }
+        }
 
         let mut searchable_plates = Vec::new();
         push_unique_plate(&mut searchable_plates, &display_vnum);
@@ -554,7 +845,7 @@ pub fn search_member_transactions_with_latest_plates(
             .unwrap_or_else(|| s_opt(inner.get("Phone")));
         let address = s_opt(inner.get("Address").or_else(|| inner.get("address")));
         let vtype = s_opt(inner.get("VehicleType").or_else(|| inner.get("vehicleType")));
-        let mno = member_by_norm
+        let mut mno = member_by_norm
             .get(&norm)
             .cloned()
             .or_else(|| {
@@ -562,6 +853,24 @@ pub fn search_member_transactions_with_latest_plates(
             })
             .or_else(|| member_by_vid.get(&vid.to_ascii_lowercase()).cloned())
             .unwrap_or_default();
+        if mno.is_empty() {
+            if let Some(ref lookup) = assignment_lookup {
+                let vids_buf = if !vid.is_empty() { vec![vid.as_str()] } else { Vec::new() };
+                let plates_buf = [vnum.as_str(), raw_vnum.as_str()];
+                let dynamic_branch_slug;
+                let tenant_slug_opt = if let Some(ref ts) = caller_tenant_slug {
+                    Some(ts.as_str())
+                } else if !branch.trim().is_empty() {
+                    dynamic_branch_slug = normalize_tenant_slug(&branch);
+                    Some(dynamic_branch_slug.as_str())
+                } else {
+                    None
+                };
+                if let Some(m) = lookup.lookup(tenant_slug_opt, v.id, &vids_buf, &plates_buf) {
+                    mno = m.to_string();
+                }
+            }
+        }
         let mut searchable_plates = Vec::new();
         push_unique_plate(&mut searchable_plates, &vnum);
         push_unique_plate(&mut searchable_plates, &raw_vnum);
@@ -601,20 +910,22 @@ pub fn search_member_transactions_with_latest_plates(
             (!g.vehicle_number.is_empty()).then_some(g.vehicle_number.as_str()),
         );
         let field_match = plate_hit
-            || normalize_key(&g.member_number).contains(&q_key)
-            || normalize_key(&g.owner_name).contains(&q_key)
-            || normalize_key(&g.phone).contains(&q_key)
-            || normalize_key(&g.address).contains(&q_key)
-            || normalize_key(&g.vehicle_type).contains(&q_key)
-            || normalize_key(&g.branch_name).contains(&q_key)
+            || (!g.member_number.is_empty() && normalize_key(&g.member_number).contains(&q_key))
+            || (!g.owner_name.is_empty() && normalize_key(&g.owner_name).contains(&q_key))
+            || (!g.phone.is_empty() && normalize_key(&g.phone).contains(&q_key))
+            || (!g.address.is_empty() && normalize_key(&g.address).contains(&q_key))
+            || (!g.vehicle_type.is_empty() && normalize_key(&g.vehicle_type).contains(&q_key))
+            || (!g.branch_name.is_empty() && normalize_key(&g.branch_name).contains(&q_key))
             || g.receipts.iter().any(|r| {
-                normalize_key(&r.receipt_number).contains(&q_key)
-                    || normalize_key(&r.branch_name).contains(&q_key)
-                    || normalize_key(&r.payment_method).contains(&q_key)
-                    || normalize_key(&r.customer_name).contains(&q_key)
+                (!r.receipt_number.is_empty() && normalize_key(&r.receipt_number).contains(&q_key))
+                    || (!r.branch_name.is_empty() && normalize_key(&r.branch_name).contains(&q_key))
+                    || (!r.payment_method.is_empty()
+                        && normalize_key(&r.payment_method).contains(&q_key))
+                    || (!r.customer_name.is_empty()
+                        && normalize_key(&r.customer_name).contains(&q_key))
                     || r.items
                         .iter()
-                        .any(|i| normalize_key(&i.fee_title).contains(&q_key))
+                        .any(|i| !i.fee_title.is_empty() && normalize_key(&i.fee_title).contains(&q_key))
             });
         if field_match {
             out.push(MemberSearchCandidate {
@@ -807,22 +1118,24 @@ pub fn compute_member_transactions_with_context(
         }
     }
 
-    let mut matched_receipts: Vec<&ProjectedReceipt> = index
-        .receipts
-        .values()
-        .filter(|r| {
-            if r.billing_type.eq_ignore_ascii_case("GENERAL") {
-                return false;
-            }
-            if !caller.matches_receipt(r, None) {
-                return false;
-            }
-            let id_hit = !r.vehicle_id.is_empty()
-                && match_ids.contains(&r.vehicle_id.to_ascii_lowercase());
-            let norm_hit =
-                !r.vehicle_number_norm.is_empty() && match_norms.contains(&r.vehicle_number_norm);
-            id_hit || norm_hit
-        })
+    let mut candidate_receipt_ids: Vec<i32> = Vec::new();
+    for id in &match_ids {
+        if let Some(set) = index.by_vehicle_norm.get(id.as_str()) {
+            candidate_receipt_ids.extend(set.iter().copied());
+        }
+    }
+    for norm in &match_norms {
+        if let Some(set) = index.by_vehicle_norm.get(norm.as_str()) {
+            candidate_receipt_ids.extend(set.iter().copied());
+        }
+    }
+    candidate_receipt_ids.sort_unstable();
+    candidate_receipt_ids.dedup();
+
+    let mut matched_receipts: Vec<&ProjectedReceipt> = candidate_receipt_ids
+        .into_iter()
+        .filter_map(|id| index.receipts.get(&id))
+        .filter(|r| !r.billing_type.eq_ignore_ascii_case("GENERAL") && caller.matches_receipt(r, None))
         .map(|arc| arc.as_ref())
         .collect();
 
@@ -993,7 +1306,7 @@ pub fn compute_member_transactions_with_context(
     .unwrap_or(resolved_vnum);
 
     if member_number.is_empty() {
-        if let Some(assigns) = member_number_assignments {
+        if let Some(lookup) = AssignmentLookup::build(member_number_assignments, histories) {
             let tenant_slug_opt = caller
                 .tenant_sangh_branch
                 .as_deref()
@@ -1003,22 +1316,11 @@ pub fn compute_member_transactions_with_context(
                     (!resolved_branch.is_empty())
                         .then(|| normalize_tenant_slug(&resolved_branch))
                 });
-            member_number = assigns
-                .iter()
-                .find_map(|((t_slug, v_key), m_no)| {
-                    if let Some(ref ts) = tenant_slug_opt {
-                        if !t_slug.is_empty() && t_slug != ts {
-                            return None;
-                        }
-                    }
-                    let key_lower = v_key.to_ascii_lowercase();
-                    let hit = match_ids.contains(&key_lower)
-                        || match_norms
-                            .iter()
-                            .any(|n| n.eq_ignore_ascii_case(v_key))
-                        || normalize_vehicle_number(v_key).is_some_and(|n| match_norms.contains(&n));
-                    hit.then(|| m_no.clone())
-                })
+            let vids: Vec<&str> = match_ids.iter().map(String::as_str).collect();
+            let plates: Vec<&str> = match_norms.iter().map(String::as_str).collect();
+            member_number = lookup
+                .lookup(tenant_slug_opt.as_deref(), matched_vehicle_db_id, &vids, &plates)
+                .map(str::to_string)
                 .unwrap_or_default();
         }
     }

@@ -188,14 +188,14 @@ pub async fn record_vehicle_change_scoped(
             effective_reason,
         );
 
-        let derived_sangh_branch = effective_tenant.or(existing_res.sangh_branch);
+        let derived_sangh_branch = effective_tenant.clone().or(existing_res.sangh_branch);
 
         let updated_res = DatabaseResource {
             id: Some(hist_id),
             resource_name: Some(ResourceName::VehicleHistoryResource),
             inner_content: Some(chain.to_json_value()),
             external_content: existing_res.external_content,
-            sangh_branch: derived_sangh_branch,
+            sangh_branch: derived_sangh_branch.clone(),
         };
 
         s_data
@@ -219,6 +219,15 @@ pub async fn record_vehicle_change_scoped(
             Some(&updated_res),
             false,
         );
+        sync_member_number_after_history_update(
+            s_data,
+            &chain,
+            derived_sangh_branch.as_deref(),
+            db_id,
+            [b_vid, a_vid],
+            [b_num, a_num],
+        )
+        .await;
 
         return Ok(updated_res);
     }
@@ -262,7 +271,7 @@ pub async fn record_vehicle_change_scoped(
         resource_name: Some(ResourceName::VehicleHistoryResource),
         inner_content: Some(chain.to_json_value()),
         external_content: None,
-        sangh_branch: effective_tenant,
+        sangh_branch: effective_tenant.clone(),
     };
 
     let created_id = s_data
@@ -283,8 +292,47 @@ pub async fn record_vehicle_change_scoped(
         Some(&new_res),
         false,
     );
+    sync_member_number_after_history_update(
+        s_data,
+        &chain,
+        effective_tenant.as_deref(),
+        db_id,
+        [b_vid, a_vid],
+        [b_num, a_num],
+    )
+    .await;
 
     Ok(new_res)
+}
+
+async fn sync_member_number_after_history_update(
+    s_data: &ServerData,
+    chain: &VehicleHistoryChain,
+    tenant_hint: Option<&str>,
+    db_id: Option<i32>,
+    extra_vids: [Option<String>; 2],
+    extra_plates: [Option<String>; 2],
+) {
+    let (_, mut vids, mut plates) = extract_all_identifiers_from_history(&chain.to_json_value());
+    for v in extra_vids.into_iter().flatten() {
+        if !v.trim().is_empty() && !vids.contains(&v) {
+            vids.push(v);
+        }
+    }
+    for p in extra_plates.into_iter().flatten() {
+        if !p.trim().is_empty() && !plates.contains(&p) {
+            plates.push(p);
+        }
+    }
+    crate::views::link_member_number_on_history_change(
+        s_data,
+        tenant_hint,
+        db_id,
+        &vids,
+        &plates,
+        &chain.vehicle_uid,
+    )
+    .await;
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -1,5 +1,5 @@
 use super::common::{
-    matches_payment_method_filter, matches_status_filter, paginate,
+    matches_payment_method_filter, matches_status_filter, paginate_slice,
     resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
@@ -112,9 +112,36 @@ pub fn build_vehicle_category_rows_with_users(
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
     extra_users: &[narayani_core::DatabaseResource],
 ) -> (Vec<VehicleCategoryRow>, VehicleCategoryTotals, bool) {
+    let (rows, totals, _, invalid) = build_vehicle_category_page_with_users(
+        query,
+        caller,
+        index,
+        aliases,
+        latest_plates,
+        extra_users,
+        None,
+    );
+    (rows, totals, invalid)
+}
+
+fn build_vehicle_category_page_with_users(
+    query: &VehicleCategoryQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    extra_users: &[narayani_core::DatabaseResource],
+    page_req: Option<(usize, usize)>,
+) -> (Vec<VehicleCategoryRow>, VehicleCategoryTotals, PaginationMeta, bool) {
+    let empty_meta = PaginationMeta {
+        page: page_req.map(|(p, _)| p.max(1)).unwrap_or(1),
+        page_size: page_req.map(|(_, s)| s).unwrap_or(1),
+        total: 0,
+        total_pages: 0,
+    };
     let dr = DateRangeFilter::parse(query.date_from.as_deref(), query.date_to.as_deref());
     if dr.invalid_range {
-        return (Vec::new(), VehicleCategoryTotals::default(), true);
+        return (Vec::new(), VehicleCategoryTotals::default(), empty_meta, true);
     }
 
     let eff_branch = caller.effective_branch_lower(query.branch.as_deref());
@@ -143,7 +170,7 @@ pub fn build_vehicle_category_rows_with_users(
     let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
         .then_some(caller.tenant_sangh_branch.as_deref())
         .flatten();
-    let cand_ids = index.candidate_ids(candidate_tenant, fy_canon.as_deref(), None, None, None);
+    let cand_ids = index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), None, None, None);
     let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
         Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
         None => Box::new(index.receipts.values()),
@@ -210,14 +237,38 @@ pub fn build_vehicle_category_rows_with_users(
 
     let mut total_mem = 0.0;
     let mut total_other = 0.0;
-    let mut rows = Vec::with_capacity(matched.len());
-    for (r, category, effective_vt) in matched {
+    for (r, _, _) in &matched {
+        let paid = if r.is_paid { round2(r.total_amount) } else { 0.0 };
+        let is_general = r.billing_type.eq_ignore_ascii_case("GENERAL");
+        if is_general {
+            total_other += paid;
+        } else {
+            total_mem += paid;
+        }
+    }
+
+    let (page_slice, pagination): (&[(&ProjectedReceipt, String, String)], PaginationMeta) =
+        if let Some((page, page_size)) = page_req {
+            paginate_slice(&matched, page, page_size, 200)
+        } else {
+            let total = matched.len();
+            (
+                &matched[..],
+                PaginationMeta {
+                    page: 1,
+                    page_size: total.max(1),
+                    total,
+                    total_pages: usize::from(total > 0),
+                },
+            )
+        };
+
+    let mut rows = Vec::with_capacity(page_slice.len());
+    for (r, category, effective_vt) in page_slice {
         let paid = if r.is_paid { round2(r.total_amount) } else { 0.0 };
         let is_general = r.billing_type.eq_ignore_ascii_case("GENERAL");
         let mem_inc = if !is_general { paid } else { 0.0 };
         let oth_inc = if is_general { paid } else { 0.0 };
-        total_mem += mem_inc;
-        total_other += oth_inc;
         let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
         let billing_category = category.clone();
         rows.push(VehicleCategoryRow {
@@ -225,10 +276,10 @@ pub fn build_vehicle_category_rows_with_users(
             receipt_number: r.receipt_number.clone(),
             vehicle_number: r.vehicle_number.clone(),
             current_vehicle_number,
-            category,
+            category: category.clone(),
             vehicle_type: effective_vt.clone(),
             billing_category,
-            tqms_vehicle_type: effective_vt,
+            tqms_vehicle_type: effective_vt.clone(),
             route: r.route.clone(),
             route_permit_expiry: r.route_permit_expiry.clone(),
             owner_name: r.customer_name.clone(),
@@ -250,7 +301,7 @@ pub fn build_vehicle_category_rows_with_users(
         other: round2(total_other),
         total: round2(total_mem + total_other),
     };
-    (rows, totals, false)
+    (rows, totals, pagination, false)
 }
 
 pub fn compute_vehicle_category_report(
@@ -282,29 +333,24 @@ pub fn compute_vehicle_category_report_with_users(
 ) -> VehicleCategoryResponse {
     let page = query.page.unwrap_or(1);
     let page_size = allowed_page_size(query.page_size);
-    let (all_rows, filtered_totals, invalid) = build_vehicle_category_rows_with_users(
+    let (rows, filtered_totals, pagination, invalid) = build_vehicle_category_page_with_users(
         query,
         caller,
         index,
         aliases,
         latest_plates,
         extra_users,
+        Some((page, page_size)),
     );
     if invalid {
         return VehicleCategoryResponse {
             rows: Vec::new(),
             page_totals: VehicleCategoryTotals::default(),
             filtered_totals: VehicleCategoryTotals::default(),
-            pagination: PaginationMeta {
-                page: page.max(1),
-                page_size,
-                total: 0,
-                total_pages: 0,
-            },
+            pagination,
         };
     }
 
-    let (rows, pagination) = paginate(&all_rows, page, page_size, 200);
     let mut p_mem = 0.0;
     let mut p_other = 0.0;
     for r in &rows {

@@ -145,6 +145,18 @@ impl TQMSClient {
         }
     }
 
+    /// Creates an offline client that never performs startup network probes or reads env vars.
+    pub fn offline() -> Self {
+        Self {
+            http: Client::new(),
+            base_url: None,
+            auth: Arc::new(RwLock::new(TokenState {
+                token: None,
+                refreshed_at: None,
+            })),
+        }
+    }
+
     fn base_url(&self) -> Result<&str> {
         self.base_url
             .as_deref()
@@ -290,5 +302,85 @@ impl TQMSClient {
             Some(Duration::from_secs(timeout_secs)),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn offline_tqms_client_fails_fast_without_network() {
+        let client = TQMSClient::offline();
+        let err = client
+            .validate_vehicles("BA-1-PA-1234")
+            .await
+            .expect_err("offline client must error immediately");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn test_sms_template_generation_and_rendering() {
+        let settings = serde_json::json!({
+            "notifications": {
+                "sms": {
+                    "templates": [
+                        {
+                            "id": "payment_confirmation",
+                            "name": "Payment Receipt",
+                            "active": true,
+                            "channel": "SMS",
+                            "content": "Vehicle {vehicleNumber} paid NPR {amount}. Receipt: {receiptNumber}."
+                        }
+                    ]
+                }
+            }
+        });
+        let tpls = crate::sms::generate_templates_from_value(&settings);
+        assert_eq!(tpls.len(), 1);
+        let mut vars = HashMap::new();
+        vars.insert("vehicleNumber".into(), serde_json::json!("BA-1-PA-1234"));
+        vars.insert("amount".into(), serde_json::json!("2000"));
+        vars.insert("receiptNumber".into(), serde_json::json!("MAIN.1"));
+        let msg = tpls[0].render_with_variables(&vars).expect("render");
+        assert!(msg.contains("BA-1-PA-1234"));
+        assert!(msg.contains("MAIN.1"));
+    }
+
+    #[test]
+    fn perf_narayani_integrations_hot_paths() {
+        let tpl = crate::sms::GeneratedSmsTemplate::from_setting_template(
+            crate::sms::SettingSmsTemplate {
+                id: "payment_confirmation".to_string(),
+                name: None,
+                active: true,
+                channel: Some("SMS".to_string()),
+                category: None,
+                content: "Vehicle {vehicleNumber} paid {amount} ({receiptNumber})".to_string(),
+            },
+        );
+        let mut vars = HashMap::new();
+        vars.insert("vehicleNumber".into(), serde_json::json!("BA-1-PA-1234"));
+        vars.insert("amount".into(), serde_json::json!("1500"));
+        vars.insert("receiptNumber".into(), serde_json::json!("MAIN.10"));
+        let iters = 5_000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..iters {
+            let rendered = tpl.render_with_variables(&vars).expect("render");
+            sink += rendered.len();
+            if let Ok(shoot) = crate::sms::parse_samaya_sms_response("SMS-SHOOT-ID/987654") {
+                sink += shoot.len();
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(sink > 0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-integrations] sms_template_and_parse iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
     }
 }

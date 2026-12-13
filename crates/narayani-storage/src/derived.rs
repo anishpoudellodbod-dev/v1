@@ -16,6 +16,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Default)]
 pub struct UserDirectory {
     pub users: Vec<Arc<DatabaseResource>>,
+    pub raw_vec: Arc<Vec<DatabaseResource>>,
     pub by_id: HashMap<i32, Arc<DatabaseResource>>,
     pub by_email_lower: HashMap<String, Arc<DatabaseResource>>,
     pub by_username_lower: HashMap<String, Arc<DatabaseResource>>,
@@ -27,8 +28,10 @@ impl UserDirectory {
     pub fn from_resources(users: Vec<DatabaseResource>, user_version: u64) -> Self {
         let mut sorted = users;
         sorted.sort_by_key(|u| u.id.unwrap_or(i32::MAX));
+        let raw_vec = Arc::new(sorted.clone());
         let mut dir = Self {
             users: Vec::with_capacity(sorted.len()),
+            raw_vec,
             by_id: HashMap::with_capacity(sorted.len()),
             by_email_lower: HashMap::with_capacity(sorted.len()),
             by_username_lower: HashMap::with_capacity(sorted.len()),
@@ -108,8 +111,12 @@ impl UserDirectory {
             .or_else(|| self.by_username_lower.get(&sub_lower))
     }
 
+    pub fn all_users_arc(&self) -> Arc<Vec<DatabaseResource>> {
+        Arc::clone(&self.raw_vec)
+    }
+
     pub fn all_users_cloned(&self) -> Vec<DatabaseResource> {
-        self.users.iter().map(|u| (**u).clone()).collect()
+        (*self.raw_vec).clone()
     }
 
     pub fn users_for_tenant(&self, ctx: &TenantContext) -> Vec<DatabaseResource> {
@@ -313,10 +320,10 @@ pub struct DerivedReadIndexes {
     pub fy_config: FiscalYearConfig,
     pub settings_by_tenant: HashMap<String, Arc<AppSettings>>,
     pub default_settings: Arc<AppSettings>,
-    pub category_lookup: VehicleCategoryLookup,
-    pub user_directory: UserDirectory,
-    pub known_branches: KnownBranchesSet,
-    pub tenant_codes: TenantCodeRegistry,
+    pub category_lookup: Arc<VehicleCategoryLookup>,
+    pub user_directory: Arc<UserDirectory>,
+    pub known_branches: Arc<KnownBranchesSet>,
+    pub tenant_codes: Arc<TenantCodeRegistry>,
     pub vehicle_aliases: Arc<VehicleAliasMap>,
     pub history_latest_number: Arc<VehicleHistoryLatestNumberIndex>,
     pub history_latest_unscoped: Arc<VehicleHistoryLatestNumberIndex>,
@@ -324,7 +331,7 @@ pub struct DerivedReadIndexes {
     pub history_current_tags: Arc<VehicleHistoryCurrentTagsIndex>,
     pub history_current_tags_unscoped: Arc<VehicleHistoryCurrentTagsIndex>,
     pub history_current_tags_by_tenant: HashMap<String, Arc<VehicleHistoryCurrentTagsIndex>>,
-    pub valid_bill_plates: ValidBillCachePlateIndex,
+    pub valid_bill_plates: Arc<ValidBillCachePlateIndex>,
 }
 
 impl DerivedReadIndexes {

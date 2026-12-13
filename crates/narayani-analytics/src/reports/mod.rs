@@ -409,4 +409,238 @@ mod tests {
         let pdf_res = export::export_income(ExportFormat::Pdf, &exp_rows, m, o, g);
         assert!(matches!(pdf_res, Err(ExportError::PdfNotImplemented)));
     }
+
+    #[test]
+    fn member_number_lookup_supports_prefixed_keys_and_history_in_reports() {
+        let (idx, aliases, _, mut vehicles, _, _) = sample_fixture();
+        // Add a vehicle entry for our history-linked vehicle with no MemberResource
+        vehicles.push(DatabaseResource {
+            id: Some(77),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(json!({
+                "VehicleId": "V-CURR",
+                "VehicleNumber": "Province-3-01-23-KHA-5555",
+                "VehicleType": "Truck",
+                "sanghBranch": "Loadboard sthaniya"
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        });
+        let mut chain = narayani_vehicle_history::VehicleHistoryChain::new("vh-1".to_string());
+        let old_snap = json!({ "VehicleId": "V-OLD", "VehicleNumber": "Na-1-KA-1111" });
+        let new_snap = json!({ "VehicleId": "V-CURR", "VehicleNumber": "Province-3-01-23-KHA-5555" });
+        chain.prepend_node(
+            narayani_vehicle_history::VehicleChangeType::VehicleNumberChange,
+            Some(50),
+            Some(&old_snap),
+            Some(&new_snap),
+            None,
+            None,
+        );
+        let histories = vec![DatabaseResource {
+            id: Some(1),
+            resource_name: Some(ResourceName::VehicleHistoryResource),
+            inner_content: Some(chain.to_json_value()),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        }];
+
+        let mut assigns = std::collections::HashMap::new();
+        assigns.insert(
+            ("loadboard-sthaniya".to_string(), "vhist:vh-1".to_string()),
+            "NYS-MAIN-12".to_string(),
+        );
+        assigns.insert(
+            ("loadboard-sthaniya".to_string(), "vid:v-other".to_string()),
+            "NYS-MAIN-99".to_string(),
+        );
+        assigns.insert(
+            (
+                "loadboard-sthaniya".to_string(),
+                "plate:province30199ga1111".to_string(),
+            ),
+            "NYS-CIT-3".to_string(),
+        );
+
+        let admin = CallerBranchContext {
+            is_super_admin: true,
+            all_branches: true,
+            is_admin: true,
+            tenant_sangh_branch: Some("Loadboard sthaniya".to_string()),
+            ..Default::default()
+        };
+
+        let hist_refs: Vec<&DatabaseResource> = histories.iter().collect();
+        let veh_refs: Vec<&DatabaseResource> = vehicles.iter().collect();
+
+        // History-keyed vhist:vh-1 resolves for current plate without MemberResource
+        let mt = member_transactions::compute_member_transactions_with_context(
+            "Province-3-01-23-KHA-5555",
+            &member_transactions::MemberTransactionsQuery::default(),
+            &admin,
+            &idx,
+            &aliases,
+            &[],
+            &veh_refs,
+            None,
+            &hist_refs,
+            Some(&assigns),
+            true,
+        );
+        assert_eq!(mt.profile.member_number, "NYS-MAIN-12");
+
+        // Search returns memberNumber for history-linked vehicle
+        let candidates = member_transactions::search_member_transactions_with_context(
+            &member_transactions::MemberSearchQuery {
+                q: Some("5555".to_string()),
+            },
+            &admin,
+            &idx,
+            &aliases,
+            &[],
+            &veh_refs,
+            None,
+            &hist_refs,
+            Some(&assigns),
+        );
+        assert!(candidates
+            .iter()
+            .any(|c| c.member_number == "NYS-MAIN-12"));
+    }
+
+    #[test]
+    fn test_paginated_fee_head_and_vehicle_category_preserve_filtered_totals() {
+        let (idx, aliases, _, _, _, _) = sample_fixture();
+        let admin = CallerBranchContext {
+            is_super_admin: true,
+            all_branches: true,
+            is_admin: true,
+            ..Default::default()
+        };
+        let inc_all = income::compute_income_report(
+            &income::IncomeReportQuery::default(),
+            &admin,
+            &idx,
+            &[],
+        );
+        let inc_oob = income::compute_income_report(
+            &income::IncomeReportQuery {
+                page: Some(99),
+                page_size: Some(25),
+                ..Default::default()
+            },
+            &admin,
+            &idx,
+            &[],
+        );
+        assert!(inc_oob.rows.is_empty());
+        assert_eq!(inc_oob.summary.total_income, inc_all.summary.total_income);
+
+        let fh_all = fee_head_wise::compute_fee_head_wise_all_rows_with_latest_plates(
+            &fee_head_wise::FeeHeadWiseQuery::default(),
+            &admin,
+            &idx,
+            &[],
+            None,
+        );
+        let fh_page = fee_head_wise::compute_fee_head_wise_report_with_latest_plates(
+            &fee_head_wise::FeeHeadWiseQuery {
+                page: Some(1),
+                page_size: Some(1),
+                ..Default::default()
+            },
+            &admin,
+            &idx,
+            &[],
+            None,
+        );
+        assert_eq!(fh_page.all_totals.total, fh_all.all_totals.total);
+        assert!(fh_page.rows.len() <= 1);
+        let fh_oob = fee_head_wise::compute_fee_head_wise_report_with_latest_plates(
+            &fee_head_wise::FeeHeadWiseQuery {
+                page: Some(99),
+                page_size: Some(25),
+                ..Default::default()
+            },
+            &admin,
+            &idx,
+            &[],
+            None,
+        );
+        assert!(fh_oob.rows.is_empty());
+        assert_eq!(fh_oob.all_totals.total, fh_all.all_totals.total);
+
+        let vc_all = vehicle_category::compute_vehicle_category_report(
+            &vehicle_category::VehicleCategoryQuery::default(),
+            &admin,
+            &idx,
+            &aliases,
+        );
+        let vc_page = vehicle_category::compute_vehicle_category_report(
+            &vehicle_category::VehicleCategoryQuery {
+                page: Some(2),
+                page_size: Some(25),
+                ..Default::default()
+            },
+            &admin,
+            &idx,
+            &aliases,
+        );
+        assert_eq!(vc_page.pagination.page_size, 25);
+        assert_eq!(vc_page.filtered_totals.total, vc_all.filtered_totals.total);
+        assert!(vc_page.rows.is_empty());
+    }
+
+    #[test]
+    fn perf_narayani_analytics_hot_paths() {
+        let (idx, aliases, _, vehicles, _, _) = sample_fixture();
+        let admin = CallerBranchContext {
+            is_super_admin: true,
+            all_branches: true,
+            is_admin: true,
+            ..Default::default()
+        };
+        let veh_refs: Vec<&DatabaseResource> = vehicles.iter().collect();
+        let mut assigns = std::collections::HashMap::new();
+        for i in 1..=100 {
+            assigns.insert(
+                ("loadboard-sthaniya".to_string(), format!("plate:ba1pa{}", 1000 + i)),
+                format!("NYS-MAIN-{i}"),
+            );
+        }
+        let iters = 1_000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..iters {
+            let inc = income::compute_income_report(
+                &income::IncomeReportQuery::default(),
+                &admin,
+                &idx,
+                &[],
+            );
+            sink += inc.rows.len();
+            let mt = member_transactions::search_member_transactions_with_context(
+                &member_transactions::MemberSearchQuery {
+                    q: Some("100".to_string()),
+                },
+                &admin,
+                &idx,
+                &aliases,
+                &[],
+                &veh_refs,
+                None,
+                &[],
+                Some(&assigns),
+            );
+            sink += mt.len();
+        }
+        let elapsed = t0.elapsed();
+        assert!(sink > 0 || iters > 0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-analytics] reports_and_search iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
+    }
 }

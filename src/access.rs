@@ -1951,6 +1951,8 @@ pub(crate) mod test_helpers {
         ReportProjectionNoOp(Vec<u32>),
         SelectAllMemberAssignments,
         SelectMemberAssignment,
+        SelectMemberAssignmentByAny,
+        RekeyMemberAssignment,
         UpsertMemberSeqRegister,
         UpsertMemberSeqNext,
         InsertMemberAssignment,
@@ -1960,10 +1962,14 @@ pub(crate) mod test_helpers {
         let lower = sql.trim().to_lowercase();
         if lower.starts_with("select set_config(") {
             QueryKind::SetConfig
+        } else if lower.contains("from member_number_assignments") && lower.contains("any(") {
+            QueryKind::SelectMemberAssignmentByAny
         } else if lower.contains("from member_number_assignments") && lower.contains("where tenant_slug") {
             QueryKind::SelectMemberAssignment
         } else if lower.contains("from member_number_assignments") {
             QueryKind::SelectAllMemberAssignments
+        } else if lower.starts_with("update member_number_assignments") {
+            QueryKind::RekeyMemberAssignment
         } else if lower.starts_with("insert into member_number_sequences") && lower.contains("greatest(") {
             QueryKind::UpsertMemberSeqRegister
         } else if lower.starts_with("insert into member_number_sequences") {
@@ -2015,6 +2021,10 @@ pub(crate) mod test_helpers {
             QueryKind::ReportProjectionNoOp(vec![25, 25, 25, 25, 25, 25, 25])
         } else if lower.starts_with("delete from report_vehicle_aliases") {
             QueryKind::ReportProjectionNoOp(vec![25])
+        } else if lower.starts_with("delete from report_receipts")
+            || lower.starts_with("delete from report_receipt_items")
+        {
+            QueryKind::ReportProjectionNoOp(vec![23])
         } else if lower.starts_with("insert into ") {
             let after = lower.strip_prefix("insert into ").unwrap();
             let table = after.split_whitespace().next().unwrap_or("").to_string();
@@ -2170,18 +2180,25 @@ pub(crate) mod test_helpers {
     pub async fn create_mock_server_data_with_state(
         initial_state: MockDbState,
     ) -> (web::Data<Arc<ServerData>>, Arc<AsyncMutex<MockDbState>>) {
-        create_mock_server_data_with_state_rls(initial_state, false).await
+        create_mock_server_data_with_state_inner(initial_state, false, false).await
+    }
+
+    pub async fn create_offline_mock_server_data_with_state(
+        initial_state: MockDbState,
+    ) -> (web::Data<Arc<ServerData>>, Arc<AsyncMutex<MockDbState>>) {
+        create_mock_server_data_with_state_inner(initial_state, false, true).await
     }
 
     pub async fn create_mock_rls_server_data_with_state(
         initial_state: MockDbState,
     ) -> (web::Data<Arc<ServerData>>, Arc<AsyncMutex<MockDbState>>) {
-        create_mock_server_data_with_state_rls(initial_state, true).await
+        create_mock_server_data_with_state_inner(initial_state, true, false).await
     }
 
-    async fn create_mock_server_data_with_state_rls(
+    async fn create_mock_server_data_with_state_inner(
         initial_state: MockDbState,
         rls_enabled: bool,
+        offline_tqms: bool,
     ) -> (web::Data<Arc<ServerData>>, Arc<AsyncMutex<MockDbState>>) {
         let db_state = Arc::new(AsyncMutex::new(initial_state));
         let server_state = db_state.clone();
@@ -2395,6 +2412,25 @@ pub(crate) mod test_helpers {
                                             b'T',
                                             &build_row_desc(&[("member_number", 25, -1)]),
                                         );
+                                    }
+                                    QueryKind::SelectMemberAssignmentByAny => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25, 1009]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("vehicle_key", 25, -1),
+                                                ("member_number", 25, -1),
+                                            ]),
+                                        );
+                                    }
+                                    QueryKind::RekeyMemberAssignment => {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b't',
+                                            &build_param_desc(&[25, 25, 25]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'n', &[]);
                                     }
                                     QueryKind::UpsertMemberSeqRegister => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25, 25, 23]));
@@ -3024,6 +3060,77 @@ pub(crate) mod test_helpers {
                                     let tag_str = format!("SELECT {count}\0");
                                     push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
                                 }
+                                QueryKind::SelectMemberAssignmentByAny => {
+                                    let t_slug = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let keys = decode_pg_array_elems(params.get(1).unwrap_or(&None));
+                                    let mut found: Option<(String, String)> = None;
+                                    for k_opt in keys {
+                                        let Some(k_bytes) = k_opt else {
+                                            continue;
+                                        };
+                                        let v_key = String::from_utf8_lossy(&k_bytes).to_string();
+                                        if let Some((_, _, _, m_num)) =
+                                            st.member_number_assignments.get(&(t_slug.clone(), v_key.clone()))
+                                        {
+                                            found = Some((v_key, m_num.clone()));
+                                            break;
+                                        }
+                                    }
+                                    if let Some((v_key, m_num)) = found {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(v_key.as_bytes().to_vec()),
+                                                Some(m_num.as_bytes().to_vec()),
+                                            ]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
+                                    } else {
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 0\0");
+                                    }
+                                }
+                                QueryKind::RekeyMemberAssignment => {
+                                    let new_key = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let t_slug = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let old_key = params
+                                        .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let updated = if !new_key.is_empty()
+                                        && !st
+                                            .member_number_assignments
+                                            .contains_key(&(t_slug.clone(), new_key.clone()))
+                                    {
+                                        if let Some(entry) = st
+                                            .member_number_assignments
+                                            .remove(&(t_slug.clone(), old_key))
+                                        {
+                                            st.member_number_assignments
+                                                .insert((t_slug, new_key), entry);
+                                            1
+                                        } else {
+                                            0
+                                        }
+                                    } else {
+                                        0
+                                    };
+                                    let tag_str = format!("UPDATE {updated}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
                                 QueryKind::SelectMemberAssignment => {
                                     let t_slug = params
                                         .first()
@@ -3169,9 +3276,14 @@ pub(crate) mod test_helpers {
         } else {
             Database::new(Arc::new(client))
         };
+        let tqms_client = if offline_tqms {
+            Arc::new(crate::tqms_integration::TQMSClient::offline())
+        } else {
+            Arc::new(crate::tqms_integration::TQMSClient::new().await)
+        };
         let s_data = web::Data::new(Arc::new(ServerData {
             db: Arc::new(db),
-            tqms_client: Arc::new(crate::tqms_integration::TQMSClient::new().await),
+            tqms_client,
             cache: Arc::new(tokio::sync::RwLock::new(Cache::new())),
         }));
         (s_data, db_state)

@@ -34,6 +34,25 @@ fn is_zero_width(c: char) -> bool {
 /// Devanagari digits -> ASCII digits, Unicode NFKC, strip zero-width chars,
 /// lowercase, and collapse whitespace.
 pub fn normalize_key(raw: &str) -> String {
+    if raw.is_ascii() {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut pending_space = false;
+        for &b in raw.as_bytes() {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space {
+                out.push(b' ');
+                pending_space = false;
+            }
+            out.push(b.to_ascii_lowercase());
+        }
+        return String::from_utf8(out).unwrap_or_default();
+    }
+
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
 
@@ -66,6 +85,16 @@ pub fn normalize_key(raw: &str) -> String {
 /// Strips all non-alphanumeric Unicode characters (and normalizes Devanagari digits + NFKC)
 /// and lowercases for tolerant candidate search (`normalizeSearchValue`).
 pub fn normalize_vehicle_search(raw: &str) -> String {
+    if raw.is_ascii() {
+        let mut out = Vec::with_capacity(raw.len());
+        for &b in raw.as_bytes() {
+            if b.is_ascii_alphanumeric() {
+                out.push(b.to_ascii_lowercase());
+            }
+        }
+        return String::from_utf8(out).unwrap_or_default();
+    }
+
     let mut out = String::with_capacity(raw.len());
     for c in raw.nfkc() {
         if is_zero_width(c) {
@@ -88,18 +117,23 @@ pub fn normalize_vehicle_search(raw: &str) -> String {
 /// and uppercases (preserving exact legacy vehicle/dashboard matching behavior).
 pub fn normalize_vehicle_number(raw: &str) -> Option<String> {
     let normalized: String = if raw.is_ascii() {
-        let mut out = String::with_capacity(raw.len());
+        let mut out = Vec::with_capacity(raw.len());
         for &b in raw.as_bytes() {
             if !b.is_ascii_whitespace() && !b.is_ascii_punctuation() {
-                out.push(b.to_ascii_uppercase() as char);
+                out.push(b.to_ascii_uppercase());
+            }
+        }
+        String::from_utf8(out).unwrap_or_default()
+    } else {
+        let mut out = String::with_capacity(raw.len());
+        for c in raw.chars() {
+            if !c.is_whitespace() && !c.is_ascii_punctuation() {
+                for uc in c.to_uppercase() {
+                    out.push(uc);
+                }
             }
         }
         out
-    } else {
-        raw.chars()
-            .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
-            .flat_map(char::to_uppercase)
-            .collect()
     };
 
     if normalized.is_empty() {
@@ -131,5 +165,52 @@ mod tests {
             Some("LU548GA6236")
         );
         assert_eq!(normalize_vehicle_number(" -  "), None);
+        assert_eq!(
+            normalize_vehicle_number("प्र ३-०१-२३-ख-५५५५").as_deref(),
+            Some("प्र३०१२३ख५५५५")
+        );
+    }
+
+    #[test]
+    fn test_normalize_key_and_slug_edge_cases() {
+        assert_eq!(normalize_key(""), "");
+        assert_eq!(normalize_key("   "), "");
+        assert_eq!(normalize_key("Loadboard   Sthaniya "), "loadboard sthaniya");
+        assert_eq!(
+            crate::normalize_tenant_slug("  One Truck Sthaniya! "),
+            "one-truck-sthaniya"
+        );
+        assert!(crate::sangh_branch_token_matches("Loadboard sthaniya", "loadboard-sthaniya"));
+        assert!(!crate::sangh_branch_token_matches("", "loadboard-sthaniya"));
+    }
+
+    #[test]
+    fn perf_narayani_core_hot_paths() {
+        let plates = [
+            "Province-4-15-23-KHA-5555",
+            "BA-01-KHA-1234",
+            "लु-५४८-ग-६२३७",
+            "NA-6-KHA-5702",
+        ];
+        let iters = 20_000usize;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0usize;
+        for i in 0..iters {
+            let p = plates[i & 3];
+            sink = sink.wrapping_add(normalize_key(p).len());
+            sink = sink.wrapping_add(normalize_vehicle_search(p).len());
+            if let Some(n) = normalize_vehicle_number(p) {
+                sink = sink.wrapping_add(n.len());
+            }
+            sink = sink.wrapping_add(usize::from(crate::sangh_branch_token_matches("Loadboard sthaniya", "loadboard-sthaniya")));
+        }
+        let elapsed = t0.elapsed();
+        assert!(std::hint::black_box(sink) > 0);
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[PERF][narayani-core] normalize_and_branch iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
     }
 }

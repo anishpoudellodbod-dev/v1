@@ -1,6 +1,7 @@
 use super::common::{
-    format_owner_operator_lines, matches_payment_method_filter, matches_status_filter, paginate,
-    resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter, PaginationMeta,
+    format_owner_operator_lines, matches_payment_method_filter, matches_status_filter,
+    paginate_slice, resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter,
+    PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
@@ -137,7 +138,7 @@ pub(crate) fn filter_and_sort_income<'a>(
     let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
         .then_some(caller.tenant_sangh_branch.as_deref())
         .flatten();
-    let cand_ids = index.candidate_ids(candidate_tenant, fy_canon.as_deref(), None, None, None);
+    let cand_ids = index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), None, None, None);
     let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
         Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
         None => Box::new(index.receipts.values()),
@@ -307,10 +308,8 @@ pub fn compute_income_report_with_latest_plates(
         }
     }
 
-    let (_, pagination) = paginate(&matched, page, page_size, 200);
-    let page_offset = (pagination.page - 1).saturating_mul(pagination.page_size);
-    let page_end = page_offset.saturating_add(pagination.page_size).min(matched.len());
-    let rows: Vec<IncomeReportRow> = matched[page_offset..page_end]
+    let (page_slice, pagination) = paginate_slice(&matched, page, page_size, 200);
+    let rows: Vec<IncomeReportRow> = page_slice
         .iter()
         .map(|r| to_income_row(r, caller, index, latest_plates))
         .collect();

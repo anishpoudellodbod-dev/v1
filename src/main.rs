@@ -36,6 +36,8 @@ pub mod tenant_setup;
 pub mod views;
 #[cfg(test)]
 mod contract_tests;
+#[cfg(test)]
+mod perf_routes_tests;
 pub use narayani_plate as vehicle_number;
 
 #[derive(Clone)]
@@ -2732,6 +2734,7 @@ async fn main() -> std::io::Result<()> {
         cache: Arc::new(tokio::sync::RwLock::new(cache)),
     };
     permissions::hydrate_role_policies(&server_data).await;
+    views::ensure_all_billed_member_numbers_assigned(&server_data).await;
     log::init_persistent_action_logger(server_data.db.clone(), None).await;
     audit::init_persistent_audit_trail(server_data.db.clone(), None).await;
     if let Err(err) = load_tls_config() {

@@ -1749,8 +1749,42 @@ impl Database {
         sangh_code: &str,
         branch_code: &str,
     ) -> Result<String, DbError> {
+        let keys = [vehicle_key.to_string()];
+        self.get_or_assign_member_number_for_candidates(
+            tenant_slug,
+            &keys,
+            vehicle_key,
+            sangh_code,
+            branch_code,
+        )
+        .await
+    }
+
+    pub async fn get_or_assign_member_number_for_candidates(
+        &self,
+        tenant_slug: &str,
+        candidate_keys: &[String],
+        primary_key: &str,
+        sangh_code: &str,
+        branch_code: &str,
+    ) -> Result<String, DbError> {
         let t_slug = tenant_slug.trim().to_ascii_lowercase();
-        let v_key = vehicle_key.trim().to_string();
+        let p_key = primary_key.trim().to_string();
+        let mut keys: Vec<String> = Vec::with_capacity(candidate_keys.len() + 1);
+        if !p_key.is_empty() {
+            keys.push(p_key.clone());
+        }
+        for raw in candidate_keys {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !keys.iter().any(|k| k == trimmed) {
+                keys.push(trimmed.to_string());
+            }
+        }
+        let v_key = if !p_key.is_empty() {
+            p_key
+        } else {
+            keys.first().cloned().unwrap_or_default()
+        };
         let sangh_display = sangh_code.trim().to_string();
         let branch_display = branch_code.trim().to_string();
         let sangh_key = sangh_display.to_ascii_uppercase();
@@ -1758,16 +1792,32 @@ impl Database {
 
         let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
         let out_res: Result<String, tokio_postgres::Error> = async {
-            let existing = conn
-                .client()
-                .query(
-                    "SELECT member_number FROM member_number_assignments \
-                     WHERE tenant_slug = $1 AND vehicle_key = $2;",
-                    &[&t_slug, &v_key],
-                )
-                .await?;
-            if let Some(row) = existing.first() {
-                return Ok(row.get(0));
+            if !keys.is_empty() {
+                let existing = conn
+                    .client()
+                    .query(
+                        "SELECT vehicle_key, member_number FROM member_number_assignments \
+                         WHERE tenant_slug = $1 AND vehicle_key = ANY($2::text[]) \
+                         LIMIT 1;",
+                        &[&t_slug, &keys],
+                    )
+                    .await?;
+                if let Some(row) = existing.first() {
+                    let found_key: String = row.get(0);
+                    let member_number: String = row.get(1);
+                    if v_key.starts_with("vhist:") && found_key != v_key {
+                        let _ = conn
+                            .client()
+                            .execute(
+                                "UPDATE member_number_assignments SET vehicle_key = $1 \
+                                 WHERE tenant_slug = $2 AND vehicle_key = $3 \
+                                   AND NOT EXISTS (SELECT 1 FROM member_number_assignments WHERE tenant_slug = $2 AND vehicle_key = $1);",
+                                &[&v_key, &t_slug, &found_key],
+                            )
+                            .await?;
+                    }
+                    return Ok(member_number);
+                }
             }
 
             let seq_row = conn
@@ -1797,15 +1847,68 @@ impl Database {
             let final_rows = conn
                 .client()
                 .query(
-                    "SELECT member_number FROM member_number_assignments \
-                     WHERE tenant_slug = $1 AND vehicle_key = $2;",
-                    &[&t_slug, &v_key],
+                    "SELECT vehicle_key, member_number FROM member_number_assignments \
+                     WHERE tenant_slug = $1 AND vehicle_key = ANY($2::text[]) \
+                     LIMIT 1;",
+                    &[&t_slug, &keys],
                 )
                 .await?;
             Ok(final_rows
                 .first()
-                .map(|r| r.get(0))
+                .map(|r| r.get(1))
                 .unwrap_or(candidate_number))
+        }
+        .await;
+        conn.finish(out_res).await
+    }
+
+    pub async fn rekey_member_number_assignment(
+        &self,
+        tenant_slug: &str,
+        candidate_keys: &[String],
+        new_key: &str,
+    ) -> Result<Option<(String, String)>, DbError> {
+        let t_slug = tenant_slug.trim().to_ascii_lowercase();
+        let target_key = new_key.trim().to_string();
+        if t_slug.is_empty() || target_key.is_empty() {
+            return Ok(None);
+        }
+        let mut keys: Vec<String> = Vec::with_capacity(candidate_keys.len() + 1);
+        keys.push(target_key.clone());
+        for raw in candidate_keys {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !keys.iter().any(|k| k == trimmed) {
+                keys.push(trimmed.to_string());
+            }
+        }
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let out_res: Result<Option<(String, String)>, tokio_postgres::Error> = async {
+            let existing = conn
+                .client()
+                .query(
+                    "SELECT vehicle_key, member_number FROM member_number_assignments \
+                     WHERE tenant_slug = $1 AND vehicle_key = ANY($2::text[]) \
+                     LIMIT 1;",
+                    &[&t_slug, &keys],
+                )
+                .await?;
+            let Some(row) = existing.first() else {
+                return Ok(None);
+            };
+            let found_key: String = row.get(0);
+            let member_number: String = row.get(1);
+            if found_key != target_key {
+                let _ = conn
+                    .client()
+                    .execute(
+                        "UPDATE member_number_assignments SET vehicle_key = $1 \
+                         WHERE tenant_slug = $2 AND vehicle_key = $3 \
+                           AND NOT EXISTS (SELECT 1 FROM member_number_assignments WHERE tenant_slug = $2 AND vehicle_key = $1);",
+                        &[&target_key, &t_slug, &found_key],
+                    )
+                    .await?;
+            }
+            Ok(Some((found_key, member_number)))
         }
         .await;
         conn.finish(out_res).await
