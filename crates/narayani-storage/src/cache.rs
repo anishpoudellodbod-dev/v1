@@ -1511,6 +1511,73 @@ impl Cache {
         unique_resources
     }
 
+    /// Updates persisted TQMS compliance and documents on a cached `VehicleResource` in place
+    /// without marking derived vehicle/alias indexes dirty. Returns `Some(updated)` only when changed.
+    pub fn update_vehicle_documents_in_place(
+        &mut self,
+        id: i32,
+        compliance: Option<&Value>,
+        documents: &Value,
+        synced_at: &str,
+    ) -> Option<DatabaseResource> {
+        let changed = {
+            let map = self.cache.get(&ResourceName::VehicleResource)?;
+            let res = map.get(&id)?;
+            let docs_changed = res
+                .external_content
+                .as_ref()
+                .and_then(|e| e.get("vehicleDocuments"))
+                != Some(documents);
+            let comp_changed = compliance.is_some_and(|comp| {
+                res.inner_content.as_ref().and_then(|i| i.get("Compliance")) != Some(comp)
+            });
+            docs_changed || comp_changed
+        };
+        if !changed {
+            return None;
+        }
+
+        let updated = {
+            let map = self.cache.get_mut(&ResourceName::VehicleResource)?;
+            let res = map.get_mut(&id)?;
+
+            if let Some(comp) = compliance {
+                if res
+                    .inner_content
+                    .as_ref()
+                    .is_some_and(|v| !v.is_object())
+                    || res.inner_content.is_none()
+                {
+                    res.inner_content = Some(serde_json::json!({}));
+                }
+                if let Some(obj) = res.inner_content.as_mut().and_then(Value::as_object_mut) {
+                    obj.insert("Compliance".to_string(), comp.clone());
+                }
+            }
+
+            if res
+                .external_content
+                .as_ref()
+                .is_some_and(|v| !v.is_object())
+                || res.external_content.is_none()
+            {
+                res.external_content = Some(serde_json::json!({}));
+            }
+            if let Some(ext_obj) = res.external_content.as_mut().and_then(Value::as_object_mut) {
+                ext_obj.insert("vehicleDocuments".to_string(), documents.clone());
+                ext_obj.insert(
+                    "vehicleDocumentsSyncedAt".to_string(),
+                    Value::String(synced_at.to_string()),
+                );
+            }
+
+            res.clone()
+        };
+
+        self.bump_version(Some(ResourceName::VehicleResource));
+        Some(updated)
+    }
+
     fn rebuild_vehicle_secondary_indexes(&mut self) {
         self.vehicle_id_index.clear();
         self.vehicle_plate_index.clear();
@@ -3193,5 +3260,79 @@ mod tests {
             )
             .is_ok());
         assert!(cache.resource_version(ResourceName::BranchResource) > ver_after_insert);
+    }
+
+    #[test]
+    fn test_update_vehicle_documents_in_place_is_idempotent_and_preserves_derived_flags() {
+        let mut cache = Cache::new();
+        cache.write(
+            ResourceName::VehicleResource,
+            42,
+            DatabaseResource {
+                id: Some(42),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 4200,
+                    "VehicleNumber": "NA-5-KHA-4242",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "metadata": { "tags": ["displaced"], "isDisplaced": true }
+                })),
+                external_content: Some(serde_json::json!({
+                    "createdTime": "2026-12-01T00:00:00Z"
+                })),
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        // Clear dirty flags by building derived cache once
+        cache.ensure_reports_fresh();
+        assert!(!cache.vehicles_dirty);
+        assert!(!cache.aliases_dirty);
+
+        let ver_before = cache.resource_version(ResourceName::VehicleResource);
+        let comp = serde_json::json!({
+            "insurance": { "Company": "Sagarmatha", "ExpiryBs": "2084-01-01" },
+            "bluebook": {},
+            "checkPass": {},
+            "routePermit": {}
+        });
+        let docs = serde_json::json!([
+            { "DocumentType": "Insurance", "ExpiryBs": "2084-01-01" }
+        ]);
+
+        let updated = cache
+            .update_vehicle_documents_in_place(42, Some(&comp), &docs, "2026-12-14T15:00:00Z")
+            .expect("initial update should return updated resource");
+        assert_eq!(updated.inner_content.as_ref().unwrap()["Compliance"], comp);
+        assert_eq!(
+            updated.inner_content.as_ref().unwrap()["metadata"]["isDisplaced"],
+            true
+        );
+        assert_eq!(
+            updated.external_content.as_ref().unwrap()["createdTime"],
+            "2026-12-01T00:00:00Z"
+        );
+        assert_eq!(
+            updated.external_content.as_ref().unwrap()["vehicleDocuments"],
+            docs
+        );
+        assert_eq!(
+            updated.external_content.as_ref().unwrap()["vehicleDocumentsSyncedAt"],
+            "2026-12-14T15:00:00Z"
+        );
+        assert_eq!(
+            cache.resource_version(ResourceName::VehicleResource),
+            ver_before + 1
+        );
+        assert!(!cache.vehicles_dirty);
+        assert!(!cache.aliases_dirty);
+
+        // Idempotent re-apply returns None and does not bump version
+        assert!(cache
+            .update_vehicle_documents_in_place(42, Some(&comp), &docs, "2026-12-14T15:05:00Z")
+            .is_none());
+        assert_eq!(
+            cache.resource_version(ResourceName::VehicleResource),
+            ver_before + 1
+        );
     }
 }

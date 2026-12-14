@@ -6730,6 +6730,7 @@ pub async fn vehicles_compliance_arrears_handler(
     let page_size = q.page_size.unwrap_or(25).clamp(1, 100);
     let (rows_slice, pagination) = paginate(&matched, page, page_size, 100);
     let mut tqms_plates: Vec<String> = Vec::with_capacity(rows_slice.len());
+    let mut row_has_docs: Vec<bool> = Vec::with_capacity(rows_slice.len());
     let mut rows: Vec<Value> = Vec::with_capacity(rows_slice.len());
     for entry in rows_slice {
         let pv = &vri.vehicles[entry.pv_idx];
@@ -6758,7 +6759,8 @@ pub async fn vehicles_compliance_arrears_handler(
         let effective_comp = entry
             .precomputed_comp
             .unwrap_or_else(|| compute_effective_comp(pv, &entry.vehicle_number));
-        let ttl_docs = if include_documents {
+        let veh_res = veh_cache_map.and_then(|m| m.get(&pv.db_id));
+        let cached_or_persisted_docs = if is_doc_view || include_documents {
             crate::tqms_integration::get_cached_documents_for_plate(&s_data, &pv.vehicle_number)
                 .or_else(|| {
                     crate::tqms_integration::get_cached_documents_for_plate(
@@ -6766,11 +6768,15 @@ pub async fn vehicles_compliance_arrears_handler(
                         &entry.vehicle_number,
                     )
                 })
+                .or_else(|| {
+                    veh_res.and_then(crate::tqms_integration::extract_persisted_documents_from_vehicle)
+                })
         } else {
             None
         };
+        row_has_docs.push(cached_or_persisted_docs.is_some());
         let row_hydrated = !is_doc_view
-            || ttl_docs.is_some()
+            || cached_or_persisted_docs.is_some()
             || crate::tqms_integration::has_sufficient_document_compliance(
                 &effective_comp,
                 &view_lower,
@@ -6793,7 +6799,7 @@ pub async fn vehicles_compliance_arrears_handler(
             "complianceStatus": entry.comp_status,
             "complianceHydrated": row_hydrated,
             "compliance": effective_comp,
-            "vehicleDocuments": if include_documents { ttl_docs.unwrap_or_else(|| json!([])) } else { json!([]) },
+            "vehicleDocuments": if include_documents { cached_or_persisted_docs.unwrap_or_else(|| json!([])) } else { json!([]) },
             "overdueDays": entry.overdue_days,
         }));
     }
@@ -6802,11 +6808,9 @@ pub async fn vehicles_compliance_arrears_handler(
     if hydrate_compliance && is_doc_view && s_data.tqms_client.base_url_key().is_some() {
         let missing_plates: Vec<String> = tqms_plates
             .iter()
-            .filter(|p| !p.trim().is_empty())
-            .filter(|plate| {
-                crate::tqms_integration::get_cached_documents_for_plate(&s_data, plate).is_none()
-            })
-            .cloned()
+            .zip(row_has_docs.iter())
+            .filter(|(p, has_docs)| !*has_docs && !p.trim().is_empty())
+            .map(|(plate, _)| plate.clone())
             .collect();
 
         if !missing_plates.is_empty() {
@@ -11477,6 +11481,88 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn test_vehicles_compliance_arrears_uses_persisted_vehicle_documents_when_ttl_cache_empty() {
+        let (s_data, _super_tok, lb_admin_tok, _ots_op_tok) = setup_full_test_server().await;
+        let persisted_docs = json!([
+            {
+                "DocumentType": "Insurance",
+                "StartBs": "2082-01-01",
+                "ExpiryBs": "2084-01-01",
+                "Company": "Prabhu Insurance",
+                "DocumentUrl": "https://tqms.example/persisted-ins.pdf"
+            }
+        ]);
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::VehicleResource,
+                7799,
+                DatabaseResource {
+                    id: Some(7799),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": "7799",
+                        "VehicleNumber": "NA-7-KHA-7799",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Persisted Doc Owner", "Type": "Main Owner", "Phone": "9800000099" }],
+                        "Compliance": {
+                            "insurance": {
+                                "StartBs": "2082-01-01",
+                                "ExpiryBs": "2084-01-01",
+                                "Company": "Prabhu Insurance"
+                            }
+                        }
+                    })),
+                    external_content: Some(json!({
+                        "vehicleDocuments": persisted_docs,
+                        "vehicleDocumentsSyncedAt": "2026-12-14T15:00:00Z"
+                    })),
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/vehicles")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route(
+                            "/compliance/arrears",
+                            web::get().to(vehicles_compliance_arrears_handler),
+                        ),
+                ),
+        )
+        .await;
+
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/vehicles/compliance/arrears?view=insurance&hydrateCompliance=false&search=NA-7-KHA-7799")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = actix_test::read_body_json(resp).await;
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["rows"][0]["complianceHydrated"], true);
+        assert_eq!(body["rows"][0]["vehicleDocuments"], persisted_docs);
+        assert_eq!(
+            body["rows"][0]["compliance"]["insurance"]["Company"],
+            "Prabhu Insurance"
+        );
+    }
+
+    #[actix_web::test]
     async fn test_bills_by_vehicle_returns_all_valid_and_invalid_bills_across_vehicle_history() {
         let (s_data, _super_tok, lb_admin_tok, _ots_op_tok) = setup_full_test_server().await;
 
@@ -13003,6 +13089,352 @@ mod tests {
             Some("Loadboard sthaniya".into()),
         )
         .unwrap();
+        let denied_user_tok = create_jwt_with_context(
+            "ul-denied@narayani.test",
+            &Roles::User,
+            Some(910_099),
+            None,
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/auth")
+                        .route("/login", web::post().to(crate::login::login)),
+                )
+                .service(
+                    web::scope("/api/v1/users")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/list", web::get().to(users_list_handler)),
+                )
+                .service(
+                    web::scope("/api/v1/read")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/{resource_name}/{id}", web::get().to(actions::read)),
+                ),
+        )
+        .await;
+
+        // 1. Seed a real paired login + failed login via POST /api/v1/auth/login for Bob.
+        let bad_login = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({
+                    "email": "ul-bob@narayani.test",
+                    "password": "wrong-password"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+
+        let good_login = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({
+                    "email": "ul-bob@narayani.test",
+                    "password": "secret-pw-bob-910003"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(good_login.status(), StatusCode::OK);
+
+        // 2. RBAC check: Roles::User without UserResource:READ is rejected 403.
+        let denied_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list")
+                .insert_header(("Authorization", format!("Bearer {denied_user_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(denied_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Tenant Admin in Loadboard sthaniya sees ONLY Alice + Bob (matches read/UserResource/all parity).
+        let read_all_admin = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/read/UserResource/all")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(read_all_admin.status(), StatusCode::OK);
+        let raw_admin_rows: Vec<Value> = actix_test::read_body_json(read_all_admin).await;
+
+        let list_admin_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?page=1&pageSize=20")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(list_admin_resp.status(), StatusCode::OK);
+        let list_admin_bytes = to_bytes(list_admin_resp.into_body()).await.unwrap();
+        let list_admin_str = String::from_utf8_lossy(&list_admin_bytes);
+        assert!(!list_admin_str.contains("secret-pw-"));
+        assert!(!list_admin_str.contains("passwordHash"));
+        let list_admin_json: Value = serde_json::from_slice(&list_admin_bytes).unwrap();
+
+        assert_eq!(list_admin_json["total"], json!(raw_admin_rows.len()));
+        assert_eq!(list_admin_json["total"], json!(2));
+        let admin_rows = list_admin_json["rows"].as_array().unwrap();
+        let bob = admin_rows
+            .iter()
+            .find(|r| r["id"] == 910_003)
+            .expect("Bob visible to Loadboard Admin");
+        assert_eq!(bob["branchName"], "Users List Main Branch");
+        assert_eq!(bob["branchCode"], "UL-MAIN");
+        assert_eq!(bob["loginInfo"]["totalLogins"], json!(2));
+        assert_eq!(bob["loginInfo"]["successfulLogins"], json!(1));
+        assert_eq!(bob["loginInfo"]["failedLogins"], json!(1));
+        let bob_hist = bob["loginInfo"]["loginHistory"].as_array().unwrap();
+        assert_eq!(bob_hist.len(), 2);
+        // Paired audit + action_log entries coalesced cleanly.
+        assert_eq!(bob_hist[0]["success"], json!(true));
+        assert_eq!(bob_hist[0]["source"], json!("audit+action_log"));
+        assert_eq!(bob_hist[1]["success"], json!(false));
+        assert!(bob["loginInfo"]["lastLoginAt"].is_string());
+        assert!(bob["loginInfo"]["lastSuccessfulLoginAt"].is_string());
+
+        // 4. SuperAdmin sees all 3 non-SuperAdmin users across tenants (no SuperAdmin rows/filters/login history) and can scope via sanghBranch.
+        let sa_login = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({
+                    "email": "ul-super@narayani.test",
+                    "password": "secret-pw-super-910001"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sa_login.status(), StatusCode::OK);
+
+        let sa_all_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?includeFilterOptions=true")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sa_all_resp.status(), StatusCode::OK);
+        let sa_all_bytes = to_bytes(sa_all_resp.into_body()).await.unwrap();
+        let sa_all_str = String::from_utf8_lossy(&sa_all_bytes);
+        assert!(!sa_all_str.contains("ul-super@narayani.test"));
+        assert!(!sa_all_str.contains("ul-super-variant@narayani.test"));
+        assert!(!sa_all_str.contains("UL SuperAdmin"));
+        assert!(!sa_all_str.contains("SuperAdmin"));
+        assert!(!sa_all_str.contains("SUPER_ONLY_STATUS"));
+        assert!(!sa_all_str.contains("SUPER-ONLY-BRANCH"));
+        let sa_all_json: Value = serde_json::from_slice(&sa_all_bytes).unwrap();
+        assert_eq!(sa_all_json["total"], json!(3));
+        assert!(sa_all_json["filterOptions"]["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .all(|r| !crate::permissions::is_super_admin_role(r)));
+
+        let sa_role_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?role=SuperAdmin")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sa_role_resp.status(), StatusCode::OK);
+        let sa_role_json: Value = actix_test::read_body_json(sa_role_resp).await;
+        assert_eq!(sa_role_json["total"], json!(0));
+        assert_eq!(sa_role_json["totalPages"], json!(0));
+        assert_eq!(sa_role_json["rows"], json!([]));
+
+        let sa_search_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?search=ul-super@narayani.test")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sa_search_resp.status(), StatusCode::OK);
+        let sa_search_json: Value = actix_test::read_body_json(sa_search_resp).await;
+        assert_eq!(sa_search_json["total"], json!(0));
+        assert_eq!(sa_search_json["totalPages"], json!(0));
+        assert_eq!(sa_search_json["rows"], json!([]));
+
+        let sa_ots_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?sanghBranch=One%20Truck%20Sthaniya")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sa_ots_resp.status(), StatusCode::OK);
+        let sa_ots_json: Value = actix_test::read_body_json(sa_ots_resp).await;
+        assert_eq!(sa_ots_json["total"], json!(1));
+        assert_eq!(sa_ots_json["rows"][0]["id"], json!(910_004));
+        assert_eq!(sa_ots_json["rows"][0]["branchName"], "Users List OTS Branch");
+    }
+
+    #[actix_web::test]
+    async fn users_list_filters_sorts_supports_etag_and_invalidates_on_updates() {
+        let mut db_state = MockDbState::default();
+        db_state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(9201),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({
+                    "id": "9201",
+                    "code": "FILT-1",
+                    "name": "Filter Branch One",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "billingEntityIds": [1]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        for (uid, name, email, role, status, pw) in [
+            (920_001, "Zara Operator", "zara920@narayani.test", "Operator", "INACTIVE", "pw-zara-920"),
+            (920_002, "Alpha Admin", "alpha920@narayani.test", "Admin", "ACTIVE", "pw-alpha-920"),
+            (920_003, "Beta Operator", "beta920@narayani.test", "Operator", "ACTIVE", "pw-beta-920"),
+        ] {
+            db_state.seed(
+                ResourceName::UserResource,
+                DatabaseResource {
+                    id: Some(uid),
+                    resource_name: Some(ResourceName::UserResource),
+                    inner_content: Some(json!({
+                        "id": uid.to_string(),
+                        "name": name,
+                        "email": email,
+                        "role": role,
+                        "status": status,
+                        "branchId": "9201",
+                        "password": pw,
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+
+        db_state.seed(
+            ResourceName::PermissionResource,
+            DatabaseResource {
+                id: Some(9111),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(json!({
+                    "schemaVersion": "1.0",
+                    "tenantId": "Loadboard sthaniya",
+                    "role": "Admin",
+                    "roleType": "SYSTEM",
+                    "description": "Test Admin policy",
+                    "allow": { "UserResource": ["READ"] },
+                    "deny": {},
+                    "requireAudit": []
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::PermissionResource,
+            DatabaseResource {
+                id: Some(9112),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(json!({
+                    "schemaVersion": "1.0",
+                    "tenantId": "Loadboard sthaniya",
+                    "role": "User",
+                    "roleType": "SYSTEM",
+                    "description": "Test User policy",
+                    "allow": {},
+                    "deny": { "UserResource": ["*"] },
+                    "requireAudit": []
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        let (s_data, _state) = create_mock_server_data_with_state(db_state).await;
+        crate::permissions::hydrate_role_policies(&s_data).await;
+        let admin_tok = create_jwt_with_context(
+            "alpha920@narayani.test",
+            &Roles::Admin,
+            Some(920_002),
+            None,
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/auth")
+                        .route("/login", web::post().to(crate::login::login)),
+                )
+                .service(
+                    web::scope("/api/v1/users")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/list", web::get().to(users_list_handler)),
+                ),
+        )
+        .await;
+
+        // Log Zara in twice and Beta once so loginCount / lastLogin sorting is deterministic.
+        for _ in 0..2 {
+            let r = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::post()
+                    .uri("/api/v1/auth/login")
+                    .set_json(json!({ "email": "zara920@narayani.test", "password": "pw-zara-920" }))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let r_beta = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({ "email": "beta920@narayani.test", "password": "pw-beta-920" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_beta.status(), StatusCode::OK);
+
         // 1. Filter by role=Operator, includeFilterOptions=true, historyLimit=1, sortBy=loginCount&sortDir=desc
         let resp1 = actix_test::call_service(
             &app,

@@ -2758,6 +2758,7 @@ async fn main() -> std::io::Result<()> {
                 .unwrap_or(2)
         });
     billing_actions::init_pdf_pubsub_workers(pdf_workers);
+    tqms_integration::init_vehicle_documents_sync_worker();
     let app_host = env::var("APP_HOST")
         .ok()
         .map(|s| s.trim().to_string())
