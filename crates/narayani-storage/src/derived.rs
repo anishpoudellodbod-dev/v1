@@ -665,15 +665,32 @@ impl ProjectedVehicle {
             }
         }
 
-        let vehicle_number = pv_s_field(
-            inner,
-            &[
-                "VehicleNumber",
-                "vehicleNumber",
-                "NormalizedVehicleNumber",
-                "normalizedVehicleNumber",
-            ],
-        );
+        const PLATE_KEYS: &[&str] = &[
+            "VehicleNumber",
+            "vehicleNumber",
+            "NormalizedVehicleNumber",
+            "normalizedVehicleNumber",
+            "vehicle_number",
+            "normalized_vehicle_number",
+            "plateNumber",
+            "plate_number",
+            "registrationNumber",
+            "registration_number",
+            "currentVehicleNumber",
+            "current_vehicle_number",
+        ];
+        let mut vehicle_number = pv_s_field(inner, PLATE_KEYS);
+        if vehicle_number.is_empty() {
+            for container_key in ["vehicle", "Vehicle", "Registration", "registration"] {
+                if let Some(sub) = inner.get(container_key) {
+                    let cand = pv_s_field(sub, PLATE_KEYS);
+                    if !cand.is_empty() {
+                        vehicle_number = cand;
+                        break;
+                    }
+                }
+            }
+        }
         let current_vehicle_number = extract_current_vehicle_number_field(inner);
         let vehicle_number_lower = vehicle_number.to_ascii_lowercase();
         let ascii_plate = normalize_ascii_digits(vehicle_number.trim());
@@ -682,13 +699,8 @@ impl ProjectedVehicle {
         let search_plate = normalize_vehicle_search(&vehicle_number);
 
         let mut extra_plates_norm = Vec::new();
-        for k in [
-            "VehicleNumber",
-            "vehicleNumber",
-            "NormalizedVehicleNumber",
-            "normalizedVehicleNumber",
-        ] {
-            if let Some(s) = inner.get(k).and_then(Value::as_str) {
+        for k in PLATE_KEYS {
+            if let Some(s) = inner.get(*k).and_then(Value::as_str) {
                 let ascii = normalize_ascii_digits(s.trim());
                 if ascii.is_empty() {
                     continue;
@@ -709,7 +721,29 @@ impl ProjectedVehicle {
             }
         }
 
-        let vehicle_type = pv_s_field(inner, &["VehicleType", "vehicleType", "tqmsVehicleType"]);
+        const VTYPE_KEYS: &[&str] = &[
+            "VehicleType",
+            "vehicleType",
+            "tqmsVehicleType",
+            "vehicle_type",
+            "tqms_vehicle_type",
+            "type",
+            "Type",
+            "category",
+            "Category",
+        ];
+        let mut vehicle_type = pv_s_field(inner, VTYPE_KEYS);
+        if vehicle_type.is_empty() {
+            for container_key in ["vehicle", "Vehicle"] {
+                if let Some(sub) = inner.get(container_key) {
+                    let cand = pv_s_field(sub, VTYPE_KEYS);
+                    if !cand.is_empty() {
+                        vehicle_type = cand;
+                        break;
+                    }
+                }
+            }
+        }
         let vehicle_type_norm = normalize_key(&vehicle_type);
 
         let branch = res
@@ -774,7 +808,9 @@ impl ProjectedVehicle {
             &[
                 "ownerName",
                 "OwnerName",
+                "owner_name",
                 "customerName",
+                "customer_name",
                 "sawariDhaniName",
                 "sawariDhani",
                 "mainOwner",
@@ -849,6 +885,29 @@ impl ProjectedVehicle {
             }
             if address.is_empty() {
                 address = pv_s_field(meta, &["address", "Address"]);
+            }
+        }
+        if let Some(veh_sub) = inner.get("vehicle").or_else(|| inner.get("Vehicle")) {
+            if owner_name.is_empty() {
+                owner_name = pv_s_field_or_obj_name(
+                    veh_sub,
+                    &["ownerName", "OwnerName", "owner_name", "customerName"],
+                );
+            }
+            if operator_name.is_empty() {
+                operator_name = pv_s_field_or_obj_name(
+                    veh_sub,
+                    &["sanchalakName", "SanchalakName", "operatorName", "OperatorName"],
+                );
+            }
+            if phone.is_empty() {
+                phone = pv_s_field(veh_sub, &["phone", "Phone", "smsPhone", "mobile"]);
+            }
+            if email.is_empty() {
+                email = pv_s_field(veh_sub, &["email", "Email", "ownerEmail"]);
+            }
+            if address.is_empty() {
+                address = pv_s_field(veh_sub, &["address", "Address"]);
             }
         }
 
