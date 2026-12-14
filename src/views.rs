@@ -7517,7 +7517,6 @@ struct IndexedUserEntry {
     sangh_branch: String,
     sangh_branch_lower: String,
     created_time: String,
-    is_super_admin: bool,
     tenant_probe: DatabaseResource,
 }
 
@@ -7578,6 +7577,22 @@ fn build_branch_lookup_tables(
     (scoped, fallback)
 }
 
+fn is_super_admin_user_payload(inner: &Value) -> bool {
+    crate::actions::user_payload_targets_super_admin(inner)
+        || inner
+            .get("roleName")
+            .or_else(|| inner.get("role_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(crate::permissions::is_super_admin_role)
+        || inner
+            .get("isSuperAdmin")
+            .or_else(|| inner.get("is_super_admin"))
+            .or_else(|| inner.get("superAdmin"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
 fn get_or_build_user_catalog(
     cache: &crate::cache::Cache,
     users: &[DatabaseResource],
@@ -7604,6 +7619,9 @@ fn get_or_build_user_catalog(
             continue;
         }
         let inner = u.inner_content.as_ref().unwrap_or(&Value::Null);
+        if is_super_admin_user_payload(inner) {
+            continue;
+        }
         let id = u
             .id
             .or_else(|| {
@@ -7647,7 +7665,6 @@ fn get_or_build_user_catalog(
             .unwrap_or("")
             .to_string();
 
-        let is_super_admin = crate::actions::user_payload_targets_super_admin(inner);
         let tenant_probe = DatabaseResource {
             id: u.id,
             resource_name: None,
@@ -7675,7 +7692,6 @@ fn get_or_build_user_catalog(
             sangh_branch_lower: sangh_branch.to_ascii_lowercase(),
             sangh_branch,
             created_time,
-            is_super_admin,
             tenant_probe,
         });
     }
@@ -7782,7 +7798,7 @@ fn users_list_etag_and_slot_hash(
     slot_h = users_list_fnv_u64(slot_h, &[0x1f]);
     slot_h = users_list_fnv_u64(slot_h, query_str.as_bytes());
 
-    let mut etag_h = users_list_fnv_u64(FNV_OFFSET, b"users/list/v2");
+    let mut etag_h = users_list_fnv_u64(FNV_OFFSET, b"users/list/v3");
     etag_h = users_list_fnv_u64(etag_h, &epoch.0.to_le_bytes());
     etag_h = users_list_fnv_u64(etag_h, &epoch.1.to_le_bytes());
     etag_h = users_list_fnv_u64(etag_h, &epoch.2.to_le_bytes());
@@ -7870,9 +7886,8 @@ pub async fn users_list_handler(
         catalog.branch_version,
         login_snap.version,
     );
-    let caller_is_super_admin = tenant_ctx.is_super_admin();
     let unrestricted = tenant_ctx.is_unrestricted_all_branches();
-    let flags = (caller_is_super_admin as u8) | ((unrestricted as u8) << 1);
+    let flags = unrestricted as u8;
     let branch_scope = tenant_ctx.rls_sangh_branch_setting();
     let query_str = req.query_string();
 
@@ -7947,9 +7962,6 @@ pub async fn users_list_handler(
             if !exact_branch_hit && !tenant_ctx.allows_resource(&u.tenant_probe) {
                 continue;
             }
-        }
-        if !caller_is_super_admin && u.is_super_admin {
-            continue;
         }
         if include_filter_options {
             if !u.role.is_empty() {
@@ -12507,6 +12519,27 @@ mod tests {
         db_state.seed(
             ResourceName::UserResource,
             DatabaseResource {
+                id: Some(910_005),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": "910005",
+                    "name": "UL Variant SuperAdmin",
+                    "email": "ul-super-variant@narayani.test",
+                    "role": "Operator",
+                    "roleName": "super_admin",
+                    "isSuperAdmin": true,
+                    "status": "SUPER_ONLY_STATUS",
+                    "branchName": "SUPER-ONLY-BRANCH",
+                    "password": "secret-pw-super-910005",
+                    "allBranches": true
+                })),
+                external_content: Some(json!({ "createdTime": "2026-10-01T01:00:00Z" })),
+                sangh_branch: None,
+            },
+        );
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
                 id: Some(910_002),
                 resource_name: Some(ResourceName::UserResource),
                 inner_content: Some(json!({
@@ -12745,18 +12778,73 @@ mod tests {
         assert!(bob["loginInfo"]["lastLoginAt"].is_string());
         assert!(bob["loginInfo"]["lastSuccessfulLoginAt"].is_string());
 
-        // 4. SuperAdmin sees all 4 users (including SuperAdmin + OTS user) and can scope via sanghBranch.
+        // 4. SuperAdmin sees all 3 non-SuperAdmin users across tenants (no SuperAdmin rows/filters/login history) and can scope via sanghBranch.
+        let sa_login = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({
+                    "email": "ul-super@narayani.test",
+                    "password": "secret-pw-super-910001"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sa_login.status(), StatusCode::OK);
+
         let sa_all_resp = actix_test::call_service(
             &app,
             actix_test::TestRequest::get()
-                .uri("/api/v1/users/list")
+                .uri("/api/v1/users/list?includeFilterOptions=true")
                 .insert_header(("Authorization", format!("Bearer {sa_tok}")))
                 .to_request(),
         )
         .await;
         assert_eq!(sa_all_resp.status(), StatusCode::OK);
-        let sa_all_json: Value = actix_test::read_body_json(sa_all_resp).await;
-        assert_eq!(sa_all_json["total"], json!(4));
+        let sa_all_bytes = to_bytes(sa_all_resp.into_body()).await.unwrap();
+        let sa_all_str = String::from_utf8_lossy(&sa_all_bytes);
+        assert!(!sa_all_str.contains("ul-super@narayani.test"));
+        assert!(!sa_all_str.contains("ul-super-variant@narayani.test"));
+        assert!(!sa_all_str.contains("UL SuperAdmin"));
+        assert!(!sa_all_str.contains("SuperAdmin"));
+        assert!(!sa_all_str.contains("SUPER_ONLY_STATUS"));
+        assert!(!sa_all_str.contains("SUPER-ONLY-BRANCH"));
+        let sa_all_json: Value = serde_json::from_slice(&sa_all_bytes).unwrap();
+        assert_eq!(sa_all_json["total"], json!(3));
+        assert!(sa_all_json["filterOptions"]["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .all(|r| !crate::permissions::is_super_admin_role(r)));
+
+        let sa_role_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?role=SuperAdmin")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sa_role_resp.status(), StatusCode::OK);
+        let sa_role_json: Value = actix_test::read_body_json(sa_role_resp).await;
+        assert_eq!(sa_role_json["total"], json!(0));
+        assert_eq!(sa_role_json["totalPages"], json!(0));
+        assert_eq!(sa_role_json["rows"], json!([]));
+
+        let sa_search_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?search=ul-super@narayani.test")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sa_search_resp.status(), StatusCode::OK);
+        let sa_search_json: Value = actix_test::read_body_json(sa_search_resp).await;
+        assert_eq!(sa_search_json["total"], json!(0));
+        assert_eq!(sa_search_json["totalPages"], json!(0));
+        assert_eq!(sa_search_json["rows"], json!([]));
 
         let sa_ots_resp = actix_test::call_service(
             &app,
