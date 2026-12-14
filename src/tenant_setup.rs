@@ -2289,15 +2289,22 @@ pub async fn create_tenant_admin_handler(
         );
     }
 
-    let admin_user_permission_id = crate::access::ensure_permission_in_db_for_user(
+    let admin_user_permission = crate::access::ensure_permission_in_db_for_user(
         &s_data.db,
         admin_user_id,
         &admin_inner,
         Some(tenant_name.clone()),
     )
     .await
-    .ok()
-    .and_then(|p| p.id);
+    .ok();
+    let admin_user_permission_id = admin_user_permission.as_ref().and_then(|p| p.id);
+    if let Some(perm) = admin_user_permission {
+        s_data
+            .cache
+            .write()
+            .await
+            .upsert_legacy_permission_for_user(admin_user_id, perm.to_database_resource());
+    }
 
     crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
         req: Some(&req),

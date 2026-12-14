@@ -417,13 +417,11 @@ pub async fn load_permission_on_login(
         .ok_or_else(|| "Loaded PermissionResource missing id".to_string())?;
 
     {
+        let db_res = perm.to_database_resource();
         let mut cache = s_data.cache.write().await;
         remove_user_permissions_from_cache(&mut cache, user_id);
-        cache.write(
-            ResourceName::PermissionResource,
-            perm_id,
-            perm.to_database_resource(),
-        );
+        cache.write(ResourceName::PermissionResource, perm_id, db_res.clone());
+        cache.upsert_legacy_permission_for_user(user_id, db_res);
     }
 
     Ok(perm)
@@ -456,7 +454,7 @@ pub async fn sync_permission_on_user_update(
     updated_user_inner: &Value,
 ) -> Result<PermissionResource, String> {
     let explicit_branch = extract_sangh_branch(updated_user_inner);
-    let mut perm = if let Some(mut existing) =
+    let perm = if let Some(mut existing) =
         find_permission_by_user_id_in_db(&s_data.db, user_id).await?
     {
         let mut changed = false;
@@ -498,15 +496,12 @@ pub async fn sync_permission_on_user_update(
     };
 
     if let Some(perm_id) = perm.id {
+        let db_res = perm.to_database_resource();
         let mut cache = s_data.cache.write().await;
+        cache.upsert_legacy_permission_for_user(user_id, db_res.clone());
         if is_user_logged_in_cache(&cache, user_id) {
             remove_user_permissions_from_cache(&mut cache, user_id);
-            perm.id = Some(perm_id);
-            cache.write(
-                ResourceName::PermissionResource,
-                perm_id,
-                perm.to_database_resource(),
-            );
+            cache.write(ResourceName::PermissionResource, perm_id, db_res);
         }
     }
 
@@ -534,6 +529,7 @@ pub async fn delete_permission_for_user(
 
     let removed_from_cache = {
         let mut cache = s_data.cache.write().await;
+        cache.delete_legacy_permission_for_user(user_id);
         remove_user_permissions_from_cache(&mut cache, user_id)
     };
 
@@ -843,14 +839,12 @@ pub async fn create_permission(
     match create_permission_in_db_strict(&s_data.db, inner, body.external_content).await {
         Ok(created) => {
             if let Some(perm_id) = created.id {
+                let db_res = created.to_database_resource();
                 let mut cache = s_data.cache.write().await;
+                cache.upsert_legacy_permission_for_user(created.inner_content.user_id, db_res.clone());
                 if is_user_logged_in_cache(&cache, created.inner_content.user_id) {
                     remove_user_permissions_from_cache(&mut cache, created.inner_content.user_id);
-                    cache.write(
-                        ResourceName::PermissionResource,
-                        perm_id,
-                        created.to_database_resource(),
-                    );
+                    cache.write(ResourceName::PermissionResource, perm_id, db_res);
                 }
             }
             crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
@@ -987,14 +981,12 @@ pub async fn update_permission_by_user_id(
     }
 
     {
+        let db_res = existing.to_database_resource();
         let mut cache = s_data.cache.write().await;
+        cache.upsert_legacy_permission_for_user(target_user_id, db_res.clone());
         if is_user_logged_in_cache(&cache, target_user_id) {
             remove_user_permissions_from_cache(&mut cache, target_user_id);
-            cache.write(
-                ResourceName::PermissionResource,
-                perm_id,
-                existing.to_database_resource(),
-            );
+            cache.write(ResourceName::PermissionResource, perm_id, db_res);
         }
     }
 
@@ -1053,6 +1045,46 @@ fn push_unique_branch_token(out: &mut Vec<String>, raw: &str) {
 
 /// Collects all distinct non-empty `sthaniyaBranch` / `SanghBranch` names across cached and DB resources.
 pub async fn collect_all_known_sthaniya_branches(s_data: &ServerData) -> Vec<String> {
+    if s_data.cache.read().await.is_branches_or_settings_dirty() {
+        s_data.cache.write().await.ensure_branches_and_settings_fresh();
+    }
+
+    {
+        let cache = s_data.cache.read().await;
+        let branches_ready = cache.is_fully_loaded(ResourceName::BranchResource)
+            || !cache
+                .read_all(ResourceName::BranchResource)
+                .map(|v| v.is_empty())
+                .unwrap_or(true);
+        let settings_ready = cache.is_fully_loaded(ResourceName::SettingResource)
+            || !cache
+                .read_all(ResourceName::SettingResource)
+                .map(|v| v.is_empty())
+                .unwrap_or(true);
+        let known = &cache.derived().known_branches;
+        if branches_ready && settings_ready && !known.tenant_display_by_slug.is_empty() {
+            let mut fast_out: Vec<String> = Vec::with_capacity(known.tenant_display_by_slug.len());
+            for display in known.tenant_display_by_slug.values() {
+                push_unique_branch_token(&mut fast_out, display);
+            }
+            for pol in cache.role_policies.values() {
+                let tid = pol.inner_content.tenant_id.trim();
+                if !tid.is_empty()
+                    && !tid.eq_ignore_ascii_case("default")
+                    && !tid.eq_ignore_ascii_case("platform")
+                {
+                    push_unique_branch_token(&mut fast_out, tid);
+                }
+            }
+            fast_out.sort_by(|a, b| {
+                a.to_ascii_lowercase()
+                    .cmp(&b.to_ascii_lowercase())
+                    .then_with(|| a.cmp(b))
+            });
+            return fast_out;
+        }
+    }
+
     let mut out: Vec<String> = Vec::new();
     let scan_resources = [
         ResourceName::BranchResource,
@@ -1932,6 +1964,69 @@ pub(crate) mod test_helpers {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AuditParamTag {
+        Category,
+        Action,
+        Outcome,
+        Resource,
+        ResourceId,
+        ActorEmail,
+        ActorUid,
+        Role,
+        Branch,
+        From,
+        To,
+        Search,
+        Limit,
+        Offset,
+    }
+
+    fn parse_audit_param_tags(lower: &str) -> Vec<AuditParamTag> {
+        let mut tags = Vec::new();
+        if lower.contains("inner_content->>'category' =") {
+            tags.push(AuditParamTag::Category);
+        }
+        if lower.contains("inner_content->>'action' =") {
+            tags.push(AuditParamTag::Action);
+        }
+        if lower.contains("inner_content->>'outcome' =") {
+            tags.push(AuditParamTag::Outcome);
+        }
+        if lower.contains("inner_content->>'resourcename', '')) =") {
+            tags.push(AuditParamTag::Resource);
+        }
+        if lower.contains("inner_content->>'resourceid', '') =") {
+            tags.push(AuditParamTag::ResourceId);
+        }
+        if lower.contains("inner_content->'actor'->>'userid'") {
+            tags.push(AuditParamTag::ActorEmail);
+            tags.push(AuditParamTag::ActorUid);
+        }
+        if lower.contains("inner_content->'actor'->>'role'") {
+            tags.push(AuditParamTag::Role);
+        }
+        if lower.contains("inner_content->'actor'->>'branch'") {
+            tags.push(AuditParamTag::Branch);
+        }
+        if lower.contains("inner_content->>'timestamp'), '') >=") {
+            tags.push(AuditParamTag::From);
+        }
+        if lower.contains("inner_content->>'timestamp'), '') <=") {
+            tags.push(AuditParamTag::To);
+        }
+        if lower.contains(" ilike ") {
+            tags.push(AuditParamTag::Search);
+        }
+        if lower.contains(" limit $") {
+            tags.push(AuditParamTag::Limit);
+        }
+        if lower.contains(" offset $") {
+            tags.push(AuditParamTag::Offset);
+        }
+        tags
+    }
+
     #[derive(Clone)]
     enum QueryKind {
         SelectAll(String),
@@ -1942,6 +2037,13 @@ pub(crate) mod test_helpers {
         SelectSettingConflictCandidates,
         SelectPermissionByUserId,
         SelectPermissionByTenantRole,
+        AuditCount(Vec<AuditParamTag>),
+        AuditPage {
+            ascending: bool,
+            tags: Vec<AuditParamTag>,
+        },
+        AuditSummary(Vec<AuditParamTag>),
+        AuditCountAndLatest,
         Insert(String),
         UnnestInsert(String),
         Update(String),
@@ -1976,6 +2078,17 @@ pub(crate) mod test_helpers {
             QueryKind::UpsertMemberSeqNext
         } else if lower.starts_with("insert into member_number_assignments") {
             QueryKind::InsertMemberAssignment
+        } else if lower.contains("from audittrailresource") && lower.contains("max(inner_content->>'timestamp')") && !lower.contains("group by") {
+            QueryKind::AuditCountAndLatest
+        } else if lower.contains("from audittrailresource") && lower.contains("group by 1, 2, 3, 4") {
+            QueryKind::AuditSummary(parse_audit_param_tags(&lower))
+        } else if lower.starts_with("select count(*)::bigint") && lower.contains("from audittrailresource") {
+            QueryKind::AuditCount(parse_audit_param_tags(&lower))
+        } else if lower.starts_with("select id, inner_content, external_content") && lower.contains("from audittrailresource") && lower.contains("order by id") {
+            QueryKind::AuditPage {
+                ascending: lower.contains("order by id asc"),
+                tags: parse_audit_param_tags(&lower),
+            }
         } else if lower.starts_with("select id, inner_content, external_content") && lower.contains(" from ") {
             let after_from = lower.split(" from ").nth(1).unwrap_or("");
             let table = after_from
@@ -2455,6 +2568,65 @@ pub(crate) mod test_helpers {
                                             &build_param_desc(&[25, 25, 25, 25, 23, 25]),
                                         );
                                         push_pg_msg(&mut resp_buf, b'n', &[]);
+                                    }
+                                    QueryKind::AuditCount(tags)
+                                    | QueryKind::AuditSummary(tags) => {
+                                        let oids: Vec<u32> = tags
+                                            .iter()
+                                            .map(|t| match t {
+                                                AuditParamTag::Limit | AuditParamTag::Offset => 20,
+                                                _ => 25,
+                                            })
+                                            .collect();
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&oids));
+                                        if matches!(kind, QueryKind::AuditCount(_)) {
+                                            push_pg_msg(
+                                                &mut resp_buf,
+                                                b'T',
+                                                &build_row_desc(&[("count", 20, 8)]),
+                                            );
+                                        } else {
+                                            push_pg_msg(
+                                                &mut resp_buf,
+                                                b'T',
+                                                &build_row_desc(&[
+                                                    ("cat", 25, -1),
+                                                    ("act", 25, -1),
+                                                    ("out", 25, -1),
+                                                    ("res", 25, -1),
+                                                    ("max_ts", 25, -1),
+                                                    ("cnt", 20, 8),
+                                                ]),
+                                            );
+                                        }
+                                    }
+                                    QueryKind::AuditCountAndLatest => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[("cnt", 20, 8), ("max_ts", 25, -1)]),
+                                        );
+                                    }
+                                    QueryKind::AuditPage { tags, .. } => {
+                                        let oids: Vec<u32> = tags
+                                            .iter()
+                                            .map(|t| match t {
+                                                AuditParamTag::Limit | AuditParamTag::Offset => 20,
+                                                _ => 25,
+                                            })
+                                            .collect();
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&oids));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("id", 23, 4),
+                                                ("inner_content", 3802, -1),
+                                                ("external_content", 3802, -1),
+                                                ("sangh_branch", 25, -1),
+                                            ]),
+                                        );
                                     }
                                 }
                             }
@@ -3245,6 +3417,264 @@ pub(crate) mod test_helpers {
                                         .entry((t_slug, v_key))
                                         .or_insert((s_code, b_code, seq, m_num));
                                     push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
+                                }
+                                QueryKind::AuditCountAndLatest => {
+                                    let rows = st.tables.get("audittrailresource").map(|v| v.as_slice()).unwrap_or(&[]);
+                                    let mut cnt: i64 = 0;
+                                    let mut max_ts: Option<String> = None;
+                                    for r in rows {
+                                        let Some(inner) = r.inner_content.as_ref().filter(|v| !v.is_null()) else {
+                                            continue;
+                                        };
+                                        cnt += 1;
+                                        if let Some(ts) = inner.get("timestamp").and_then(Value::as_str) {
+                                            if max_ts.as_deref().is_none_or(|m| ts > m) {
+                                                max_ts = Some(ts.to_string());
+                                            }
+                                        }
+                                    }
+                                    push_pg_msg(
+                                        &mut resp_buf,
+                                        b'D',
+                                        &build_data_row(&[
+                                            Some(cnt.to_be_bytes().to_vec()),
+                                            max_ts.map(|s| s.into_bytes()),
+                                        ]),
+                                    );
+                                    push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
+                                }
+                                QueryKind::AuditCount(ref tags)
+                                | QueryKind::AuditPage { ref tags, .. }
+                                | QueryKind::AuditSummary(ref tags) => {
+                                    let ascending = matches!(kind, QueryKind::AuditPage { ascending: true, .. });
+                                    let is_count = matches!(kind, QueryKind::AuditCount(_));
+                                    let is_summary = matches!(kind, QueryKind::AuditSummary(_));
+
+                                    let mut cat: Option<String> = None;
+                                    let mut act: Option<String> = None;
+                                    let mut out: Option<String> = None;
+                                    let mut res_q: Option<String> = None;
+                                    let mut rid_q: Option<String> = None;
+                                    let mut actor_email: Option<String> = None;
+                                    let mut actor_uid: Option<String> = None;
+                                    let mut role_q: Option<String> = None;
+                                    let mut branch_q: Option<String> = None;
+                                    let mut from_q: Option<String> = None;
+                                    let mut to_q: Option<String> = None;
+                                    let mut search_q: Option<String> = None;
+                                    let mut limit_val: usize = 100;
+                                    let mut offset_val: usize = 0;
+
+                                    for (idx, tag) in tags.iter().enumerate() {
+                                        let Some(Some(raw)) = params.get(idx) else {
+                                            continue;
+                                        };
+                                        match tag {
+                                            AuditParamTag::Limit => {
+                                                if raw.len() >= 8 {
+                                                    limit_val = i64::from_be_bytes(raw[..8].try_into().unwrap_or([0; 8])).max(0) as usize;
+                                                }
+                                            }
+                                            AuditParamTag::Offset => {
+                                                if raw.len() >= 8 {
+                                                    offset_val = i64::from_be_bytes(raw[..8].try_into().unwrap_or([0; 8])).max(0) as usize;
+                                                }
+                                            }
+                                            _ => {
+                                                let s = String::from_utf8_lossy(raw).to_string();
+                                                match tag {
+                                                    AuditParamTag::Category => cat = Some(s),
+                                                    AuditParamTag::Action => act = Some(s),
+                                                    AuditParamTag::Outcome => out = Some(s),
+                                                    AuditParamTag::Resource => res_q = Some(s.to_ascii_lowercase()),
+                                                    AuditParamTag::ResourceId => rid_q = Some(s),
+                                                    AuditParamTag::ActorEmail => actor_email = Some(s.to_ascii_lowercase()),
+                                                    AuditParamTag::ActorUid => actor_uid = Some(s),
+                                                    AuditParamTag::Role => role_q = Some(s.to_ascii_lowercase()),
+                                                    AuditParamTag::Branch => branch_q = Some(s.to_ascii_lowercase()),
+                                                    AuditParamTag::From => from_q = Some(s),
+                                                    AuditParamTag::To => to_q = Some(s),
+                                                    AuditParamTag::Search => {
+                                                        let trimmed = s.strip_prefix('%').unwrap_or(&s);
+                                                        let trimmed = trimmed.strip_suffix('%').unwrap_or(trimmed);
+                                                        let unesc = trimmed
+                                                            .replace("\\%", "%")
+                                                            .replace("\\_", "_")
+                                                            .replace("\\\\", "\\")
+                                                            .to_ascii_lowercase();
+                                                        search_q = Some(unesc);
+                                                    }
+                                                    AuditParamTag::Limit | AuditParamTag::Offset => {}
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    let mut matching: Vec<&DatabaseResource> = st
+                                        .tables
+                                        .get("audittrailresource")
+                                        .into_iter()
+                                        .flat_map(|v| v.iter())
+                                        .filter(|r| {
+                                            let Some(inner) = r.inner_content.as_ref().filter(|v| !v.is_null()) else {
+                                                return false;
+                                            };
+                                            if let Some(ref c) = cat {
+                                                if inner.get("category").and_then(Value::as_str) != Some(c.as_str()) {
+                                                    return false;
+                                                }
+                                            }
+                                            if let Some(ref a) = act {
+                                                if inner.get("action").and_then(Value::as_str) != Some(a.as_str()) {
+                                                    return false;
+                                                }
+                                            }
+                                            if let Some(ref o) = out {
+                                                if inner.get("outcome").and_then(Value::as_str) != Some(o.as_str()) {
+                                                    return false;
+                                                }
+                                            }
+                                            if let Some(ref rq) = res_q {
+                                                if inner.get("resourceName").and_then(Value::as_str).map(|x| x.to_ascii_lowercase()).as_deref() != Some(rq.as_str()) {
+                                                    return false;
+                                                }
+                                            }
+                                            if let Some(ref rid) = rid_q {
+                                                if inner.get("resourceId").and_then(Value::as_str) != Some(rid.as_str()) {
+                                                    return false;
+                                                }
+                                            }
+                                            if actor_email.is_some() || actor_uid.is_some() {
+                                                let em_ok = actor_email.as_ref().is_some_and(|e| {
+                                                    inner.get("actor").and_then(|a| a.get("email")).and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(e))
+                                                });
+                                                let uid_ok = actor_uid.as_ref().is_some_and(|u| {
+                                                    inner.get("actor").and_then(|a| a.get("userId")).and_then(|x| narayani_core::extract_string_or_int(Some(x))).as_deref() == Some(u.as_str())
+                                                });
+                                                if !em_ok && !uid_ok {
+                                                    return false;
+                                                }
+                                            }
+                                            if let Some(ref rl) = role_q {
+                                                if !inner.get("actor").and_then(|a| a.get("role")).and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(rl)) {
+                                                    return false;
+                                                }
+                                            }
+                                            if let Some(ref br) = branch_q {
+                                                if !inner.get("actor").and_then(|a| a.get("branch")).and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(br)) {
+                                                    return false;
+                                                }
+                                            }
+                                            let ts = inner.get("timestamp").and_then(Value::as_str).unwrap_or("");
+                                            if let Some(ref fq) = from_q {
+                                                if ts < fq.as_str() {
+                                                    return false;
+                                                }
+                                            }
+                                            if let Some(ref tq) = to_q {
+                                                if ts > tq.as_str() {
+                                                    return false;
+                                                }
+                                            }
+                                            if let Some(ref needle) = search_q {
+                                                let mut hit = false;
+                                                for s_opt in [
+                                                    inner.get("auditId").and_then(Value::as_str),
+                                                    inner.get("summary").and_then(Value::as_str),
+                                                    inner.get("resourceName").and_then(Value::as_str),
+                                                    inner.get("resourceId").and_then(Value::as_str),
+                                                    inner.get("actor").and_then(|a| a.get("email")).and_then(Value::as_str),
+                                                    inner.get("actor").and_then(|a| a.get("branch")).and_then(Value::as_str),
+                                                    inner.get("request").and_then(|a| a.get("requestId")).and_then(Value::as_str),
+                                                    inner.get("request").and_then(|a| a.get("path")).and_then(Value::as_str),
+                                                ] {
+                                                    if s_opt.is_some_and(|x| x.to_ascii_lowercase().contains(needle)) {
+                                                        hit = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if !hit {
+                                                    return false;
+                                                }
+                                            }
+                                            true
+                                        })
+                                        .collect();
+
+                                    if is_count {
+                                        let cnt = matching.len() as i64;
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[Some(cnt.to_be_bytes().to_vec())]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
+                                    } else if is_summary {
+                                        type GroupKey = (String, String, String, Option<String>);
+                                        let mut groups: std::collections::BTreeMap<GroupKey, (Option<String>, i64)> = std::collections::BTreeMap::new();
+                                        for r in matching {
+                                            let inner = r.inner_content.as_ref().unwrap();
+                                            let key = (
+                                                inner.get("category").and_then(Value::as_str).unwrap_or("").to_string(),
+                                                inner.get("action").and_then(Value::as_str).unwrap_or("").to_string(),
+                                                inner.get("outcome").and_then(Value::as_str).unwrap_or("").to_string(),
+                                                inner.get("resourceName").and_then(Value::as_str).map(String::from),
+                                            );
+                                            let ts = inner.get("timestamp").and_then(Value::as_str);
+                                            let entry = groups.entry(key).or_insert((None, 0));
+                                            entry.1 += 1;
+                                            if let Some(t) = ts {
+                                                if entry.0.as_deref().is_none_or(|cur| t > cur) {
+                                                    entry.0 = Some(t.to_string());
+                                                }
+                                            }
+                                        }
+                                        let g_count = groups.len();
+                                        for ((c, a, o, res), (max_ts, cnt)) in groups {
+                                            push_pg_msg(
+                                                &mut resp_buf,
+                                                b'D',
+                                                &build_data_row(&[
+                                                    Some(c.into_bytes()),
+                                                    Some(a.into_bytes()),
+                                                    Some(o.into_bytes()),
+                                                    res.map(|s| s.into_bytes()),
+                                                    max_ts.map(|s| s.into_bytes()),
+                                                    Some(cnt.to_be_bytes().to_vec()),
+                                                ]),
+                                            );
+                                        }
+                                        let tag_str = format!("SELECT {g_count}\0");
+                                        push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                    } else {
+                                        if ascending {
+                                            matching.sort_by_key(|r| r.id.unwrap_or(0));
+                                        } else {
+                                            matching.sort_by_key(|r| std::cmp::Reverse(r.id.unwrap_or(0)));
+                                        }
+                                        let page_rows: Vec<&DatabaseResource> =
+                                            matching.into_iter().skip(offset_val).take(limit_val).collect();
+                                        let p_count = page_rows.len();
+                                        for r in page_rows {
+                                            let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                            let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                            let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                            let branch_bytes =
+                                                r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                            push_pg_msg(
+                                                &mut resp_buf,
+                                                b'D',
+                                                &build_data_row(&[
+                                                    Some(id_bytes),
+                                                    inner_bytes,
+                                                    ext_bytes,
+                                                    branch_bytes,
+                                                ]),
+                                            );
+                                        }
+                                        let tag_str = format!("SELECT {p_count}\0");
+                                        push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                    }
                                 }
                             }
                         }

@@ -21,8 +21,9 @@ use narayani_analytics::reports::{
         MahasangActiveContext, MahasangReportRequest,
     },
     member_transactions::{
-        compute_member_transactions_with_context, search_member_transactions_with_context,
-        MemberSearchQuery, MemberTransactionsQuery,
+        build_prebuilt_member_transactions, compute_member_transactions_prebuilt,
+        search_member_transactions_prebuilt, MemberSearchQuery, MemberTransactionsQuery,
+        PrebuiltMemberTransactionsData,
     },
     resolve_caller_branch_context,
     vehicle_category::{
@@ -32,7 +33,8 @@ use narayani_analytics::reports::{
     CallerBranchContext,
 };
 use serde::Deserialize;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -88,13 +90,23 @@ async fn execute_projection_sync_task(job: ProjectionSyncTask) {
                 let _ = db.delete_report_receipt(id).await;
             } else {
                 let projected_opt = {
-                    let dirty = cache.read().await.is_reports_dirty();
-                    if dirty {
-                        let mut guard = cache.write().await;
-                        guard.ensure_reports_fresh();
-                        guard.report_index.receipts.get(&id).cloned()
-                    } else {
-                        cache.read().await.report_index.receipts.get(&id).cloned()
+                    let guard = cache.read().await;
+                    guard.report_index.receipts.get(&id).cloned()
+                };
+                let projected_opt = match projected_opt {
+                    Some(proj) => Some(proj),
+                    None => {
+                        let exists_in_cache = {
+                            let guard = cache.read().await;
+                            guard.read_ref(ResourceName::BillResource, id).is_some()
+                        };
+                        if exists_in_cache {
+                            let mut guard = cache.write().await;
+                            guard.ensure_reports_fresh();
+                            guard.report_index.receipts.get(&id).cloned()
+                        } else {
+                            None
+                        }
                     }
                 };
                 if let Some(proj) = projected_opt {
@@ -117,65 +129,125 @@ async fn execute_projection_sync_task(job: ProjectionSyncTask) {
                     }
                 }
             } else {
-                let target_opt = {
-                    let dirty = cache.read().await.is_reports_dirty();
-                    if dirty {
-                        let mut guard = cache.write().await;
-                        guard.ensure_reports_fresh();
-                        guard.vehicle_aliases.get_by_db_id(id).cloned()
-                    } else {
-                        cache.read().await.vehicle_aliases.get_by_db_id(id).cloned()
-                    }
+                let veh_opt = {
+                    let guard = cache.read().await;
+                    guard.read_ref(ResourceName::VehicleResource, id).cloned()
                 };
-                if let Some(target) = target_opt {
-                    let _ = db.upsert_report_vehicle_alias(&target).await;
+                if let Some(veh) = veh_opt {
+                    let mini_map = narayani_vehicle_history::VehicleAliasMap::build(
+                        std::iter::once(&veh),
+                        std::iter::empty(),
+                    );
+                    if let Some(target) = mini_map.get_by_db_id(id) {
+                        let _ = db.upsert_report_vehicle_alias(target).await;
+                    }
                 }
             }
         }
         ResourceName::VehicleHistoryResource => {
-            let targets = {
-                let dirty = cache.read().await.is_reports_dirty();
-                if dirty {
-                    let mut w = cache.write().await;
-                    w.ensure_reports_fresh();
-                }
+            let matched_vehicles: Vec<DatabaseResource> = {
                 let guard = cache.read().await;
                 let hist_opt = guard
                     .read_ref(ResourceName::VehicleHistoryResource, id)
                     .cloned()
                     .or(deleted_snapshot);
-                let mut found = Vec::new();
+                let mut collected: Vec<DatabaseResource> = Vec::new();
+                let mut seen_ids = std::collections::HashSet::new();
                 if let Some(hist) = hist_opt {
+                    let branch_hint = narayani_core::extract_sangh_branch_from_resource(&hist);
                     if let Some(inner) = hist.inner_content.as_ref() {
                         let (db_ids, vids, norm_nums) =
                             narayani_vehicle_history::extract_all_identifiers_from_history(inner);
                         for did in db_ids {
-                            if let Some(t) = guard.vehicle_aliases.get_by_db_id(did) {
-                                if !found.iter().any(|x: &narayani_vehicle_history::VehicleAliasTarget| x.vehicle_id == t.vehicle_id) {
-                                    found.push((**t).clone());
+                            if let Some(veh) = guard.read_ref(ResourceName::VehicleResource, did) {
+                                if seen_ids.insert(veh.id.unwrap_or(did)) {
+                                    collected.push(veh.clone());
                                 }
                             }
                         }
-                        for vid in vids {
-                            if let Some(resolved) = guard.vehicle_aliases.resolve(Some(&vid), None) {
-                                if !found.iter().any(|x| x.vehicle_id == resolved.target.vehicle_id) {
-                                    found.push((**resolved.target).clone());
+                        if let Some(b_hint) = branch_hint.as_deref() {
+                            for vid in &vids {
+                                if let Some(veh) =
+                                    guard.find_vehicle_indexed(Some(b_hint), Some(vid), None)
+                                {
+                                    if let Some(did) = veh.id {
+                                        if seen_ids.insert(did) {
+                                            collected.push(veh.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            for norm in &norm_nums {
+                                if let Some(veh) =
+                                    guard.find_vehicle_indexed(Some(b_hint), None, Some(norm))
+                                {
+                                    if let Some(did) = veh.id {
+                                        if seen_ids.insert(did) {
+                                            collected.push(veh.clone());
+                                        }
+                                    }
                                 }
                             }
                         }
-                        for num in norm_nums {
-                            if let Some(resolved) = guard.vehicle_aliases.resolve(None, Some(&num)) {
-                                if !found.iter().any(|x| x.vehicle_id == resolved.target.vehicle_id) {
-                                    found.push((**resolved.target).clone());
+                        if collected.is_empty() {
+                            for vid in &vids {
+                                if let Some(resolved) =
+                                    guard.vehicle_aliases.resolve(Some(vid), None)
+                                {
+                                    if let Some(did) = resolved.target.db_id {
+                                        if let Some(veh) =
+                                            guard.read_ref(ResourceName::VehicleResource, did)
+                                        {
+                                            if seen_ids.insert(did) {
+                                                collected.push(veh.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for num in &norm_nums {
+                                if let Some(resolved) =
+                                    guard.vehicle_aliases.resolve(None, Some(num))
+                                {
+                                    if let Some(did) = resolved.target.db_id {
+                                        if let Some(veh) =
+                                            guard.read_ref(ResourceName::VehicleResource, did)
+                                        {
+                                            if seen_ids.insert(did) {
+                                                collected.push(veh.clone());
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                found
+                collected
             };
-            for target in targets {
-                let _ = db.upsert_report_vehicle_alias(&target).await;
+            if !matched_vehicles.is_empty() {
+                let mini_map = narayani_vehicle_history::VehicleAliasMap::build(
+                    matched_vehicles.iter(),
+                    std::iter::empty(),
+                );
+                let mut targets = Vec::new();
+                for veh in &matched_vehicles {
+                    if let Some(did) = veh.id {
+                        if let Some(t) = mini_map.get_by_db_id(did) {
+                            if !targets
+                                .iter()
+                                .any(|x: &narayani_vehicle_history::VehicleAliasTarget| {
+                                    x.vehicle_id == t.vehicle_id
+                                })
+                            {
+                                targets.push((**t).clone());
+                            }
+                        }
+                    }
+                }
+                for target in targets {
+                    let _ = db.upsert_report_vehicle_alias(&target).await;
+                }
             }
         }
         _ => {}
@@ -596,13 +668,10 @@ async fn run_mahasang_with_active_context<T>(
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(req, &cache, None);
     let settings = cache.cached_settings_for_tenant(&tenant_ctx);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), users);
-    let history_refs: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-    let valid_bill_cache =
-        crate::views::build_valid_bill_cache_plate_index(&cache, &tenant_ctx, &history_refs);
+    let static_data = crate::views::get_or_build_prepared_static_data(&cache, &tenant_ctx);
+    let valid_bill_cache = &static_data.valid_bill_cache_plates;
 
     let explicit_all_fy = filter_req
         .fiscal_year
@@ -623,42 +692,42 @@ async fn run_mahasang_with_active_context<T>(
         .filter(|s| !s.is_empty())
         .is_none_or(|s| s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("paid"));
 
-    let (active_db_ids, active_vehicle_ids, active_plates, effective_fiscal_year) =
-        if status_allows_active_scope
-            && !explicit_all_fy
-            && !(filter_req.fiscal_year.is_none() && has_explicit_dates)
-        {
-            let dash_query = crate::dashboard_statistics::DashboardQuery {
-                fiscal_year: filter_req.fiscal_year.clone(),
-                ..Default::default()
-            };
-            let buckets = crate::views::get_or_compute_member_buckets_cached(
-                &cache,
-                &dash_query,
-                &db_vehicles,
-                crate::dashboard_statistics::current_date(),
-                &tenant_ctx,
-            );
-            let (ids, vids, plates) = crate::views::collect_member_identity_sets(
-                buckets.total_active_users.iter(),
-            );
-            let eff_fy = if filter_req.fiscal_year.is_none() {
-                Some(narayani_date::canonical_fiscal_year_short(
-                    &buckets.fiscal_year,
-                ))
-            } else {
-                None
-            };
-            (Some(ids), Some(vids), Some(plates), eff_fy)
-        } else {
-            (None, None, None, None)
+    let active_buckets = if status_allows_active_scope
+        && !explicit_all_fy
+        && !(filter_req.fiscal_year.is_none() && has_explicit_dates)
+    {
+        let dash_query = crate::dashboard_statistics::DashboardQuery {
+            fiscal_year: filter_req.fiscal_year.clone(),
+            ..Default::default()
         };
+        Some(crate::views::get_or_compute_member_buckets_cached(
+            &cache,
+            &dash_query,
+            &db_vehicles,
+            crate::dashboard_statistics::current_date(),
+            &tenant_ctx,
+        ))
+    } else {
+        None
+    };
+    let effective_fiscal_year = active_buckets.as_ref().and_then(|buckets| {
+        if filter_req.fiscal_year.is_none() {
+            Some(narayani_date::canonical_fiscal_year_short(
+                &buckets.fiscal_year,
+            ))
+        } else {
+            None
+        }
+    });
 
     let active_ctx = MahasangActiveContext {
         tenant: Some(&tenant_ctx),
-        active_db_ids,
-        active_vehicle_ids,
-        active_plates,
+        active_db_ids: None,
+        active_vehicle_ids: None,
+        active_plates: None,
+        active_db_ids_ref: active_buckets.as_ref().map(|b| &b.active_ids),
+        active_vehicle_ids_ref: active_buckets.as_ref().map(|b| &b.active_vids),
+        active_plates_ref: active_buckets.as_ref().map(|b| &b.active_plates),
         effective_fiscal_year,
         latest_plate_index: Some(latest_plate_index),
         valid_bill_cache_by_db_id: Some(&valid_bill_cache.by_db_id),
@@ -769,6 +838,77 @@ pub async fn post_mahasang_export_handler(
     export_result_to_response(res)
 }
 
+type MemberTxCacheKey = (u64, String, String, usize);
+static MEMBER_TX_PREBUILT_CACHE: OnceLock<
+    RwLock<HashMap<MemberTxCacheKey, Arc<PrebuiltMemberTransactionsData>>>,
+> = OnceLock::new();
+
+fn get_or_build_member_tx_prebuilt(
+    cache: &crate::cache::Cache,
+    caller: &CallerBranchContext,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> Arc<PrebuiltMemberTransactionsData> {
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::SettingResource,
+        ResourceName::BranchResource,
+        ResourceName::BillResource,
+        ResourceName::VehicleResource,
+        ResourceName::MemberResource,
+        ResourceName::VehicleHistoryResource,
+    ]);
+    let caller_scope_key = format!(
+        "{}|{}|{}|{}|{}|{}|{:?}",
+        caller.is_super_admin,
+        caller.all_branches,
+        caller.is_admin,
+        caller.tenant_sangh_branch.as_deref().unwrap_or(""),
+        caller.assigned_branch_lower.as_deref().unwrap_or(""),
+        caller.allowed_branch_ids.join(","),
+        tenant_ctx
+    );
+    let key: MemberTxCacheKey = (
+        cache.instance_id(),
+        caller_scope_key,
+        ver_fp,
+        cache.member_number_assignments.len(),
+    );
+    let lock = MEMBER_TX_PREBUILT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = lock.read() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+
+    let members = cache
+        .read_all_scoped(ResourceName::MemberResource, tenant_ctx)
+        .unwrap_or_default();
+    let vehicles = cache
+        .read_all_scoped(ResourceName::VehicleResource, tenant_ctx)
+        .unwrap_or_default();
+    let histories = cache
+        .read_all(ResourceName::VehicleHistoryResource)
+        .unwrap_or_default();
+    let derived = cache.derived();
+    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+    let built = Arc::new(build_prebuilt_member_transactions(
+        caller,
+        &cache.report_index,
+        &cache.vehicle_aliases,
+        &members,
+        &vehicles,
+        Some(latest_plate_index),
+        &histories,
+        Some(&cache.member_number_assignments),
+    ));
+    if let Ok(mut guard) = lock.write() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&built));
+    }
+    built
+}
+
 pub async fn search_member_transactions_handler(
     req: HttpRequest,
     query: web::Query<MemberSearchQuery>,
@@ -793,28 +933,11 @@ pub async fn search_member_transactions_handler(
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-    let members = cache
-        .read_all_scoped(ResourceName::MemberResource, &tenant_ctx)
-        .unwrap_or_default();
-    let vehicles = cache
-        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-        .unwrap_or_default();
+    let prebuilt = get_or_build_member_tx_prebuilt(&cache, &caller, &tenant_ctx);
     let histories = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
-    let derived = cache.derived();
-    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-    let resp = search_member_transactions_with_context(
-        &query.into_inner(),
-        &caller,
-        &cache.report_index,
-        &cache.vehicle_aliases,
-        &members,
-        &vehicles,
-        Some(latest_plate_index),
-        &histories,
-        Some(&cache.member_number_assignments),
-    );
+    let resp = search_member_transactions_prebuilt(&query.into_inner(), &prebuilt, &histories);
     HttpResponse::Ok().json(resp)
 }
 
@@ -849,28 +972,32 @@ pub async fn get_member_transactions_handler(
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
     }
-    let members = cache
-        .read_all_scoped(ResourceName::MemberResource, &tenant_ctx)
-        .unwrap_or_default();
-    let vehicles = cache
-        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-        .unwrap_or_default();
+    let prebuilt = get_or_build_member_tx_prebuilt(&cache, &caller, &tenant_ctx);
     let histories = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-    let resp = compute_member_transactions_with_context(
+    let use_vri = cache.is_vehicles_index_fresh();
+    let vehicles_fallback = if use_vri {
+        Vec::new()
+    } else {
+        cache
+            .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+            .unwrap_or_default()
+    };
+    let resp = compute_member_transactions_prebuilt(
         &vehicle_key,
         &query.into_inner(),
         &caller,
         &cache.report_index,
         &cache.vehicle_aliases,
-        &members,
-        &vehicles,
+        &prebuilt,
+        use_vri.then_some(&derived.vehicle_read_index),
+        cache.cache.get(&ResourceName::VehicleResource),
+        &vehicles_fallback,
         Some(latest_plate_index),
         &histories,
-        Some(&cache.member_number_assignments),
         true,
     );
     crate::http_cache::json_response_with_etag(&req, &etag, &resp)
@@ -908,19 +1035,22 @@ pub async fn export_member_transactions_handler(
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
         let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-        let members = cache
-            .read_all_scoped(ResourceName::MemberResource, &tenant_ctx)
-            .unwrap_or_default();
-        let vehicles = cache
-            .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-            .unwrap_or_default();
+        let prebuilt = get_or_build_member_tx_prebuilt(&cache, &caller, &tenant_ctx);
         let histories = cache
             .read_all(ResourceName::VehicleHistoryResource)
             .unwrap_or_default();
         let derived = cache.derived();
         let latest_plate_index =
             derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-        compute_member_transactions_with_context(
+        let use_vri = cache.is_vehicles_index_fresh();
+        let vehicles_fallback = if use_vri {
+            Vec::new()
+        } else {
+            cache
+                .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+                .unwrap_or_default()
+        };
+        compute_member_transactions_prebuilt(
             &vehicle_key,
             &MemberTransactionsQuery {
                 page: Some(1),
@@ -929,11 +1059,12 @@ pub async fn export_member_transactions_handler(
             &caller,
             &cache.report_index,
             &cache.vehicle_aliases,
-            &members,
-            &vehicles,
+            &prebuilt,
+            use_vri.then_some(&derived.vehicle_read_index),
+            cache.cache.get(&ResourceName::VehicleResource),
+            &vehicles_fallback,
             Some(latest_plate_index),
             &histories,
-            Some(&cache.member_number_assignments),
             false,
         )
     };

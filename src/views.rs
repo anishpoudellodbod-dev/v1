@@ -69,15 +69,41 @@ pub(crate) async fn ensure_cache_buckets_loaded(s_data: &ServerData, resources: 
     }
 
     let mut fetched: Vec<(ResourceName, Vec<DatabaseResource>)> = Vec::with_capacity(missing.len());
-    for res in missing {
-        if let Ok(items) = s_data.db.read_all_resource(res).await {
-            fetched.push((res, items));
+    if missing.len() > 1 && s_data.db.is_pooled() {
+        let fetched_res =
+            futures_util::future::join_all(missing.into_iter().map(|res| async move {
+                let items = s_data.db.read_all_resource(res).await;
+                (res, items)
+            }))
+            .await;
+        for (res, res_items) in fetched_res {
+            if let Ok(items) = res_items {
+                fetched.push((res, items));
+            }
+        }
+    } else {
+        for res in missing {
+            if let Ok(items) = s_data.db.read_all_resource(res).await {
+                fetched.push((res, items));
+            }
         }
     }
 
     if fetched.is_empty() {
         return;
     }
+
+    let needs_reports_refresh = fetched.iter().any(|(res, _)| {
+        matches!(
+            res,
+            ResourceName::BillResource
+                | ResourceName::BillingRuleResource
+                | ResourceName::VehicleResource
+                | ResourceName::VehicleCategoryResource
+                | ResourceName::VehicleHistoryResource
+                | ResourceName::MemberResource
+        )
+    });
 
     let mut cache = s_data.cache.write().await;
     for (res, items) in fetched {
@@ -88,7 +114,11 @@ pub(crate) async fn ensure_cache_buckets_loaded(s_data: &ServerData, resources: 
         }
         cache.mark_fully_loaded(res);
     }
-    cache.ensure_reports_fresh();
+    if needs_reports_refresh {
+        cache.ensure_reports_fresh();
+    } else {
+        cache.ensure_branches_and_settings_fresh();
+    }
 }
 
 pub(crate) async fn ensure_reports_fresh_if_needed(s_data: &ServerData) {
@@ -114,7 +144,7 @@ pub(crate) async fn ensure_user_directory_loaded_arc(
                 let mut w = s_data.cache.write().await;
                 if w.user_version() == 0 {
                     w.sync_user_directory(cloned);
-                    w.ensure_reports_fresh();
+                    w.ensure_branches_and_settings_fresh();
                 }
                 return w.derived().user_directory.all_users_arc();
             }
@@ -128,7 +158,7 @@ pub(crate) async fn ensure_user_directory_loaded_arc(
     let mut w = s_data.cache.write().await;
     if w.user_version() == 0 {
         w.sync_user_directory(fetched);
-        w.ensure_reports_fresh();
+        w.ensure_branches_and_settings_fresh();
     }
     w.derived().user_directory.all_users_arc()
 }
@@ -553,48 +583,69 @@ fn extract_string_array(obj: &Value, keys: &[&str]) -> Vec<String> {
     Vec::new()
 }
 
+const BOOTSTRAP_RESPONSE_CACHE_MAX: usize = 256;
+static BOOTSTRAP_RESPONSE_CACHE: OnceLock<RwLock<HashMap<(u64, String), actix_web::web::Bytes>>> =
+    OnceLock::new();
+
+#[inline]
+fn bootstrap_bytes_response(etag: &str, bytes: actix_web::web::Bytes) -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type("application/json")
+        .insert_header((actix_web::http::header::ETAG, etag))
+        .insert_header((actix_web::http::header::CACHE_CONTROL, "private, no-cache"))
+        .insert_header((
+            actix_web::http::header::VARY,
+            "Authorization, X-Sangh-Branch, X-Tenant-Id",
+        ))
+        .body(bytes)
+}
+
 pub async fn bootstrap_handler(
     req: HttpRequest,
     query: web::Query<BootstrapQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    ensure_cache_buckets_loaded(
-        &s_data,
-        &[
+    let (needs_buckets, needs_users, needs_bs_refresh) = {
+        let cache = s_data.cache.read().await;
+        let buckets_missing = [
             ResourceName::BranchResource,
             ResourceName::SettingResource,
             ResourceName::BillingEntityResource,
-        ],
-    )
-    .await;
-    ensure_user_directory_loaded(&s_data).await;
-    {
-        let needs_bs_refresh = s_data.cache.read().await.is_branches_or_settings_dirty();
-        if needs_bs_refresh {
-            s_data.cache.write().await.ensure_branches_and_settings_fresh();
-        }
+        ]
+        .iter()
+        .any(|&res| {
+            let empty_in_cache = cache.read_all(res).map(|v| v.is_empty()).unwrap_or(true);
+            !cache.is_fully_loaded(res) && empty_in_cache
+        });
+        (
+            buckets_missing,
+            cache.user_version() == 0,
+            cache.is_branches_or_settings_dirty(),
+        )
+    };
+
+    if needs_buckets {
+        ensure_cache_buckets_loaded(
+            &s_data,
+            &[
+                ResourceName::BranchResource,
+                ResourceName::SettingResource,
+                ResourceName::BillingEntityResource,
+            ],
+        )
+        .await;
+    }
+    if needs_users {
+        let _ = ensure_user_directory_loaded_arc(&s_data).await;
+    }
+    if needs_bs_refresh && s_data.cache.read().await.is_branches_or_settings_dirty() {
+        s_data.cache.write().await.ensure_branches_and_settings_fresh();
     }
 
     let q = query.into_inner();
     let claims_opt = req.extensions().get::<Claims>().cloned();
     let caller_is_super_admin = crate::actions::is_super_admin(&req);
     let requested_tenant = non_empty_opt(q.tenant_id.as_deref());
-    let tenant_ctx = {
-        let cache = s_data.cache.read().await;
-        crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, requested_tenant)
-    };
-
-    let (cache_ver, user_ver) = {
-        let cache = s_data.cache.read().await;
-        let fp = cache.resources_version_fingerprint(&[
-            ResourceName::BranchResource,
-            ResourceName::SettingResource,
-            ResourceName::BillingEntityResource,
-            ResourceName::PermissionResource,
-            ResourceName::UserResource,
-        ]);
-        (fp, cache.user_version())
-    };
     let caller_sub = claims_opt
         .as_ref()
         .map(|c| c.sub.as_str())
@@ -608,161 +659,206 @@ pub async fn bootstrap_handler(
         .as_ref()
         .map(Claims::effective_role_name)
         .unwrap_or_else(|| "User".to_string());
-    let etag = make_etag(&[
-        "bootstrap/v4",
-        &cache_ver,
-        &user_ver.to_string(),
-        caller_sub,
-        &caller_uid,
-        &caller_role,
-        &format!("{tenant_ctx:?}"),
-        q.tenant_id.as_deref().unwrap_or(""),
-    ]);
-    if if_none_match_matches(&req, &etag) {
-        return json_response_with_etag(&req, &etag, &Value::Null);
+    let current_start = current_bs_fiscal_year_start_year();
+    let current_start_str = current_start.to_string();
+
+    enum CachedPermState {
+        Resolved(Value),
+        NeedRoleOrLegacyDb {
+            resolved_user_id: Option<i32>,
+            check_role_policy_db: bool,
+        },
+        Unresolved,
     }
 
-    // 1. User identity (from cached UserDirectory, falling back to DB only if absent)
-    let cached_user_row = {
+    struct BootstrapCacheSnapshot {
+        instance_id: u64,
+        etag: String,
+        tenant_id: String,
+        cached_user_row: Option<DatabaseResource>,
+        perm_state: CachedPermState,
+        sthaniya_branches: Vec<String>,
+        has_all_branches: bool,
+        active_filter_branch: Value,
+        branches: Vec<BootstrapBranchDto>,
+        billing_entities: Vec<Value>,
+        app_settings: narayani_settings::AppSettings,
+        collapsed_branch_id_map: HashMap<String, String>,
+    }
+
+    let snap = {
         let cache = s_data.cache.read().await;
-        cache
+        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+            &req,
+            &cache,
+            requested_tenant,
+        );
+        let cache_ver = cache.resources_version_fingerprint(&[
+            ResourceName::BranchResource,
+            ResourceName::SettingResource,
+            ResourceName::BillingEntityResource,
+            ResourceName::PermissionResource,
+            ResourceName::UserResource,
+        ]);
+        let user_ver = cache.user_version();
+        let instance_id = cache.instance_id();
+        let etag = make_etag(&[
+            "bootstrap/v4",
+            &cache_ver,
+            &user_ver.to_string(),
+            caller_sub,
+            &caller_uid,
+            &caller_role,
+            &format!("{tenant_ctx:?}"),
+            q.tenant_id.as_deref().unwrap_or(""),
+            &current_start_str,
+        ]);
+
+        if if_none_match_matches(&req, &etag) {
+            return json_response_with_etag(&req, &etag, &Value::Null);
+        }
+
+        if let Some(cache_map) = BOOTSTRAP_RESPONSE_CACHE.get() {
+            if let Ok(guard) = cache_map.read() {
+                if let Some(bytes) = guard.get(&(instance_id, etag.clone())) {
+                    return bootstrap_bytes_response(&etag, bytes.clone());
+                }
+            }
+        }
+
+        let tenant_id = match requested_tenant {
+            Some(t) if caller_is_super_admin || tenant_ctx.allows_branch(Some(t)) => {
+                narayani_auth::normalize_tenant_id(t)
+            }
+            _ => crate::permissions::resolve_request_tenant_id_from_cache(Some(&req), &cache),
+        };
+
+        let cached_user_row = cache
             .derived()
             .user_directory
             .find_user(claims_opt.as_ref().and_then(|c| c.user_id), caller_sub)
-            .map(|arc| (**arc).clone())
-    };
-    let user_row = if cached_user_row.is_some() {
-        cached_user_row
-    } else if let Some(uid) = claims_opt.as_ref().and_then(|c| c.user_id) {
-        crate::access::find_user_by_id_in_db(&s_data.db, uid)
-            .await
-            .ok()
-            .flatten()
-    } else if let Some(ref c) = claims_opt {
-        crate::access::find_user_by_email_in_db(&s_data.db, &c.sub)
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
+            .map(|arc| (**arc).clone());
 
-    let resolved_user_id = user_row
-        .as_ref()
-        .and_then(|u| u.id)
-        .or_else(|| claims_opt.as_ref().and_then(|c| c.user_id));
-    let user_inner = user_row.as_ref().and_then(|u| u.inner_content.as_ref());
-    let user_name = user_inner
-        .map(|i| s_field(i, &["name", "fullName", "username"]))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| caller_sub.to_string());
-    let user_email = user_inner
-        .map(|i| s_field(i, &["email", "username"]))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| caller_sub.to_string());
-    let user_branch_id = user_inner
-        .map(|i| s_field(i, &["branchId", "branch_id"]))
-        .filter(|s| !s.is_empty());
+        let uid_from_cache = cached_user_row
+            .as_ref()
+            .and_then(|u| u.id)
+            .or_else(|| claims_opt.as_ref().and_then(|c| c.user_id));
 
-    let tenant_id = match requested_tenant {
-        Some(t) if caller_is_super_admin || tenant_ctx.allows_branch(Some(t)) => {
-            narayani_auth::normalize_tenant_id(t)
-        }
-        _ => crate::permissions::resolve_request_tenant_id(Some(&req), &s_data).await,
-    };
-
-    // 2. Permissions (v1.0 RolePermissionPolicy -> legacy PermissionResource fallback -> null)
-    let permissions_val: Value = if caller_is_super_admin {
-        json!({
-            "superAdmin": true,
-            "tenantId": tenant_id,
-            "role": narayani_auth::PLATFORM_SUPER_ADMIN_ROLE,
-            "schemaVersion": narayani_auth::PERMISSION_SCHEMA_VERSION,
-            "status": "ACTIVE",
-            "branchIds": [],
-            "allow": {},
-            "deny": {},
-            "requireAudit": []
-        })
-    } else {
-        let cached_v1 = {
-            let cache = s_data.cache.read().await;
-            cache.get_role_policy(&tenant_id, &caller_role).cloned()
-        };
-        if let Some(pol) = cached_v1 {
-            serde_json::to_value(pol).unwrap_or(Value::Null)
-        } else if let Ok(Some(pol)) =
-            crate::permissions::find_role_policy_in_db(&s_data.db, &tenant_id, &caller_role).await
-        {
-            s_data.cache.write().await.upsert_role_policy(pol.clone());
-            serde_json::to_value(pol).unwrap_or(Value::Null)
-        } else if let Some(uid) = resolved_user_id {
-            let cached_legacy = {
-                let cache = s_data.cache.read().await;
-                crate::access::get_active_permission_from_cache(&cache, uid)
-            };
-            if let Some(p) = cached_legacy {
-                serde_json::to_value(p).unwrap_or(Value::Null)
-            } else if let Ok(Some(p)) =
-                crate::access::find_permission_by_user_id_in_db(&s_data.db, uid).await
-            {
-                serde_json::to_value(p).unwrap_or(Value::Null)
+        let perm_state = if caller_is_super_admin {
+            CachedPermState::Resolved(json!({
+                "superAdmin": true,
+                "tenantId": tenant_id,
+                "role": narayani_auth::PLATFORM_SUPER_ADMIN_ROLE,
+                "schemaVersion": narayani_auth::PERMISSION_SCHEMA_VERSION,
+                "status": "ACTIVE",
+                "branchIds": [],
+                "allow": {},
+                "deny": {},
+                "requireAudit": []
+            }))
+        } else if let Some(pol) = cache.get_role_policy(&tenant_id, &caller_role) {
+            CachedPermState::Resolved(serde_json::to_value(pol).unwrap_or(Value::Null))
+        } else {
+            let role_known_missing = cache.is_permissions_hydrated()
+                || cache.is_role_policy_known_missing(&tenant_id, &caller_role);
+            if !role_known_missing {
+                CachedPermState::NeedRoleOrLegacyDb {
+                    resolved_user_id: uid_from_cache,
+                    check_role_policy_db: true,
+                }
+            } else if let Some(uid) = uid_from_cache {
+                if let Some(p) = crate::access::get_active_permission_from_cache(&cache, uid) {
+                    CachedPermState::Resolved(serde_json::to_value(p).unwrap_or(Value::Null))
+                } else if let Some(cached_opt) = cache.get_cached_legacy_permission(uid) {
+                    let val = match cached_opt {
+                        Some(row) => crate::access::PermissionResource::from_database_resource(row)
+                            .ok()
+                            .and_then(|p| serde_json::to_value(p).ok())
+                            .unwrap_or(Value::Null),
+                        None => Value::Null,
+                    };
+                    CachedPermState::Resolved(val)
+                } else if cache.is_permissions_hydrated() {
+                    CachedPermState::Resolved(Value::Null)
+                } else {
+                    CachedPermState::NeedRoleOrLegacyDb {
+                        resolved_user_id: Some(uid),
+                        check_role_policy_db: false,
+                    }
+                }
             } else {
-                Value::Null
+                CachedPermState::Unresolved
+            }
+        };
+
+        let has_all_branches = caller_is_super_admin || tenant_ctx.has_all_branches();
+        let sthaniya_branches = if has_all_branches {
+            let kb = &cache.derived().known_branches;
+            kb.ordered_tenants
+                .iter()
+                .filter_map(|slug| kb.tenant_display_by_slug.get(slug).cloned())
+                .collect()
+        } else if let Some(assigned) = claims_opt
+            .as_ref()
+            .map(|c| c.assigned_sangh_branches())
+            .filter(|b| !b.is_empty())
+        {
+            assigned
+        } else if let Some(sb) = tenant_ctx.sangh_branch() {
+            split_sangh_branches(sb)
+        } else {
+            Vec::new()
+        };
+
+        let active_filter_branch = if tenant_ctx.is_unrestricted_all_branches() {
+            Value::Null
+        } else {
+            tenant_ctx
+                .sangh_branch()
+                .map(|b| Value::String(b.to_string()))
+                .unwrap_or(Value::Null)
+        };
+
+        let derived = cache.derived();
+        let app_settings = if tenant_ctx.is_unrestricted_all_branches()
+            && !cache
+                .read_all(ResourceName::SettingResource)
+                .map(|v| v.is_empty())
+                .unwrap_or(true)
+        {
+            (*derived.default_settings).clone()
+        } else if let Some(single_slug) = tenant_ctx.sangh_branch().and_then(|branch| {
+            let toks = split_sangh_branches(branch);
+            if toks.len() == 1 {
+                let slug = normalize_tenant_slug(&toks[0]);
+                (!slug.is_empty()).then_some(slug)
+            } else {
+                None
+            }
+        }) {
+            if let Some(s) = derived.settings_by_tenant.get(&single_slug) {
+                (**s).clone()
+            } else {
+                let scoped_settings_rows: Vec<&DatabaseResource> = cache
+                    .read_all_scoped(ResourceName::SettingResource, &tenant_ctx)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| is_non_null_tombstone(s))
+                    .collect();
+                load_settings_from_resources(scoped_settings_rows)
+                    .unwrap_or_else(|| (*cache.cached_settings_ref()).clone())
             }
         } else {
-            Value::Null
-        }
-    };
+            let scoped_settings_rows: Vec<&DatabaseResource> = cache
+                .read_all_scoped(ResourceName::SettingResource, &tenant_ctx)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| is_non_null_tombstone(s))
+                .collect();
+            load_settings_from_resources(scoped_settings_rows)
+                .unwrap_or_else(|| (*cache.cached_settings_ref()).clone())
+        };
 
-    // 3. Access / selectable sthaniya branches
-    let has_all_branches = caller_is_super_admin || tenant_ctx.has_all_branches();
-    let sthaniya_branches = if has_all_branches {
-        let cache = s_data.cache.read().await;
-        let kb = &cache.derived().known_branches;
-        let from_derived: Vec<String> = kb
-            .ordered_tenants
-            .iter()
-            .filter_map(|slug| kb.tenant_display_by_slug.get(slug).cloned())
-            .collect();
-        if from_derived.is_empty() {
-            drop(cache);
-            crate::access::collect_all_known_sthaniya_branches(&s_data).await
-        } else {
-            from_derived
-        }
-    } else if let Some(assigned) = claims_opt
-        .as_ref()
-        .map(|c| c.assigned_sangh_branches())
-        .filter(|b| !b.is_empty())
-    {
-        assigned
-    } else if let Some(sb) = tenant_ctx.sangh_branch() {
-        split_sangh_branches(sb)
-    } else {
-        Vec::new()
-    };
-
-    let active_filter_branch = if tenant_ctx.is_unrestricted_all_branches() {
-        Value::Null
-    } else {
-        tenant_ctx
-            .sangh_branch()
-            .map(|b| Value::String(b.to_string()))
-            .unwrap_or(Value::Null)
-    };
-
-    // 4. Branches (deduplicated & enriched) + BillingEntities + Settings + Fiscal Years
-    let (branches, billing_entities, mut app_settings, collapsed_branch_id_map) = {
-        let cache = s_data.cache.read().await;
-        let scoped_settings_rows: Vec<&DatabaseResource> = cache
-            .read_all_scoped(ResourceName::SettingResource, &tenant_ctx)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| is_non_null_tombstone(s))
-            .collect();
-        let settings = load_settings_from_resources(scoped_settings_rows)
-            .unwrap_or_else(|| (*cache.cached_settings_ref()).clone());
         let mut branch_rows: Vec<&DatabaseResource> = cache
             .read_all_scoped(ResourceName::BranchResource, &tenant_ctx)
             .unwrap_or_default()
@@ -776,7 +872,7 @@ pub async fn bootstrap_handler(
             (is_inactive, b.id.unwrap_or(i32::MAX))
         });
 
-        let mut deduped_branches: Vec<BootstrapBranchDto> = Vec::new();
+        let mut deduped_branches: Vec<BootstrapBranchDto> = Vec::with_capacity(branch_rows.len());
         let mut seen_branch_keys: HashMap<(String, String, String), String> = HashMap::new();
         let mut collapsed_ids: HashMap<String, String> = HashMap::new();
 
@@ -858,8 +954,192 @@ pub async fn bootstrap_handler(
             })
             .collect();
 
-        (deduped_branches, entity_dtos, settings, collapsed_ids)
+        BootstrapCacheSnapshot {
+            instance_id,
+            etag,
+            tenant_id,
+            cached_user_row,
+            perm_state,
+            sthaniya_branches,
+            has_all_branches,
+            active_filter_branch,
+            branches: deduped_branches,
+            billing_entities: entity_dtos,
+            app_settings,
+            collapsed_branch_id_map: collapsed_ids,
+        }
     };
+
+    let BootstrapCacheSnapshot {
+        instance_id,
+        etag,
+        tenant_id,
+        cached_user_row,
+        perm_state,
+        mut sthaniya_branches,
+        has_all_branches,
+        active_filter_branch,
+        branches,
+        billing_entities,
+        mut app_settings,
+        collapsed_branch_id_map,
+    } = snap;
+
+    let mut had_db_error = false;
+    let user_row = if cached_user_row.is_some() {
+        cached_user_row
+    } else if let Some(uid) = claims_opt.as_ref().and_then(|c| c.user_id) {
+        match crate::access::find_user_by_id_in_db(&s_data.db, uid).await {
+            Ok(Some(u)) => {
+                let mut cache = s_data.cache.write().await;
+                if cache.user_version() > 0 {
+                    cache.upsert_user_in_directory(u.clone());
+                }
+                Some(u)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                had_db_error = true;
+                None
+            }
+        }
+    } else if let Some(ref c) = claims_opt {
+        match crate::access::find_user_by_email_in_db(&s_data.db, &c.sub).await {
+            Ok(Some(u)) => {
+                let mut cache = s_data.cache.write().await;
+                if cache.user_version() > 0 {
+                    cache.upsert_user_in_directory(u.clone());
+                }
+                Some(u)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                had_db_error = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let resolved_user_id = user_row
+        .as_ref()
+        .and_then(|u| u.id)
+        .or_else(|| claims_opt.as_ref().and_then(|c| c.user_id));
+    let user_inner = user_row.as_ref().and_then(|u| u.inner_content.as_ref());
+    let user_name = user_inner
+        .map(|i| s_field(i, &["name", "fullName", "username"]))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| caller_sub.to_string());
+    let user_email = user_inner
+        .map(|i| s_field(i, &["email", "username"]))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| caller_sub.to_string());
+    let user_branch_id = user_inner
+        .map(|i| s_field(i, &["branchId", "branch_id"]))
+        .filter(|s| !s.is_empty());
+
+    let permissions_val: Value = match perm_state {
+        CachedPermState::Resolved(v) => v,
+        CachedPermState::Unresolved => Value::Null,
+        CachedPermState::NeedRoleOrLegacyDb {
+            resolved_user_id: cached_uid,
+            check_role_policy_db,
+        } => {
+            let effective_uid = resolved_user_id.or(cached_uid);
+            let role_val = if check_role_policy_db {
+                match crate::permissions::find_role_policy_in_db(
+                    &s_data.db,
+                    &tenant_id,
+                    &caller_role,
+                )
+                .await
+                {
+                    Ok(Some(pol)) => {
+                        s_data.cache.write().await.upsert_role_policy(pol.clone());
+                        Some(serde_json::to_value(pol).unwrap_or(Value::Null))
+                    }
+                    Ok(None) => {
+                        s_data
+                            .cache
+                            .write()
+                            .await
+                            .mark_role_policy_missing(&tenant_id, &caller_role);
+                        None
+                    }
+                    Err(_) => {
+                        had_db_error = true;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(v) = role_val {
+                v
+            } else if let Some(uid) = effective_uid {
+                let (cached_legacy, hydrated) = {
+                    let cache = s_data.cache.read().await;
+                    if let Some(p) = crate::access::get_active_permission_from_cache(&cache, uid) {
+                        (
+                            Some(serde_json::to_value(p).unwrap_or(Value::Null)),
+                            cache.is_permissions_hydrated(),
+                        )
+                    } else if let Some(cached_opt) = cache.get_cached_legacy_permission(uid) {
+                        let val = match cached_opt {
+                            Some(row) => {
+                                crate::access::PermissionResource::from_database_resource(row)
+                                    .ok()
+                                    .and_then(|p| serde_json::to_value(p).ok())
+                                    .unwrap_or(Value::Null)
+                            }
+                            None => Value::Null,
+                        };
+                        (Some(val), cache.is_permissions_hydrated())
+                    } else {
+                        (None, cache.is_permissions_hydrated())
+                    }
+                };
+
+                if let Some(v) = cached_legacy {
+                    v
+                } else if hydrated {
+                    Value::Null
+                } else {
+                    match crate::access::find_permission_by_user_id_in_db(&s_data.db, uid).await {
+                        Ok(Some(p)) => {
+                            let db_res = p.to_database_resource();
+                            s_data
+                                .cache
+                                .write()
+                                .await
+                                .cache_legacy_permission_read(uid, Some(db_res));
+                            serde_json::to_value(p).unwrap_or(Value::Null)
+                        }
+                        Ok(None) => {
+                            s_data
+                                .cache
+                                .write()
+                                .await
+                                .cache_legacy_permission_read(uid, None);
+                            Value::Null
+                        }
+                        Err(_) => {
+                            had_db_error = true;
+                            Value::Null
+                        }
+                    }
+                }
+            } else {
+                Value::Null
+            }
+        }
+    };
+
+    if has_all_branches && sthaniya_branches.is_empty() {
+        sthaniya_branches = crate::access::collect_all_known_sthaniya_branches(&s_data).await;
+    }
 
     let reconciled_branch_id = user_branch_id
         .map(|bid| collapsed_branch_id_map.get(&bid).cloned().unwrap_or(bid))
@@ -881,7 +1161,6 @@ pub async fn bootstrap_handler(
         }
     }
 
-    let current_start = current_bs_fiscal_year_start_year();
     let fy_selector =
         generate_fiscal_year_selector(&app_settings.fiscal_year.selector, current_start);
 
@@ -912,7 +1191,18 @@ pub async fn bootstrap_handler(
         "settingsResolved": app_settings,
     });
 
-    json_response_with_etag(&req, &etag, &payload)
+    let bytes = actix_web::web::Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+    if !had_db_error {
+        let cache_map = BOOTSTRAP_RESPONSE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(mut guard) = cache_map.write() {
+            if guard.len() >= BOOTSTRAP_RESPONSE_CACHE_MAX {
+                guard.clear();
+            }
+            guard.insert((instance_id, etag.clone()), bytes.clone());
+        }
+    }
+
+    bootstrap_bytes_response(&etag, bytes)
 }
 
 // =========================================================================
@@ -1833,9 +2123,9 @@ pub(crate) struct CachedMemberBuckets {
     pub(crate) m_ids: HashSet<i32>,
     pub(crate) m_vids: HashSet<String>,
     pub(crate) m_plates: HashSet<String>,
-    active_ids: HashSet<i32>,
-    active_vids: HashSet<String>,
-    active_plates: HashSet<String>,
+    pub(crate) active_ids: HashSet<i32>,
+    pub(crate) active_vids: HashSet<String>,
+    pub(crate) active_plates: HashSet<String>,
     displaced_ids: HashSet<i32>,
     displaced_vids: HashSet<String>,
     displaced_plates: HashSet<String>,
@@ -2553,57 +2843,161 @@ pub async fn members_list_handler(
     };
     let tab = q.tab.as_deref().unwrap_or("all").trim();
     let tab_lower = tab.to_ascii_lowercase();
+    let canonical_tab = match tab_lower.as_str() {
+        "active" => "active",
+        "new" => "new",
+        "inactive" => "inactive",
+        "displaced" => "displaced",
+        "blacklisted" => "blacklisted",
+        "nonmemberblacklisted" | "non_member_blacklisted" => "nonmemberblacklisted",
+        _ => "all",
+    };
 
-    let ctx = prepare_member_enrichment_context(
+    let today_date = current_date();
+    let cached_unsearched = get_cached_materialized_members(
         &s_data,
         &dash_query,
         &db_vehicles,
+        today_date,
         &tenant_ctx,
-        q.search.as_deref(),
+        canonical_tab,
     )
     .await;
 
-    let rows = match tab_lower.as_str() {
-        "active" => materialize_member_rows(&s_data, &ctx, &ctx.total_active_users, true).await,
-        "new" => materialize_member_rows(&s_data, &ctx, &ctx.new_users, true).await,
-        "inactive" => materialize_member_rows(&s_data, &ctx, &ctx.inactive_year, true).await,
-        "displaced" => materialize_member_rows(&s_data, &ctx, &ctx.scoped_displaced, true).await,
-        "blacklisted" => {
-            let sources: Vec<DatabaseResource> = ctx
-                .total_users
-                .iter()
-                .filter(|v| v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted))
-                .cloned()
-                .collect();
-            materialize_member_rows(&s_data, &ctx, &sources, true).await
-        }
-        "nonmemberblacklisted" | "non_member_blacklisted" => {
-            let cache = s_data.cache.read().await;
-            let owned_sources: Vec<DatabaseResource> = cache
-                .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|v| {
-                    is_non_null_tombstone(v)
-                        && v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted)
-                        && !vehicle_matches_member_key_set(v, &ctx.m_ids, &ctx.m_vids, &ctx.m_plates)
-                })
-                .cloned()
-                .collect();
-            drop(cache);
-            materialize_member_rows(&s_data, &ctx, &owned_sources, true).await
-        }
-        _ => materialize_member_rows(&s_data, &ctx, &ctx.total_users, true).await,
-    };
+    let (fiscal_year_str, base_rows_arc): (String, Arc<Vec<MemberRowDto>>) =
+        if let Some(hit) = cached_unsearched {
+            (hit.0.clone(), Arc::clone(&hit.1))
+        } else {
+            let ctx = prepare_member_enrichment_context(
+                &s_data,
+                &dash_query,
+                &db_vehicles,
+                &tenant_ctx,
+                None,
+            )
+            .await;
 
-    let mut rows = rows;
+            let unsearched_rows = match canonical_tab {
+                "active" => {
+                    materialize_member_rows(&s_data, &ctx, &ctx.total_active_users, false).await
+                }
+                "new" => materialize_member_rows(&s_data, &ctx, &ctx.new_users, false).await,
+                "inactive" => {
+                    materialize_member_rows(&s_data, &ctx, &ctx.inactive_year, false).await
+                }
+                "displaced" => {
+                    materialize_member_rows(&s_data, &ctx, &ctx.scoped_displaced, false).await
+                }
+                "blacklisted" => {
+                    let sources: Vec<DatabaseResource> = ctx
+                        .total_users
+                        .iter()
+                        .filter(|v| v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted))
+                        .cloned()
+                        .collect();
+                    materialize_member_rows(&s_data, &ctx, &sources, false).await
+                }
+                "nonmemberblacklisted" => {
+                    let cache = s_data.cache.read().await;
+                    let owned_sources: Vec<DatabaseResource> = cache
+                        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|v| {
+                            is_non_null_tombstone(v)
+                                && v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted)
+                                && !vehicle_matches_member_key_set(
+                                    v,
+                                    &ctx.m_ids,
+                                    &ctx.m_vids,
+                                    &ctx.m_plates,
+                                )
+                        })
+                        .cloned()
+                        .collect();
+                    drop(cache);
+                    materialize_member_rows(&s_data, &ctx, &owned_sources, false).await
+                }
+                _ => materialize_member_rows(&s_data, &ctx, &ctx.total_users, false).await,
+            };
+
+            let rows_arc = Arc::new(unsearched_rows);
+            store_cached_materialized_members(
+                &s_data,
+                &dash_query,
+                &db_vehicles,
+                today_date,
+                &tenant_ctx,
+                canonical_tab,
+                ctx.fiscal_year.clone(),
+                Arc::clone(&rows_arc),
+            )
+            .await;
+            (ctx.fiscal_year.clone(), rows_arc)
+        };
+
+    let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut row_refs: Vec<&MemberRowDto> = if let Some(s_raw) = search_raw {
+        let search_lower = s_raw.to_ascii_lowercase();
+        let search_norm = normalize_key(s_raw);
+        let search_plate = normalize_vehicle_search(s_raw);
+        let cache = s_data.cache.read().await;
+        let history_borrowed = cache
+            .read_all(ResourceName::VehicleHistoryResource)
+            .unwrap_or_default();
+        let search_expansion = narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+            history_borrowed.into_iter(),
+            s_raw,
+        );
+        let derived = cache.derived();
+        let vri = &derived.vehicle_read_index;
+        let mut out = Vec::with_capacity(base_rows_arc.len().min(64));
+        for row in base_rows_arc.iter() {
+            let raw_plate = vri
+                .by_db_id
+                .get(&row.id)
+                .map(|&idx| vri.vehicles[idx].vehicle_number.as_str())
+                .unwrap_or("");
+            let mut hit = row.vehicle_number.to_ascii_lowercase().contains(&search_lower)
+                || (!raw_plate.is_empty()
+                    && raw_plate.to_ascii_lowercase().contains(&search_lower))
+                || row.vehicle_id.to_ascii_lowercase().contains(&search_lower)
+                || row.member_number.to_ascii_lowercase().contains(&search_lower)
+                || row.phone.to_ascii_lowercase().contains(&search_lower);
+            if !hit {
+                hit = normalize_key(&row.owner_name).contains(&search_norm)
+                    || normalize_key(&row.sanchalak_name).contains(&search_norm)
+                    || normalize_key(&row.address).contains(&search_norm)
+                    || normalize_key(&row.vehicle_type).contains(&search_norm)
+                    || normalize_key(&row.tqms_vehicle_type).contains(&search_norm);
+            }
+            if !hit && !search_plate.is_empty() {
+                hit = normalize_vehicle_search(&row.vehicle_number).contains(&search_plate)
+                    || (!raw_plate.is_empty()
+                        && normalize_vehicle_search(raw_plate).contains(&search_plate));
+            }
+            if !hit {
+                hit = search_expansion.matches_identifiers(
+                    (row.id > 0).then_some(row.id),
+                    (!row.vehicle_id.is_empty()).then_some(row.vehicle_id.as_str()),
+                    (!raw_plate.is_empty()).then_some(raw_plate),
+                );
+            }
+            if hit {
+                out.push(row);
+            }
+        }
+        out
+    } else {
+        base_rows_arc.iter().collect()
+    };
 
     let sort_desc = q
         .sort_dir
         .as_deref()
         .is_some_and(|d| d.trim().eq_ignore_ascii_case("desc"));
     let sort_by = q.sort_by.as_deref().unwrap_or("ownerName").trim();
-    rows.sort_by(|a, b| {
+    row_refs.sort_by(|a, b| {
         let ord = match sort_by {
             s if s.eq_ignore_ascii_case("vehicleNumber") => {
                 a.vehicle_number.cmp(&b.vehicle_number)
@@ -2634,8 +3028,11 @@ pub async fn members_list_handler(
 
     let page = q.page.unwrap_or(1);
     let page_size = q.page_size.unwrap_or(20).clamp(1, 100);
-    let (page_dtos, pagination) = paginate(&rows, page, page_size, 100);
-    let page_rows = rows_to_values(page_dtos);
+    let (page_refs, pagination) = paginate(&row_refs, page, page_size, 100);
+    let page_rows: Vec<Value> = page_refs
+        .into_iter()
+        .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+        .collect();
 
     let etag = {
         let cache = s_data.cache.read().await;
@@ -2661,7 +3058,7 @@ pub async fn members_list_handler(
     };
 
     let payload = json!({
-        "fiscalYear": ctx.fiscal_year,
+        "fiscalYear": fiscal_year_str,
         "tab": tab,
         "total": pagination.total,
         "page": pagination.page,
@@ -2746,6 +3143,41 @@ fn derive_fallback_sangh_code(tenant_slug: &str) -> String {
     } else {
         alnum
     }
+}
+
+type TenantCodeRegistryCacheKey = (u64, u64, u64, usize, usize);
+static TENANT_CODE_REGISTRY_CACHE: OnceLock<
+    RwLock<HashMap<TenantCodeRegistryCacheKey, Arc<TenantCodeRegistry>>>,
+> = OnceLock::new();
+
+fn get_or_build_tenant_code_registry(cache: &crate::cache::Cache) -> Arc<TenantCodeRegistry> {
+    let key: TenantCodeRegistryCacheKey = (
+        cache.instance_id(),
+        cache.resource_version(ResourceName::BranchResource),
+        cache.resource_version(ResourceName::SettingResource),
+        cache
+            .cache
+            .get(&ResourceName::BranchResource)
+            .map_or(0, |m| m.len()),
+        cache
+            .cache
+            .get(&ResourceName::SettingResource)
+            .map_or(0, |m| m.len()),
+    );
+    let lock = TENANT_CODE_REGISTRY_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = lock.read() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let built = Arc::new(TenantCodeRegistry::build(cache));
+    if let Ok(mut guard) = lock.write() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&built));
+    }
+    built
 }
 
 impl TenantCodeRegistry {
@@ -3256,7 +3688,7 @@ pub(crate) async fn ensure_member_number_for_bill(
     let action = {
         let cache = s_data.cache.read().await;
         let hist_lookup = get_or_build_history_alias_lookup(&cache);
-        let code_reg = TenantCodeRegistry::build(&cache);
+        let code_reg = get_or_build_tenant_code_registry(&cache);
 
         let raw_branch = extract_sangh_branch_from_resource(bill).unwrap_or_default();
         let tenant_slug = primary_sangh_branch(&raw_branch)
@@ -3837,7 +4269,7 @@ impl Deref for MemberEnrichmentContext {
     }
 }
 
-struct PreparedStaticData {
+pub(crate) struct PreparedStaticData {
     vehicle_fallback_vid: HashMap<String, VehicleMetaFallback>,
     vehicle_fallback_plate: HashMap<String, VehicleMetaFallback>,
     member_meta_vid: HashMap<String, VehicleMetaFallback>,
@@ -3847,9 +4279,102 @@ struct PreparedStaticData {
     latest_by_vid: HashMap<String, LatestReceiptInfo>,
     latest_by_plate: HashMap<String, LatestReceiptInfo>,
     derived: Arc<narayani_storage::DerivedReadIndexes>,
-    valid_bill_cache_plates: ValidBillCachePlateIndex,
+    pub(crate) valid_bill_cache_plates: ValidBillCachePlateIndex,
     code_registry: TenantCodeRegistry,
     history_alias: Arc<HistoryAliasLookup>,
+}
+
+type MaterializedMembersCacheKey = (u64, String, String, (i32, i32, i32), usize, String, usize, String);
+static MATERIALIZED_MEMBERS_CACHE: OnceLock<
+    RwLock<HashMap<MaterializedMembersCacheKey, Arc<(String, Arc<Vec<MemberRowDto>>)>>>,
+> = OnceLock::new();
+
+fn materialized_members_cache_key(
+    cache: &crate::cache::Cache,
+    dash_query: &DashboardQuery,
+    db_vehicles: &[DatabaseResource],
+    today_date: narayani_date::Date,
+    tenant_ctx: &TenantContext,
+    canonical_tab: &str,
+) -> MaterializedMembersCacheKey {
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::SettingResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::BillResource,
+        ResourceName::VehicleResource,
+        ResourceName::MemberResource,
+        ResourceName::VehicleHistoryResource,
+        ResourceName::VehicleCategoryResource,
+        ResourceName::BranchResource,
+    ]);
+    (
+        cache.instance_id(),
+        format!("{tenant_ctx:?}"),
+        format!("{dash_query:?}"),
+        (today_date.date.year, today_date.date.month, today_date.date.day),
+        db_vehicles.len(),
+        ver_fp,
+        cache.member_number_assignments.len(),
+        canonical_tab.to_string(),
+    )
+}
+
+async fn get_cached_materialized_members(
+    s_data: &ServerData,
+    dash_query: &DashboardQuery,
+    db_vehicles: &[DatabaseResource],
+    today_date: narayani_date::Date,
+    tenant_ctx: &TenantContext,
+    canonical_tab: &str,
+) -> Option<Arc<(String, Arc<Vec<MemberRowDto>>)>> {
+    let cache = s_data.cache.read().await;
+    let key = materialized_members_cache_key(
+        &cache,
+        dash_query,
+        db_vehicles,
+        today_date,
+        tenant_ctx,
+        canonical_tab,
+    );
+    drop(cache);
+    let lock = MATERIALIZED_MEMBERS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    lock.read().ok().and_then(|g| g.get(&key).cloned())
+}
+
+async fn store_cached_materialized_members(
+    s_data: &ServerData,
+    dash_query: &DashboardQuery,
+    db_vehicles: &[DatabaseResource],
+    today_date: narayani_date::Date,
+    tenant_ctx: &TenantContext,
+    canonical_tab: &str,
+    fiscal_year: String,
+    rows: Arc<Vec<MemberRowDto>>,
+) {
+    let cache = s_data.cache.read().await;
+    let key = materialized_members_cache_key(
+        &cache,
+        dash_query,
+        db_vehicles,
+        today_date,
+        tenant_ctx,
+        canonical_tab,
+    );
+    drop(cache);
+    let lock = MATERIALIZED_MEMBERS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut guard) = lock.write() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::new((fiscal_year, rows)));
+    }
+}
+
+pub(crate) fn get_or_build_prepared_static_data(
+    cache: &crate::cache::Cache,
+    tenant_ctx: &TenantContext,
+) -> Arc<PreparedStaticData> {
+    PreparedStaticIndexes::get_or_build_static(cache, tenant_ctx)
 }
 
 struct PreparedStaticIndexes {
@@ -3893,7 +4418,10 @@ struct PendingExistingRegister {
 }
 
 impl PreparedStaticIndexes {
-    fn build(cache: &crate::cache::Cache, tenant_ctx: &TenantContext) -> Self {
+    fn get_or_build_static(
+        cache: &crate::cache::Cache,
+        tenant_ctx: &TenantContext,
+    ) -> Arc<PreparedStaticData> {
         let ver_fp = cache.resources_version_fingerprint(&[
             ResourceName::SettingResource,
             ResourceName::BillingRuleResource,
@@ -3916,14 +4444,26 @@ impl PreparedStaticIndexes {
         let cache_lock = PREPARED_STATIC_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
         if let Ok(guard) = cache_lock.read() {
             if let Some(hit) = guard.get(&key) {
-                return Self {
-                    data: Arc::clone(hit),
-                    existing_assignments: std::sync::Mutex::new(
-                        cache.member_number_assignments.clone(),
-                    ),
-                };
+                return Arc::clone(hit);
             }
         }
+        Self::build_static_uncached(cache, tenant_ctx, key, cache_lock)
+    }
+
+    fn build(cache: &crate::cache::Cache, tenant_ctx: &TenantContext) -> Self {
+        let static_data = Self::get_or_build_static(cache, tenant_ctx);
+        Self {
+            data: static_data,
+            existing_assignments: std::sync::Mutex::new(cache.member_number_assignments.clone()),
+        }
+    }
+
+    fn build_static_uncached(
+        cache: &crate::cache::Cache,
+        tenant_ctx: &TenantContext,
+        key: PreparedStaticCacheKey,
+        cache_lock: &RwLock<HashMap<PreparedStaticCacheKey, Arc<PreparedStaticData>>>,
+    ) -> Arc<PreparedStaticData> {
 
         let mut vehicle_fallback_vid: HashMap<String, VehicleMetaFallback> = HashMap::new();
         let mut vehicle_fallback_plate: HashMap<String, VehicleMetaFallback> = HashMap::new();
@@ -4220,12 +4760,7 @@ impl PreparedStaticIndexes {
             guard.insert(key, Arc::clone(&static_data));
         }
 
-        let existing_assignments = std::sync::Mutex::new(cache.member_number_assignments.clone());
-
-        Self {
-            data: static_data,
-            existing_assignments,
-        }
+        static_data
     }
 }
 
@@ -4330,7 +4865,35 @@ pub(crate) async fn materialize_member_rows(
     let mut pending_assign: Vec<PendingMemberNumberAssign> = Vec::new();
 
     for res in sources {
-        let vf = extract_vehicle_summary_fields(res);
+        let vf = if res.resource_name == Some(ResourceName::VehicleResource) {
+            if let Some(pv) = res
+                .id
+                .and_then(|id| idx.derived.vehicle_read_index.by_db_id.get(&id))
+                .map(|&vidx| &idx.derived.vehicle_read_index.vehicles[vidx])
+            {
+                VehicleProjectedFields {
+                    id: pv.db_id,
+                    vehicle_id: pv.vehicle_id.clone(),
+                    vehicle_number: pv.vehicle_number.clone(),
+                    vehicle_type: pv.vehicle_type.clone(),
+                    owner_name: pv.owner_name.clone(),
+                    operator_name: pv.operator_name.clone(),
+                    phone: pv.phone.clone(),
+                    email: pv.email.clone(),
+                    address: pv.address.clone(),
+                    branch: pv.branch.clone(),
+                    status: pv.status.clone(),
+                    reg_date: pv.reg_date.clone(),
+                    member_number: pv.member_number.clone(),
+                    is_dummy_phone_used: pv.is_dummy_phone_used,
+                    is_blacklisted: pv.is_blacklisted,
+                }
+            } else {
+                extract_vehicle_summary_fields(res)
+            }
+        } else {
+            extract_vehicle_summary_fields(res)
+        };
         let vehicle_db_id = (res.resource_name == Some(ResourceName::VehicleResource))
             .then_some(res.id)
             .flatten();
@@ -4979,6 +5542,7 @@ pub async fn vehicles_list_handler(
         ],
     )
     .await;
+    ensure_reports_fresh_if_needed(&s_data).await;
     ensure_all_billed_member_numbers_assigned(&s_data).await;
 
     let q = query.into_inner();
@@ -5023,6 +5587,7 @@ pub async fn vehicles_list_handler(
         .map(str::to_ascii_lowercase);
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(tenant_ctx.sangh_branch());
+    let vri = &derived.vehicle_read_index;
 
     let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let search_lower = search_raw.map(str::to_ascii_lowercase);
@@ -5044,84 +5609,87 @@ pub async fn vehicles_list_handler(
 
     #[derive(Clone)]
     struct VehicleListItem {
-        vf: VehicleProjectedFields,
+        idx: usize,
         display_vehicle_number: String,
-        member_number: String,
+        resolved_member_number: Option<String>,
     }
 
-    let mut matching: Vec<VehicleListItem> = Vec::new();
-    for res in cache
-        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-        .unwrap_or_default()
-    {
-        if !is_non_null_tombstone(res) {
-            continue;
+    let resolve_pv_member_number = |pv: &narayani_storage::ProjectedVehicle,
+                                    display_vnum: &str| -> String {
+        let row_tenant_slug = if !pv.row_tenant_slug.is_empty() {
+            pv.row_tenant_slug.as_str()
+        } else {
+            ""
+        };
+        let dynamic_slug;
+        let tenant_slug = if !row_tenant_slug.is_empty() {
+            row_tenant_slug
+        } else if let Some(raw) = tenant_ctx
+            .sangh_branch()
+            .and_then(|s| primary_sangh_branch(s).or_else(|| Some(s.to_string())))
+        {
+            dynamic_slug = normalize_tenant_slug(&raw);
+            dynamic_slug.as_str()
+        } else {
+            ""
+        };
+        let mut plates_buf: Vec<&str> = Vec::with_capacity(2);
+        if !display_vnum.is_empty() {
+            plates_buf.push(display_vnum);
         }
-        let vf = extract_vehicle_summary_fields(res);
+        if !pv.vehicle_number.is_empty() && pv.vehicle_number != display_vnum {
+            plates_buf.push(pv.vehicle_number.as_str());
+        }
+        let ckeys = history_alias.candidate_keys(
+            (pv.db_id > 0).then_some(pv.db_id),
+            (!pv.vehicle_id.is_empty()).then_some(pv.vehicle_id.as_str()),
+            &plates_buf,
+        );
+        cache
+            .resolve_member_number_for_candidates(tenant_slug, &ckeys)
+            .map(|(_, m)| m)
+            .unwrap_or_else(|| pv.member_number.clone())
+    };
+
+    let tenant_indices = vri.indices_for_tenant(&tenant_ctx);
+    let mut matching: Vec<VehicleListItem> = Vec::with_capacity(tenant_indices.len());
+    for &idx in tenant_indices.iter() {
+        let pv = &vri.vehicles[idx];
         if let Some(sf) = status_filter {
-            if !vf.status.eq_ignore_ascii_case(sf) {
+            if !pv.status.eq_ignore_ascii_case(sf) {
                 continue;
             }
         }
         if !matches_requested_branch_opt(
-            res.sangh_branch.as_deref(),
-            &vf.branch,
+            pv.sangh_branch_opt.as_deref(),
+            &pv.branch,
             branch_filter.as_deref(),
         ) {
             continue;
         }
-        let display_vehicle_number =
-            resolve_vehicle_display_number(res, &vf, latest_plate_index);
-        let row_branch_raw = extract_sangh_branch_from_resource(res)
-            .or_else(|| (!vf.branch.is_empty()).then(|| vf.branch.clone()))
-            .or_else(|| {
-                tenant_ctx
-                    .sangh_branch()
-                    .map(|s| primary_sangh_branch(s).unwrap_or_else(|| s.to_string()))
-            })
-            .unwrap_or_default();
-        let row_tenant_slug = primary_sangh_branch(&row_branch_raw)
-            .map(|b| normalize_tenant_slug(&b))
-            .unwrap_or_else(|| normalize_tenant_slug(&row_branch_raw));
-        let mut plates_buf: Vec<&str> = Vec::new();
-        if !display_vehicle_number.is_empty() {
-            plates_buf.push(display_vehicle_number.as_str());
-        }
-        if !vf.vehicle_number.is_empty() && vf.vehicle_number != display_vehicle_number {
-            plates_buf.push(vf.vehicle_number.as_str());
-        }
-        let ckeys = history_alias.candidate_keys(
-            (res.resource_name == Some(ResourceName::VehicleResource))
-                .then_some(res.id)
-                .flatten(),
-            (!vf.vehicle_id.is_empty()).then_some(vf.vehicle_id.as_str()),
-            &plates_buf,
-        );
-        let member_number = cache
-            .resolve_member_number_for_candidates(&row_tenant_slug, &ckeys)
-            .map(|(_, m)| m)
-            .unwrap_or_else(|| vf.member_number.clone());
+        let display_vehicle_number = pv.display_number(latest_plate_index);
+        let mut resolved_member_number = None;
         if let Some(ref sl) = search_lower {
             let mut hit = display_vehicle_number.to_ascii_lowercase().contains(sl)
-                || vf.vehicle_number.to_ascii_lowercase().contains(sl)
-                || vf.vehicle_id.to_ascii_lowercase().contains(sl)
-                || member_number.to_ascii_lowercase().contains(sl)
-                || vf.phone.to_ascii_lowercase().contains(sl);
+                || pv.vehicle_number_lower.contains(sl)
+                || pv.vehicle_id_lower.contains(sl)
+                || pv.member_number_lower.contains(sl)
+                || pv.phone_lower.contains(sl);
             if !hit {
                 if let Some(ref sn) = search_norm {
-                    hit = normalize_key(&vf.owner_name).contains(sn)
-                        || normalize_key(&vf.operator_name).contains(sn)
-                        || normalize_key(&vf.address).contains(sn)
-                        || normalize_key(&vf.vehicle_type).contains(sn);
+                    hit = pv.owner_name_norm.contains(sn)
+                        || pv.operator_name_norm.contains(sn)
+                        || pv.address_norm.contains(sn)
+                        || pv.vehicle_type_norm.contains(sn);
                 }
             }
             if !hit {
                 if let Some(ref sp) = search_plate {
                     hit = normalize_vehicle_search(&display_vehicle_number).contains(sp)
-                        || normalize_vehicle_search(&vf.vehicle_number).contains(sp)
+                        || pv.search_plate.contains(sp)
                         || derived
                             .vehicle_aliases
-                            .resolve(Some(&vf.vehicle_id), Some(&vf.vehicle_number))
+                            .resolve(Some(&pv.vehicle_id), Some(&pv.vehicle_number))
                             .is_some_and(|r| {
                                 r.target
                                     .previous_vehicle_numbers
@@ -5133,7 +5701,14 @@ pub async fn vehicles_list_handler(
             if !hit {
                 hit = search_expansion
                     .as_ref()
-                    .is_some_and(|exp| exp.matches_vehicle_resource(res));
+                    .is_some_and(|exp| pv.matches_expansion(exp));
+            }
+            if !hit {
+                let mno = resolve_pv_member_number(pv, &display_vehicle_number);
+                hit = mno.to_ascii_lowercase().contains(sl);
+                if hit {
+                    resolved_member_number = Some(mno);
+                }
             }
             if !hit {
                 continue;
@@ -5141,16 +5716,16 @@ pub async fn vehicles_list_handler(
         }
 
         matching.push(VehicleListItem {
-            vf,
+            idx,
             display_vehicle_number,
-            member_number,
+            resolved_member_number,
         });
     }
 
     matching.sort_by(|a, b| {
         a.display_vehicle_number
             .cmp(&b.display_vehicle_number)
-            .then_with(|| a.vf.id.cmp(&b.vf.id))
+            .then_with(|| vri.vehicles[a.idx].db_id.cmp(&vri.vehicles[b.idx].db_id))
     });
 
     let page = q.page.unwrap_or(1);
@@ -5170,23 +5745,27 @@ pub async fn vehicles_list_handler(
     let rows: Vec<Value> = page_items
         .into_iter()
         .map(|item| {
+            let pv = &vri.vehicles[item.idx];
+            let member_number = item
+                .resolved_member_number
+                .unwrap_or_else(|| resolve_pv_member_number(pv, &item.display_vehicle_number));
             let (billing_cat, tqms_vt) = derived
-                .resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &item.vf.vehicle_type);
+                .resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &pv.vehicle_type);
             let mut val = json!({
-                "id": item.vf.id,
-                "vehicleId": item.vf.vehicle_id,
-                "memberNumber": item.member_number,
+                "id": pv.db_id,
+                "vehicleId": pv.vehicle_id,
+                "memberNumber": member_number,
                 "vehicleNumber": item.display_vehicle_number,
-                "vehicleType": item.vf.vehicle_type,
+                "vehicleType": pv.vehicle_type,
                 "billingCategory": billing_cat,
                 "tqmsVehicleType": tqms_vt,
-                "ownerName": item.vf.owner_name,
-                "operatorName": item.vf.operator_name,
-                "phone": item.vf.phone,
-                "isDummyPhoneUsed": item.vf.is_dummy_phone_used,
-                "branch": item.vf.branch,
-                "status": item.vf.status,
-                "address": item.vf.address,
+                "ownerName": pv.owner_name,
+                "operatorName": pv.operator_name,
+                "phone": pv.phone,
+                "isDummyPhoneUsed": pv.is_dummy_phone_used,
+                "branch": pv.branch,
+                "status": pv.status,
+                "address": pv.address,
             });
             if let Some(ref fields) = fields_filter {
                 val = crate::http_cache::project_json_fields(&val, fields);
@@ -5225,14 +5804,18 @@ pub struct VehiclesOwnersQuery {
 struct OwnerGroupBuilder {
     owner_key: String,
     name: String,
+    name_norm: String,
     owner_type: String,
     phone: String,
+    phone_lower: String,
     identity_number: String,
+    identity_lower: String,
     address: String,
-    seen_vehicles: HashSet<String>,
+    address_norm: String,
+    seen_vehicles: HashSet<(String, String)>,
     searchable_plates: Vec<String>,
     matched_search_expansion: bool,
-    vehicles: Vec<Value>,
+    vehicle_entries: Vec<(usize, String)>,
 }
 
 pub async fn vehicles_owners_handler(
@@ -5249,6 +5832,7 @@ pub async fn vehicles_owners_handler(
         &[ResourceName::VehicleResource, ResourceName::VehicleHistoryResource],
     )
     .await;
+    ensure_reports_fresh_if_needed(&s_data).await;
 
     let q = query.into_inner();
     let cache = s_data.cache.read().await;
@@ -5281,6 +5865,7 @@ pub async fn vehicles_owners_handler(
 
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(tenant_ctx.sangh_branch());
+    let vri = &derived.vehicle_read_index;
 
     let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let search_lower = search_raw.map(str::to_ascii_lowercase);
@@ -5301,124 +5886,74 @@ pub async fn vehicles_owners_handler(
     let mut groups: HashMap<String, OwnerGroupBuilder> = HashMap::new();
     let mut total_vehicles_in_scope = 0usize;
 
-    for res in cache
-        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-        .unwrap_or_default()
-    {
-        if !is_non_null_tombstone(res) {
-            continue;
-        }
-        let vf = extract_vehicle_summary_fields(res);
+    let tenant_indices = vri.indices_for_tenant(&tenant_ctx);
+    for &idx in tenant_indices.iter() {
+        let pv = &vri.vehicles[idx];
         if !matches_requested_branch_opt(
-            res.sangh_branch.as_deref(),
-            &vf.branch,
+            pv.sangh_branch_opt.as_deref(),
+            &pv.branch,
             branch_filter.as_deref(),
         ) {
             continue;
         }
         total_vehicles_in_scope += 1;
 
-        let inner = res.inner_content.as_ref().unwrap_or(&Value::Null);
-        let owners = inner
-            .get("Owners")
-            .or_else(|| inner.get("owners"))
-            .and_then(Value::as_array)
-            .filter(|arr| !arr.is_empty())
-            .cloned()
-            .unwrap_or_else(|| {
-                vec![json!({
-                    "Name": vf.owner_name,
-                    "Phone": vf.phone,
-                    "Address": vf.address,
-                    "Type": "INDIVIDUAL",
-                })]
-            });
-
-        let display_vehicle_number =
-            resolve_vehicle_display_number(res, &vf, latest_plate_index);
-        let (billing_cat, tqms_vt) =
-            derived.resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &vf.vehicle_type);
+        let display_vehicle_number = pv.display_number(latest_plate_index);
         let exp_hit = search_expansion
             .as_ref()
-            .is_some_and(|exp| exp.matches_vehicle_resource(res));
-        let vehicle_dedup_key = format!("{}|{}", vf.vehicle_id, display_vehicle_number);
-        let vehicle_item = json!({
-            "vehicleId": vf.vehicle_id,
-            "vehicleNumber": display_vehicle_number,
-            "vehicleType": vf.vehicle_type,
-            "billingCategory": billing_cat,
-            "tqmsVehicleType": tqms_vt,
-        });
+            .is_some_and(|exp| pv.matches_expansion(exp));
+        let vehicle_dedup_key = (pv.vehicle_id.clone(), display_vehicle_number.clone());
 
-        for o in owners {
-            let name = s_field(&o, &["Name", "name"]);
-            let phone = s_field(&o, &["Phone", "phone"]);
-            let owner_id = extract_string_or_int(o.get("OwnerId"))
-                .or_else(|| extract_string_or_int(o.get("ownerId")))
-                .filter(|id| id != "0" && !id.is_empty());
-            let owner_type = s_field(&o, &["Type", "type", "ownerType"]);
-            let identity_number = s_field(
-                &o,
-                &[
-                    "CitizenshipNumber",
-                    "citizenshipNumber",
-                    "identityNumber",
-                    "IdentityNumber",
-                ],
-            );
-            let address = s_field(&o, &["Address", "address"]);
-
-            if name.is_empty() && phone.is_empty() && owner_id.is_none() {
-                continue;
-            }
-
-            let owner_key = if !phone.is_empty() && !b_field(&o, &["IsDummyPhoneUsed", "isDummyPhoneUsed"]) {
-                format!("phone:{}", phone)
-            } else if let Some(ref oid) = owner_id {
-                format!("ownerId:{oid}")
-            } else {
-                format!("name:{}", normalize_key(&name))
-            };
-
+        for o in &pv.owners {
             let builder = groups
-                .entry(owner_key.clone())
+                .entry(o.owner_key.clone())
                 .or_insert_with(|| OwnerGroupBuilder {
-                    owner_key,
-                    name: name.clone(),
-                    owner_type: if owner_type.is_empty() {
-                        "INDIVIDUAL".to_string()
-                    } else {
-                        owner_type.clone()
-                    },
-                    phone: phone.clone(),
-                    identity_number: identity_number.clone(),
-                    address: address.clone(),
+                    owner_key: o.owner_key.clone(),
+                    name: o.name.clone(),
+                    name_norm: o.name_norm.clone(),
+                    owner_type: o.owner_type.clone(),
+                    phone: o.phone.clone(),
+                    phone_lower: o.phone_lower.clone(),
+                    identity_number: o.identity_number.clone(),
+                    identity_lower: o.identity_lower.clone(),
+                    address: o.address.clone(),
+                    address_norm: o.address_norm.clone(),
                     seen_vehicles: HashSet::new(),
                     searchable_plates: Vec::new(),
                     matched_search_expansion: false,
-                    vehicles: Vec::new(),
+                    vehicle_entries: Vec::new(),
                 });
 
-            if builder.name.is_empty() && !name.is_empty() {
-                builder.name = name;
+            if builder.name.is_empty() && !o.name.is_empty() {
+                builder.name = o.name.clone();
+                builder.name_norm = o.name_norm.clone();
             }
-            if builder.phone.is_empty() && !phone.is_empty() {
-                builder.phone = phone;
+            if builder.phone.is_empty() && !o.phone.is_empty() {
+                builder.phone = o.phone.clone();
+                builder.phone_lower = o.phone_lower.clone();
             }
-            if builder.identity_number.is_empty() && !identity_number.is_empty() {
-                builder.identity_number = identity_number;
+            if builder.identity_number.is_empty() && !o.identity_number.is_empty() {
+                builder.identity_number = o.identity_number.clone();
+                builder.identity_lower = o.identity_lower.clone();
             }
-            if builder.address.is_empty() && !address.is_empty() {
-                builder.address = address;
+            if builder.address.is_empty() && !o.address.is_empty() {
+                builder.address = o.address.clone();
+                builder.address_norm = o.address_norm.clone();
             }
             builder.matched_search_expansion |= exp_hit;
             if builder.seen_vehicles.insert(vehicle_dedup_key.clone()) {
-                builder.vehicles.push(vehicle_item.clone());
-                if !display_vehicle_number.is_empty() {
-                    builder.searchable_plates.push(display_vehicle_number.clone());
-                }
-                if !vf.vehicle_number.is_empty() && vf.vehicle_number != display_vehicle_number {
-                    builder.searchable_plates.push(vf.vehicle_number.clone());
+                builder
+                    .vehicle_entries
+                    .push((idx, display_vehicle_number.clone()));
+                if search_raw.is_some() {
+                    if !display_vehicle_number.is_empty() {
+                        builder.searchable_plates.push(display_vehicle_number.clone());
+                    }
+                    if !pv.vehicle_number.is_empty()
+                        && pv.vehicle_number != display_vehicle_number
+                    {
+                        builder.searchable_plates.push(pv.vehicle_number.clone());
+                    }
                 }
             }
         }
@@ -5433,8 +5968,8 @@ pub async fn vehicles_owners_handler(
             if g.matched_search_expansion {
                 return true;
             }
-            let hit_basic = g.phone.to_ascii_lowercase().contains(sl)
-                || g.identity_number.to_ascii_lowercase().contains(sl)
+            let hit_basic = g.phone_lower.contains(sl)
+                || g.identity_lower.contains(sl)
                 || g.searchable_plates
                     .iter()
                     .any(|p| p.to_ascii_lowercase().contains(sl))
@@ -5446,9 +5981,9 @@ pub async fn vehicles_owners_handler(
             if hit_basic {
                 return true;
             }
-            search_norm.as_ref().is_some_and(|sn| {
-                normalize_key(&g.name).contains(sn) || normalize_key(&g.address).contains(sn)
-            })
+            search_norm
+                .as_ref()
+                .is_some_and(|sn| g.name_norm.contains(sn) || g.address_norm.contains(sn))
         })
         .collect();
 
@@ -5466,6 +6001,24 @@ pub async fn vehicles_owners_handler(
     let rows: Vec<Value> = page_builders
         .into_iter()
         .map(|g| {
+            let vehicles: Vec<Value> = g
+                .vehicle_entries
+                .into_iter()
+                .map(|(vidx, display_vehicle_number)| {
+                    let pv = &vri.vehicles[vidx];
+                    let (billing_cat, tqms_vt) = derived.resolve_canonical_vehicle_types(
+                        tenant_ctx.sangh_branch(),
+                        &pv.vehicle_type,
+                    );
+                    json!({
+                        "vehicleId": pv.vehicle_id,
+                        "vehicleNumber": display_vehicle_number,
+                        "vehicleType": pv.vehicle_type,
+                        "billingCategory": billing_cat,
+                        "tqmsVehicleType": tqms_vt,
+                    })
+                })
+                .collect();
             json!({
                 "ownerKey": g.owner_key,
                 "name": g.name,
@@ -5473,8 +6026,8 @@ pub async fn vehicles_owners_handler(
                 "phone": g.phone,
                 "identityNumber": g.identity_number,
                 "address": g.address,
-                "vehicleCount": g.vehicles.len(),
-                "vehicles": g.vehicles,
+                "vehicleCount": vehicles.len(),
+                "vehicles": vehicles,
             })
         })
         .collect();
@@ -5637,77 +6190,26 @@ pub async fn vehicles_compliance_arrears_handler(
 
     let latest_receipts_arc = get_or_build_latest_receipts(&cache, &tenant_ctx);
     let (latest_by_vid, latest_by_plate) = (&latest_receipts_arc.0, &latest_receipts_arc.1);
+    let vri = &derived.vehicle_read_index;
+    let veh_cache_map = cache.cache.get(&ResourceName::VehicleResource);
 
-    #[derive(Clone)]
-    struct ArrearsRowEntry {
-        vehicle_number: String,
-        raw_vehicle_number: String,
-        expiry_date: Option<NaiveDate>,
-        overdue_days: i64,
-        row: Value,
-    }
-
-    let mut matched: Vec<ArrearsRowEntry> = Vec::new();
-    for res in cache
-        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-        .unwrap_or_default()
-    {
-        if !is_non_null_tombstone(res) {
-            continue;
-        }
-        let vf = extract_vehicle_summary_fields(res);
-        if !matches_requested_branch_opt(
-            res.sangh_branch.as_deref(),
-            &vf.branch,
-            branch_filter.as_deref(),
-        ) {
-            continue;
-        }
-
-        let display_vehicle_number =
-            resolve_vehicle_display_number(res, &vf, latest_plate_index);
-        let (billing_cat, tqms_vt) =
-            derived.resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &vf.vehicle_type);
-        let inner = res.inner_content.as_ref().unwrap_or(&Value::Null);
-        let latest_receipt = lookup_latest_receipt(
-            &latest_by_vid,
-            &latest_by_plate,
-            &vf.vehicle_id,
-            &display_vehicle_number,
-        )
-        .or_else(|| {
-            lookup_latest_receipt(
-                &latest_by_vid,
-                &latest_by_plate,
-                &vf.vehicle_id,
-                &vf.vehicle_number,
-            )
-        });
-
+    let compute_effective_comp = |pv: &narayani_storage::ProjectedVehicle,
+                                  display_vnum: &str|
+     -> Value {
         let ttl_comp = crate::tqms_integration::get_cached_compliance_for_plate(
             &s_data,
-            &vf.vehicle_number,
+            &pv.vehicle_number,
         )
         .or_else(|| {
-            crate::tqms_integration::get_cached_compliance_for_plate(
-                &s_data,
-                &display_vehicle_number,
-            )
+            crate::tqms_integration::get_cached_compliance_for_plate(&s_data, display_vnum)
         });
-        let ttl_docs = if include_documents {
-            crate::tqms_integration::get_cached_documents_for_plate(&s_data, &vf.vehicle_number)
-                .or_else(|| {
-                    crate::tqms_integration::get_cached_documents_for_plate(
-                        &s_data,
-                        &display_vehicle_number,
-                    )
-                })
-        } else {
-            None
-        };
+        let inner = veh_cache_map
+            .and_then(|m| m.get(&pv.db_id))
+            .and_then(|r| r.inner_content.as_ref())
+            .unwrap_or(&Value::Null);
         let local_comp =
             crate::tqms_integration::extract_normalized_compliance_from_vehicle(inner);
-        let effective_comp = if let Some(ref c) = ttl_comp {
+        if let Some(ref c) = ttl_comp {
             crate::tqms_integration::merge_tqms_details_and_documents_to_compliance(
                 Some(&local_comp),
                 None,
@@ -5716,64 +6218,99 @@ pub async fn vehicles_compliance_arrears_handler(
             .pipe_merge_sections(c)
         } else {
             local_comp
-        };
-        let row_hydrated = !is_doc_view
-            || ttl_docs.is_some()
-            || crate::tqms_integration::has_sufficient_document_compliance(
-                &effective_comp,
-                &view_lower,
-            );
+        }
+    };
 
-        let (include, expiry_date_str, parsed_expiry_date, comp_status) = match view_lower.as_str()
-        {
-            "insurance" | "bluebook" | "routepermit" | "route_permit" | "checkpass"
-            | "check_pass" => {
+    #[derive(Clone)]
+    struct ArrearsRowEntry {
+        pv_idx: usize,
+        vehicle_number: String,
+        expiry_date: Option<NaiveDate>,
+        expiry_date_str: String,
+        comp_status: &'static str,
+        overdue_days: i64,
+        precomputed_comp: Option<Value>,
+    }
+
+    let tenant_indices = vri.indices_for_tenant(&tenant_ctx);
+    let mut matched: Vec<ArrearsRowEntry> = Vec::with_capacity(tenant_indices.len());
+    for &idx in tenant_indices.iter() {
+        let pv = &vri.vehicles[idx];
+        if !matches_requested_branch_opt(
+            pv.sangh_branch_opt.as_deref(),
+            &pv.branch,
+            branch_filter.as_deref(),
+        ) {
+            continue;
+        }
+
+        let display_vehicle_number = pv.display_number(latest_plate_index);
+        let latest_receipt = lookup_latest_receipt(
+            &latest_by_vid,
+            &latest_by_plate,
+            &pv.vehicle_id,
+            &display_vehicle_number,
+        )
+        .or_else(|| {
+            lookup_latest_receipt(
+                &latest_by_vid,
+                &latest_by_plate,
+                &pv.vehicle_id,
+                &pv.vehicle_number,
+            )
+        });
+
+        let (include, expiry_date_str, parsed_expiry_date, comp_status, precomputed_comp) =
+            if is_doc_view {
+                let effective_comp = compute_effective_comp(pv, &display_vehicle_number);
                 let (s, d, st) = crate::tqms_integration::extract_compliance_expiry_and_status(
                     &effective_comp,
                     &view_lower,
                     today,
                 );
-                (true, s, d, st)
-            }
-            "neverbilled" | "never_billed" => {
-                let inc = latest_receipt.is_none();
-                (inc, String::new(), None, "unknown")
-            }
-            "paidexpired" | "paid_expired" => {
-                let d = latest_receipt.and_then(|lr| lr.period_end_date);
-                let s = latest_receipt
-                    .map(|lr| lr.period_end.clone())
-                    .unwrap_or_default();
-                let inc = d.is_some_and(|exp| exp < today);
-                (inc, s, d, "expired")
-            }
-            "monthlypaid" | "monthly_paid" => {
-                let inc = latest_receipt.is_some_and(|lr| lr.billing_months > 0);
-                let d = latest_receipt.and_then(|lr| lr.period_end_date);
-                let s = latest_receipt
-                    .map(|lr| lr.period_end.clone())
-                    .unwrap_or_default();
-                let st = match d {
-                    Some(exp) if exp < today => "expired",
-                    Some(_) => "valid",
-                    None => "unknown",
+                (true, s, d, st, Some(effective_comp))
+            } else {
+                let (inc, s, d, st) = match view_lower.as_str() {
+                    "neverbilled" | "never_billed" => {
+                        let inc = latest_receipt.is_none();
+                        (inc, String::new(), None, "unknown")
+                    }
+                    "paidexpired" | "paid_expired" => {
+                        let d = latest_receipt.and_then(|lr| lr.period_end_date);
+                        let s = latest_receipt
+                            .map(|lr| lr.period_end.clone())
+                            .unwrap_or_default();
+                        let inc = d.is_some_and(|exp| exp < today);
+                        (inc, s, d, "expired")
+                    }
+                    "monthlypaid" | "monthly_paid" => {
+                        let inc = latest_receipt.is_some_and(|lr| lr.billing_months > 0);
+                        let d = latest_receipt.and_then(|lr| lr.period_end_date);
+                        let s = latest_receipt
+                            .map(|lr| lr.period_end.clone())
+                            .unwrap_or_default();
+                        let st = match d {
+                            Some(exp) if exp < today => "expired",
+                            Some(_) => "valid",
+                            None => "unknown",
+                        };
+                        (inc, s, d, st)
+                    }
+                    _ => {
+                        let d = latest_receipt.and_then(|lr| lr.period_end_date);
+                        let s = latest_receipt
+                            .map(|lr| lr.period_end.clone())
+                            .unwrap_or_default();
+                        let st = match d {
+                            Some(exp) if exp < today => "expired",
+                            Some(_) => "valid",
+                            None => "unknown",
+                        };
+                        (true, s, d, st)
+                    }
                 };
-                (inc, s, d, st)
-            }
-            _ => {
-                // default: membership
-                let d = latest_receipt.and_then(|lr| lr.period_end_date);
-                let s = latest_receipt
-                    .map(|lr| lr.period_end.clone())
-                    .unwrap_or_default();
-                let st = match d {
-                    Some(exp) if exp < today => "expired",
-                    Some(_) => "valid",
-                    None => "unknown",
-                };
-                (true, s, d, st)
-            }
-        };
+                (inc, s, d, st, None)
+            };
 
         if !include {
             continue;
@@ -5794,25 +6331,24 @@ pub async fn vehicles_compliance_arrears_handler(
 
         if let Some(ref sl) = search_lower {
             let mut hit = display_vehicle_number.to_ascii_lowercase().contains(sl)
-                || vf.vehicle_number.to_ascii_lowercase().contains(sl)
-                || vf.vehicle_id.to_ascii_lowercase().contains(sl)
-                || vf.phone.to_ascii_lowercase().contains(sl);
+                || pv.vehicle_number_lower.contains(sl)
+                || pv.vehicle_id_lower.contains(sl)
+                || pv.phone_lower.contains(sl);
             if !hit {
                 if let Some(ref sn) = search_norm {
-                    hit = normalize_key(&vf.owner_name).contains(sn)
-                        || normalize_key(&vf.operator_name).contains(sn);
+                    hit = pv.owner_name_norm.contains(sn) || pv.operator_name_norm.contains(sn);
                 }
             }
             if !hit {
                 if let Some(ref sp) = search_plate {
                     hit = normalize_vehicle_search(&display_vehicle_number).contains(sp)
-                        || normalize_vehicle_search(&vf.vehicle_number).contains(sp);
+                        || pv.search_plate.contains(sp);
                 }
             }
             if !hit {
                 hit = search_expansion
                     .as_ref()
-                    .is_some_and(|exp| exp.matches_vehicle_resource(res));
+                    .is_some_and(|exp| pv.matches_expansion(exp));
             }
             if !hit {
                 continue;
@@ -5824,33 +6360,14 @@ pub async fn vehicles_compliance_arrears_handler(
                 .and_then(parse_naive_date_converting_bs_to_ad)
         });
         let ov_days = overdue_days.unwrap_or(0);
-        let row_val = json!({
-            "key": vf.vehicle_id,
-            "id": vf.id,
-            "vehicleId": vf.vehicle_id,
-            "vehicleNumber": display_vehicle_number,
-            "vehicleType": vf.vehicle_type,
-            "billingCategory": billing_cat,
-            "tqmsVehicleType": tqms_vt,
-            "ownerName": vf.owner_name,
-            "operatorName": vf.operator_name,
-            "phone": vf.phone,
-            "branch": vf.branch,
-            "lastReceiptNumber": latest_receipt.map(|lr| lr.receipt_number.as_str()).unwrap_or(""),
-            "lastBillingDate": latest_receipt.map(|lr| lr.billing_date.as_str()).unwrap_or(""),
-            "expiryDate": expiry_date_str,
-            "complianceStatus": comp_status,
-            "complianceHydrated": row_hydrated,
-            "compliance": effective_comp,
-            "vehicleDocuments": if include_documents { ttl_docs.unwrap_or_else(|| json!([])) } else { json!([]) },
-            "overdueDays": ov_days,
-        });
         matched.push(ArrearsRowEntry {
+            pv_idx: idx,
             vehicle_number: display_vehicle_number,
-            raw_vehicle_number: vf.vehicle_number,
             expiry_date: parsed_exp_sort,
+            expiry_date_str,
+            comp_status,
             overdue_days: ov_days,
-            row: row_val,
+            precomputed_comp,
         });
     }
 
@@ -5884,17 +6401,74 @@ pub async fn vehicles_compliance_arrears_handler(
     let page = q.page.unwrap_or(1);
     let page_size = q.page_size.unwrap_or(25).clamp(1, 100);
     let (rows_slice, pagination) = paginate(&matched, page, page_size, 100);
-    let tqms_plates: Vec<String> = rows_slice
-        .iter()
-        .map(|e| {
-            if !e.raw_vehicle_number.is_empty() {
-                e.raw_vehicle_number.clone()
-            } else {
-                e.vehicle_number.clone()
-            }
-        })
-        .collect();
-    let mut rows: Vec<Value> = rows_slice.into_iter().map(|e| e.row).collect();
+    let mut tqms_plates: Vec<String> = Vec::with_capacity(rows_slice.len());
+    let mut rows: Vec<Value> = Vec::with_capacity(rows_slice.len());
+    for entry in rows_slice {
+        let pv = &vri.vehicles[entry.pv_idx];
+        let raw_plate = if !pv.vehicle_number.is_empty() {
+            pv.vehicle_number.clone()
+        } else {
+            entry.vehicle_number.clone()
+        };
+        tqms_plates.push(raw_plate);
+        let (billing_cat, tqms_vt) = derived
+            .resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &pv.vehicle_type);
+        let latest_receipt = lookup_latest_receipt(
+            &latest_by_vid,
+            &latest_by_plate,
+            &pv.vehicle_id,
+            &entry.vehicle_number,
+        )
+        .or_else(|| {
+            lookup_latest_receipt(
+                &latest_by_vid,
+                &latest_by_plate,
+                &pv.vehicle_id,
+                &pv.vehicle_number,
+            )
+        });
+        let effective_comp = entry
+            .precomputed_comp
+            .unwrap_or_else(|| compute_effective_comp(pv, &entry.vehicle_number));
+        let ttl_docs = if include_documents {
+            crate::tqms_integration::get_cached_documents_for_plate(&s_data, &pv.vehicle_number)
+                .or_else(|| {
+                    crate::tqms_integration::get_cached_documents_for_plate(
+                        &s_data,
+                        &entry.vehicle_number,
+                    )
+                })
+        } else {
+            None
+        };
+        let row_hydrated = !is_doc_view
+            || ttl_docs.is_some()
+            || crate::tqms_integration::has_sufficient_document_compliance(
+                &effective_comp,
+                &view_lower,
+            );
+        rows.push(json!({
+            "key": pv.vehicle_id,
+            "id": pv.db_id,
+            "vehicleId": pv.vehicle_id,
+            "vehicleNumber": entry.vehicle_number,
+            "vehicleType": pv.vehicle_type,
+            "billingCategory": billing_cat,
+            "tqmsVehicleType": tqms_vt,
+            "ownerName": pv.owner_name,
+            "operatorName": pv.operator_name,
+            "phone": pv.phone,
+            "branch": pv.branch,
+            "lastReceiptNumber": latest_receipt.map(|lr| lr.receipt_number.as_str()).unwrap_or(""),
+            "lastBillingDate": latest_receipt.map(|lr| lr.billing_date.as_str()).unwrap_or(""),
+            "expiryDate": entry.expiry_date_str,
+            "complianceStatus": entry.comp_status,
+            "complianceHydrated": row_hydrated,
+            "compliance": effective_comp,
+            "vehicleDocuments": if include_documents { ttl_docs.unwrap_or_else(|| json!([])) } else { json!([]) },
+            "overdueDays": entry.overdue_days,
+        }));
+    }
     drop(cache);
 
     if hydrate_compliance && is_doc_view && s_data.tqms_client.base_url_key().is_some() {
@@ -6193,57 +6767,135 @@ pub async fn bills_by_vehicle_handler(
         }
     }
 
-    // Single pass over scoped VehicleResource rows to gather sibling plates / VehicleIds without
-    // mixing database primary keys (`res.id`) into TQMS `VehicleId` sets.
-    for res in cache
-        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-        .unwrap_or_default()
-    {
-        if !is_non_null_tombstone(res) {
-            continue;
-        }
-        let mut row_vids = Vec::new();
-        let mut row_plates = Vec::new();
-        if let Some(inner) = res.inner_content.as_ref() {
-            for k in ["VehicleId", "vehicleId", "tqmsVehicleId"] {
-                if let Some(v) = extract_string_or_int(inner.get(k)) {
-                    let n = narayani_core::normalize_ascii_digits(v.trim());
-                    if !n.is_empty() {
-                        row_vids.push(n);
-                    }
+    // O(1) secondary index expansion over VehicleReadIndex to gather sibling plates / VehicleIds
+    // without mixing database primary keys (`db_id`) into TQMS `VehicleId` sets.
+    let vri = &derived.vehicle_read_index;
+    if vri.built {
+        let mut seen_idx: HashSet<usize> = HashSet::new();
+        let mut queue: Vec<usize> = Vec::new();
+        for &db_id in &target_db_ids {
+            if let Some(&idx) = vri.by_db_id.get(&db_id) {
+                if seen_idx.insert(idx) {
+                    queue.push(idx);
                 }
             }
-            for k in [
-                "VehicleNumber",
-                "vehicleNumber",
-                "NormalizedVehicleNumber",
-                "normalizedVehicleNumber",
-            ] {
-                if let Some(s) = inner.get(k).and_then(Value::as_str) {
-                    let t = s.trim();
-                    if !t.is_empty() {
-                        row_plates.push(t.to_string());
+        }
+        for vid in &target_vids {
+            let lower = vid.to_ascii_lowercase();
+            if let Some(idxs) = vri.by_vehicle_id.get(&lower) {
+                for &idx in idxs {
+                    if seen_idx.insert(idx) {
+                        queue.push(idx);
                     }
                 }
             }
         }
-        let hit = res.id.is_some_and(|id| target_db_ids.contains(&id))
-            || row_vids.iter().any(|v| target_vids.contains(v))
-            || row_plates.iter().any(|p| {
-                let ascii = narayani_core::normalize_ascii_digits(p.trim());
-                normalize_vehicle_number(&ascii).is_some_and(|n| target_plates.contains(&n))
-                    || canonical_normalized_key(&ascii)
-                        .is_some_and(|c| target_plates.contains(&c))
-            });
-        if hit {
-            if let Some(id) = res.id {
-                target_db_ids.insert(id);
+        for plate in &target_plates {
+            if let Some(idxs) = vri.by_plate_norm.get(plate) {
+                for &idx in idxs {
+                    if seen_idx.insert(idx) {
+                        queue.push(idx);
+                    }
+                }
             }
-            for v in row_vids {
-                push_vid(&mut target_vids, &v);
+        }
+        while let Some(idx) = queue.pop() {
+            let pv = &vri.vehicles[idx];
+            if !vri.allows_vehicle(pv, &tenant_ctx) {
+                continue;
             }
-            for p in row_plates {
-                push_plate(&mut target_plates, &p);
+            if pv.db_id > 0 && target_db_ids.insert(pv.db_id) {
+                if let Some(&next_idx) = vri.by_db_id.get(&pv.db_id) {
+                    if seen_idx.insert(next_idx) {
+                        queue.push(next_idx);
+                    }
+                }
+            }
+            for v in &pv.extra_vehicle_ids {
+                if push_vid(&mut target_vids, v) {
+                    if let Some(idxs) = vri.by_vehicle_id.get(&v.to_ascii_lowercase()) {
+                        for &next_idx in idxs {
+                            if seen_idx.insert(next_idx) {
+                                queue.push(next_idx);
+                            }
+                        }
+                    }
+                }
+            }
+            let prev_plates: Vec<String> = [pv.vehicle_number.as_str()]
+                .into_iter()
+                .chain(pv.extra_plates_norm.iter().map(String::as_str))
+                .map(str::to_string)
+                .collect();
+            for p in &prev_plates {
+                if push_plate(&mut target_plates, p) {
+                    let ascii = narayani_core::normalize_ascii_digits(p.trim());
+                    for k in [normalize_vehicle_number(&ascii), canonical_normalized_key(&ascii)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(idxs) = vri.by_plate_norm.get(&k) {
+                            for &next_idx in idxs {
+                                if seen_idx.insert(next_idx) {
+                                    queue.push(next_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for res in cache
+            .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+            .unwrap_or_default()
+        {
+            if !is_non_null_tombstone(res) {
+                continue;
+            }
+            let mut row_vids = Vec::new();
+            let mut row_plates = Vec::new();
+            if let Some(inner) = res.inner_content.as_ref() {
+                for k in ["VehicleId", "vehicleId", "tqmsVehicleId"] {
+                    if let Some(v) = extract_string_or_int(inner.get(k)) {
+                        let n = narayani_core::normalize_ascii_digits(v.trim());
+                        if !n.is_empty() {
+                            row_vids.push(n);
+                        }
+                    }
+                }
+                for k in [
+                    "VehicleNumber",
+                    "vehicleNumber",
+                    "NormalizedVehicleNumber",
+                    "normalizedVehicleNumber",
+                ] {
+                    if let Some(s) = inner.get(k).and_then(Value::as_str) {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            row_plates.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            let hit = res.id.is_some_and(|id| target_db_ids.contains(&id))
+                || row_vids.iter().any(|v| target_vids.contains(v))
+                || row_plates.iter().any(|p| {
+                    let ascii = narayani_core::normalize_ascii_digits(p.trim());
+                    normalize_vehicle_number(&ascii).is_some_and(|n| target_plates.contains(&n))
+                        || canonical_normalized_key(&ascii)
+                            .is_some_and(|c| target_plates.contains(&c))
+                });
+            if hit {
+                if let Some(id) = res.id {
+                    target_db_ids.insert(id);
+                }
+                for v in row_vids {
+                    push_vid(&mut target_vids, &v);
+                }
+                for p in row_plates {
+                    push_plate(&mut target_plates, &p);
+                }
             }
         }
     }
@@ -6257,15 +6909,13 @@ pub async fn bills_by_vehicle_handler(
 
     let mut deduped: HashMap<i32, DatabaseResource> = HashMap::new();
     let mut fallback_unkeyed: Vec<DatabaseResource> = Vec::new();
-    for bill in cache
-        .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
-        .unwrap_or_default()
-    {
-        if !is_non_null_tombstone(bill) {
-            continue;
-        }
+    let bills_bucket_len = cache
+        .cache
+        .get(&ResourceName::BillResource)
+        .map_or(0, |m| m.len());
+    let bill_matches = |bill: &DatabaseResource| -> bool {
         let Some(inner) = bill.inner_content.as_ref() else {
-            continue;
+            return false;
         };
         // Include ALL valid and invalid/cancelled/voided/deleted/amended/rolled-back bills
         let (b_vid_opt, b_vnum_opt) = narayani_core::extract_bill_vehicle(inner);
@@ -6302,13 +6952,42 @@ pub async fn bills_by_vehicle_handler(
                 .and_then(Value::as_str)
                 .is_some_and(bill_matches_plate);
 
-        if !(vid_matched || num_matched) {
-            continue;
+        vid_matched || num_matched
+    };
+
+    if cache.report_index.receipts.len() == bills_bucket_len {
+        let candidate_bill_ids = cache.report_index.receipt_ids_for_vehicle_keys(
+            &target_vids,
+            &target_db_ids,
+            &target_plates,
+        );
+        for bid in candidate_bill_ids {
+            let Some(bill) = cache.read(ResourceName::BillResource, bid) else {
+                continue;
+            };
+            if !is_non_null_tombstone(&bill) || !tenant_ctx.allows_resource(&bill) {
+                continue;
+            }
+            if bill_matches(&bill) {
+                deduped.entry(bid).or_insert(bill);
+            }
         }
-        if let Some(bid) = bill.id {
-            deduped.entry(bid).or_insert_with(|| bill.clone());
-        } else {
-            fallback_unkeyed.push(bill.clone());
+    } else {
+        for bill in cache
+            .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
+            .unwrap_or_default()
+        {
+            if !is_non_null_tombstone(bill) {
+                continue;
+            }
+            if !bill_matches(bill) {
+                continue;
+            }
+            if let Some(bid) = bill.id {
+                deduped.entry(bid).or_insert_with(|| bill.clone());
+            } else {
+                fallback_unkeyed.push(bill.clone());
+            }
         }
     }
 
@@ -6739,6 +7418,764 @@ pub async fn platform_overview_handler(
     });
 
     json_response_with_etag(&req, &etag, &payload)
+}
+
+// =========================================================================
+// 11. Users List View (with Last Login & Login History)
+// =========================================================================
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UsersListQuery {
+    pub page: Option<usize>,
+    #[serde(alias = "page_size")]
+    pub page_size: Option<usize>,
+    #[serde(alias = "q")]
+    pub search: Option<String>,
+    pub role: Option<String>,
+    pub status: Option<String>,
+    #[serde(alias = "branchId", alias = "branch_id")]
+    pub branch: Option<String>,
+    #[serde(alias = "sangh_branch")]
+    pub sangh_branch: Option<String>,
+    #[serde(alias = "sort_by")]
+    pub sort_by: Option<String>,
+    #[serde(alias = "sort_dir")]
+    pub sort_dir: Option<String>,
+    #[serde(alias = "history_limit")]
+    pub history_limit: Option<usize>,
+    #[serde(alias = "include_filter_options")]
+    pub include_filter_options: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserLoginInfoDto<'a> {
+    last_login: Option<&'a crate::user_login_index::UserLoginEvent>,
+    last_login_at: Option<&'a str>,
+    last_successful_login: Option<&'a crate::user_login_index::UserLoginEvent>,
+    last_successful_login_at: Option<&'a str>,
+    total_logins: usize,
+    successful_logins: usize,
+    failed_logins: usize,
+    login_history: &'a [crate::user_login_index::UserLoginEvent],
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserListRowDto<'a> {
+    id: i32,
+    name: &'a str,
+    email: &'a str,
+    role: &'a str,
+    status: &'a str,
+    branch_id: &'a str,
+    branch_name: &'a str,
+    branch_code: &'a str,
+    sangh_branch: &'a str,
+    created_time: &'a str,
+    login_info: UserLoginInfoDto<'a>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsersListFilterOptions {
+    roles: Vec<String>,
+    statuses: Vec<String>,
+    branches: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsersListResponse<'a> {
+    total: usize,
+    page: usize,
+    page_size: usize,
+    total_pages: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filter_options: Option<UsersListFilterOptions>,
+    rows: Vec<UserListRowDto<'a>>,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedUserEntry {
+    id: i32,
+    name: String,
+    name_lower: String,
+    email: String,
+    email_lower: String,
+    role: String,
+    role_lower: String,
+    status: String,
+    status_lower: String,
+    branch_id: String,
+    branch_id_lower: String,
+    branch_name: String,
+    branch_name_lower: String,
+    branch_code: String,
+    branch_code_lower: String,
+    sangh_branch: String,
+    sangh_branch_lower: String,
+    created_time: String,
+    is_super_admin: bool,
+    tenant_probe: DatabaseResource,
+}
+
+struct UserCatalogSnapshot {
+    instance_id: u64,
+    user_version: u64,
+    branch_version: u64,
+    entries: Vec<IndexedUserEntry>,
+}
+
+static USER_CATALOG_CACHE: OnceLock<arc_swap::ArcSwapOption<UserCatalogSnapshot>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+struct BranchMeta {
+    name: String,
+    code: String,
+}
+
+fn build_branch_lookup_tables(
+    cache: &crate::cache::Cache,
+) -> (HashMap<(String, String), BranchMeta>, HashMap<String, BranchMeta>) {
+    let mut scoped: HashMap<(String, String), BranchMeta> = HashMap::new();
+    let mut fallback: HashMap<String, BranchMeta> = HashMap::new();
+    let Ok(branches) = cache.read_all(ResourceName::BranchResource) else {
+        return (scoped, fallback);
+    };
+    for b in branches {
+        if !is_non_null_tombstone(b) {
+            continue;
+        }
+        let inner = b.inner_content.as_ref().unwrap_or(&Value::Null);
+        let id_str = extract_string_or_int(inner.get("id"))
+            .unwrap_or_else(|| b.id.map(|i| i.to_string()).unwrap_or_default());
+        let code = s_field(inner, &["code", "BranchCode", "branchCode"]);
+        let name = s_field(inner, &["name", "branchName"]);
+        let meta = BranchMeta {
+            name: name.clone(),
+            code: code.clone(),
+        };
+        let scope = extract_sangh_branch_from_resource(b)
+            .map(|s| normalize_tenant_slug(&s))
+            .unwrap_or_default();
+
+        for raw_key in [id_str.as_str(), code.as_str()] {
+            let trimmed = raw_key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key_lower = trimmed.to_ascii_lowercase();
+            if !scope.is_empty() {
+                scoped
+                    .entry((scope.clone(), key_lower.clone()))
+                    .or_insert_with(|| meta.clone());
+            }
+            fallback.entry(key_lower).or_insert_with(|| meta.clone());
+        }
+    }
+    (scoped, fallback)
+}
+
+fn get_or_build_user_catalog(
+    cache: &crate::cache::Cache,
+    users: &[DatabaseResource],
+) -> Arc<UserCatalogSnapshot> {
+    let instance_id = cache.instance_id();
+    let user_version = cache.user_version();
+    let branch_version = cache.resource_version(ResourceName::BranchResource);
+
+    let store = USER_CATALOG_CACHE.get_or_init(|| arc_swap::ArcSwapOption::from(None));
+    if let Some(existing) = store.load_full() {
+        if existing.instance_id == instance_id
+            && existing.user_version == user_version
+            && existing.branch_version == branch_version
+        {
+            return existing;
+        }
+    }
+
+    let (scoped_branches, fallback_branches) = build_branch_lookup_tables(cache);
+    let mut entries = Vec::with_capacity(users.len());
+
+    for u in users {
+        if !is_non_null_tombstone(u) {
+            continue;
+        }
+        let inner = u.inner_content.as_ref().unwrap_or(&Value::Null);
+        let id = u
+            .id
+            .or_else(|| {
+                extract_string_or_int(inner.get("id"))
+                    .and_then(|s| s.parse::<i32>().ok())
+            })
+            .unwrap_or(0);
+        let name = s_field(inner, &["name", "fullName", "full_name", "username"]);
+        let email = s_field(inner, &["email"]);
+        let role = s_field(inner, &["role", "userRole", "user_role"]);
+        let status = s_field(inner, &["status", "Status"]);
+        let branch_id = s_field(inner, &["branchId", "branch_id", "BranchId", "branch"]);
+        let sangh_branch = extract_sangh_branch_from_resource(u).unwrap_or_default();
+        let sangh_slug = normalize_tenant_slug(&sangh_branch);
+
+        let branch_meta = if !branch_id.is_empty() {
+            let bid_lower = branch_id.to_ascii_lowercase();
+            scoped_branches
+                .get(&(sangh_slug, bid_lower.clone()))
+                .or_else(|| fallback_branches.get(&bid_lower))
+        } else {
+            None
+        };
+        let branch_name = branch_meta
+            .map(|m| m.name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| s_field(inner, &["branchName", "branch_name"]));
+        let branch_code = branch_meta
+            .map(|m| m.code.clone())
+            .unwrap_or_default();
+
+        let created_time = u
+            .external_content
+            .as_ref()
+            .and_then(|ext| {
+                ext.get("createdTime")
+                    .or_else(|| ext.get("created_time"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+
+        let is_super_admin = crate::actions::user_payload_targets_super_admin(inner);
+        let tenant_probe = DatabaseResource {
+            id: u.id,
+            resource_name: None,
+            inner_content: None,
+            external_content: None,
+            sangh_branch: (!sangh_branch.is_empty()).then(|| sangh_branch.clone()),
+        };
+
+        entries.push(IndexedUserEntry {
+            id,
+            name_lower: name.to_ascii_lowercase(),
+            name,
+            email_lower: email.to_ascii_lowercase(),
+            email,
+            role_lower: role.to_ascii_lowercase(),
+            role,
+            status_lower: status.to_ascii_lowercase(),
+            status,
+            branch_id_lower: branch_id.to_ascii_lowercase(),
+            branch_id,
+            branch_name_lower: branch_name.to_ascii_lowercase(),
+            branch_name,
+            branch_code_lower: branch_code.to_ascii_lowercase(),
+            branch_code,
+            sangh_branch_lower: sangh_branch.to_ascii_lowercase(),
+            sangh_branch,
+            created_time,
+            is_super_admin,
+            tenant_probe,
+        });
+    }
+
+    let snap = Arc::new(UserCatalogSnapshot {
+        instance_id,
+        user_version,
+        branch_version,
+        entries,
+    });
+    store.store(Some(Arc::clone(&snap)));
+    snap
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UserSortKey {
+    Id,
+    Name,
+    Email,
+    Role,
+    Status,
+    Branch,
+    SanghBranch,
+    CreatedTime,
+    LastLogin,
+    LoginCount,
+}
+
+impl UserSortKey {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("name").trim() {
+            s if s.eq_ignore_ascii_case("id") => Self::Id,
+            s if s.eq_ignore_ascii_case("email") => Self::Email,
+            s if s.eq_ignore_ascii_case("role") => Self::Role,
+            s if s.eq_ignore_ascii_case("status") => Self::Status,
+            s if s.eq_ignore_ascii_case("branch")
+                || s.eq_ignore_ascii_case("branchName")
+                || s.eq_ignore_ascii_case("branch_name")
+                || s.eq_ignore_ascii_case("branchId") =>
+            {
+                Self::Branch
+            }
+            s if s.eq_ignore_ascii_case("sanghBranch") || s.eq_ignore_ascii_case("sangh_branch") => {
+                Self::SanghBranch
+            }
+            s if s.eq_ignore_ascii_case("createdTime") || s.eq_ignore_ascii_case("created_time") => {
+                Self::CreatedTime
+            }
+            s if s.eq_ignore_ascii_case("lastLogin")
+                || s.eq_ignore_ascii_case("lastLoginAt")
+                || s.eq_ignore_ascii_case("last_login") =>
+            {
+                Self::LastLogin
+            }
+            s if s.eq_ignore_ascii_case("loginCount")
+                || s.eq_ignore_ascii_case("totalLogins")
+                || s.eq_ignore_ascii_case("login_count") =>
+            {
+                Self::LoginCount
+            }
+            _ => Self::Name,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct UsersListCacheEntry {
+    flags: u8,
+    branch_scope: Box<str>,
+    query_str: Box<str>,
+    etag: String,
+    body: bytes::Bytes,
+}
+
+struct UsersListRespCache {
+    epoch: (u64, u64, u64, u64),
+    slots: HashMap<u64, UsersListCacheEntry>,
+}
+
+const MAX_USERS_LIST_RESP_CACHE_ENTRIES: usize = 256;
+static USERS_LIST_RESP_CACHE: OnceLock<RwLock<UsersListRespCache>> = OnceLock::new();
+
+#[inline]
+fn users_list_fnv_u64(mut h: u64, bytes: &[u8]) -> u64 {
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+#[inline]
+fn users_list_etag_and_slot_hash(
+    epoch: (u64, u64, u64, u64),
+    flags: u8,
+    branch_scope: &str,
+    query_str: &str,
+) -> (String, u64) {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut slot_h = users_list_fnv_u64(FNV_OFFSET, &[flags]);
+    slot_h = users_list_fnv_u64(slot_h, &[0x1f]);
+    slot_h = users_list_fnv_u64(slot_h, branch_scope.as_bytes());
+    slot_h = users_list_fnv_u64(slot_h, &[0x1f]);
+    slot_h = users_list_fnv_u64(slot_h, query_str.as_bytes());
+
+    let mut etag_h = users_list_fnv_u64(FNV_OFFSET, b"users/list/v2");
+    etag_h = users_list_fnv_u64(etag_h, &epoch.0.to_le_bytes());
+    etag_h = users_list_fnv_u64(etag_h, &epoch.1.to_le_bytes());
+    etag_h = users_list_fnv_u64(etag_h, &epoch.2.to_le_bytes());
+    etag_h = users_list_fnv_u64(etag_h, &epoch.3.to_le_bytes());
+    etag_h = users_list_fnv_u64(etag_h, &slot_h.to_le_bytes());
+
+    (format!("W/\"{etag_h:016x}\""), slot_h)
+}
+
+#[inline]
+fn users_list_ok_response(etag: &str, body: bytes::Bytes) -> HttpResponse {
+    const CACHE_CTL: &str = "private, max-age=30, must-revalidate";
+    const VARY_VAL: &str = "Authorization, X-Sangh-Branch, X-Tenant-Id";
+    HttpResponse::Ok()
+        .content_type("application/json")
+        .insert_header((actix_web::http::header::ETAG, etag))
+        .insert_header((actix_web::http::header::CACHE_CONTROL, CACHE_CTL))
+        .insert_header((actix_web::http::header::VARY, VARY_VAL))
+        .body(body)
+}
+
+#[inline]
+fn users_list_not_modified_response(etag: &str) -> HttpResponse {
+    const CACHE_CTL: &str = "private, max-age=30, must-revalidate";
+    const VARY_VAL: &str = "Authorization, X-Sangh-Branch, X-Tenant-Id";
+    HttpResponse::NotModified()
+        .insert_header((actix_web::http::header::ETAG, etag))
+        .insert_header((actix_web::http::header::CACHE_CONTROL, CACHE_CTL))
+        .insert_header((actix_web::http::header::VARY, VARY_VAL))
+        .finish()
+}
+
+pub async fn users_list_handler(
+    req: HttpRequest,
+    query: web::Query<UsersListQuery>,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    if let Some(denied) = enforce_read_resource(&req, &s_data, ResourceName::UserResource).await {
+        return denied;
+    }
+
+    let q = query.into_inner();
+    let sangh_req = non_empty_opt(q.sangh_branch.as_deref());
+
+    // Single-lock fast path: avoid extra async RwLock acquires when directory & branches are loaded.
+    let fast_ready = {
+        let cache = s_data.cache.read().await;
+        let users_ready = cache.user_version() > 0;
+        let branches_ready = cache.is_fully_loaded(ResourceName::BranchResource)
+            || !cache
+                .read_all(ResourceName::BranchResource)
+                .map(|v| v.is_empty())
+                .unwrap_or(true);
+        if users_ready && branches_ready {
+            let tenant_ctx =
+                crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, sangh_req);
+            let users_arc = cache.derived().user_directory.all_users_arc();
+            let catalog = get_or_build_user_catalog(&cache, &users_arc);
+            Some((tenant_ctx, catalog))
+        } else {
+            None
+        }
+    };
+
+    let (tenant_ctx, catalog) = match fast_ready {
+        Some(pair) => pair,
+        None => {
+            let users_arc = ensure_user_directory_loaded_arc(&s_data).await;
+            ensure_cache_buckets_loaded(&s_data, &[ResourceName::BranchResource]).await;
+            let cache = s_data.cache.read().await;
+            let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+                &req,
+                &cache,
+                sangh_req,
+            );
+            let catalog = get_or_build_user_catalog(&cache, &users_arc);
+            (tenant_ctx, catalog)
+        }
+    };
+
+    let login_snap = crate::user_login_index::global_user_login_index().snapshot();
+    let epoch = (
+        catalog.instance_id,
+        catalog.user_version,
+        catalog.branch_version,
+        login_snap.version,
+    );
+    let caller_is_super_admin = tenant_ctx.is_super_admin();
+    let unrestricted = tenant_ctx.is_unrestricted_all_branches();
+    let flags = (caller_is_super_admin as u8) | ((unrestricted as u8) << 1);
+    let branch_scope = tenant_ctx.rls_sangh_branch_setting();
+    let query_str = req.query_string();
+
+    let (etag, slot_hash) = users_list_etag_and_slot_hash(epoch, flags, branch_scope, query_str);
+    if if_none_match_matches(&req, &etag) {
+        return users_list_not_modified_response(&etag);
+    }
+
+    let resp_cache = USERS_LIST_RESP_CACHE.get_or_init(|| {
+        RwLock::new(UsersListRespCache {
+            epoch: (0, 0, 0, 0),
+            slots: HashMap::new(),
+        })
+    });
+    if let Ok(guard) = resp_cache.read() {
+        if guard.epoch == epoch {
+            if let Some(hit) = guard.slots.get(&slot_hash) {
+                if hit.flags == flags
+                    && hit.branch_scope.as_ref() == branch_scope
+                    && hit.query_str.as_ref() == query_str
+                {
+                    return users_list_ok_response(&hit.etag, hit.body.clone());
+                }
+            }
+        }
+    }
+
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(20).clamp(1, 100);
+    let history_limit = q
+        .history_limit
+        .unwrap_or(10)
+        .min(crate::user_login_index::MAX_LOGIN_HISTORY_PER_USER);
+    let include_filter_options = q.include_filter_options.unwrap_or(false);
+
+    let role_filter = q
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_lowercase);
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_lowercase);
+    let branch_filter = q
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_lowercase);
+    let search_lower = q
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut opt_roles: BTreeSet<String> = BTreeSet::new();
+    let mut opt_statuses: BTreeSet<String> = BTreeSet::new();
+    let mut opt_branches: BTreeSet<String> = BTreeSet::new();
+
+    let entries = &catalog.entries;
+    let mut matching_indices: Vec<usize> = Vec::with_capacity(entries.len());
+    for (idx, u) in entries.iter().enumerate() {
+        if !unrestricted {
+            let exact_branch_hit = !branch_scope.is_empty()
+                && !u.sangh_branch.is_empty()
+                && u.sangh_branch.eq_ignore_ascii_case(branch_scope);
+            if !exact_branch_hit && !tenant_ctx.allows_resource(&u.tenant_probe) {
+                continue;
+            }
+        }
+        if !caller_is_super_admin && u.is_super_admin {
+            continue;
+        }
+        if include_filter_options {
+            if !u.role.is_empty() {
+                opt_roles.insert(u.role.clone());
+            }
+            if !u.status.is_empty() {
+                opt_statuses.insert(u.status.clone());
+            }
+            if !u.branch_name.is_empty() {
+                opt_branches.insert(u.branch_name.clone());
+            } else if !u.branch_id.is_empty() {
+                opt_branches.insert(u.branch_id.clone());
+            }
+        }
+        if let Some(ref rf) = role_filter {
+            if u.role_lower != *rf {
+                continue;
+            }
+        }
+        if let Some(ref sf) = status_filter {
+            if u.status_lower != *sf {
+                continue;
+            }
+        }
+        if let Some(ref bf) = branch_filter {
+            if u.branch_id_lower != *bf
+                && u.branch_name_lower != *bf
+                && u.branch_code_lower != *bf
+            {
+                continue;
+            }
+        }
+        if let Some(ref needle) = search_lower {
+            let hit = u.name_lower.contains(needle)
+                || u.email_lower.contains(needle)
+                || u.role_lower.contains(needle)
+                || u.branch_name_lower.contains(needle)
+                || u.branch_code_lower.contains(needle)
+                || u.branch_id_lower.contains(needle)
+                || u.sangh_branch_lower.contains(needle);
+            if !hit {
+                continue;
+            }
+        }
+        matching_indices.push(idx);
+    }
+
+    let sort_key = UserSortKey::parse(q.sort_by.as_deref());
+    let sort_desc = q
+        .sort_dir
+        .as_deref()
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("desc"));
+
+    let total = matching_indices.len();
+    let total_pages = if total == 0 {
+        0
+    } else {
+        total.div_ceil(page_size)
+    };
+    let start = (page - 1).saturating_mul(page_size);
+    let end = start.saturating_add(page_size).min(total);
+
+    let page_indices: Vec<usize> = if start >= total || total == 0 {
+        Vec::new()
+    } else {
+        match sort_key {
+            UserSortKey::LastLogin | UserSortKey::LoginCount => {
+                // Pre-fetch integer sort metric once per matching user instead of per comparison.
+                let is_last_login = sort_key == UserSortKey::LastLogin;
+                let mut keyed: Vec<(usize, i64)> = Vec::with_capacity(total);
+                for idx in matching_indices {
+                    let u = &entries[idx];
+                    let summary = login_snap.lookup((u.id > 0).then_some(u.id), &u.email_lower);
+                    let metric = if is_last_login {
+                        summary.map(|s| s.last_login_epoch_ms).unwrap_or(i64::MIN)
+                    } else {
+                        summary.map(|s| s.total_logins as i64).unwrap_or(0)
+                    };
+                    keyed.push((idx, metric));
+                }
+                let cmp_keyed = |&(ai, am): &(usize, i64), &(bi, bm): &(usize, i64)| {
+                    let ord = am.cmp(&bm).then_with(|| entries[ai].id.cmp(&entries[bi].id));
+                    if sort_desc { ord.reverse() } else { ord }
+                };
+                if end < total / 2 {
+                    keyed.select_nth_unstable_by(end - 1, cmp_keyed);
+                    keyed[..end].sort_unstable_by(cmp_keyed);
+                } else {
+                    keyed.sort_unstable_by(cmp_keyed);
+                }
+                keyed[start..end].iter().map(|&(idx, _)| idx).collect()
+            }
+            _ => {
+                let cmp_idx = |&ai: &usize, &bi: &usize| {
+                    let a = &entries[ai];
+                    let b = &entries[bi];
+                    let ord = match sort_key {
+                        UserSortKey::Id => a.id.cmp(&b.id),
+                        UserSortKey::Name => a.name_lower.cmp(&b.name_lower).then_with(|| a.id.cmp(&b.id)),
+                        UserSortKey::Email => a
+                            .email_lower
+                            .cmp(&b.email_lower)
+                            .then_with(|| a.id.cmp(&b.id)),
+                        UserSortKey::Role => a.role_lower.cmp(&b.role_lower).then_with(|| a.id.cmp(&b.id)),
+                        UserSortKey::Status => a
+                            .status_lower
+                            .cmp(&b.status_lower)
+                            .then_with(|| a.id.cmp(&b.id)),
+                        UserSortKey::Branch => a
+                            .branch_name_lower
+                            .cmp(&b.branch_name_lower)
+                            .then_with(|| a.branch_id_lower.cmp(&b.branch_id_lower))
+                            .then_with(|| a.id.cmp(&b.id)),
+                        UserSortKey::SanghBranch => a
+                            .sangh_branch_lower
+                            .cmp(&b.sangh_branch_lower)
+                            .then_with(|| a.id.cmp(&b.id)),
+                        UserSortKey::CreatedTime => a
+                            .created_time
+                            .cmp(&b.created_time)
+                            .then_with(|| a.id.cmp(&b.id)),
+                        UserSortKey::LastLogin | UserSortKey::LoginCount => std::cmp::Ordering::Equal,
+                    };
+                    if sort_desc { ord.reverse() } else { ord }
+                };
+                if end < total / 2 {
+                    matching_indices.select_nth_unstable_by(end - 1, cmp_idx);
+                    matching_indices[..end].sort_unstable_by(cmp_idx);
+                } else {
+                    matching_indices.sort_unstable_by(cmp_idx);
+                }
+                matching_indices[start..end].to_vec()
+            }
+        }
+    };
+
+    let mut rows = Vec::with_capacity(page_indices.len());
+    for idx in page_indices {
+        let u = &entries[idx];
+        let login_summary = login_snap.lookup((u.id > 0).then_some(u.id), &u.email_lower);
+        let login_info = match login_summary {
+            Some(s) => {
+                let slice_len = s.history.len().min(history_limit);
+                UserLoginInfoDto {
+                    last_login: s.last_login.as_ref(),
+                    last_login_at: s.last_login.as_ref().map(|e| e.timestamp.as_str()),
+                    last_successful_login: s.last_successful_login.as_ref(),
+                    last_successful_login_at: s
+                        .last_successful_login
+                        .as_ref()
+                        .map(|e| e.timestamp.as_str()),
+                    total_logins: s.total_logins,
+                    successful_logins: s.successful_logins,
+                    failed_logins: s.failed_logins,
+                    login_history: &s.history[..slice_len],
+                }
+            }
+            None => UserLoginInfoDto {
+                last_login: None,
+                last_login_at: None,
+                last_successful_login: None,
+                last_successful_login_at: None,
+                total_logins: 0,
+                successful_logins: 0,
+                failed_logins: 0,
+                login_history: &[],
+            },
+        };
+        rows.push(UserListRowDto {
+            id: u.id,
+            name: &u.name,
+            email: &u.email,
+            role: &u.role,
+            status: &u.status,
+            branch_id: &u.branch_id,
+            branch_name: &u.branch_name,
+            branch_code: &u.branch_code,
+            sangh_branch: &u.sangh_branch,
+            created_time: &u.created_time,
+            login_info,
+        });
+    }
+
+    let filter_options = include_filter_options.then(|| UsersListFilterOptions {
+        roles: opt_roles.into_iter().collect(),
+        statuses: opt_statuses.into_iter().collect(),
+        branches: opt_branches.into_iter().collect(),
+    });
+
+    let body = UsersListResponse {
+        total,
+        page,
+        page_size,
+        total_pages,
+        filter_options,
+        rows,
+    };
+
+    let mut buf = Vec::with_capacity(body.rows.len().max(1) * 512 + 128);
+    if let Err(e) = serde_json::to_writer(&mut buf, &body) {
+        return HttpResponse::InternalServerError().json(json!({
+            "error": format!("Failed to serialize users list: {e}")
+        }));
+    }
+    let body_bytes = bytes::Bytes::from(buf);
+
+    if let Ok(mut guard) = resp_cache.write() {
+        if guard.epoch != epoch {
+            guard.epoch = epoch;
+            guard.slots.clear();
+        } else if guard.slots.len() >= MAX_USERS_LIST_RESP_CACHE_ENTRIES {
+            guard.slots.clear();
+        }
+        guard.slots.insert(
+            slot_hash,
+            UsersListCacheEntry {
+                flags,
+                branch_scope: branch_scope.into(),
+                query_str: query_str.into(),
+                etag: etag.clone(),
+                body: body_bytes.clone(),
+            },
+        );
+    }
+
+    users_list_ok_response(&etag, body_bytes)
 }
 
 
@@ -11006,6 +12443,861 @@ mod tests {
         assert_eq!(
             tot_rows.iter().find(|r| r["vehicleId"] == "V503").unwrap()["memberNumber"],
             "BETASANG-BR2-1"
+        );
+    }
+
+    #[actix_web::test]
+    async fn users_list_returns_login_history_omits_passwords_enforces_scoping_and_updates_on_login() {
+        let mut db_state = MockDbState::default();
+
+        db_state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(9101),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({
+                    "id": "9101",
+                    "code": "UL-MAIN",
+                    "name": "Users List Main Branch",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "billingEntityIds": [1]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(9102),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({
+                    "id": "9102",
+                    "code": "UL-OTS",
+                    "name": "Users List OTS Branch",
+                    "status": "ACTIVE",
+                    "sanghBranch": "One Truck Sthaniya",
+                    "billingEntityIds": [1]
+                })),
+                external_content: None,
+                sangh_branch: Some("One Truck Sthaniya".into()),
+            },
+        );
+
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(910_001),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": "910001",
+                    "name": "UL SuperAdmin",
+                    "email": "ul-super@narayani.test",
+                    "role": "SuperAdmin",
+                    "status": "ACTIVE",
+                    "password": "secret-pw-super-910001",
+                    "passwordHash": "hash-910001",
+                    "allBranches": true
+                })),
+                external_content: Some(json!({ "createdTime": "2026-10-01T00:00:00Z" })),
+                sangh_branch: None,
+            },
+        );
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(910_002),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": "910002",
+                    "name": "UL Alice Admin",
+                    "email": "ul-alice@narayani.test",
+                    "role": "Admin",
+                    "status": "ACTIVE",
+                    "branchId": "9101",
+                    "password": "secret-pw-alice-910002",
+                    "passwordHash": "hash-910002",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: Some(json!({ "createdTime": "2026-10-02T00:00:00Z" })),
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(910_003),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": "910003",
+                    "name": "UL Bob Operator",
+                    "email": "ul-bob@narayani.test",
+                    "role": "Operator",
+                    "status": "INACTIVE",
+                    "branchId": "9101",
+                    "password": "secret-pw-bob-910003",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: Some(json!({ "createdTime": "2026-10-03T00:00:00Z" })),
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(910_004),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": "910004",
+                    "name": "UL Charlie OTS",
+                    "email": "ul-charlie@narayani.test",
+                    "role": "Admin",
+                    "status": "ACTIVE",
+                    "branchId": "9102",
+                    "password": "secret-pw-charlie-910004",
+                    "sanghBranch": "One Truck Sthaniya"
+                })),
+                external_content: Some(json!({ "createdTime": "2026-10-04T00:00:00Z" })),
+                sangh_branch: Some("One Truck Sthaniya".into()),
+            },
+        );
+
+        db_state.seed(
+            ResourceName::PermissionResource,
+            DatabaseResource {
+                id: Some(9111),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(json!({
+                    "schemaVersion": "1.0",
+                    "tenantId": "Loadboard sthaniya",
+                    "role": "Admin",
+                    "roleType": "SYSTEM",
+                    "description": "Test Admin policy",
+                    "allow": { "UserResource": ["READ"] },
+                    "deny": {},
+                    "requireAudit": []
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::PermissionResource,
+            DatabaseResource {
+                id: Some(9112),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(json!({
+                    "schemaVersion": "1.0",
+                    "tenantId": "Loadboard sthaniya",
+                    "role": "User",
+                    "roleType": "SYSTEM",
+                    "description": "Test User policy",
+                    "allow": {},
+                    "deny": { "UserResource": ["*"] },
+                    "requireAudit": []
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        let (s_data, _state) = create_mock_server_data_with_state(db_state).await;
+        crate::permissions::hydrate_role_policies(&s_data).await;
+        let sa_tok = create_jwt_with_context(
+            "ul-super@narayani.test",
+            &Roles::SuperAdmin,
+            Some(910_001),
+            None,
+            Some("all".into()),
+        )
+        .unwrap();
+        let lb_admin_tok = create_jwt_with_context(
+            "ul-alice@narayani.test",
+            &Roles::Admin,
+            Some(910_002),
+            None,
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+        let denied_user_tok = create_jwt_with_context(
+            "ul-denied@narayani.test",
+            &Roles::User,
+            Some(910_099),
+            None,
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/auth")
+                        .route("/login", web::post().to(crate::login::login)),
+                )
+                .service(
+                    web::scope("/api/v1/users")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/list", web::get().to(users_list_handler)),
+                )
+                .service(
+                    web::scope("/api/v1/read")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/{resource_name}/{id}", web::get().to(actions::read)),
+                ),
+        )
+        .await;
+
+        // 1. Seed a real paired login + failed login via POST /api/v1/auth/login for Bob.
+        let bad_login = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({
+                    "email": "ul-bob@narayani.test",
+                    "password": "wrong-password"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+
+        let good_login = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({
+                    "email": "ul-bob@narayani.test",
+                    "password": "secret-pw-bob-910003"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(good_login.status(), StatusCode::OK);
+
+        // 2. RBAC check: Roles::User without UserResource:READ is rejected 403.
+        let denied_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list")
+                .insert_header(("Authorization", format!("Bearer {denied_user_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(denied_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Tenant Admin in Loadboard sthaniya sees ONLY Alice + Bob (matches read/UserResource/all parity).
+        let read_all_admin = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/read/UserResource/all")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(read_all_admin.status(), StatusCode::OK);
+        let raw_admin_rows: Vec<Value> = actix_test::read_body_json(read_all_admin).await;
+
+        let list_admin_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?page=1&pageSize=20")
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(list_admin_resp.status(), StatusCode::OK);
+        let list_admin_bytes = to_bytes(list_admin_resp.into_body()).await.unwrap();
+        let list_admin_str = String::from_utf8_lossy(&list_admin_bytes);
+        assert!(!list_admin_str.contains("secret-pw-"));
+        assert!(!list_admin_str.contains("passwordHash"));
+        let list_admin_json: Value = serde_json::from_slice(&list_admin_bytes).unwrap();
+
+        assert_eq!(list_admin_json["total"], json!(raw_admin_rows.len()));
+        assert_eq!(list_admin_json["total"], json!(2));
+        let admin_rows = list_admin_json["rows"].as_array().unwrap();
+        let bob = admin_rows
+            .iter()
+            .find(|r| r["id"] == 910_003)
+            .expect("Bob visible to Loadboard Admin");
+        assert_eq!(bob["branchName"], "Users List Main Branch");
+        assert_eq!(bob["branchCode"], "UL-MAIN");
+        assert_eq!(bob["loginInfo"]["totalLogins"], json!(2));
+        assert_eq!(bob["loginInfo"]["successfulLogins"], json!(1));
+        assert_eq!(bob["loginInfo"]["failedLogins"], json!(1));
+        let bob_hist = bob["loginInfo"]["loginHistory"].as_array().unwrap();
+        assert_eq!(bob_hist.len(), 2);
+        // Paired audit + action_log entries coalesced cleanly.
+        assert_eq!(bob_hist[0]["success"], json!(true));
+        assert_eq!(bob_hist[0]["source"], json!("audit+action_log"));
+        assert_eq!(bob_hist[1]["success"], json!(false));
+        assert!(bob["loginInfo"]["lastLoginAt"].is_string());
+        assert!(bob["loginInfo"]["lastSuccessfulLoginAt"].is_string());
+
+        // 4. SuperAdmin sees all 4 users (including SuperAdmin + OTS user) and can scope via sanghBranch.
+        let sa_all_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sa_all_resp.status(), StatusCode::OK);
+        let sa_all_json: Value = actix_test::read_body_json(sa_all_resp).await;
+        assert_eq!(sa_all_json["total"], json!(4));
+
+        let sa_ots_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?sanghBranch=One%20Truck%20Sthaniya")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(sa_ots_resp.status(), StatusCode::OK);
+        let sa_ots_json: Value = actix_test::read_body_json(sa_ots_resp).await;
+        assert_eq!(sa_ots_json["total"], json!(1));
+        assert_eq!(sa_ots_json["rows"][0]["id"], json!(910_004));
+        assert_eq!(sa_ots_json["rows"][0]["branchName"], "Users List OTS Branch");
+    }
+
+    #[actix_web::test]
+    async fn users_list_filters_sorts_supports_etag_and_invalidates_on_updates() {
+        let mut db_state = MockDbState::default();
+        db_state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(9201),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({
+                    "id": "9201",
+                    "code": "FILT-1",
+                    "name": "Filter Branch One",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "billingEntityIds": [1]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        for (uid, name, email, role, status, pw) in [
+            (920_001, "Zara Operator", "zara920@narayani.test", "Operator", "INACTIVE", "pw-zara-920"),
+            (920_002, "Alpha Admin", "alpha920@narayani.test", "Admin", "ACTIVE", "pw-alpha-920"),
+            (920_003, "Beta Operator", "beta920@narayani.test", "Operator", "ACTIVE", "pw-beta-920"),
+        ] {
+            db_state.seed(
+                ResourceName::UserResource,
+                DatabaseResource {
+                    id: Some(uid),
+                    resource_name: Some(ResourceName::UserResource),
+                    inner_content: Some(json!({
+                        "id": uid.to_string(),
+                        "name": name,
+                        "email": email,
+                        "role": role,
+                        "status": status,
+                        "branchId": "9201",
+                        "password": pw,
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+
+        db_state.seed(
+            ResourceName::PermissionResource,
+            DatabaseResource {
+                id: Some(9111),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(json!({
+                    "schemaVersion": "1.0",
+                    "tenantId": "Loadboard sthaniya",
+                    "role": "Admin",
+                    "roleType": "SYSTEM",
+                    "description": "Test Admin policy",
+                    "allow": { "UserResource": ["READ"] },
+                    "deny": {},
+                    "requireAudit": []
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::PermissionResource,
+            DatabaseResource {
+                id: Some(9112),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(json!({
+                    "schemaVersion": "1.0",
+                    "tenantId": "Loadboard sthaniya",
+                    "role": "User",
+                    "roleType": "SYSTEM",
+                    "description": "Test User policy",
+                    "allow": {},
+                    "deny": { "UserResource": ["*"] },
+                    "requireAudit": []
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        let (s_data, _state) = create_mock_server_data_with_state(db_state).await;
+        crate::permissions::hydrate_role_policies(&s_data).await;
+        let admin_tok = create_jwt_with_context(
+            "alpha920@narayani.test",
+            &Roles::Admin,
+            Some(920_002),
+            None,
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/auth")
+                        .route("/login", web::post().to(crate::login::login)),
+                )
+                .service(
+                    web::scope("/api/v1/users")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("/list", web::get().to(users_list_handler)),
+                ),
+        )
+        .await;
+
+        // Log Zara in twice and Beta once so loginCount / lastLogin sorting is deterministic.
+        for _ in 0..2 {
+            let r = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::post()
+                    .uri("/api/v1/auth/login")
+                    .set_json(json!({ "email": "zara920@narayani.test", "password": "pw-zara-920" }))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let r_beta = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({ "email": "beta920@narayani.test", "password": "pw-beta-920" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_beta.status(), StatusCode::OK);
+
+        // 1. Filter by role=Operator, includeFilterOptions=true, historyLimit=1, sortBy=loginCount&sortDir=desc
+        let resp1 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?role=Operator&includeFilterOptions=true&historyLimit=1&sortBy=loginCount&sortDir=desc")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let etag1 = resp1
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body1: Value = actix_test::read_body_json(resp1).await;
+        assert_eq!(body1["total"], json!(2));
+        assert_eq!(body1["rows"][0]["id"], json!(920_001));
+        assert_eq!(body1["rows"][0]["loginInfo"]["totalLogins"], json!(2));
+        assert_eq!(body1["rows"][0]["loginInfo"]["loginHistory"].as_array().unwrap().len(), 1);
+        assert_eq!(body1["rows"][1]["id"], json!(920_003));
+        assert_eq!(body1["rows"][1]["loginInfo"]["totalLogins"], json!(1));
+        assert!(body1["filterOptions"]["roles"].as_array().unwrap().len() >= 2);
+
+        // 2. ETag If-None-Match -> 304 Not Modified
+        let resp_304 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?role=Operator&includeFilterOptions=true&historyLimit=1&sortBy=loginCount&sortDir=desc")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .insert_header((header::IF_NONE_MATCH, etag1.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 3. Another login for Beta bumps login index version -> invalidates ETag & updates response
+        let r_beta_2 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/auth/login")
+                .set_json(json!({ "email": "beta920@narayani.test", "password": "pw-beta-920" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_beta_2.status(), StatusCode::OK);
+
+        let resp_after_login = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?role=Operator&includeFilterOptions=true&historyLimit=1&sortBy=loginCount&sortDir=desc")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .insert_header((header::IF_NONE_MATCH, etag1.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_after_login.status(), StatusCode::OK);
+        let etag2 = resp_after_login
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(etag1, etag2);
+        let body2: Value = actix_test::read_body_json(resp_after_login).await;
+        assert_eq!(body2["rows"].as_array().unwrap().iter().find(|r| r["id"] == 920_003).unwrap()["loginInfo"]["totalLogins"], json!(2));
+
+        // 4. Search & status & pagination & User update cache invalidation
+        let mut updated_beta = s_data
+            .db
+            .read_resource(ResourceName::UserResource, 920_003)
+            .await
+            .unwrap();
+        if let Some(obj) = updated_beta.inner_content.as_mut().and_then(Value::as_object_mut) {
+            obj.insert("name".into(), json!("Beta Renamed Operator"));
+        }
+        s_data
+            .on_resource_mutated(ResourceName::UserResource, 920_003, Some(updated_beta), false)
+            .await;
+
+        let search_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/users/list?search=Renamed&status=ACTIVE&branch=FILT-1&page=1&pageSize=1")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let search_json: Value = actix_test::read_body_json(search_resp).await;
+        assert_eq!(search_json["total"], json!(1));
+        assert_eq!(search_json["totalPages"], json!(1));
+        assert_eq!(search_json["rows"][0]["name"], json!("Beta Renamed Operator"));
+    }
+
+    #[actix_web::test]
+    async fn test_bootstrap_zero_db_queries_after_permission_hydration_and_cache_invalidation() {
+        use crate::access::test_helpers::MockDbState;
+        use crate::middleware::AuthMiddleware;
+        use actix_web::{http::header, http::StatusCode, test as actix_test, web, App};
+
+        let mut db_state = MockDbState::default();
+        db_state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "sanghBranch": "Loadboard sthaniya",
+                    "sanghCode": "LB",
+                    "fiscalYear": { "currentFiscalYear": "2083/84" }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({
+                    "id": "10",
+                    "code": "MAIN",
+                    "name": "Main Branch",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "billingEntityIds": ["1"]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BillingEntityResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BillingEntityResource),
+                inner_content: Some(json!({
+                    "id": "1",
+                    "name": "Loadboard Entity",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(501),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": 501,
+                    "name": "Legacy Operator",
+                    "email": "legacy-op@narayani.test",
+                    "role": "Operator",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "branchId": "10"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(502),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": 502,
+                    "name": "No Perm User",
+                    "email": "no-perm@narayani.test",
+                    "role": "User",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "branchId": "10"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::PermissionResource,
+            DatabaseResource {
+                id: Some(701),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(json!({
+                    "userId": 501,
+                    "userRole": "Operator",
+                    "sthaniyaBranch": "Loadboard sthaniya",
+                    "allowed": [{ "resources": ["BillResource"], "actions": ["READ", "CREATE"] }]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        let (s_data, db_arc) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(db_state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db_runtime(&s_data.db).await;
+            assert_eq!(cache.user_version(), 1);
+        }
+        let hydrated_count = crate::permissions::hydrate_role_policies(&s_data).await;
+        assert_eq!(hydrated_count, 0);
+        {
+            let cache = s_data.cache.read().await;
+            assert!(cache.is_permissions_hydrated());
+            // Active login cache must stay empty until login
+            assert!(!crate::access::is_user_logged_in_cache(&cache, 501));
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/bootstrap")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route("", web::get().to(bootstrap_handler)),
+                ),
+        )
+        .await;
+
+        let op_tok = crate::auth::create_jwt_with_tenant_context(
+            "legacy-op@narayani.test",
+            &Roles::Operator,
+            Some(501),
+            Some("Operator".into()),
+            Some("loadboard-sthaniya".into()),
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+        let noperm_tok = crate::auth::create_jwt_with_tenant_context(
+            "no-perm@narayani.test",
+            &Roles::User,
+            Some(502),
+            Some("User".into()),
+            Some("loadboard-sthaniya".into()),
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+
+        // Purge PermissionResource and UserResource from MockDb so any DB query returns nothing
+        {
+            let mut db_guard = db_arc.lock().await;
+            db_guard.tables.remove(ResourceName::PermissionResource.table_name());
+            db_guard.tables.remove(ResourceName::UserResource.table_name());
+        }
+
+        // 1. Legacy user receives hydrated permissions with 0 DB queries
+        let resp1 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bootstrap")
+                .insert_header(("Authorization", format!("Bearer {op_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let etag1 = resp1
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body1: Value = actix_test::read_body_json(resp1).await;
+        assert_eq!(body1["permissions"]["inner_content"]["userId"], json!(501));
+        assert_eq!(
+            body1["permissions"]["inner_content"]["Allowed"][0]["resources"],
+            json!(["BillResource"])
+        );
+
+        // 2. Repeated call returns identical JSON + identical ETag (hits Bytes cache) & supports 304
+        let resp2 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bootstrap")
+                .insert_header(("Authorization", format!("Bearer {op_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(resp2.headers().get(header::ETAG).unwrap().to_str().unwrap(), etag1);
+        let body2: Value = actix_test::read_body_json(resp2).await;
+        assert_eq!(body1, body2);
+
+        let resp_304 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bootstrap")
+                .insert_header(("Authorization", format!("Bearer {op_tok}")))
+                .insert_header((header::IF_NONE_MATCH, etag1.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 3. User without permission gets null with 0 DB queries & stable ETag
+        let resp_noperm = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bootstrap")
+                .insert_header(("Authorization", format!("Bearer {noperm_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_noperm.status(), StatusCode::OK);
+        let body_noperm: Value = actix_test::read_body_json(resp_noperm).await;
+        assert!(body_noperm["permissions"].is_null());
+
+        // 4. Writing AuditTrailResource does NOT invalidate bootstrap cache / ETag
+        {
+            s_data.cache.write().await.write(
+                ResourceName::AuditTrailResource,
+                999,
+                DatabaseResource {
+                    id: Some(999),
+                    resource_name: Some(ResourceName::AuditTrailResource),
+                    inner_content: Some(json!({ "action": "READ" })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+        }
+        let resp_after_audit = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bootstrap")
+                .insert_header(("Authorization", format!("Bearer {op_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_after_audit.headers().get(header::ETAG).unwrap().to_str().unwrap(), etag1);
+
+        // 5. Updating legacy PermissionResource bumps version & invalidates cached Bytes
+        {
+            s_data
+                .cache
+                .write()
+                .await
+                .upsert_legacy_permission_for_user(
+                    501,
+                    DatabaseResource {
+                        id: Some(701),
+                        resource_name: Some(ResourceName::PermissionResource),
+                        inner_content: Some(json!({
+                            "userId": 501,
+                            "userRole": "Operator",
+                            "sthaniyaBranch": "Loadboard sthaniya",
+                            "allowed": [{ "resources": ["VehicleResource"], "actions": ["READ"] }]
+                        })),
+                        external_content: None,
+                        sangh_branch: Some("Loadboard sthaniya".into()),
+                    },
+                );
+        }
+        let resp_updated = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bootstrap")
+                .insert_header(("Authorization", format!("Bearer {op_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_updated.status(), StatusCode::OK);
+        let etag_updated = resp_updated
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(etag_updated, etag1);
+        let body_updated: Value = actix_test::read_body_json(resp_updated).await;
+        assert_eq!(
+            body_updated["permissions"]["inner_content"]["Allowed"][0]["resources"],
+            json!(["VehicleResource"])
         );
     }
 }

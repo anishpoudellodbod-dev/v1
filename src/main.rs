@@ -33,6 +33,7 @@ pub mod vehicle_history;
 pub mod file_upload;
 pub mod http_cache;
 pub mod tenant_setup;
+pub mod user_login_index;
 pub mod views;
 #[cfg(test)]
 mod contract_tests;
@@ -3125,6 +3126,16 @@ async fn main() -> std::io::Result<()> {
                         "/compliance/arrears",
                         web::get().to(views::vehicles_compliance_arrears_handler),
                     ),
+            )
+            .service(
+                web::scope("/api/v1/users")
+                    .wrap(middleware::AuthMiddleware::with_roles(&[
+                        roles::Roles::User,
+                        roles::Roles::Admin,
+                        roles::Roles::Operator,
+                        roles::Roles::SuperAdmin,
+                    ]))
+                    .route("/list", web::get().to(views::users_list_handler)),
             )
             .service(
                 web::scope("/api/v1/platform")

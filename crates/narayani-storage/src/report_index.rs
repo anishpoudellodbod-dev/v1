@@ -1,14 +1,15 @@
 use chrono::{Datelike, NaiveDate};
 use narayani_core::{
     extract_bill_vehicle, extract_bill_vehicle_type, extract_sangh_branch_from_resource,
-    extract_string_or_int, normalize_key, normalize_tenant_slug, normalize_vehicle_number,
-    resolve_bill_status as core_resolve_bill_status, split_sangh_branches, DatabaseResource,
-    VehicleCategoryLookup,
+    extract_string_or_int, normalize_ascii_digits, normalize_key, normalize_tenant_slug,
+    normalize_vehicle_number, resolve_bill_status as core_resolve_bill_status, split_sangh_branches,
+    DatabaseResource, VehicleCategoryLookup,
 };
 use narayani_date::{
     ad_date_str_to_bs_ymd, canonical_fiscal_year_short, parse_naive_date_converting_bs_to_ad,
     resolve_bill_fiscal_year, CompactDateTable, FiscalYearConfig,
 };
+use narayani_plate::canonical_normalized_key;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -49,6 +50,12 @@ pub struct ProjectedReceipt {
     pub vehicle_id: String,
     pub vehicle_number: String,
     pub vehicle_number_norm: String,
+    #[serde(default)]
+    pub canonical_plate: String,
+    #[serde(default)]
+    pub extra_vehicle_ids: Vec<String>,
+    #[serde(default)]
+    pub extra_plates_norm: Vec<String>,
     pub vehicle_type: String,
     pub vehicle_type_norm: String,
     pub customer_name: String,
@@ -266,8 +273,61 @@ impl ProjectedReceipt {
         let vehicle_id = vid_opt.unwrap_or_default();
         let vehicle_number = vnum_opt.map(str::trim).unwrap_or("").to_string();
         let vehicle_number_norm = normalize_vehicle_number(&vehicle_number).unwrap_or_default();
+        let canonical_plate = canonical_normalized_key(&vehicle_number).unwrap_or_default();
 
         let vehicle_obj = inner.get("vehicle");
+        let primary_vid_norm = normalize_ascii_digits(vehicle_id.trim()).to_ascii_lowercase();
+        let mut extra_vehicle_ids: Vec<String> = Vec::new();
+        for cand in [
+            vehicle_obj.and_then(|v| extract_string_or_int(v.get("tqmsVehicleId"))),
+            extract_string_or_int(inner.get("tqmsVehicleId")),
+            extract_string_or_int(inner.get("VehicleId")),
+            vehicle_obj.and_then(|v| extract_string_or_int(v.get("dbId"))),
+            extract_string_or_int(inner.get("vehicleDbId")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let norm = normalize_ascii_digits(cand.trim()).to_ascii_lowercase();
+            if !norm.is_empty() && norm != primary_vid_norm && !extra_vehicle_ids.contains(&norm) {
+                extra_vehicle_ids.push(norm);
+            }
+        }
+
+        let mut extra_plates_norm: Vec<String> = Vec::new();
+        for raw_plate in [
+            vehicle_obj.and_then(|v| {
+                v.get("normalizedVehicleNumber")
+                    .or_else(|| v.get("NormalizedVehicleNumber"))
+                    .and_then(Value::as_str)
+            }),
+            inner
+                .get("normalizedVehicleNumber")
+                .or_else(|| inner.get("NormalizedVehicleNumber"))
+                .or_else(|| inner.get("VehicleNumber"))
+                .and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let ascii = normalize_ascii_digits(raw_plate.trim());
+            if ascii.is_empty() {
+                continue;
+            }
+            if let Some(norm) = normalize_vehicle_number(&ascii) {
+                if norm != vehicle_number_norm && !extra_plates_norm.contains(&norm) {
+                    extra_plates_norm.push(norm);
+                }
+            }
+            if let Some(canon) = canonical_normalized_key(&ascii) {
+                if canon != canonical_plate
+                    && canon != vehicle_number_norm
+                    && !extra_plates_norm.contains(&canon)
+                {
+                    extra_plates_norm.push(canon);
+                }
+            }
+        }
         let vehicle_type = extract_bill_vehicle_type(inner)
             .unwrap_or_default()
             .to_string();
@@ -484,6 +544,9 @@ impl ProjectedReceipt {
             vehicle_id,
             vehicle_number,
             vehicle_number_norm,
+            canonical_plate,
+            extra_vehicle_ids,
+            extra_plates_norm,
             vehicle_type,
             vehicle_type_norm,
             customer_name,
@@ -520,15 +583,17 @@ impl ProjectedReceipt {
 
 #[derive(Debug, Clone, Default)]
 pub struct ReportIndex {
-    pub receipts: BTreeMap<i32, Arc<ProjectedReceipt>>,
-    pub by_payment_date: BTreeMap<NaiveDate, BTreeSet<i32>>,
-    pub by_billing_date: BTreeMap<NaiveDate, BTreeSet<i32>>,
-    pub by_period_end: BTreeMap<NaiveDate, BTreeSet<i32>>,
-    pub by_fiscal_year: HashMap<Box<str>, BTreeSet<i32>>,
-    pub by_branch_lower: HashMap<Box<str>, BTreeSet<i32>>,
-    pub by_sangh_branch_slug: HashMap<Box<str>, BTreeSet<i32>>,
-    pub by_fee_head_id: HashMap<Box<str>, BTreeSet<i32>>,
-    pub by_vehicle_norm: HashMap<Box<str>, BTreeSet<i32>>,
+    pub receipts: HashMap<i32, Arc<ProjectedReceipt>>,
+    pub by_payment_date: BTreeMap<NaiveDate, Vec<i32>>,
+    pub by_billing_date: BTreeMap<NaiveDate, Vec<i32>>,
+    pub by_period_end: BTreeMap<NaiveDate, Vec<i32>>,
+    pub by_fiscal_year: HashMap<Box<str>, Vec<i32>>,
+    pub by_branch_lower: HashMap<Box<str>, Vec<i32>>,
+    pub by_sangh_branch_slug: HashMap<Box<str>, Vec<i32>>,
+    pub by_fee_head_id: HashMap<Box<str>, Vec<i32>>,
+    pub by_vehicle_norm: HashMap<Box<str>, Vec<i32>>,
+    pub by_vehicle_id: HashMap<Box<str>, Vec<i32>>,
+    pub by_canonical_plate: HashMap<Box<str>, Vec<i32>>,
     pub fee_heads_by_fy: HashMap<Box<str>, Vec<FeeHeadDef>>,
     pub all_fee_heads: Vec<FeeHeadDef>,
     pub category_lookup: VehicleCategoryLookup,
@@ -540,43 +605,95 @@ pub struct ReportIndex {
     pub all_fiscal_years: Vec<String>,
 }
 
-fn push_set_idx(map: &mut HashMap<Box<str>, BTreeSet<i32>>, key: &str, id: i32) {
-    if key.is_empty() {
-        return;
-    }
-    if let Some(set) = map.get_mut(key) {
-        set.insert(id);
-    } else {
-        let mut set = BTreeSet::new();
-        set.insert(id);
-        map.insert(key.into(), set);
+#[inline]
+fn push_sorted_vec(vec: &mut Vec<i32>, id: i32) {
+    if vec.last().is_none_or(|&last| id > last) {
+        vec.push(id);
+    } else if let Err(pos) = vec.binary_search(&id) {
+        vec.insert(pos, id);
     }
 }
 
-fn remove_set_idx(map: &mut HashMap<Box<str>, BTreeSet<i32>>, key: &str, id: i32) {
-    if let Some(set) = map.get_mut(key) {
-        set.remove(&id);
-        if set.is_empty() {
+#[inline]
+fn remove_sorted_vec(vec: &mut Vec<i32>, id: i32) {
+    if let Ok(pos) = vec.binary_search(&id) {
+        vec.remove(pos);
+    }
+}
+
+fn push_set_idx(map: &mut HashMap<Box<str>, Vec<i32>>, key: &str, id: i32) {
+    if key.is_empty() {
+        return;
+    }
+    if let Some(vec) = map.get_mut(key) {
+        push_sorted_vec(vec, id);
+    } else {
+        map.insert(key.into(), vec![id]);
+    }
+}
+
+fn remove_set_idx(map: &mut HashMap<Box<str>, Vec<i32>>, key: &str, id: i32) {
+    if let Some(vec) = map.get_mut(key) {
+        remove_sorted_vec(vec, id);
+        if vec.is_empty() {
             map.remove(key);
         }
     }
 }
 
-fn push_date_idx(map: &mut BTreeMap<NaiveDate, BTreeSet<i32>>, date: Option<NaiveDate>, id: i32) {
+fn push_date_idx(map: &mut BTreeMap<NaiveDate, Vec<i32>>, date: Option<NaiveDate>, id: i32) {
     if let Some(d) = date {
-        map.entry(d).or_default().insert(id);
+        let vec = map.entry(d).or_default();
+        push_sorted_vec(vec, id);
     }
 }
 
-fn remove_date_idx(map: &mut BTreeMap<NaiveDate, BTreeSet<i32>>, date: Option<NaiveDate>, id: i32) {
+fn remove_date_idx(map: &mut BTreeMap<NaiveDate, Vec<i32>>, date: Option<NaiveDate>, id: i32) {
     if let Some(d) = date {
-        if let Some(set) = map.get_mut(&d) {
-            set.remove(&id);
-            if set.is_empty() {
+        if let Some(vec) = map.get_mut(&d) {
+            remove_sorted_vec(vec, id);
+            if vec.is_empty() {
                 map.remove(&d);
             }
         }
     }
+}
+
+fn retain_sorted_intersection(acc: &mut Vec<i32>, other: &[i32]) {
+    if acc.is_empty() || other.is_empty() {
+        acc.clear();
+        return;
+    }
+    if acc.len().saturating_mul(8) < other.len() {
+        let mut slice = other;
+        acc.retain(|id| match slice.binary_search(id) {
+            Ok(pos) => {
+                slice = &slice[pos + 1..];
+                true
+            }
+            Err(pos) => {
+                slice = &slice[pos..];
+                false
+            }
+        });
+        return;
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut write = 0usize;
+    while i < acc.len() && j < other.len() {
+        match acc[i].cmp(&other[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                acc[write] = acc[i];
+                write += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    acc.truncate(write);
 }
 
 impl ReportIndex {
@@ -609,12 +726,21 @@ impl ReportIndex {
             }
         }
         push_set_idx(&mut self.by_vehicle_norm, &arc.vehicle_number_norm, id);
+        for extra_p in &arc.extra_plates_norm {
+            push_set_idx(&mut self.by_vehicle_norm, extra_p, id);
+            push_set_idx(&mut self.by_canonical_plate, extra_p, id);
+        }
+        if !arc.canonical_plate.is_empty() {
+            push_set_idx(&mut self.by_canonical_plate, &arc.canonical_plate, id);
+        }
         if !arc.vehicle_id.is_empty() {
-            push_set_idx(
-                &mut self.by_vehicle_norm,
-                &arc.vehicle_id.to_ascii_lowercase(),
-                id,
-            );
+            let vid_lower = arc.vehicle_id.to_ascii_lowercase();
+            push_set_idx(&mut self.by_vehicle_norm, &vid_lower, id);
+            let vid_norm = normalize_ascii_digits(arc.vehicle_id.trim()).to_ascii_lowercase();
+            push_set_idx(&mut self.by_vehicle_id, &vid_norm, id);
+        }
+        for extra_vid in &arc.extra_vehicle_ids {
+            push_set_idx(&mut self.by_vehicle_id, extra_vid, id);
         }
         for item in &arc.items {
             if !item.fee_head_id.is_empty() {
@@ -642,18 +768,79 @@ impl ReportIndex {
             }
         }
         remove_set_idx(&mut self.by_vehicle_norm, &old.vehicle_number_norm, bill_id);
+        for extra_p in &old.extra_plates_norm {
+            remove_set_idx(&mut self.by_vehicle_norm, extra_p, bill_id);
+            remove_set_idx(&mut self.by_canonical_plate, extra_p, bill_id);
+        }
+        if !old.canonical_plate.is_empty() {
+            remove_set_idx(&mut self.by_canonical_plate, &old.canonical_plate, bill_id);
+        }
         if !old.vehicle_id.is_empty() {
-            remove_set_idx(
-                &mut self.by_vehicle_norm,
-                &old.vehicle_id.to_ascii_lowercase(),
-                bill_id,
-            );
+            let vid_lower = old.vehicle_id.to_ascii_lowercase();
+            remove_set_idx(&mut self.by_vehicle_norm, &vid_lower, bill_id);
+            let vid_norm = normalize_ascii_digits(old.vehicle_id.trim()).to_ascii_lowercase();
+            remove_set_idx(&mut self.by_vehicle_id, &vid_norm, bill_id);
+        }
+        for extra_vid in &old.extra_vehicle_ids {
+            remove_set_idx(&mut self.by_vehicle_id, extra_vid, bill_id);
         }
         for item in &old.items {
             if !item.fee_head_id.is_empty() {
                 remove_set_idx(&mut self.by_fee_head_id, &item.fee_head_id, bill_id);
             }
         }
+    }
+
+    /// Returns deduplicated, ascending receipt IDs matching any of the supplied vehicle keys
+    /// across `by_vehicle_id`, `by_vehicle_norm`, and `by_canonical_plate`.
+    pub fn receipt_ids_for_vehicle_keys(
+        &self,
+        vehicle_ids: &HashSet<String>,
+        db_ids: &HashSet<i32>,
+        plates_norm_or_canon: &HashSet<String>,
+    ) -> Vec<i32> {
+        let mut out: Vec<i32> = Vec::new();
+        for vid in vehicle_ids {
+            let t = vid.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Some(ids) = self.by_vehicle_id.get(t) {
+                out.extend_from_slice(ids);
+            }
+            let lower = normalize_ascii_digits(t).to_ascii_lowercase();
+            if lower != t {
+                if let Some(ids) = self.by_vehicle_id.get(lower.as_str()) {
+                    out.extend_from_slice(ids);
+                }
+            }
+            if let Some(ids) = self.by_vehicle_norm.get(lower.as_str()) {
+                out.extend_from_slice(ids);
+            }
+        }
+        for &db_id in db_ids {
+            let db_str = db_id.to_string();
+            if let Some(ids) = self.by_vehicle_id.get(db_str.as_str()) {
+                out.extend_from_slice(ids);
+            }
+            if let Some(ids) = self.by_vehicle_norm.get(db_str.as_str()) {
+                out.extend_from_slice(ids);
+            }
+        }
+        for plate in plates_norm_or_canon {
+            if plate.is_empty() {
+                continue;
+            }
+            if let Some(ids) = self.by_vehicle_norm.get(plate.as_str()) {
+                out.extend_from_slice(ids);
+            }
+            if let Some(ids) = self.by_canonical_plate.get(plate.as_str()) {
+                out.extend_from_slice(ids);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     fn candidate_slices<'a>(
@@ -663,20 +850,20 @@ impl ReportIndex {
         branch_lower: Option<&str>,
         fee_head_id: Option<&str>,
         vehicle_key: Option<&str>,
-    ) -> Option<Vec<Cow<'a, BTreeSet<i32>>>> {
-        let mut sets: Vec<Cow<'a, BTreeSet<i32>>> = Vec::with_capacity(5);
-        static EMPTY_SET: std::sync::OnceLock<BTreeSet<i32>> = std::sync::OnceLock::new();
-        let empty = || EMPTY_SET.get_or_init(BTreeSet::new);
+    ) -> Option<Vec<Cow<'a, [i32]>>> {
+        let mut sets: Vec<Cow<'a, [i32]>> = Vec::with_capacity(5);
+        const EMPTY_SLICE: &[i32] = &[];
 
         if let Some(raw_t) = tenant_sangh_branch.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut single: Option<&BTreeSet<i32>> = None;
-            let mut tenant_union: Option<BTreeSet<i32>> = None;
-            let mut push_slice = |s: &'a BTreeSet<i32>| {
+            let mut single: Option<&[i32]> = None;
+            let mut tenant_union: Option<Vec<i32>> = None;
+            let mut push_slice = |s: &'a [i32]| {
                 if let Some(ref mut u) = tenant_union {
-                    u.extend(s.iter().copied());
+                    u.extend_from_slice(s);
                 } else if let Some(first) = single {
-                    let mut u = first.clone();
-                    u.extend(s.iter().copied());
+                    let mut u = Vec::with_capacity(first.len() + s.len());
+                    u.extend_from_slice(first);
+                    u.extend_from_slice(s);
                     tenant_union = Some(u);
                 } else {
                     single = Some(s);
@@ -686,20 +873,22 @@ impl ReportIndex {
                 let slug = normalize_tenant_slug(&tok);
                 if !slug.is_empty() {
                     if let Some(s) = self.by_sangh_branch_slug.get(slug.as_str()) {
-                        push_slice(s);
+                        push_slice(s.as_slice());
                     }
                     // Legacy bills may match by branch_name_lower when sangh_branch column was empty
                     if let Some(s) = self.by_branch_lower.get(normalize_key(&tok).as_str()) {
-                        push_slice(s);
+                        push_slice(s.as_slice());
                     }
                 }
             }
-            if let Some(u) = tenant_union {
+            if let Some(mut u) = tenant_union {
+                u.sort_unstable();
+                u.dedup();
                 sets.push(Cow::Owned(u));
             } else if let Some(s) = single {
                 sets.push(Cow::Borrowed(s));
             } else {
-                sets.push(Cow::Borrowed(empty()));
+                sets.push(Cow::Borrowed(EMPTY_SLICE));
             }
         }
 
@@ -707,56 +896,76 @@ impl ReportIndex {
             let s = self
                 .by_fiscal_year
                 .get(canonical_fiscal_year_short(fy).as_str())
-                .unwrap_or_else(empty);
+                .map_or(EMPTY_SLICE, Vec::as_slice);
             sets.push(Cow::Borrowed(s));
         }
 
         if let Some(bl) = branch_lower.map(str::trim).filter(|s| !s.is_empty()) {
-            let s = self.by_branch_lower.get(bl).unwrap_or_else(empty);
+            let s = self
+                .by_branch_lower
+                .get(bl)
+                .map_or(EMPTY_SLICE, Vec::as_slice);
             sets.push(Cow::Borrowed(s));
         }
 
         if let Some(fhid) = fee_head_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let s = self.by_fee_head_id.get(fhid).unwrap_or_else(empty);
+            let s = self
+                .by_fee_head_id
+                .get(fhid)
+                .map_or(EMPTY_SLICE, Vec::as_slice);
             sets.push(Cow::Borrowed(s));
         }
 
         if let Some(vk) = vehicle_key.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut single: Option<&BTreeSet<i32>> = None;
-            let mut v_union: Option<BTreeSet<i32>> = None;
-            let mut push_slice = |s: &'a BTreeSet<i32>| {
+            let mut single: Option<&[i32]> = None;
+            let mut v_union: Option<Vec<i32>> = None;
+            let mut push_slice = |s: &'a [i32]| {
                 if let Some(ref mut u) = v_union {
-                    u.extend(s.iter().copied());
+                    u.extend_from_slice(s);
                 } else if let Some(first) = single {
-                    let mut u = first.clone();
-                    u.extend(s.iter().copied());
+                    let mut u = Vec::with_capacity(first.len() + s.len());
+                    u.extend_from_slice(first);
+                    u.extend_from_slice(s);
                     v_union = Some(u);
                 } else {
                     single = Some(s);
                 }
             };
             if let Some(s) = self.by_vehicle_norm.get(vk) {
-                push_slice(s);
+                push_slice(s.as_slice());
             }
-            let vk_lower = vk.to_ascii_lowercase();
+            if let Some(s) = self.by_canonical_plate.get(vk) {
+                push_slice(s.as_slice());
+            }
+            let vk_lower = normalize_ascii_digits(vk).to_ascii_lowercase();
             if vk_lower != vk {
                 if let Some(s) = self.by_vehicle_norm.get(vk_lower.as_str()) {
-                    push_slice(s);
+                    push_slice(s.as_slice());
                 }
+            }
+            if let Some(s) = self.by_vehicle_id.get(vk_lower.as_str()) {
+                push_slice(s.as_slice());
             }
             if let Some(norm) = normalize_vehicle_number(vk) {
                 if norm != vk && norm != vk_lower {
                     if let Some(s) = self.by_vehicle_norm.get(norm.as_str()) {
-                        push_slice(s);
+                        push_slice(s.as_slice());
                     }
                 }
             }
-            if let Some(u) = v_union {
+            if let Some(canon) = canonical_normalized_key(vk) {
+                if let Some(s) = self.by_canonical_plate.get(canon.as_str()) {
+                    push_slice(s.as_slice());
+                }
+            }
+            if let Some(mut u) = v_union {
+                u.sort_unstable();
+                u.dedup();
                 sets.push(Cow::Owned(u));
             } else if let Some(s) = single {
                 sets.push(Cow::Borrowed(s));
             } else {
-                sets.push(Cow::Borrowed(empty()));
+                sets.push(Cow::Borrowed(EMPTY_SLICE));
             }
         }
 
@@ -779,29 +988,17 @@ impl ReportIndex {
         fee_head_id: Option<&str>,
         vehicle_key: Option<&str>,
     ) -> Option<BTreeSet<i32>> {
-        let sets = self.candidate_slices(
+        self.candidate_ids_vec(
             tenant_sangh_branch,
             fiscal_year_canonical,
             branch_lower,
             fee_head_id,
             vehicle_key,
-        )?;
-        let mut iter = sets.into_iter();
-        let first = iter.next()?;
-        if first.is_empty() {
-            return Some(BTreeSet::new());
-        }
-        let mut acc = first.into_owned();
-        for other in iter {
-            if acc.is_empty() {
-                break;
-            }
-            acc.retain(|id| other.contains(id));
-        }
-        Some(acc)
+        )
+        .map(|v| v.into_iter().collect())
     }
 
-    /// Computes a sorted `Vec<i32>` of candidate bill IDs without constructing a `BTreeSet` on the heap.
+    /// Computes a sorted `Vec<i32>` of candidate bill IDs using zero-overhead sorted slice intersection.
     pub fn candidate_ids_vec(
         &self,
         tenant_sangh_branch: Option<&str>,
@@ -822,12 +1019,12 @@ impl ReportIndex {
         if first.is_empty() {
             return Some(Vec::new());
         }
-        let mut acc: Vec<i32> = first.iter().copied().collect();
+        let mut acc = first.into_owned();
         for other in iter {
             if acc.is_empty() {
                 break;
             }
-            acc.retain(|id| other.contains(id));
+            retain_sorted_intersection(&mut acc, &other);
         }
         Some(acc)
     }

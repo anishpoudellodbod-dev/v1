@@ -85,6 +85,9 @@ pub struct MahasangActiveContext<'a> {
     pub active_db_ids: Option<HashSet<i32>>,
     pub active_vehicle_ids: Option<HashSet<String>>,
     pub active_plates: Option<HashSet<String>>,
+    pub active_db_ids_ref: Option<&'a HashSet<i32>>,
+    pub active_vehicle_ids_ref: Option<&'a HashSet<String>>,
+    pub active_plates_ref: Option<&'a HashSet<String>>,
     pub effective_fiscal_year: Option<String>,
     pub latest_plate_index: Option<&'a VehicleHistoryLatestNumberIndex>,
     pub valid_bill_cache_by_db_id: Option<&'a HashMap<i32, String>>,
@@ -316,28 +319,38 @@ pub fn build_mahasang_rows_with_context(
         .unwrap_or_else(|| raw_plate_candidate.to_string());
 
         if let (Some(a_db), Some(a_vids), Some(a_plates)) = (
-            ctx.active_db_ids.as_ref(),
-            ctx.active_vehicle_ids.as_ref(),
-            ctx.active_plates.as_ref(),
+            ctx.active_db_ids_ref.or(ctx.active_db_ids.as_ref()),
+            ctx.active_vehicle_ids_ref.or(ctx.active_vehicle_ids.as_ref()),
+            ctx.active_plates_ref.or(ctx.active_plates.as_ref()),
         ) {
+            let receipt_plate_in_active = (!r.vehicle_number_norm.is_empty()
+                && a_plates.contains(&r.vehicle_number_norm))
+                || (!r.canonical_plate.is_empty() && a_plates.contains(&r.canonical_plate));
             let is_active = target_db_id.is_some_and(|id| a_db.contains(&id))
                 || target_vid.is_some_and(|v| a_vids.contains(v))
                 || (!r.vehicle_id.is_empty() && a_vids.contains(&r.vehicle_id))
                 || (!curr_vnum.is_empty() && plate_in_set(&curr_vnum, a_plates))
                 || (!raw_plate_candidate.is_empty()
+                    && raw_plate_candidate != curr_vnum
                     && plate_in_set(raw_plate_candidate, a_plates))
-                || (!r.vehicle_number.is_empty() && plate_in_set(&r.vehicle_number, a_plates));
+                || receipt_plate_in_active;
             if !is_active {
                 continue;
             }
         }
 
-        let curr_norm = normalize_vehicle_number(&curr_vnum);
+        let curr_norm = if curr_vnum == r.vehicle_number && !r.vehicle_number_norm.is_empty() {
+            Some(r.vehicle_number_norm.clone())
+        } else {
+            normalize_vehicle_number(&curr_vnum)
+        };
+        let receipt_norm =
+            (!r.vehicle_number_norm.is_empty()).then_some(r.vehicle_number_norm.as_str());
         let (prev_vnum, resolved_vt, resolved_owner, resolved_phone) =
             if let Some(res) = resolved {
                 let target = res.target;
                 let prev_num = if !r.vehicle_number.is_empty()
-                    && normalize_vehicle_number(&r.vehicle_number) != curr_norm
+                    && receipt_norm != curr_norm.as_deref()
                 {
                     r.vehicle_number.clone()
                 } else {
@@ -367,7 +380,7 @@ pub fn build_mahasang_rows_with_context(
                 (prev_num, vt, owner, phone)
             } else {
                 let prev_num = if !r.vehicle_number.is_empty()
-                    && normalize_vehicle_number(&r.vehicle_number) != curr_norm
+                    && receipt_norm != curr_norm.as_deref()
                 {
                     r.vehicle_number.clone()
                 } else {
@@ -387,7 +400,12 @@ pub fn build_mahasang_rows_with_context(
             };
 
         if let Some(ref set) = vt_set {
-            if !set.contains(&normalize_key(&resolved_vt)) {
+            let vt_norm_cow = if resolved_vt == r.vehicle_type && !r.vehicle_type_norm.is_empty() {
+                std::borrow::Cow::Borrowed(r.vehicle_type_norm.as_str())
+            } else {
+                std::borrow::Cow::Owned(normalize_key(&resolved_vt))
+            };
+            if !set.contains(vt_norm_cow.as_ref()) {
                 continue;
             }
         }
@@ -399,6 +417,8 @@ pub fn build_mahasang_rows_with_context(
 
         let dedup_key = if let Some(db_id) = target_db_id {
             format!("db:{db_id}")
+        } else if curr_vnum == r.vehicle_number && !r.canonical_plate.is_empty() {
+            format!("plate:{}", r.canonical_plate)
         } else if let Some(canon) = canonical_normalized_key(&curr_vnum) {
             format!("plate:{canon}")
         } else if let Some(norm) = curr_norm {

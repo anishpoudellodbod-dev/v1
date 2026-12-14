@@ -6,7 +6,8 @@ use actix_web::{web, HttpRequest, HttpResponse};
 pub use narayani_analytics::members::*;
 use narayani_date::{Date, FiscalYearDateRange};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardMemberRows {
@@ -91,11 +92,76 @@ fn member_source_key(res: &crate::resource::DatabaseResource) -> (i32, String, S
     (id, vid, vnum)
 }
 
+type DashboardMemberRowsCacheKey = (u64, String, String, (i32, i32, i32), usize, String, usize);
+static DASHBOARD_MEMBER_ROWS_CACHE: OnceLock<
+    RwLock<HashMap<DashboardMemberRowsCacheKey, Arc<DashboardMemberRows>>>,
+> = OnceLock::new();
+
+async fn dashboard_member_rows_cache_key(
+    query: &DashboardQuery,
+    req: &HttpRequest,
+    s_data: &Arc<ServerData>,
+    db_vehicles_len: usize,
+) -> DashboardMemberRowsCacheKey {
+    let cache = s_data.cache.read().await;
+    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+        req,
+        &cache,
+        query.requested_sangh_branch(),
+    );
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::SettingResource,
+        ResourceName::BillingRuleResource,
+        ResourceName::BillResource,
+        ResourceName::VehicleResource,
+        ResourceName::MemberResource,
+        ResourceName::VehicleHistoryResource,
+        ResourceName::VehicleCategoryResource,
+        ResourceName::BranchResource,
+    ]);
+    let today = crate::dashboard_statistics::current_date();
+    (
+        cache.instance_id(),
+        format!("{tenant_ctx:?}"),
+        format!("{query:?}"),
+        (today.date.year, today.date.month, today.date.day),
+        db_vehicles_len,
+        ver_fp,
+        cache.member_number_assignments.len(),
+    )
+}
+
 async fn load_members_for_query(
     query: &DashboardQuery,
     req: &HttpRequest,
     s_data: &Arc<ServerData>,
-) -> DashboardMemberRows {
+) -> Arc<DashboardMemberRows> {
+    crate::views::ensure_cache_buckets_loaded(
+        s_data,
+        &[
+            ResourceName::SettingResource,
+            ResourceName::BillingRuleResource,
+            ResourceName::BillResource,
+            ResourceName::VehicleResource,
+            ResourceName::MemberResource,
+            ResourceName::VehicleHistoryResource,
+            ResourceName::VehicleCategoryResource,
+            ResourceName::BranchResource,
+        ],
+    )
+    .await;
+    crate::views::ensure_reports_fresh_if_needed(s_data).await;
+    crate::views::ensure_all_billed_member_numbers_assigned(s_data).await;
+
+    let db_vehicles = get_cached_db_vehicles(s_data).await;
+    let key = dashboard_member_rows_cache_key(query, req, s_data, db_vehicles.len()).await;
+    let lock = DASHBOARD_MEMBER_ROWS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = lock.read() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+
     let ctx = load_enrichment_context(query, req, s_data).await;
     let mut combined_sources: Vec<crate::resource::DatabaseResource> =
         Vec::with_capacity(ctx.total_users.len() + ctx.scoped_displaced.len());
@@ -145,7 +211,7 @@ async fn load_members_for_query(
     let inactive_year = project_bucket(&ctx.inactive_year);
     let total_inactive_users = inactive_year.clone();
 
-    DashboardMemberRows {
+    let arc = Arc::new(DashboardMemberRows {
         fiscal_year: ctx.buckets.fiscal_year.clone(),
         fiscal_year_range: ctx.buckets.fiscal_year_range.clone(),
         total_users,
@@ -155,7 +221,14 @@ async fn load_members_for_query(
         inactive_year,
         total_inactive_users,
         date: ctx.buckets.date.clone(),
+    });
+    if let Ok(mut guard) = lock.write() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&arc));
     }
+    arc
 }
 
 fn normalize_path_fy(path: web::Path<String>) -> Option<String> {
@@ -253,19 +326,18 @@ async fn respond_member_list(
         );
     }
 
-    let ctx = load_enrichment_context(query, req, s_data).await;
-    let sources = match kind {
-        MemberBucketKind::Total => &ctx.total_users,
-        MemberBucketKind::Active => &ctx.total_active_users,
-        MemberBucketKind::New => &ctx.new_users,
-        MemberBucketKind::Displaced => &ctx.scoped_displaced,
-        MemberBucketKind::Inactive => &ctx.inactive_year,
-    };
-
     let page_q = web::Query::<MemberPaginationQuery>::from_query(req.query_string())
         .map(|q| q.into_inner())
         .unwrap_or_default();
     if page_q.page.is_some() || page_q.page_size.is_some() {
+        let ctx = load_enrichment_context(query, req, s_data).await;
+        let sources = match kind {
+            MemberBucketKind::Total => &ctx.total_users,
+            MemberBucketKind::Active => &ctx.total_active_users,
+            MemberBucketKind::New => &ctx.new_users,
+            MemberBucketKind::Displaced => &ctx.scoped_displaced,
+            MemberBucketKind::Inactive => &ctx.inactive_year,
+        };
         let total = sources.len();
         let page = page_q.page.unwrap_or(1).max(1);
         let page_size = page_q.page_size.unwrap_or(50).clamp(1, 500);
@@ -276,8 +348,15 @@ async fn respond_member_list(
         return crate::http_cache::json_response_with_etag(req, &etag, &rows);
     }
 
-    let rows = crate::views::materialize_member_rows(s_data, &ctx, sources, false).await;
-    crate::http_cache::json_response_with_etag(req, &etag, &rows)
+    let members = load_members_for_query(query, req, s_data).await;
+    let rows = match kind {
+        MemberBucketKind::Total => &members.total_users,
+        MemberBucketKind::Active => &members.total_active_users,
+        MemberBucketKind::New => &members.new_users,
+        MemberBucketKind::Displaced => &members.displaced_users,
+        MemberBucketKind::Inactive => &members.inactive_year,
+    };
+    crate::http_cache::json_response_with_etag(req, &etag, rows)
 }
 
 async fn respond_members_all(
@@ -318,7 +397,7 @@ async fn respond_members_all(
     }
 
     let members = load_members_for_query(&query, &req, &s_data).await;
-    crate::http_cache::json_response_with_etag(&req, &etag, &members)
+    crate::http_cache::json_response_with_etag(&req, &etag, &*members)
 }
 
 pub async fn get_members(

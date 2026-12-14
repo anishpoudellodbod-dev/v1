@@ -1422,10 +1422,26 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
     req_branch: Option<&str>,
 ) -> Result<(Option<&'a DatabaseResource>, Option<String>), String> {
     let matched_vehicle = if !v_id.is_empty() || !v_norm.is_empty() {
-        cache
-            .cache
-            .get(&ResourceName::VehicleResource)
-            .and_then(|m| {
+        let vid_opt = (!v_id.trim().is_empty()).then_some(v_id.trim());
+        let vnorm_opt = (!v_norm.trim().is_empty()).then_some(v_norm.trim());
+        let indexed_hit = if let Some(expected) = req_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            cache
+                .find_vehicle_indexed(Some(expected), vid_opt, vnorm_opt)
+                .filter(|res| {
+                    res.sangh_branch.as_deref().is_some_and(|b| {
+                        narayani_core::sangh_branch_list_matches(b, expected)
+                    }) || res
+                        .inner_content
+                        .as_ref()
+                        .is_some_and(|inner| vehicle_has_sangh_branch(inner, expected))
+                })
+        } else {
+            None
+        };
+        if indexed_hit.is_some() {
+            indexed_hit
+        } else {
+            cache.cache.get(&ResourceName::VehicleResource).and_then(|m| {
                 if let Some(expected) = req_branch.map(str::trim).filter(|s| !s.is_empty()) {
                     let branch_specific = find_matching_vehicle(
                         m.values().filter(|res| {
@@ -1446,6 +1462,7 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
                 }
                 find_matching_vehicle(m.values(), v_id, v_norm, true)
             })
+        }
     } else {
         None
     };
@@ -6063,8 +6080,23 @@ mod tests {
             let _ = server_io.flush().await;
 
             let mut next_id: i32 = 500;
-            let mut last_query_is_returning = true;
+            let mut stmt_returning: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
+            let mut portal_returning: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
             let mut resp_buf: Vec<u8> = Vec::new();
+
+            let read_cstr_local = |buf: &[u8], pos: &mut usize| -> String {
+                let start = *pos;
+                while *pos < buf.len() && buf[*pos] != 0 {
+                    *pos += 1;
+                }
+                let s = String::from_utf8_lossy(&buf[start..*pos]).to_string();
+                if *pos < buf.len() {
+                    *pos += 1;
+                }
+                s
+            };
 
             loop {
                 let Ok(tag) = server_io.read_u8().await else {
@@ -6081,15 +6113,19 @@ mod tests {
 
                 match tag {
                     b'P' => {
-                        // Parse: check if SQL contains RETURNING
-                        let sql_str = String::from_utf8_lossy(&body);
-                        last_query_is_returning = sql_str.contains("RETURNING");
+                        let mut pos = 0;
+                        let stmt_name = read_cstr_local(&body, &mut pos);
+                        let sql_str = read_cstr_local(&body, &mut pos);
+                        stmt_returning.insert(stmt_name, sql_str.contains("RETURNING"));
                         // ParseComplete ('1', len=4)
                         resp_buf.extend_from_slice(&[b'1', 0, 0, 0, 4]);
                     }
                     b'D' => {
                         if body.first() == Some(&b'S') {
-                            if last_query_is_returning {
+                            let mut pos = 1;
+                            let stmt_name = read_cstr_local(&body, &mut pos);
+                            let is_ret = stmt_returning.get(&stmt_name).copied().unwrap_or(false);
+                            if is_ret {
                                 // ParameterDescription ('t', len=18, count=3, JSONB=3802, JSONB=3802, TEXT=25)
                                 resp_buf.extend_from_slice(&[
                                     b't', 0, 0, 0, 18, 0, 3, 0, 0, 0x0e, 0xda, 0, 0, 0x0e, 0xda,
@@ -6112,11 +6148,19 @@ mod tests {
                         }
                     }
                     b'B' => {
+                        let mut pos = 0;
+                        let portal_name = read_cstr_local(&body, &mut pos);
+                        let stmt_name = read_cstr_local(&body, &mut pos);
+                        let is_ret = stmt_returning.get(&stmt_name).copied().unwrap_or(false);
+                        portal_returning.insert(portal_name, is_ret);
                         // BindComplete ('2', len=4)
                         resp_buf.extend_from_slice(&[b'2', 0, 0, 0, 4]);
                     }
                     b'E' => {
-                        if last_query_is_returning {
+                        let mut pos = 0;
+                        let portal_name = read_cstr_local(&body, &mut pos);
+                        let is_ret = portal_returning.get(&portal_name).copied().unwrap_or(false);
+                        if is_ret {
                             next_id += 1;
                             let id_bytes = next_id.to_be_bytes();
                             // DataRow ('D', len=14, cols=1, col_len=4, 4 bytes)

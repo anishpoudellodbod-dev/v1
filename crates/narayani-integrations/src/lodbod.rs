@@ -89,8 +89,14 @@ pub fn should_echo_lodbod_bill_webhook() -> bool {
 }
 
 pub fn resolve_lodbod_webhook_url() -> Option<String> {
-    let base = std::env::var("LODBOD_BASE_URL").ok()?;
-    build_lodbod_webhook_url(&base)
+    for key in ["LODBOD_BASE_URL", "LODBOD_WEBHOOK_BASE_URL"] {
+        if let Ok(base) = std::env::var(key) {
+            if let Some(url) = build_lodbod_webhook_url(&base) {
+                return Some(url);
+            }
+        }
+    }
+    None
 }
 
 pub fn resolve_lodbod_webhook_token() -> String {
@@ -98,6 +104,7 @@ pub fn resolve_lodbod_webhook_token() -> String {
         "LODBOD_WEBHOOK_SERVICE_TOKEN",
         "LODBOD_WEBHOOK_TOKEN",
         "LODBOD_SERVICE_TOKEN",
+        "DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN",
     ] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
@@ -285,9 +292,11 @@ mod tests {
         {
             let _g = EnvGuard::set(&[
                 ("LODBOD_BASE_URL", Some("https://lb.test/")),
+                ("LODBOD_WEBHOOK_BASE_URL", None),
                 ("LODBOD_WEBHOOK_SERVICE_TOKEN", None),
                 ("LODBOD_WEBHOOK_TOKEN", None),
                 ("LODBOD_SERVICE_TOKEN", None),
+                ("DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN", None),
                 ("ECHO_LODBOD_BILL_WEBHOOK", None),
             ]);
             let cfg = LodbodWebhookConfig::from_env().unwrap();
@@ -297,6 +306,23 @@ mod tests {
             );
             assert_eq!(cfg.service_token, DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN);
             assert!(cfg.echo_lodbod_bill_webhook);
+        }
+        {
+            let _g = EnvGuard::set(&[
+                ("LODBOD_BASE_URL", None),
+                ("LODBOD_WEBHOOK_BASE_URL", Some("https://testapi.lodbod.com/")),
+                ("LODBOD_WEBHOOK_SERVICE_TOKEN", None),
+                ("LODBOD_WEBHOOK_TOKEN", None),
+                ("LODBOD_SERVICE_TOKEN", None),
+                ("DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN", Some("env-default-tok-99")),
+                ("ECHO_LODBOD_BILL_WEBHOOK", None),
+            ]);
+            let cfg = LodbodWebhookConfig::from_env().unwrap();
+            assert_eq!(
+                cfg.url,
+                "https://testapi.lodbod.com/_webhooks/lodbod/billing/payment-updates"
+            );
+            assert_eq!(cfg.service_token, "env-default-tok-99");
         }
         {
             let _g = EnvGuard::set(&[
@@ -448,6 +474,28 @@ mod tests {
             assert_eq!(json_counter["eventType"], "BILLING_PAYMENT_CHANGED");
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             assert!(rx.try_recv().is_err());
+        }
+
+        // Fallback env vars: LODBOD_WEBHOOK_BASE_URL + DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN
+        {
+            let _g = EnvGuard::set(&[
+                ("LODBOD_BASE_URL", None),
+                ("LODBOD_WEBHOOK_BASE_URL", Some(&base_url)),
+                ("LODBOD_WEBHOOK_SERVICE_TOKEN", None),
+                ("LODBOD_WEBHOOK_TOKEN", None),
+                ("LODBOD_SERVICE_TOKEN", None),
+                ("DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN", Some(DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN)),
+                ("ECHO_LODBOD_BILL_WEBHOOK", None),
+            ]);
+            assert!(spawn_lodbod_payment_update(sample_payload(LODBOD_EVENT_PAYMENT_RECORDED), false));
+            let (raw_fb, json_fb) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(raw_fb.starts_with("POST /_webhooks/lodbod/billing/payment-updates "));
+            assert!(raw_fb.contains(&format!("Bearer {DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN}")));
+            assert_eq!(json_fb["eventType"], "BILLING_PAYMENT_RECORDED");
         }
 
         server.abort();

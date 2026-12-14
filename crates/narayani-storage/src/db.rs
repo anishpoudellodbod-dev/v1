@@ -424,7 +424,41 @@ pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String
          EXCEPTION WHEN unique_violation THEN NULL; \
          END $$;".to_string(),
     );
+    statements.push(
+        "CREATE INDEX IF NOT EXISTS idx_audittrailresource_id_desc \
+             ON audittrailresource (id DESC) WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_audittrailresource_category \
+             ON audittrailresource ((inner_content->>'category')) WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_audittrailresource_action \
+             ON audittrailresource ((inner_content->>'action')) WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_audittrailresource_outcome \
+             ON audittrailresource ((inner_content->>'outcome')) WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_audittrailresource_entity \
+             ON audittrailresource ((lower(inner_content->>'resourceName')), (inner_content->>'resourceId'), id DESC) \
+             WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_audittrailresource_branch \
+             ON audittrailresource ((lower(inner_content->'actor'->>'branch'))) \
+             WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_audittrailresource_timestamp \
+             ON audittrailresource ((inner_content->>'timestamp')) WHERE inner_content IS NOT NULL;"
+            .to_string(),
+    );
     statements
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditSqlFilter {
+    pub category: Option<String>,
+    pub action: Option<String>,
+    pub outcome: Option<String>,
+    pub resource: Option<String>,
+    pub resource_id: Option<String>,
+    pub actor: Option<String>,
+    pub role: Option<String>,
+    pub branch: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub search_lower: Option<String>,
 }
 
 impl Database {
@@ -699,6 +733,285 @@ impl Database {
             }
         }
         Ok(resources)
+    }
+
+    /// Queries paginated, newest-first `AuditTrailResource` rows directly from PostgreSQL so
+    /// logs beyond the in-memory `MAX_AUDIT_ENTRIES` cap remain queryable without unbounded RAM.
+    pub async fn query_audit_trail_page(
+        &self,
+        filter: &AuditSqlFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(usize, Vec<DatabaseResource>), DbError> {
+        enum BindVal {
+            Text(String),
+            Int8(i64),
+        }
+
+        let mut clauses: Vec<String> = vec!["inner_content IS NOT NULL".to_string()];
+        let mut binds: Vec<BindVal> = Vec::new();
+        fn push_bind(binds: &mut Vec<BindVal>, v: BindVal) -> usize {
+            binds.push(v);
+            binds.len()
+        }
+
+        if let Some(ref cat) = filter.category {
+            let p = push_bind(&mut binds, BindVal::Text(cat.clone()));
+            clauses.push(format!("inner_content->>'category' = ${p}"));
+        }
+        if let Some(ref act) = filter.action {
+            let p = push_bind(&mut binds, BindVal::Text(act.clone()));
+            clauses.push(format!("inner_content->>'action' = ${p}"));
+        }
+        if let Some(ref out) = filter.outcome {
+            let p = push_bind(&mut binds, BindVal::Text(out.clone()));
+            clauses.push(format!("inner_content->>'outcome' = ${p}"));
+        }
+        if let Some(ref res) = filter.resource {
+            let p = push_bind(&mut binds, BindVal::Text(res.to_ascii_lowercase()));
+            clauses.push(format!(
+                "lower(COALESCE(inner_content->>'resourceName', '')) = ${p}"
+            ));
+        }
+        if let Some(ref rid) = filter.resource_id {
+            let p = push_bind(&mut binds, BindVal::Text(rid.clone()));
+            clauses.push(format!("COALESCE(inner_content->>'resourceId', '') = ${p}"));
+        }
+        if let Some(ref actor) = filter.actor {
+            let p_email = push_bind(&mut binds, BindVal::Text(actor.to_ascii_lowercase()));
+            let p_uid = push_bind(&mut binds, BindVal::Text(actor.clone()));
+            clauses.push(format!(
+                "(lower(COALESCE(inner_content->'actor'->>'email', '')) = ${p_email} \
+                  OR COALESCE(inner_content->'actor'->>'userId', '') = ${p_uid})"
+            ));
+        }
+        if let Some(ref role) = filter.role {
+            let p = push_bind(&mut binds, BindVal::Text(role.to_ascii_lowercase()));
+            clauses.push(format!(
+                "lower(COALESCE(inner_content->'actor'->>'role', '')) = ${p}"
+            ));
+        }
+        if let Some(ref branch) = filter.branch {
+            let p = push_bind(&mut binds, BindVal::Text(branch.to_ascii_lowercase()));
+            clauses.push(format!(
+                "lower(COALESCE(inner_content->'actor'->>'branch', '')) = ${p}"
+            ));
+        }
+        if let Some(ref from) = filter.from {
+            let p = push_bind(&mut binds, BindVal::Text(from.clone()));
+            clauses.push(format!(
+                "COALESCE(inner_content->>'timestamp', '') >= ${p}"
+            ));
+        }
+        if let Some(ref to) = filter.to {
+            let p = push_bind(&mut binds, BindVal::Text(to.clone()));
+            clauses.push(format!(
+                "COALESCE(inner_content->>'timestamp', '') <= ${p}"
+            ));
+        }
+        if let Some(ref needle) = filter.search_lower {
+            let escaped = needle
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let p = push_bind(&mut binds, BindVal::Text(format!("%{escaped}%")));
+            clauses.push(format!(
+                "(COALESCE(inner_content->>'auditId', '') ILIKE ${p} ESCAPE '\\' \
+                  OR COALESCE(inner_content->>'summary', '') ILIKE ${p} ESCAPE '\\' \
+                  OR COALESCE(inner_content->>'resourceName', '') ILIKE ${p} ESCAPE '\\' \
+                  OR COALESCE(inner_content->>'resourceId', '') ILIKE ${p} ESCAPE '\\' \
+                  OR COALESCE(inner_content->'actor'->>'email', '') ILIKE ${p} ESCAPE '\\' \
+                  OR COALESCE(inner_content->'actor'->>'branch', '') ILIKE ${p} ESCAPE '\\' \
+                  OR COALESCE(inner_content->'request'->>'requestId', '') ILIKE ${p} ESCAPE '\\' \
+                  OR COALESCE(inner_content->'request'->>'path', '') ILIKE ${p} ESCAPE '\\')"
+            ));
+        }
+
+        let where_sql = clauses.join(" AND ");
+        let count_sql = format!("SELECT COUNT(*)::BIGINT FROM audittrailresource WHERE {where_sql};");
+        let count_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = binds
+            .iter()
+            .map(|b| match b {
+                BindVal::Text(s) => s as &(dyn tokio_postgres::types::ToSql + Sync),
+                BindVal::Int8(n) => n as &(dyn tokio_postgres::types::ToSql + Sync),
+            })
+            .collect();
+
+        let conn_count = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let count_res = conn_count.client().query(&count_sql[..], &count_refs).await;
+        let count_rows = conn_count.finish(count_res).await?;
+        let total = count_rows
+            .first()
+            .map(|r| r.get::<usize, i64>(0).max(0) as usize)
+            .unwrap_or(0);
+
+        if total == 0 || limit == 0 || offset >= total {
+            return Ok((total, Vec::new()));
+        }
+
+        let p_limit = push_bind(&mut binds, BindVal::Int8(i64::try_from(limit).unwrap_or(100)));
+        let p_offset = push_bind(&mut binds, BindVal::Int8(i64::try_from(offset).unwrap_or(0)));
+        let page_sql = format!(
+            "SELECT id, inner_content, external_content, sangh_branch \
+             FROM audittrailresource \
+             WHERE {where_sql} \
+             ORDER BY id DESC \
+             LIMIT ${p_limit} OFFSET ${p_offset};"
+        );
+        let page_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = binds
+            .iter()
+            .map(|b| match b {
+                BindVal::Text(s) => s as &(dyn tokio_postgres::types::ToSql + Sync),
+                BindVal::Int8(n) => n as &(dyn tokio_postgres::types::ToSql + Sync),
+            })
+            .collect();
+
+        let conn_page = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let page_res = conn_page.client().query(&page_sql[..], &page_refs).await;
+        let rows = conn_page.finish(page_res).await?;
+        let items = rows
+            .into_iter()
+            .map(|r| Self::row_to_resource(ResourceName::AuditTrailResource, &r))
+            .collect();
+        Ok((total, items))
+    }
+
+    /// Queries paginated entity audit timeline directly from PostgreSQL.
+    pub async fn query_audit_entity_history(
+        &self,
+        resource_name: &str,
+        resource_id: &str,
+        limit: usize,
+        offset: usize,
+        ascending: bool,
+    ) -> Result<(usize, Vec<DatabaseResource>), DbError> {
+        let res_lower = resource_name.trim().to_ascii_lowercase();
+        let rid_trimmed = resource_id.trim().to_string();
+
+        let count_sql = "SELECT COUNT(*)::BIGINT \
+                         FROM audittrailresource \
+                         WHERE inner_content IS NOT NULL \
+                           AND lower(COALESCE(inner_content->>'resourceName', '')) = $1 \
+                           AND COALESCE(inner_content->>'resourceId', '') = $2;";
+        let conn_count = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let count_res = conn_count
+            .client()
+            .query(count_sql, &[&res_lower, &rid_trimmed])
+            .await;
+        let count_rows = conn_count.finish(count_res).await?;
+        let total = count_rows
+            .first()
+            .map(|r| r.get::<usize, i64>(0).max(0) as usize)
+            .unwrap_or(0);
+
+        if total == 0 || limit == 0 || offset >= total {
+            return Ok((total, Vec::new()));
+        }
+
+        let order_dir = if ascending { "ASC" } else { "DESC" };
+        let page_sql = format!(
+            "SELECT id, inner_content, external_content, sangh_branch \
+             FROM audittrailresource \
+             WHERE inner_content IS NOT NULL \
+               AND lower(COALESCE(inner_content->>'resourceName', '')) = $1 \
+               AND COALESCE(inner_content->>'resourceId', '') = $2 \
+             ORDER BY id {order_dir} \
+             LIMIT $3 OFFSET $4;"
+        );
+        let limit_i64 = i64::try_from(limit).unwrap_or(100);
+        let offset_i64 = i64::try_from(offset).unwrap_or(0);
+        let conn_page = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let page_res = conn_page
+            .client()
+            .query(&page_sql[..], &[&res_lower, &rid_trimmed, &limit_i64, &offset_i64])
+            .await;
+        let rows = conn_page.finish(page_res).await?;
+        let items = rows
+            .into_iter()
+            .map(|r| Self::row_to_resource(ResourceName::AuditTrailResource, &r))
+            .collect();
+        Ok((total, items))
+    }
+
+    /// Aggregates counts by `(category, action, outcome, resourceName)` directly in PostgreSQL.
+    pub async fn query_audit_summary_rows(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<Vec<(String, String, String, Option<String>, Option<String>, i64)>, DbError> {
+        let mut clauses: Vec<String> = vec!["inner_content IS NOT NULL".to_string()];
+        let mut strings: Vec<String> = Vec::new();
+        let mut next_param = |s: String| -> usize {
+            strings.push(s);
+            strings.len()
+        };
+
+        if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = next_param(b.to_ascii_lowercase());
+            clauses.push(format!(
+                "lower(COALESCE(inner_content->'actor'->>'branch', '')) = ${p}"
+            ));
+        }
+        if let Some(f) = from.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = next_param(f.to_string());
+            clauses.push(format!(
+                "COALESCE(inner_content->>'timestamp', '') >= ${p}"
+            ));
+        }
+        if let Some(t) = to.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = next_param(t.to_string());
+            clauses.push(format!(
+                "COALESCE(inner_content->>'timestamp', '') <= ${p}"
+            ));
+        }
+
+        let sql = format!(
+            "SELECT COALESCE(inner_content->>'category', ''), \
+                    COALESCE(inner_content->>'action', ''), \
+                    COALESCE(inner_content->>'outcome', ''), \
+                    inner_content->>'resourceName', \
+                    MAX(inner_content->>'timestamp'), \
+                    COUNT(*)::BIGINT \
+             FROM audittrailresource \
+             WHERE {} \
+             GROUP BY 1, 2, 3, 4;",
+            clauses.join(" AND ")
+        );
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = strings
+            .iter()
+            .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let res = conn.client().query(&sql[..], &refs).await;
+        let rows = conn.finish(res).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.get::<usize, String>(0),
+                r.get::<usize, String>(1),
+                r.get::<usize, String>(2),
+                r.get::<usize, Option<String>>(3),
+                r.get::<usize, Option<String>>(4),
+                r.get::<usize, i64>(5),
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn count_and_latest_audit_trail(&self) -> Result<(usize, Option<String>), DbError> {
+        let sql = "SELECT COUNT(*)::BIGINT, MAX(inner_content->>'timestamp') \
+                   FROM audittrailresource \
+                   WHERE inner_content IS NOT NULL;";
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let res = conn.client().query(sql, &[]).await;
+        let rows = conn.finish(res).await?;
+        let Some(r) = rows.first() else {
+            return Ok((0, None));
+        };
+        let count = r.get::<usize, i64>(0).max(0) as usize;
+        let latest = r.get::<usize, Option<String>>(1);
+        Ok((count, latest))
     }
 
     fn prepare_external_content_for_create(

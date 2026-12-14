@@ -167,6 +167,15 @@ impl<'a> VehicleIndex<'a> {
         db_vehicles: &[DatabaseResource],
         vehicle_histories: &[&DatabaseResource],
     ) -> Self {
+        let refs: Vec<&DatabaseResource> = db_vehicles.iter().collect();
+        Self::build_with_history_refs(cached_vehicles, &refs, vehicle_histories)
+    }
+
+    pub fn build_with_history_refs(
+        cached_vehicles: &[&'a DatabaseResource],
+        db_vehicles: &[&DatabaseResource],
+        vehicle_histories: &[&DatabaseResource],
+    ) -> Self {
         // Rank newest-first by (createdTime, id) so lowest index in any union component
         // always represents the latest canonical VehicleResource record.
         let mut ranked: Vec<(Option<DateTime<Utc>>, Option<i32>, &'a DatabaseResource)> =
@@ -993,16 +1002,15 @@ fn compute_member_key_buckets<'a>(
     let cached_vehicles: Vec<&DatabaseResource> = cache
         .read_all_scoped(ResourceName::VehicleResource, tenant)
         .unwrap_or_default();
-    let scoped_db_vehicles: Vec<DatabaseResource> = db_vehicles
+    let scoped_db_vehicles: Vec<&DatabaseResource> = db_vehicles
         .iter()
         .filter(|v| tenant.allows_resource(v))
-        .cloned()
         .collect();
     let vehicle_histories: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
 
-    let mut index = VehicleIndex::build_with_history(
+    let mut index = VehicleIndex::build_with_history_refs(
         &cached_vehicles,
         &scoped_db_vehicles,
         &vehicle_histories,
@@ -1011,13 +1019,20 @@ fn compute_member_key_buckets<'a>(
     let settings: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::SettingResource)
         .unwrap_or_default();
-    let mut fy_config = FiscalYearConfig::from_settings(&settings)
-        .with_start_month_day(query.requested_start_month(), query.requested_start_day());
-
-    let billing_rules: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::BillingRuleResource)
-        .unwrap_or_default();
-    fy_config.apply_billing_rules(&billing_rules);
+    let mut fy_config = if !cache.is_reports_dirty()
+        && query.requested_start_month().is_none()
+        && query.requested_start_day().is_none()
+    {
+        cache.derived().fy_config.clone()
+    } else {
+        let mut cfg = FiscalYearConfig::from_settings(&settings)
+            .with_start_month_day(query.requested_start_month(), query.requested_start_day());
+        let billing_rules: Vec<&DatabaseResource> = cache
+            .read_all(ResourceName::BillingRuleResource)
+            .unwrap_or_default();
+        cfg.apply_billing_rules(&billing_rules);
+        cfg
+    };
 
     let custom_range = if query.has_custom_date_range() {
         parse_custom_date_range(query.requested_start_date(), query.requested_end_date())

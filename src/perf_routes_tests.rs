@@ -580,6 +580,7 @@ async fn setup_offline_server(
         {
             cache.upsert_role_policy(pol);
         }
+        cache.set_permissions_hydrated(true);
         for row in s_data
             .db
             .read_all_resource(ResourceName::PermissionResource)
@@ -762,6 +763,11 @@ macro_rules! init_all_routes_service {
                             "/compliance/arrears",
                             web::get().to(views::vehicles_compliance_arrears_handler),
                         ),
+                )
+                .service(
+                    web::scope("/api/v1/users")
+                        .wrap(AuthMiddleware::with_roles(all_staff))
+                        .route("/list", web::get().to(views::users_list_handler)),
                 )
                 .service(
                     web::scope("/api/v1/platform")
@@ -1644,6 +1650,12 @@ async fn test_all_routes_mock_functional_and_perf_report() {
         record_sample(&mut metrics, "POST /api/v1/migrations/run", t0.elapsed().as_nanos());
     }
 
+    check_get!(
+        "GET /api/v1/users/list",
+        "/api/v1/users/list?page=1&pageSize=20",
+        admin_tok
+    );
+
     // 12. File upload & serving (strictly inside isolated tempdir)
     {
         let t0 = Instant::now();
@@ -2006,4 +2018,823 @@ async fn perf_all_routes_sustained_workload() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
     print_perf_report("v1-sustained", &metrics, suite_start.elapsed().as_nanos());
+}
+
+#[actix_web::test]
+#[ignore]
+async fn perf_users_list_sustained() {
+    let mut db_state = build_realistic_mock_state(20, 5, 20, 10);
+
+    for u_idx in 0..500i32 {
+        let uid = 950_000 + u_idx;
+        let t_idx = (u_idx as usize) % TENANTS.len();
+        let (tenant, sangh_code) = TENANTS[t_idx];
+        let base_branch_id = (t_idx as i32) * 10 + 1;
+        let role = match u_idx % 5 {
+            0 => "Admin",
+            1 | 2 => "Operator",
+            _ => "Cashier",
+        };
+        let status = if u_idx % 9 == 0 { "INACTIVE" } else { "ACTIVE" };
+        let email = format!("perfuser{uid}@narayani.test");
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(uid),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": uid.to_string(),
+                    "name": format!("Perf User {:04} ({})", u_idx, sangh_code),
+                    "email": email,
+                    "role": role,
+                    "status": status,
+                    "branchId": base_branch_id.to_string(),
+                    "password": "perf-secret-password",
+                    "sanghBranch": tenant,
+                })),
+                external_content: Some(json!({
+                    "createdTime": format!("2026-10-{:02}T09:00:00Z", (u_idx % 28) + 1)
+                })),
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+    }
+
+    let (s_data, _) = create_offline_mock_server_data_with_state(db_state).await;
+    {
+        let mut cache = s_data.cache.write().await;
+        cache.load_from_db_runtime(&s_data.db).await;
+        cache.ensure_reports_fresh();
+    }
+
+    // Seed 5,000 paired login events (2,500 Audit + 2,500 ActionLog -> 2,500 coalesced logins across 500 users;
+    // plus 2,500 extra audit attempts for full 5,000 login event coverage).
+    let mut audit_batch = Vec::with_capacity(5000);
+    let mut action_batch = Vec::with_capacity(2500);
+    for l_idx in 0..5000i32 {
+        let u_idx = l_idx % 500;
+        let uid = 950_000 + u_idx;
+        let t_idx = (u_idx as usize) % TENANTS.len();
+        let (tenant, _) = TENANTS[t_idx];
+        let day = 1 + ((l_idx / 24) % 28);
+        let hour = (l_idx % 24) as u32;
+        let sec = (l_idx % 60) as u32;
+        let ts = format!("2026-11-{day:02}T{hour:02}:10:{sec:02}.000Z");
+        let status_code = if l_idx % 10 == 0 { 401 } else { 200 };
+        let email = format!("perfuser{uid}@narayani.test");
+        audit_batch.push(audit::AuditTrailEntry {
+            schema_version: audit::AUDIT_SCHEMA_VERSION,
+            audit_id: format!("AUD-PERF-{l_idx}"),
+            timestamp: ts.clone(),
+            category: audit::AuditCategory::Auth,
+            action: audit::AuditAction::Login,
+            outcome: audit::AuditOutcome::from_status_code(status_code),
+            status_code,
+            resource_name: Some("UserResource".to_string()),
+            resource_id: Some(uid.to_string()),
+            actor: audit::AuditActor {
+                email: Some(email.clone()),
+                user_id: Some(uid),
+                role: Some("Admin".to_string()),
+                branch: Some(tenant.to_string()),
+                ip_address: Some("10.1.0.1".to_string()),
+                user_agent: Some("PerfBench/1.0".to_string()),
+            },
+            request: audit::AuditRequestContext {
+                method: Some("POST".to_string()),
+                path: Some("/api/v1/auth/login".to_string()),
+                request_id: None,
+                duration_ms: Some(3),
+            },
+            summary: format!("Perf login {l_idx}"),
+            before_state: None,
+            after_state: None,
+            changes: Vec::new(),
+            metadata: None,
+        });
+        if l_idx % 2 == 0 {
+            action_batch.push(log::ActionLogEntry {
+                id: format!("ACTLOG-PERF-{l_idx}"),
+                action: log::ResourceActionKind::Login,
+                resource_name: Some("UserResource".to_string()),
+                resource_id: Some(uid.to_string()),
+                performed_by: Some(email),
+                user_id: Some(uid),
+                role: Some("Admin".to_string()),
+                performed_at: ts,
+                status_code,
+                success: status_code == 200,
+                duration_ms: 4,
+                details: Some("Perf login action".to_string()),
+                metadata: None,
+            });
+        }
+    }
+    let idx_ref = crate::user_login_index::global_user_login_index();
+    idx_ref.ingest_audit_entries(&audit_batch);
+    idx_ref.ingest_action_log_entries(&action_batch);
+
+    let seq = PERF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "narayani_perf_users_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let upload_cfg = FileUploadConfig::new(&tmp_dir);
+    let app = init_all_routes_service!(s_data, upload_cfg);
+
+    let sa_tok = auth::create_jwt_with_tenant_context(
+        "superadmin@narayani.test",
+        &Roles::SuperAdmin,
+        Some(1),
+        Some("SuperAdmin".to_string()),
+        Some("all".to_string()),
+        None,
+    )
+    .unwrap();
+    let admin_tok = auth::create_jwt_with_tenant_context(
+        "user2@narayani.test",
+        &Roles::Admin,
+        Some(2),
+        Some("Admin".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+    )
+    .unwrap();
+
+    // Warmup + capture ETag for 304 benchmark
+    let warm_resp = web_test::call_service(
+        &app,
+        web_test::TestRequest::get()
+            .uri("/api/v1/users/list?page=1&pageSize=20")
+            .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(warm_resp.status(), StatusCode::OK);
+    let warm_etag = warm_resp
+        .headers()
+        .get(actix_web::http::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let mut metrics: BTreeMap<&'static str, Vec<u128>> = BTreeMap::new();
+    let suite_start = Instant::now();
+
+    // 1. Warm default page (1,500x)
+    for _ in 0..1500 {
+        let t0 = Instant::now();
+        let resp = web_test::call_service(
+            &app,
+            web_test::TestRequest::get()
+                .uri("/api/v1/users/list?page=1&pageSize=20")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        let ns = t0.elapsed().as_nanos();
+        assert_eq!(resp.status(), StatusCode::OK);
+        record_sample(&mut metrics, "GET /users/list (warm default)", ns);
+    }
+
+    // 2. Warm sortBy=lastLogin&sortDir=desc&historyLimit=20 over SuperAdmin 500+ users (1,500x)
+    for _ in 0..1500 {
+        let t0 = Instant::now();
+        let resp = web_test::call_service(
+            &app,
+            web_test::TestRequest::get()
+                .uri("/api/v1/users/list?page=1&pageSize=20&sortBy=lastLogin&sortDir=desc&historyLimit=20")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        let ns = t0.elapsed().as_nanos();
+        assert_eq!(resp.status(), StatusCode::OK);
+        record_sample(&mut metrics, "GET /users/list (warm lastLogin SA)", ns);
+    }
+
+    // 3. Warm ETag 304 (1,000x)
+    for _ in 0..1000 {
+        let t0 = Instant::now();
+        let resp = web_test::call_service(
+            &app,
+            web_test::TestRequest::get()
+                .uri("/api/v1/users/list?page=1&pageSize=20")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .insert_header((actix_web::http::header::IF_NONE_MATCH, warm_etag.as_str()))
+                .to_request(),
+        )
+        .await;
+        let ns = t0.elapsed().as_nanos();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        record_sample(&mut metrics, "GET /users/list (ETag 304)", ns);
+    }
+
+    // 4. Uncached varying queries (1,000 unique search/sort/page combinations -> forces cold compute path)
+    let sort_cols = ["lastLogin", "loginCount", "name", "email", "branch"];
+    for i in 0..1000usize {
+        let page = (i % 10) + 1;
+        let sort = sort_cols[i % sort_cols.len()];
+        let uid_part = 950_000 + (i % 500);
+        let uri = if i % 2 == 0 {
+            format!("/api/v1/users/list?page={page}&pageSize=20&sortBy={sort}&sortDir=desc&q={uid_part}&historyLimit=10")
+        } else {
+            format!("/api/v1/users/list?page={page}&pageSize=20&sortBy={sort}&sortDir=desc&historyLimit=10&_cb={i}")
+        };
+        let t0 = Instant::now();
+        let resp = web_test::call_service(
+            &app,
+            web_test::TestRequest::get()
+                .uri(&uri)
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        let ns = t0.elapsed().as_nanos();
+        assert_eq!(resp.status(), StatusCode::OK);
+        record_sample(&mut metrics, "GET /users/list (uncached varying)", ns);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    print_perf_report("users-list", &metrics, suite_start.elapsed().as_nanos());
+}
+
+#[actix_web::test]
+#[ignore]
+async fn perf_production_scale_read_write_sla() {
+    let mut db_state = build_realistic_mock_state(3_000, 600, 10_000, 800);
+    for i in 1..=10_500i32 {
+        let day = ((i / 380) % 28) + 1;
+        let hour = (i / 60) % 24;
+        let min = i % 60;
+        let entry = audit::AuditTrailEntry {
+            schema_version: audit::AUDIT_SCHEMA_VERSION,
+            audit_id: format!("AUD-PROD-{i}"),
+            timestamp: format!("2026-11-{day:02}T{hour:02}:{min:02}:00Z"),
+            category: if i % 3 == 0 {
+                audit::AuditCategory::Billing
+            } else {
+                audit::AuditCategory::Resource
+            },
+            action: audit::AuditAction::Update,
+            outcome: audit::AuditOutcome::Success,
+            status_code: 200,
+            resource_name: Some("VehicleResource".to_string()),
+            resource_id: Some(format!("{}", (i % 3_000) + 1)),
+            actor: audit::AuditActor {
+                email: Some("admin@narayani.test".to_string()),
+                user_id: Some(2),
+                role: Some("Admin".to_string()),
+                branch: Some("Loadboard sthaniya".to_string()),
+                ip_address: Some("10.0.0.1".to_string()),
+                user_agent: Some("ProdScaleBench/1.0".to_string()),
+            },
+            request: audit::AuditRequestContext::default(),
+            summary: format!("Prod scale audit {i}"),
+            before_state: None,
+            after_state: None,
+            changes: Vec::new(),
+            metadata: None,
+        };
+        db_state.seed(
+            ResourceName::AuditTrailResource,
+            DatabaseResource {
+                id: Some(i),
+                resource_name: Some(ResourceName::AuditTrailResource),
+                inner_content: Some(serde_json::to_value(&entry).unwrap()),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+    }
+
+    let (s_data, _) = create_offline_mock_server_data_with_state(db_state).await;
+    {
+        let mut cache = s_data.cache.write().await;
+        cache.load_from_db_runtime(&s_data.db).await;
+        for pol in permissions::find_all_role_policies_in_db(&s_data.db)
+            .await
+            .unwrap_or_default()
+        {
+            cache.upsert_role_policy(pol);
+        }
+        cache.set_permissions_hydrated(true);
+        for row in s_data
+            .db
+            .read_all_resource(ResourceName::PermissionResource)
+            .await
+            .unwrap_or_default()
+        {
+            if row
+                .inner_content
+                .as_ref()
+                .is_some_and(|inner| !permissions::is_role_permission_payload(inner))
+            {
+                if let Some(id) = row.id {
+                    cache.write(ResourceName::PermissionResource, id, row);
+                }
+            }
+        }
+        cache.ensure_reports_fresh();
+    }
+    audit::init_persistent_audit_trail(s_data.db.clone(), Some(s_data.cache.clone())).await;
+
+    let seq = PERF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "narayani_prod_sla_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let upload_cfg = FileUploadConfig::new(&tmp_dir);
+    let app = init_all_routes_service!(s_data, upload_cfg);
+
+    let sa_tok = auth::create_jwt_with_tenant_context(
+        "superadmin@narayani.test",
+        &Roles::SuperAdmin,
+        Some(1),
+        Some("SuperAdmin".to_string()),
+        Some("all".to_string()),
+        None,
+    )
+    .unwrap();
+    let admin_tok = auth::create_jwt_with_tenant_context(
+        "user2@narayani.test",
+        &Roles::Admin,
+        Some(2),
+        Some("Admin".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+    )
+    .unwrap();
+
+    let mut read_metrics: BTreeMap<&'static str, Vec<u128>> = BTreeMap::new();
+    let mut write_metrics: BTreeMap<&'static str, Vec<u128>> = BTreeMap::new();
+    let suite_start = Instant::now();
+
+    macro_rules! sla_get {
+        ($label:expr, $uri:expr, $tok:expr) => {{
+            // Warm pass
+            let warm_resp = web_test::call_service(
+                &app,
+                web_test::TestRequest::get()
+                    .uri($uri)
+                    .insert_header(("Authorization", format!("Bearer {}", $tok)))
+                    .to_request(),
+            )
+            .await;
+            assert!(
+                warm_resp.status().is_success(),
+                "Warm GET {} -> {}",
+                $uri,
+                warm_resp.status()
+            );
+            for _ in 0..10 {
+                let t0 = Instant::now();
+                let resp = web_test::call_service(
+                    &app,
+                    web_test::TestRequest::get()
+                        .uri($uri)
+                        .insert_header(("Authorization", format!("Bearer {}", $tok)))
+                        .to_request(),
+                )
+                .await;
+                let ns = t0.elapsed().as_nanos();
+                assert!(
+                    resp.status().is_success(),
+                    "GET {} -> {}",
+                    $uri,
+                    resp.status()
+                );
+                record_sample(&mut read_metrics, $label, ns);
+            }
+        }};
+    }
+
+    macro_rules! sla_post {
+        ($label:expr, $uri:expr, $tok:expr, $body:expr) => {{
+            let warm_resp = web_test::call_service(
+                &app,
+                web_test::TestRequest::post()
+                    .uri($uri)
+                    .insert_header(("Authorization", format!("Bearer {}", $tok)))
+                    .set_json($body)
+                    .to_request(),
+            )
+            .await;
+            assert!(
+                warm_resp.status().is_success(),
+                "Warm POST {} -> {}",
+                $uri,
+                warm_resp.status()
+            );
+            for _ in 0..10 {
+                let t0 = Instant::now();
+                let resp = web_test::call_service(
+                    &app,
+                    web_test::TestRequest::post()
+                        .uri($uri)
+                        .insert_header(("Authorization", format!("Bearer {}", $tok)))
+                        .set_json($body)
+                        .to_request(),
+                )
+                .await;
+                let ns = t0.elapsed().as_nanos();
+                assert!(
+                    resp.status().is_success(),
+                    "POST {} -> {}",
+                    $uri,
+                    resp.status()
+                );
+                record_sample(&mut read_metrics, $label, ns);
+            }
+        }};
+    }
+
+    sla_get!(
+        "GET /api/v1/members/list (all)",
+        "/api/v1/members/list?tab=all&fiscalYear=2083/84&page=1&pageSize=20",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/members/list (displaced)",
+        "/api/v1/members/list?tab=displaced&fiscalYear=2083/84&page=1&pageSize=20",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/members/counts",
+        "/api/v1/members/counts?fiscalYear=2083/84",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/members",
+        "/api/v1/members?fiscal_year=2083/84",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/dashboard/statistics",
+        "/api/v1/dashboard/statistics?fiscal_year=2083/84",
+        admin_tok
+    );
+    sla_post!(
+        "POST /api/v1/reports/mahasang",
+        "/api/v1/reports/mahasang",
+        admin_tok,
+        json!({ "fiscalYear": "2083/84", "page": 1, "pageSize": 25 })
+    );
+    sla_get!(
+        "GET /api/v1/reports/member-transactions/search",
+        "/api/v1/reports/member-transactions/search?q=NA-01",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/reports/member-transactions/{k}",
+        "/api/v1/reports/member-transactions/NA-01-KHA-1000",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/bills/by-vehicle",
+        "/api/v1/bills/by-vehicle?vehicleNumber=NA-01-KHA-1000",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/vehicles/list",
+        "/api/v1/vehicles/list?page=1&pageSize=25",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/vehicles/owners",
+        "/api/v1/vehicles/owners?page=1&pageSize=25",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/vehicles/compliance/arrears",
+        "/api/v1/vehicles/compliance/arrears?view=membership&page=1&pageSize=25",
+        admin_tok
+    );
+    sla_post!(
+        "POST /api/v1/tqms/search",
+        "/api/v1/tqms/search",
+        admin_tok,
+        json!({ "page": 1, "page_size": 20, "vehicle_number": "NA-01-KHA-1000" })
+    );
+    sla_get!(
+        "GET /api/v1/access/branches",
+        "/api/v1/access/branches",
+        sa_tok
+    );
+    sla_get!(
+        "GET /api/v1/bootstrap",
+        "/api/v1/bootstrap",
+        admin_tok
+    );
+    {
+        for uid in 2..=11i32 {
+            let (t_name, _) = TENANTS[(uid as usize) % TENANTS.len()];
+            let t_slug = narayani_auth::normalize_tenant_id(t_name);
+            let (r_str, r_enum) = if uid % 3 == 0 {
+                ("Operator", Roles::Operator)
+            } else if uid % 5 == 0 {
+                ("User", Roles::User)
+            } else {
+                ("Admin", Roles::Admin)
+            };
+            let tok = auth::create_jwt_with_tenant_context(
+                &format!("user{uid}@narayani.test"),
+                &r_enum,
+                Some(uid),
+                Some(r_str.to_string()),
+                Some(t_slug),
+                Some(t_name.to_string()),
+            )
+            .unwrap();
+            let t0 = Instant::now();
+            let resp = web_test::call_service(
+                &app,
+                web_test::TestRequest::get()
+                    .uri("/api/v1/bootstrap")
+                    .insert_header(("Authorization", format!("Bearer {tok}")))
+                    .to_request(),
+            )
+            .await;
+            let ns = t0.elapsed().as_nanos();
+            assert_eq!(resp.status(), StatusCode::OK, "cold bootstrap user {uid}");
+            record_sample(&mut read_metrics, "GET /api/v1/bootstrap (cold user)", ns);
+        }
+    }
+    sla_get!(
+        "GET /api/v1/users/list",
+        "/api/v1/users/list?page=1&pageSize=20",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/read/SettingResource/all",
+        "/api/v1/read/SettingResource/all",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/read/BillingEntityResource/all",
+        "/api/v1/read/BillingEntityResource/all",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/read/BranchResource/all",
+        "/api/v1/read/BranchResource/all",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/read/BillResource/all",
+        "/api/v1/read/BillResource/all",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/read/UserResource/all",
+        "/api/v1/read/UserResource/all",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/read/VehicleResource/all",
+        "/api/v1/read/VehicleResource/all",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/read/BillResource/{id}",
+        "/api/v1/read/BillResource/5000",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/search/VehicleResource/isBlacklisted/true/all",
+        "/api/v1/search/VehicleResource/isBlacklisted/true/all",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/search/VehicleResource/VehicleId/36012/20",
+        "/api/v1/search/VehicleResource/VehicleId/36012/20",
+        admin_tok
+    );
+    sla_get!(
+        "GET /api/v1/search/VehicleResource/VehicleNumber/NA-01-KHA-1000/20",
+        "/api/v1/search/VehicleResource/VehicleNumber/NA-01-KHA-1000/20",
+        admin_tok
+    );
+
+    // Audit beyond 10,000 + summary
+    {
+        let warm_audit = web_test::call_service(
+            &app,
+            web_test::TestRequest::get()
+                .uri("/api/v1/audit?offset=10000&limit=20")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(warm_audit.status(), StatusCode::OK);
+        let body: Value = web_test::read_body_json(warm_audit).await;
+        assert!(
+            body["total"].as_u64().unwrap_or(0) >= 10_500,
+            "expected total >= 10500, got {}",
+            body["total"]
+        );
+        assert_eq!(
+            body["items"].as_array().map_or(0, |a| a.len()),
+            20,
+            "expected 20 audit items past 10,000"
+        );
+    }
+    sla_get!(
+        "GET /api/v1/audit (offset=10000)",
+        "/api/v1/audit?offset=10000&limit=20",
+        sa_tok
+    );
+    {
+        let warm_sum = web_test::call_service(
+            &app,
+            web_test::TestRequest::get()
+                .uri("/api/v1/audit/summary")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(warm_sum.status(), StatusCode::OK);
+        let body: Value = web_test::read_body_json(warm_sum).await;
+        assert!(
+            body["totalEntries"].as_u64().unwrap_or(0) >= 10_500,
+            "expected totalEntries >= 10500, got {}",
+            body["totalEntries"]
+        );
+    }
+    sla_get!("GET /api/v1/audit/summary", "/api/v1/audit/summary", sa_tok);
+
+    // Representative write operations (3 iterations each)
+    for iter in 0..3 {
+        let code = format!("LB-SLA-{iter}");
+        let name = format!("SLA Branch {iter}");
+        let t0 = Instant::now();
+        let create_resp = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/create/BranchResource")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .set_json(json!({
+                    "resource_name": "BranchResource",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "inner_content": {
+                        "code": code,
+                        "name": name,
+                        "status": "ACTIVE",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "billingEntityIds": [1]
+                    }
+                }))
+                .to_request(),
+        )
+        .await;
+        let create_ns = t0.elapsed().as_nanos();
+        assert!(
+            create_resp.status().is_success(),
+            "create BranchResource -> {}",
+            create_resp.status()
+        );
+        let created_b: Value = web_test::read_body_json(create_resp).await;
+        record_sample(&mut write_metrics, "POST /api/v1/create/BranchResource", create_ns);
+
+        if let Some(bid) = created_b["id"].as_i64() {
+            let t1 = Instant::now();
+            let upd_resp = web_test::call_service(
+                &app,
+                web_test::TestRequest::put()
+                    .uri(&format!("/api/v1/update/BranchResource/{bid}"))
+                    .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                    .set_json(json!({
+                        "resource_name": "BranchResource",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "inner_content": {
+                            "code": code,
+                            "name": format!("SLA Branch Updated {iter}"),
+                            "status": "ACTIVE",
+                            "sanghBranch": "Loadboard sthaniya",
+                            "billingEntityIds": [1]
+                        }
+                    }))
+                    .to_request(),
+            )
+            .await;
+            let upd_ns = t1.elapsed().as_nanos();
+            assert!(
+                upd_resp.status().is_success(),
+                "update BranchResource -> {}",
+                upd_resp.status()
+            );
+            record_sample(&mut write_metrics, "PUT /api/v1/update/BranchResource/{id}", upd_ns);
+        }
+
+        let w_idx = 12 * (iter + 1);
+        let w_vid = 36000 + w_idx as i32;
+        let w_db_id = 1000 + w_idx as i32;
+        let w_plate = format!("NA-{:02}-KHA-{:04}", (w_idx % 9) + 1, 1000 + w_idx);
+        let t_vupd = Instant::now();
+        let v_upd_resp = web_test::call_service(
+            &app,
+            web_test::TestRequest::put()
+                .uri(&format!("/api/v1/update/VehicleResource/{w_db_id}"))
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(json!({
+                    "resource_name": "VehicleResource",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "inner_content": {
+                        "VehicleId": w_vid,
+                        "VehicleNumber": w_plate,
+                        "NormalizedVehicleNumber": w_plate,
+                        "VehicleType": "Truck 10 wheeler 17 ton",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "isBlacklisted": false,
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{
+                            "Name": format!("Updated Owner {iter}"),
+                            "Phone": "9841000001",
+                            "Address": "Birgunj, Parsa",
+                            "OwnerId": 500 + (w_idx % 45),
+                            "Type": "INDIVIDUAL",
+                            "SanghBranch": "Loadboard sthaniya"
+                        }],
+                        "metadata": { "tags": [], "isDisplaced": false }
+                    }
+                }))
+                .to_request(),
+        )
+        .await;
+        let v_upd_ns = t_vupd.elapsed().as_nanos();
+        assert!(
+            v_upd_resp.status().is_success(),
+            "update VehicleResource -> {}",
+            v_upd_resp.status()
+        );
+        record_sample(
+            &mut write_metrics,
+            "PUT /api/v1/update/VehicleResource/{id}",
+            v_upd_ns,
+        );
+        let t2 = Instant::now();
+        let bill_resp = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(json!({
+                    "resource_name": "BillResource",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "inner_content": {
+                        "sanghBranch": "Loadboard sthaniya",
+                        "fiscalYear": "2083/84",
+                        "billingDate": format!("2083-05-{:02}", 10 + iter),
+                        "paymentDate": format!("2083-05-{:02}", 10 + iter),
+                        "paymentMethod": "Cash",
+                        "billingType": "GENERAL",
+                        "status": "PAID",
+                        "subtotal": 500.0,
+                        "totalAmount": 500.0,
+                        "branch": { "id": 1, "name": "Loadboard sthaniya Main", "code": "LBM" },
+                        "items": [{ "feeHeadId": "101", "feeHead": "Sadahitkosh Sulka", "amount": 500.0 }],
+                        "vehicle": {
+                            "id": w_vid,
+                            "vehicleNumber": w_plate,
+                            "vehicleType": "Truck 10 wheeler 17 ton",
+                            "ownerName": format!("Owner {}", w_idx % 45)
+                        }
+                    }
+                }))
+                .to_request(),
+        )
+        .await;
+        let bill_ns = t2.elapsed().as_nanos();
+        assert!(
+            bill_resp.status().is_success(),
+            "create bill -> {}",
+            bill_resp.status()
+        );
+        record_sample(&mut write_metrics, "POST /api/v1/bills/create", bill_ns);
+    }
+
+    let total_ns = suite_start.elapsed().as_nanos();
+    print_perf_report("v1-prod-scale-reads", &read_metrics, total_ns);
+    print_perf_report("v1-prod-scale-writes", &write_metrics, total_ns);
+
+    for (label, samples) in &read_metrics {
+        let mut sorted = samples.clone();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let sum: u128 = sorted.iter().sum();
+        let avg_ms = (sum as f64) / (n.max(1) as f64) / 1_000_000.0;
+        let p95_idx = ((n * 95) / 100).min(n.saturating_sub(1));
+        let p95_ms = (sorted[p95_idx] as f64) / 1_000_000.0;
+        assert!(
+            avg_ms < 50.0 && p95_ms < 50.0,
+            "Read SLA violated for {label}: avg_ms={avg_ms:.2}, p95_ms={p95_ms:.2} (limit 50.0 ms)"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

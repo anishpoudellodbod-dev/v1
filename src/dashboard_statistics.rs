@@ -129,6 +129,50 @@ fn dashboard_stats_etag(
     crate::http_cache::make_etag(&["dashboard-stats/v2", &ver, &today, &t_key, extra, &qfp])
 }
 
+type DashboardStatsCacheKey = (u64, String, String, (i32, i32, i32), usize, String);
+static DASHBOARD_STATS_CACHE: OnceLock<RwLock<HashMap<DashboardStatsCacheKey, DashBoardStatistics>>> =
+    OnceLock::new();
+
+pub(crate) fn get_or_compute_dashboard_statistics_cached(
+    query: &DashboardQuery,
+    cache: &crate::cache::Cache,
+    db_vehicles: &[DatabaseResource],
+    today_date: narayani_date::Date,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> DashBoardStatistics {
+    let ver_fp = cache.resources_version_fingerprint(&[
+        ResourceName::VehicleResource,
+        ResourceName::BillResource,
+        ResourceName::MemberResource,
+        ResourceName::SettingResource,
+        ResourceName::VehicleHistoryResource,
+        ResourceName::BillingRuleResource,
+    ]);
+    let key: DashboardStatsCacheKey = (
+        cache.instance_id(),
+        format!("{tenant_ctx:?}"),
+        format!("{query:?}"),
+        (today_date.date.year, today_date.date.month, today_date.date.day),
+        db_vehicles.len(),
+        ver_fp,
+    );
+    let lock = DASHBOARD_STATS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = lock.read() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let stats =
+        compute_statistics_with_query_and_tenant(query, cache, db_vehicles, today_date, tenant_ctx);
+    if let Ok(mut guard) = lock.write() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, stats.clone());
+    }
+    stats
+}
+
 pub async fn get_dashboard_statistics(
     query: web::Query<DashboardQuery>,
     req: actix_web::HttpRequest,
@@ -146,7 +190,7 @@ pub async fn get_dashboard_statistics(
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
         }
-        let stats = compute_statistics_with_query_and_tenant(
+        let stats = get_or_compute_dashboard_statistics_cached(
             &q,
             &cache,
             &db_vehicles,
@@ -177,7 +221,7 @@ pub async fn get_dashboard_statistics(
         q.requested_sangh_branch(),
     );
     let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, "");
-    let stats = compute_statistics_with_query_and_tenant(
+    let stats = get_or_compute_dashboard_statistics_cached(
         &q,
         &cache,
         &db_vehicles,
@@ -214,7 +258,7 @@ pub async fn get_dashboard_statistics_by_fy(
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
         }
-        let stats = compute_statistics_with_query_and_tenant(
+        let stats = get_or_compute_dashboard_statistics_cached(
             &effective_query,
             &cache,
             &db_vehicles,
@@ -245,7 +289,7 @@ pub async fn get_dashboard_statistics_by_fy(
         effective_query.requested_sangh_branch(),
     );
     let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, &path_tag);
-    let stats = compute_statistics_with_query_and_tenant(
+    let stats = get_or_compute_dashboard_statistics_cached(
         &effective_query,
         &cache,
         &db_vehicles,

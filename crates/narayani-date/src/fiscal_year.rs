@@ -1048,6 +1048,27 @@ impl FiscalYearConfig {
                 return Some(gid);
             }
         }
+        if let Some(start) = parse_fiscal_year_start(trimmed) {
+            if (1000..=9999).contains(&start) {
+                let next = (start + 1) % 100;
+                let s = start as u32;
+                let n = next as u32;
+                let buf = [
+                    b'0' + (s / 1000) as u8,
+                    b'0' + ((s / 100) % 10) as u8,
+                    b'0' + ((s / 10) % 10) as u8,
+                    b'0' + (s % 10) as u8,
+                    b'/',
+                    b'0' + (n / 10) as u8,
+                    b'0' + (n % 10) as u8,
+                ];
+                if let Ok(short) = std::str::from_utf8(&buf) {
+                    if let Some(&gid) = self.alias_to_group.get(short) {
+                        return Some(gid);
+                    }
+                }
+            }
+        }
         expand_fiscal_year_aliases(trimmed)
             .iter()
             .find_map(|a| self.alias_to_group.get(a).copied())
@@ -1209,6 +1230,24 @@ impl FiscalYearConfig {
     }
 }
 
+#[inline]
+fn extract_str_or_int_cow<'a>(v: Option<&'a Value>) -> Option<std::borrow::Cow<'a, str>> {
+    match v? {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then_some(std::borrow::Cow::Borrowed(t))
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(std::borrow::Cow::Owned(i.to_string()))
+            } else {
+                n.as_u64().map(|u| std::borrow::Cow::Owned(u.to_string()))
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn resolve_bill_fiscal_year(
     inner: &Value,
     fy_config: &mut FiscalYearConfig,
@@ -1224,16 +1263,21 @@ pub fn resolve_bill_fiscal_year(
             })
     };
 
-    let bill_fy_id = extract_string_or_int(inner.get("fiscalYearId"));
-    let bill_fy_label = extract_string_or_int(inner.get("fiscalYear"));
-    if let (Some(ref fy_id), Some(ref fy_label)) = (&bill_fy_id, &bill_fy_label) {
+    let bill_fy_id = extract_str_or_int_cow(inner.get("fiscalYearId"));
+    let bill_fy_label = extract_str_or_int_cow(inner.get("fiscalYear"));
+    let fy_label_start = bill_fy_label
+        .as_deref()
+        .and_then(parse_fiscal_year_start);
+    let fy_id_start = bill_fy_id.as_deref().and_then(parse_fiscal_year_start);
+
+    if let (Some(fy_id), Some(fy_label)) = (bill_fy_id.as_deref(), bill_fy_label.as_deref()) {
         if !fy_id.eq_ignore_ascii_case(fy_label) {
             let distinct_explicit_years = matches!(
-                (parse_fiscal_year_start(fy_id), parse_fiscal_year_start(fy_label)),
+                (fy_id_start, fy_label_start),
                 (Some(y1), Some(y2)) if y1 != y2
             );
             if !distinct_explicit_years {
-                if let Some(y) = parse_fiscal_year_start(fy_label) {
+                if let Some(y) = fy_label_start {
                     let conflicting_setting = fy_config
                         .setting_year_to_id
                         .get(&y)
@@ -1241,13 +1285,13 @@ pub fn resolve_bill_fiscal_year(
                     if !conflicting_setting {
                         let already_same_group = matches!(
                             (
-                                fy_config.lookup_group_id(fy_id.trim()),
-                                fy_config.lookup_group_id(fy_label.trim()),
+                                fy_config.lookup_group_id(fy_id),
+                                fy_config.lookup_group_id(fy_label),
                             ),
                             (Some(g1), Some(g2)) if g1 == g2
                         );
                         if !already_same_group {
-                            fy_config.register_group(fy_label, &[fy_id.as_str(), fy_label.as_str()]);
+                            fy_config.register_group(fy_label, &[fy_id, fy_label]);
                         }
                     }
                 }
@@ -1255,14 +1299,18 @@ pub fn resolve_bill_fiscal_year(
         }
     }
 
-    let bill_fy_raw = bill_fy_label.or(bill_fy_id);
+    let (bill_fy_raw, raw_start) = match (bill_fy_label, bill_fy_id) {
+        (Some(l), _) => (Some(l), fy_label_start),
+        (None, Some(i)) => (Some(i), fy_id_start),
+        (None, None) => (None, None),
+    };
 
     if let Some(fy) = bill_fy_raw {
-        if parse_fiscal_year_start(&fy).is_some() {
-            if !fy_config.has_ranked_group(&fy) {
-                fy_config.register_group(&fy, &[fy.as_str()]);
+        if raw_start.is_some() {
+            if !fy_config.has_ranked_group(fy.as_ref()) {
+                fy_config.register_group(fy.as_ref(), &[fy.as_ref()]);
             }
-            return Some(fy);
+            return Some(fy.into_owned());
         }
 
         if let Some(period_fy) = inner
@@ -1274,31 +1322,31 @@ pub fn resolve_bill_fiscal_year(
                 fy_config
                     .setting_year_to_id
                     .get(&y)
-                    .is_some_and(|sid| !sid.eq_ignore_ascii_case(&fy))
+                    .is_some_and(|sid| !sid.eq_ignore_ascii_case(fy.as_ref()))
             });
             if !conflicting_setting {
-                fy_config.register_group(&period_fy, &[fy.as_str(), period_fy.as_str()]);
+                fy_config.register_group(&period_fy, &[fy.as_ref(), period_fy.as_str()]);
             } else {
                 fy_config.register_group(&period_fy, &[period_fy.as_str()]);
             }
             return Some(period_fy);
         }
 
-        if !fy_config.has_ranked_group(&fy) {
+        if !fy_config.has_ranked_group(fy.as_ref()) {
             if let Some(inferred_fy) = infer_with_config(inner, fy_config) {
                 let conflicting_setting = parse_fiscal_year_start(&inferred_fy).is_some_and(|y| {
                     fy_config
                         .setting_year_to_id
                         .get(&y)
-                        .is_some_and(|sid| !sid.eq_ignore_ascii_case(&fy))
+                        .is_some_and(|sid| !sid.eq_ignore_ascii_case(fy.as_ref()))
                 });
                 if !conflicting_setting {
-                    fy_config.register_group(&inferred_fy, &[fy.as_str(), inferred_fy.as_str()]);
+                    fy_config.register_group(&inferred_fy, &[fy.as_ref(), inferred_fy.as_str()]);
                 }
             }
         }
 
-        return Some(fy);
+        return Some(fy.into_owned());
     }
 
     if let Some(period_fy) = inner

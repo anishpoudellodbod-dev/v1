@@ -791,6 +791,8 @@ impl AsyncActionLogger {
                             merged.push(entry);
                         }
                     }
+                    crate::user_login_index::global_user_login_index()
+                        .ingest_action_log_entries(&merged);
                     if merged.len() > MAX_IN_MEMORY_ACTION_LOGS {
                         let excess = merged.len() - MAX_IN_MEMORY_ACTION_LOGS;
                         merged.drain(..excess);
@@ -832,6 +834,54 @@ impl AsyncActionLogger {
     pub fn all(&self) -> Vec<ActionLogEntry> {
         let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
         guard.clone()
+    }
+
+    /// Queries newest-first action logs directly under the read lock, cloning only up to `limit`
+    /// matching entries rather than duplicating the entire 50k in-memory log vector.
+    pub fn query(
+        &self,
+        resource_filter: Option<&str>,
+        parsed_action: Option<Option<ResourceActionKind>>,
+        user_filter: Option<&str>,
+        limit: Option<usize>,
+    ) -> Vec<ActionLogEntry> {
+        let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
+        let cap = limit.unwrap_or_else(|| guard.len().min(500));
+        let mut out = Vec::with_capacity(cap);
+        for entry in guard.iter().rev() {
+            if let Some(res_q) = resource_filter {
+                if !entry
+                    .resource_name
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(res_q))
+                {
+                    continue;
+                }
+            }
+            if let Some(ref action_q) = parsed_action {
+                match action_q {
+                    Some(kind) if &entry.action == kind => {}
+                    _ => continue,
+                }
+            }
+            if let Some(user_q) = user_filter {
+                let matches_email = entry
+                    .performed_by
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(user_q));
+                let matches_uid = entry.user_id.is_some_and(|id| id.to_string() == user_q);
+                if !matches_email && !matches_uid {
+                    continue;
+                }
+            }
+            out.push(entry.clone());
+            if let Some(lim) = limit {
+                if out.len() >= lim {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub fn store_summary(&self) -> (usize, Option<String>) {
@@ -954,6 +1004,9 @@ pub fn get_async_action_logger() -> &'static AsyncActionLogger {
 
 /// Lock-free, zero-await asynchronous enqueue onto the background action logger.
 pub fn log_action_async(entry: ActionLogEntry) {
+    if entry.action == ResourceActionKind::Login {
+        crate::user_login_index::global_user_login_index().record_action_login(&entry);
+    }
     let ts = chrono::DateTime::parse_from_rfc3339(entry.performed_at.trim())
         .map(|d| d.timestamp())
         .unwrap_or_else(|_| Utc::now().timestamp());
@@ -1152,40 +1205,12 @@ pub async fn get_action_logs_handler(query: web::Query<ActionLogQuery>) -> HttpR
         .filter(|s| !s.is_empty());
     let user_filter = q.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    let all = get_all_action_logs();
-    let iter = all.into_iter().rev().filter(|entry| {
-        if let Some(res_q) = resource_filter {
-            if !entry
-                .resource_name
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case(res_q))
-            {
-                return false;
-            }
-        }
-        if let Some(ref action_q) = parsed_action {
-            match action_q {
-                Some(kind) if &entry.action == kind => {}
-                _ => return false,
-            }
-        }
-        if let Some(user_q) = user_filter {
-            let matches_email = entry
-                .performed_by
-                .as_deref()
-                .is_some_and(|u| u.eq_ignore_ascii_case(user_q));
-            let matches_uid = entry.user_id.is_some_and(|id| id.to_string() == user_q);
-            if !matches_email && !matches_uid {
-                return false;
-            }
-        }
-        true
-    });
-
-    let results: Vec<ActionLogEntry> = match q.limit {
-        Some(limit) => iter.take(limit).collect(),
-        None => iter.collect(),
-    };
+    let results = get_async_action_logger().query(
+        resource_filter,
+        parsed_action,
+        user_filter,
+        q.limit,
+    );
 
     HttpResponse::Ok().json(results)
 }
@@ -1193,10 +1218,8 @@ pub async fn get_action_logs_handler(query: web::Query<ActionLogQuery>) -> HttpR
 /// `GET /api/v1/logs/actions/{resource_name}` — returns action logs for a specific resource.
 pub async fn get_action_logs_by_resource_handler(path: web::Path<String>) -> HttpResponse {
     let resource_name = path.into_inner();
-    let logs: Vec<ActionLogEntry> = get_action_logs_by_resource(&resource_name)
-        .into_iter()
-        .rev()
-        .collect();
+    let trimmed = resource_name.trim();
+    let logs = get_async_action_logger().query(Some(trimmed), None, None, None);
     HttpResponse::Ok().json(logs)
 }
 

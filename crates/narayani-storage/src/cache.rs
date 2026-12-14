@@ -1,6 +1,7 @@
 use crate::derived::{
-    DerivedReadIndexes, KnownBranchesSet, TenantCodeRegistry, UserDirectory,
-    ValidBillCachePlateIndex,
+    json_matches_path, str_contains_case_insensitive, DerivedReadIndexes,
+    KnownBranchesSet, TenantCodeRegistry, UserDirectory, ValidBillCachePlateIndex,
+    VehicleReadIndex,
 };
 use crate::report_index::ReportIndex;
 use arc_swap::{ArcSwap, Guard};
@@ -24,6 +25,9 @@ pub struct Cache {
     /// v1.0 role-per-tenant permission policies keyed by `(normalized_tenant_id, role_lower)`,
     /// kept isolated from `self.cache` so legacy `PermissionResource` session cache stays clean.
     pub role_policies: HashMap<(String, String), narayani_auth::RolePermissionResource>,
+    permissions_hydrated: bool,
+    missing_role_policies: HashSet<(String, String)>,
+    legacy_permissions_by_user: HashMap<i32, Option<DatabaseResource>>,
     /// Derived secondary indexes kept in sync on mutations/startup
     pub fy_config: FiscalYearConfig,
     pub report_index: ReportIndex,
@@ -49,6 +53,7 @@ pub struct Cache {
     branches_dirty: bool,
     bill_plate_index_dirty: bool,
     users_dirty: bool,
+    vehicles_dirty: bool,
     version: u64,
     resource_versions: HashMap<ResourceName, u64>,
 }
@@ -60,6 +65,9 @@ impl Default for Cache {
             cache: HashMap::new(),
             fully_loaded: HashSet::new(),
             role_policies: HashMap::new(),
+            permissions_hydrated: false,
+            missing_role_policies: HashSet::new(),
+            legacy_permissions_by_user: HashMap::new(),
             fy_config: FiscalYearConfig::default(),
             report_index: ReportIndex::default(),
             vehicle_aliases: VehicleAliasMap::default(),
@@ -81,6 +89,7 @@ impl Default for Cache {
             branches_dirty: false,
             bill_plate_index_dirty: false,
             users_dirty: false,
+            vehicles_dirty: false,
             version: 0,
             resource_versions: HashMap::new(),
         }
@@ -194,6 +203,8 @@ impl Cache {
         let tenant_key = narayani_auth::normalize_tenant_id(&policy.inner_content.tenant_id);
         let role_key = policy.inner_content.role.trim().to_ascii_lowercase();
         policy.inner_content.tenant_id = tenant_key.clone();
+        self.missing_role_policies
+            .remove(&(tenant_key.clone(), role_key.clone()));
         if let Some(existing) = self.role_policies.get(&(tenant_key.clone(), role_key.clone())) {
             let same_content =
                 existing.id == policy.id && existing.inner_content == policy.inner_content;
@@ -216,9 +227,89 @@ impl Cache {
             .map(|(k, _)| k.clone())?;
         let removed = self.role_policies.remove(&target_key);
         if removed.is_some() {
+            if self.permissions_hydrated {
+                self.missing_role_policies.insert(target_key);
+            } else {
+                self.missing_role_policies.remove(&target_key);
+            }
             self.bump_version(Some(ResourceName::PermissionResource));
         }
         removed
+    }
+
+    #[inline]
+    fn extract_perm_user_id(inner: &Value) -> Option<i32> {
+        let val = inner.get("userId").or_else(|| inner.get("user_id"));
+        narayani_core::extract_string_or_int(val).and_then(|s| s.trim().parse::<i32>().ok())
+    }
+
+    #[inline]
+    pub fn is_permissions_hydrated(&self) -> bool {
+        self.permissions_hydrated
+    }
+
+    #[inline]
+    pub fn set_permissions_hydrated(&mut self, hydrated: bool) {
+        self.permissions_hydrated = hydrated;
+    }
+
+    #[inline]
+    pub fn is_role_policy_known_missing(&self, tenant_id: &str, role: &str) -> bool {
+        let tenant_key = narayani_auth::normalize_tenant_id(tenant_id);
+        let role_key = role.trim().to_ascii_lowercase();
+        self.missing_role_policies.contains(&(tenant_key, role_key))
+    }
+
+    pub fn mark_role_policy_missing(&mut self, tenant_id: &str, role: &str) {
+        let tenant_key = narayani_auth::normalize_tenant_id(tenant_id);
+        let role_key = role.trim().to_ascii_lowercase();
+        self.missing_role_policies.insert((tenant_key, role_key));
+    }
+
+    #[inline]
+    pub fn get_cached_legacy_permission(&self, user_id: i32) -> Option<Option<&DatabaseResource>> {
+        self.legacy_permissions_by_user
+            .get(&user_id)
+            .map(|opt| opt.as_ref())
+    }
+
+    pub fn cache_legacy_permission_read(&mut self, user_id: i32, perm: Option<DatabaseResource>) {
+        self.legacy_permissions_by_user.insert(user_id, perm);
+    }
+
+    pub fn upsert_legacy_permission_for_user(&mut self, user_id: i32, perm: DatabaseResource) {
+        self.legacy_permissions_by_user.insert(user_id, Some(perm));
+        self.bump_version(Some(ResourceName::PermissionResource));
+    }
+
+    pub fn delete_legacy_permission_for_user(&mut self, user_id: i32) {
+        if self.permissions_hydrated {
+            self.legacy_permissions_by_user.insert(user_id, None);
+        } else {
+            self.legacy_permissions_by_user.remove(&user_id);
+        }
+        self.bump_version(Some(ResourceName::PermissionResource));
+    }
+
+    pub fn replace_hydrated_permissions(
+        &mut self,
+        role_policies: Vec<narayani_auth::RolePermissionResource>,
+        legacy_by_user: HashMap<i32, DatabaseResource>,
+    ) {
+        self.role_policies.clear();
+        self.missing_role_policies.clear();
+        self.legacy_permissions_by_user.clear();
+        for mut policy in role_policies {
+            let tenant_key = narayani_auth::normalize_tenant_id(&policy.inner_content.tenant_id);
+            let role_key = policy.inner_content.role.trim().to_ascii_lowercase();
+            policy.inner_content.tenant_id = tenant_key.clone();
+            self.role_policies.insert((tenant_key, role_key), policy);
+        }
+        for (uid, row) in legacy_by_user {
+            self.legacy_permissions_by_user.insert(uid, Some(row));
+        }
+        self.permissions_hydrated = true;
+        self.bump_version(Some(ResourceName::PermissionResource));
     }
 
     pub fn get_role_policy(
@@ -442,6 +533,166 @@ impl Cache {
         if resource_name == ResourceName::VehicleResource
             && field_name.eq_ignore_ascii_case("isBlacklisted")
         {
+            let query_trimmed = search_query.trim();
+            let query_lower = query_trimmed.to_lowercase();
+            let path: Vec<&str> = field_name.split('.').collect();
+
+            if query_lower == "true" && path == ["isBlacklisted"] {
+                let Some(bucket) = self.cache.get(&resource_name) else {
+                    return (Vec::new(), 0);
+                };
+
+                let mut seen_db_ids: HashSet<i32> = HashSet::new();
+                let mut colliding_clones: Vec<DatabaseResource> = Vec::new();
+
+                if self.is_vehicles_index_fresh() {
+                    let derived = self.derived.load();
+                    let vri = &derived.vehicle_read_index;
+                    let mut cand_vids: Vec<String> = Vec::new();
+                    let mut cand_plates: Vec<String> = Vec::new();
+                    let mut has_cand = false;
+
+                    for &idx in &vri.blacklisted_indices {
+                        let pv = &vri.vehicles[idx];
+                        if !vri.allows_vehicle(pv, ctx) {
+                            continue;
+                        }
+                        has_cand = true;
+                        if seen_db_ids.insert(pv.db_id) {
+                            if let Some(res) = bucket.get(&pv.db_id) {
+                                colliding_clones.push(res.clone());
+                            }
+                        }
+                        if !pv.vehicle_id_lower.is_empty() && !cand_vids.contains(&pv.vehicle_id_lower) {
+                            cand_vids.push(pv.vehicle_id_lower.clone());
+                        }
+                        for ev in &pv.extra_vehicle_ids {
+                            let el = ev.to_ascii_lowercase();
+                            if !el.is_empty() && !cand_vids.contains(&el) {
+                                cand_vids.push(el);
+                            }
+                        }
+                        if !pv.vehicle_number_norm.is_empty() && !cand_plates.contains(&pv.vehicle_number_norm) {
+                            cand_plates.push(pv.vehicle_number_norm.clone());
+                        }
+                        if !pv.canonical_plate.is_empty() && !cand_plates.contains(&pv.canonical_plate) {
+                            cand_plates.push(pv.canonical_plate.clone());
+                        }
+                        for ep in &pv.extra_plates_norm {
+                            if !ep.is_empty() && !cand_plates.contains(ep) {
+                                cand_plates.push(ep.clone());
+                            }
+                        }
+                    }
+
+                    if !has_cand {
+                        return (Vec::new(), 0);
+                    }
+
+                    for vk in &cand_vids {
+                        if let Some(idxs) = vri.by_vehicle_id.get(vk) {
+                            for &idx in idxs {
+                                let pv = &vri.vehicles[idx];
+                                if vri.allows_vehicle(pv, ctx) && seen_db_ids.insert(pv.db_id) {
+                                    if let Some(res) = bucket.get(&pv.db_id) {
+                                        colliding_clones.push(res.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for pk in &cand_plates {
+                        if let Some(idxs) = vri.by_plate_norm.get(pk) {
+                            for &idx in idxs {
+                                let pv = &vri.vehicles[idx];
+                                if vri.allows_vehicle(pv, ctx) && seen_db_ids.insert(pv.db_id) {
+                                    if let Some(res) = bucket.get(&pv.db_id) {
+                                        colliding_clones.push(res.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut cand_vids: HashSet<String> = HashSet::new();
+                    let mut cand_vnums: HashSet<String> = HashSet::new();
+                    let mut has_cand = false;
+
+                    for res in bucket.values() {
+                        if !ctx.allows_resource(res) {
+                            continue;
+                        }
+                        let Some(inner) = res.inner_content.as_ref() else {
+                            continue;
+                        };
+                        if !Self::matches_path(inner, &path, &query_lower) {
+                            continue;
+                        }
+                        has_cand = true;
+                        if let Some(id) = res.id {
+                            if seen_db_ids.insert(id) {
+                                colliding_clones.push(res.clone());
+                            }
+                        } else {
+                            colliding_clones.push(res.clone());
+                        }
+                        if let Some(vid) = Self::extract_vehicle_id(inner) {
+                            cand_vids.insert(vid);
+                        }
+                        if let Some(vnum) = Self::extract_normalized_vehicle_number(inner) {
+                            cand_vnums.insert(vnum);
+                        }
+                    }
+
+                    if !has_cand {
+                        return (Vec::new(), 0);
+                    }
+
+                    if !cand_vids.is_empty() || !cand_vnums.is_empty() {
+                        for res in bucket.values() {
+                            if !ctx.allows_resource(res) {
+                                continue;
+                            }
+                            if let Some(id) = res.id {
+                                if seen_db_ids.contains(&id) {
+                                    continue;
+                                }
+                            }
+                            let Some(inner) = res.inner_content.as_ref() else {
+                                continue;
+                            };
+                            let vid_hit = Self::extract_vehicle_id(inner)
+                                .is_some_and(|v| cand_vids.contains(&v));
+                            let vnum_hit = Self::extract_normalized_vehicle_number(inner)
+                                .is_some_and(|n| cand_vnums.contains(&n));
+                            if vid_hit || vnum_hit {
+                                if let Some(id) = res.id {
+                                    seen_db_ids.insert(id);
+                                }
+                                colliding_clones.push(res.clone());
+                            }
+                        }
+                    }
+                }
+
+                let deduped = Self::deduplicate_vehicle_resources(colliding_clones);
+                let mut matches = Vec::new();
+                let mut found_count = 0usize;
+                for resource in deduped {
+                    let matched = resource
+                        .inner_content
+                        .as_ref()
+                        .is_some_and(|inner| Self::matches_path(inner, &path, &query_lower));
+                    if matched {
+                        found_count += 1;
+                        if matches.len() < limit {
+                            matches.push(resource);
+                        }
+                    }
+                }
+                return (matches, found_count);
+            }
+
             let scoped: Vec<DatabaseResource> = self
                 .cache
                 .get(&resource_name)
@@ -451,9 +702,6 @@ impl Cache {
                 .cloned()
                 .collect();
             let deduped = Self::deduplicate_vehicle_resources(scoped);
-            let query_trimmed = search_query.trim();
-            let query_lower = query_trimmed.to_lowercase();
-            let path: Vec<&str> = field_name.split('.').collect();
 
             let mut matches = Vec::new();
             let mut found_count = 0usize;
@@ -473,6 +721,103 @@ impl Cache {
                     }
                 }
             }
+            return (matches, found_count);
+        }
+
+        if resource_name == ResourceName::VehicleResource && self.is_vehicles_index_fresh() {
+            let Some(bucket) = self.cache.get(&resource_name) else {
+                return (Vec::new(), 0);
+            };
+            let derived = self.derived.load();
+            let vri = &derived.vehicle_read_index;
+            let indices = vri.indices_for_tenant(ctx);
+
+            if search_query.trim().is_empty() {
+                let total = indices.len();
+                let mut matches = Vec::with_capacity(limit.min(total));
+                for &idx in indices.iter().take(limit) {
+                    let pv = &vri.vehicles[idx];
+                    if let Some(res) = bucket.get(&pv.db_id) {
+                        matches.push(res.clone());
+                    }
+                }
+                return (matches, total);
+            }
+
+            let is_vehicle_number_search =
+                narayani_vehicle_history::is_vehicle_number_search_field(field_name);
+            let effective_query: std::borrow::Cow<'_, str> =
+                if is_vehicle_number_search && !search_query.is_ascii() {
+                    std::borrow::Cow::Owned(narayani_core::normalize_ascii_digits(search_query))
+                } else {
+                    std::borrow::Cow::Borrowed(search_query)
+                };
+            let query_lower = effective_query.to_lowercase();
+            let path: Vec<&str> = field_name.split('.').collect();
+            let vehicle_expansion = if is_vehicle_number_search {
+                let histories = self.cache.get(&ResourceName::VehicleHistoryResource);
+                if histories.is_none_or(|m| m.is_empty()) {
+                    None
+                } else {
+                    Some(narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+                        histories
+                            .into_iter()
+                            .flat_map(|m| m.values())
+                            .filter(|h| ctx.allows_resource(h)),
+                        effective_query.as_ref(),
+                    ))
+                }
+            } else {
+                None
+            };
+
+            let mut matches = Vec::with_capacity(limit.min(indices.len()));
+            let mut found_count = 0usize;
+            let is_vid_field = field_name == "VehicleId";
+            let is_vnum_field = field_name == "VehicleNumber";
+
+            for &idx in indices.iter() {
+                let pv = &vri.vehicles[idx];
+                let Some(res) = bucket.get(&pv.db_id) else {
+                    continue;
+                };
+                let matched = if is_vid_field {
+                    if let Some(ref raw_vid) = pv.raw_vehicle_id_exact {
+                        str_contains_case_insensitive(raw_vid, &query_lower)
+                    } else {
+                        res.inner_content
+                            .as_ref()
+                            .is_some_and(|inner| Self::matches_path(inner, &path, &query_lower))
+                    }
+                } else if is_vnum_field {
+                    let field_hit = if let Some(ref raw_vnum) = pv.raw_vehicle_number_exact {
+                        str_contains_case_insensitive(raw_vnum, &query_lower)
+                    } else {
+                        res.inner_content
+                            .as_ref()
+                            .is_some_and(|inner| Self::matches_path(inner, &path, &query_lower))
+                    };
+                    field_hit
+                        || vehicle_expansion
+                            .as_ref()
+                            .is_some_and(|exp| pv.matches_expansion(exp))
+                } else {
+                    res.inner_content.as_ref().is_some_and(|inner| {
+                        Self::matches_path(inner, &path, &query_lower)
+                            || vehicle_expansion
+                                .as_ref()
+                                .is_some_and(|exp| exp.matches_vehicle_inner(res.id, inner))
+                    })
+                };
+
+                if matched {
+                    found_count += 1;
+                    if matches.len() < limit {
+                        matches.push(res.clone());
+                    }
+                }
+            }
+
             return (matches, found_count);
         }
 
@@ -499,63 +844,9 @@ impl Cache {
 
     /// Recursively traverses the JSON tree and checks the predicate in a single pass,
     /// eliminating all intermediate `Vec<&Value>` heap allocations.
+    #[inline]
     fn matches_path(value: &Value, path: &[&str], query_lower: &str) -> bool {
-        let Some((&current, rest)) = path.split_first() else {
-            return Self::value_contains(value, query_lower);
-        };
-
-        match value {
-            Value::Object(map) => {
-                if let Some(v) = map.get(current) {
-                    Self::matches_path(v, rest, query_lower)
-                } else {
-                    map.values()
-                        .any(|v| Self::matches_path(v, path, query_lower))
-                }
-            }
-            Value::Array(arr) => {
-                if let Ok(index) = current.parse::<usize>() {
-                    arr.get(index)
-                        .is_some_and(|v| Self::matches_path(v, rest, query_lower))
-                } else {
-                    arr.iter()
-                        .any(|v| Self::matches_path(v, path, query_lower))
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn value_contains(value: &Value, search_lower: &str) -> bool {
-        if search_lower.is_empty() {
-            return true;
-        }
-        match value {
-            Value::String(s) => {
-                // Fast-path: zero-allocation check when string is ASCII
-                if s.is_ascii() {
-                    s.as_bytes()
-                        .windows(search_lower.len())
-                        .any(|w| w.eq_ignore_ascii_case(search_lower.as_bytes()))
-                } else {
-                    s.to_lowercase().contains(search_lower)
-                }
-            }
-            Value::Array(arr) => arr.iter().any(|v| Self::value_contains(v, search_lower)),
-            Value::Object(map) => map.values().any(|v| Self::value_contains(v, search_lower)),
-            // Numbers (including scientific notation like 1e5) and booleans ("true"/"false")
-            // are strictly ASCII or already lowercase.
-            Value::Number(n) => n
-                .to_string()
-                .as_bytes()
-                .windows(search_lower.len())
-                .any(|w| w.eq_ignore_ascii_case(search_lower.as_bytes())),
-            Value::Bool(b) => {
-                let s = if *b { "true" } else { "false" };
-                s.contains(search_lower)
-            }
-            Value::Null => false,
-        }
+        json_matches_path(value, path, query_lower)
     }
 
     /// Shared helper to deduplicate filtering logic between batch and standard searches.
@@ -976,6 +1267,15 @@ impl Cache {
             }
             ResourceName::VehicleResource => {
                 self.aliases_dirty = true;
+                self.vehicles_dirty = true;
+            }
+            ResourceName::PermissionResource => {
+                self.missing_role_policies.clear();
+                if let Some(uid) = resource.inner_content.as_ref().and_then(Self::extract_perm_user_id) {
+                    self.legacy_permissions_by_user.insert(uid, Some(resource.clone()));
+                }
+                self.cache.entry(resource_name).or_default().insert(id, resource);
+                return;
             }
             _ => {
                 self.cache.entry(resource_name).or_default().insert(id, resource);
@@ -1354,8 +1654,15 @@ impl Cache {
                     self.aliases_dirty = true;
                     self.history_dirty = true;
                 }
+                ResourceName::PermissionResource => {
+                    self.missing_role_policies.clear();
+                    if let Some(uid) = rem.inner_content.as_ref().and_then(Self::extract_perm_user_id) {
+                        self.legacy_permissions_by_user.remove(&uid);
+                    }
+                }
                 ResourceName::VehicleResource => {
                     self.aliases_dirty = true;
+                    self.vehicles_dirty = true;
                     let branch_key = Self::vehicle_branch_dedup_key(rem);
                     if let Some(ref inner) = rem.inner_content {
                         if let Some(vid) = Self::extract_vehicle_id(inner) {
@@ -1497,6 +1804,12 @@ impl Cache {
             valid_bill_plates: Arc::new(ValidBillCachePlateIndex::from_report_index(
                 &self.report_index,
             )),
+            vehicle_read_index: Arc::new(VehicleReadIndex::build(
+                self.cache
+                    .get(&ResourceName::VehicleResource)
+                    .into_iter()
+                    .flat_map(|m| m.values()),
+            )),
         };
         self.derived.store(Arc::new(next_derived));
 
@@ -1509,10 +1822,149 @@ impl Cache {
         self.branches_dirty = false;
         self.bill_plate_index_dirty = false;
         self.users_dirty = false;
+        self.vehicles_dirty = false;
         self.bump_version(None);
     }
 
     #[inline]
+    pub fn is_vehicles_index_fresh(&self) -> bool {
+        !self.vehicles_dirty && self.derived.load().vehicle_read_index.built
+    }
+
+    #[inline]
+    pub fn is_aliases_dirty(&self) -> bool {
+        self.aliases_dirty
+    }
+
+    pub fn is_bills_fy_dirty(&self) -> bool {
+        self.bills_fy_dirty
+    }
+
+    /// O(1) indexed vehicle lookup by normalized branch slug + `VehicleId` or normalized plate.
+    pub fn find_vehicle_indexed(
+        &self,
+        branch_hint: Option<&str>,
+        vid: Option<&str>,
+        plate_or_norm: Option<&str>,
+    ) -> Option<&DatabaseResource> {
+        let branch_key = branch_hint
+            .map(narayani_core::normalize_tenant_slug)
+            .unwrap_or_default();
+        if let Some(v) = vid.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(&db_id) = self.vehicle_id_index.get(&(branch_key.clone(), v.to_string())) {
+                if let Some(res) = self.read_ref(ResourceName::VehicleResource, db_id) {
+                    return Some(res);
+                }
+            }
+        }
+        if let Some(norm) = plate_or_norm.and_then(Self::normalize_vehicle_number) {
+            if let Some(&db_id) = self.vehicle_plate_index.get(&(branch_key, norm)) {
+                if let Some(res) = self.read_ref(ResourceName::VehicleResource, db_id) {
+                    return Some(res);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolves `VehicleAliasTarget` entries matching a `VehicleHistoryResource`'s identifiers
+    /// using only `&self` (no global write lock or full index rebuild).
+    pub fn find_vehicle_alias_targets_by_history_identifiers(
+        &self,
+        branch_hint: Option<&str>,
+        db_ids: &[i32],
+        vids: &[String],
+        norm_nums: &[String],
+    ) -> Vec<narayani_vehicle_history::VehicleAliasTarget> {
+        let mut found: Vec<narayani_vehicle_history::VehicleAliasTarget> = Vec::new();
+        let mut seen_vids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let push_res = |found: &mut Vec<narayani_vehicle_history::VehicleAliasTarget>,
+                        seen_vids: &mut std::collections::HashSet<String>,
+                        res: &DatabaseResource| {
+            if let Some(target) = narayani_vehicle_history::build_vehicle_alias_target_from_resource(res) {
+                if seen_vids.insert(target.vehicle_id.clone()) {
+                    found.push(target);
+                }
+            }
+        };
+
+        for &did in db_ids {
+            if let Some(res) = self.read_ref(ResourceName::VehicleResource, did) {
+                push_res(&mut found, &mut seen_vids, res);
+            }
+        }
+
+        if let Some(branch) = branch_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            let b_key = narayani_core::normalize_tenant_slug(branch);
+            for v in vids {
+                let vt = v.trim();
+                if vt.is_empty() {
+                    continue;
+                }
+                if let Some(&did) = self.vehicle_id_index.get(&(b_key.clone(), vt.to_string())) {
+                    if let Some(res) = self.read_ref(ResourceName::VehicleResource, did) {
+                        push_res(&mut found, &mut seen_vids, res);
+                    }
+                }
+            }
+            for p in norm_nums {
+                if let Some(pnorm) = Self::normalize_vehicle_number(p) {
+                    if let Some(&did) = self.vehicle_plate_index.get(&(b_key.clone(), pnorm)) {
+                        if let Some(res) = self.read_ref(ResourceName::VehicleResource, did) {
+                            push_res(&mut found, &mut seen_vids, res);
+                        }
+                    }
+                }
+            }
+        }
+
+        if found.is_empty() && !self.aliases_dirty {
+            for v in vids {
+                if let Some(resolved) = self.vehicle_aliases.resolve(Some(v), None) {
+                    if seen_vids.insert(resolved.target.vehicle_id.clone()) {
+                        found.push((**resolved.target).clone());
+                    }
+                }
+            }
+            for num in norm_nums {
+                if let Some(resolved) = self.vehicle_aliases.resolve(None, Some(num)) {
+                    if seen_vids.insert(resolved.target.vehicle_id.clone()) {
+                        found.push((**resolved.target).clone());
+                    }
+                }
+            }
+        }
+
+        if found.is_empty() {
+            let vid_lcs: Vec<String> = vids
+                .iter()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .collect();
+            let norm_set: Vec<String> = norm_nums
+                .iter()
+                .filter_map(|p| Self::normalize_vehicle_number(p))
+                .collect();
+            for ((_, k_vid), &did) in &self.vehicle_id_index {
+                let k_lc = k_vid.trim().to_ascii_lowercase();
+                if vid_lcs.iter().any(|v| v == &k_lc) {
+                    if let Some(res) = self.read_ref(ResourceName::VehicleResource, did) {
+                        push_res(&mut found, &mut seen_vids, res);
+                    }
+                }
+            }
+            for ((_, k_plate), &did) in &self.vehicle_plate_index {
+                if norm_set.iter().any(|p| p == k_plate) {
+                    if let Some(res) = self.read_ref(ResourceName::VehicleResource, did) {
+                        push_res(&mut found, &mut seen_vids, res);
+                    }
+                }
+            }
+        }
+
+        found
+    }
+
     pub fn is_reports_dirty(&self) -> bool {
         self.bills_fy_dirty
             || self.dimensions_dirty
@@ -1523,11 +1975,47 @@ impl Cache {
             || self.branches_dirty
             || self.bill_plate_index_dirty
             || self.users_dirty
+            || self.vehicles_dirty
             || (self.report_index.receipts.is_empty()
                 && self
                     .cache
                     .get(&ResourceName::BillResource)
                     .is_some_and(|m| !m.is_empty()))
+            || (!self.derived.load().vehicle_read_index.built
+                && self
+                    .cache
+                    .get(&ResourceName::VehicleResource)
+                    .is_some_and(|m| !m.is_empty()))
+    }
+
+    pub fn ensure_history_fresh(&mut self) {
+        if !self.history_dirty {
+            return;
+        }
+        let cur = self.derived.load();
+        let mut next = (**cur).clone();
+        let histories_vec: Vec<&DatabaseResource> = self
+            .cache
+            .get(&ResourceName::VehicleHistoryResource)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .collect();
+        let (
+            history_latest_number,
+            history_latest_unscoped,
+            history_latest_by_tenant,
+            history_current_tags,
+            history_current_tags_unscoped,
+            history_current_tags_by_tenant,
+        ) = DerivedReadIndexes::build_history_indexes(histories_vec);
+        next.history_latest_number = history_latest_number;
+        next.history_latest_unscoped = history_latest_unscoped;
+        next.history_latest_by_tenant = history_latest_by_tenant;
+        next.history_current_tags = history_current_tags;
+        next.history_current_tags_unscoped = history_current_tags_unscoped;
+        next.history_current_tags_by_tenant = history_current_tags_by_tenant;
+        self.derived.store(Arc::new(next));
+        self.history_dirty = false;
     }
 
     pub fn is_branches_or_settings_dirty(&self) -> bool {
@@ -1598,6 +2086,12 @@ impl Cache {
             return;
         }
 
+        let missing_vehicles = !self.derived.load().vehicle_read_index.built
+            && self
+                .cache
+                .get(&ResourceName::VehicleResource)
+                .is_some_and(|m| !m.is_empty());
+
         let any_other_dirty = self.dimensions_dirty
             || self.aliases_dirty
             || self.history_dirty
@@ -1605,7 +2099,9 @@ impl Cache {
             || self.settings_dirty
             || self.branches_dirty
             || self.bill_plate_index_dirty
-            || self.users_dirty;
+            || self.users_dirty
+            || self.vehicles_dirty
+            || missing_vehicles;
 
         if !any_other_dirty {
             return;
@@ -1722,6 +2218,15 @@ impl Cache {
                 Arc::new(ValidBillCachePlateIndex::from_report_index(&self.report_index));
         }
 
+        if self.vehicles_dirty || missing_vehicles {
+            next.vehicle_read_index = Arc::new(VehicleReadIndex::build(
+                self.cache
+                    .get(&ResourceName::VehicleResource)
+                    .into_iter()
+                    .flat_map(|m| m.values()),
+            ));
+        }
+
         self.derived.store(Arc::new(next));
 
         self.dimensions_dirty = false;
@@ -1732,6 +2237,7 @@ impl Cache {
         self.branches_dirty = false;
         self.bill_plate_index_dirty = false;
         self.users_dirty = false;
+        self.vehicles_dirty = false;
     }
 
     /// Returns tenant-scoped `AppSettings` without cross-tenant contamination.

@@ -65,23 +65,32 @@ fn find_user_branch_state_in_cache(
     claims: &crate::auth::Claims,
     cache: &crate::cache::Cache,
 ) -> (Option<String>, bool) {
-    let Ok(users) = cache.read_all(ResourceName::UserResource) else {
-        return (None, false);
-    };
-    let Some(matched) = users.into_iter().find(|u| {
-        if let Some(uid) = claims.user_id {
-            if u.id == Some(uid) {
-                return true;
-            }
-        }
-        u.inner_content.as_ref().is_some_and(|inner| {
-            inner
-                .get("email")
-                .or_else(|| inner.get("username"))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|e| e.trim().eq_ignore_ascii_case(claims.sub.trim()))
-        })
-    }) else {
+    let dir_match = cache
+        .derived()
+        .user_directory
+        .find_user(claims.user_id, &claims.sub)
+        .map(|arc| (**arc).clone());
+    let matched_ref: Option<DatabaseResource> = dir_match.or_else(|| {
+        let users = cache.read_all(ResourceName::UserResource).ok()?;
+        users
+            .into_iter()
+            .find(|u| {
+                if let Some(uid) = claims.user_id {
+                    if u.id == Some(uid) {
+                        return true;
+                    }
+                }
+                u.inner_content.as_ref().is_some_and(|inner| {
+                    inner
+                        .get("email")
+                        .or_else(|| inner.get("username"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|e| e.trim().eq_ignore_ascii_case(claims.sub.trim()))
+                })
+            })
+            .cloned()
+    });
+    let Some(ref matched) = matched_ref else {
         return (None, false);
     };
     let (branches, is_all) = extract_user_sthaniya_branches(matched);
@@ -108,6 +117,48 @@ fn requested_branch_filter(req: &actix_web::HttpRequest, query_branch: Option<&s
         .map(str::trim)
         .filter(|s| !s.is_empty() && !is_all_branches_token(s))
         .map(String::from)
+}
+
+pub fn try_resolve_request_tenant_context_from_cache(
+    req: &actix_web::HttpRequest,
+    cache: &crate::cache::Cache,
+    query_branch: Option<&str>,
+) -> Option<TenantContext> {
+    let claims_opt = req.extensions().get::<crate::auth::Claims>().cloned();
+    let filter = requested_branch_filter(req, query_branch);
+    match claims_opt {
+        None => Some(match filter {
+            Some(hdr) => TenantContext::tenant(hdr),
+            None => TenantContext::SuperAdmin,
+        }),
+        Some(claims) if claims.is_super_admin() => {
+            Some(TenantContext::super_admin(filter.as_deref()))
+        }
+        Some(claims) => {
+            if claims.has_all_branches() {
+                return Some(TenantContext::all_branches(filter.as_deref()));
+            }
+            if let Some(sb) = claims.effective_sangh_branch() {
+                return Some(resolve_tenant_context_for_non_super_user(
+                    sb,
+                    false,
+                    filter.as_deref(),
+                ));
+            }
+            let (cached_branch, cached_all) = find_user_branch_state_in_cache(&claims, cache);
+            if cached_all {
+                return Some(TenantContext::all_branches(filter.as_deref()));
+            }
+            if let Some(b) = cached_branch {
+                return Some(resolve_tenant_context_for_non_super_user(
+                    &b,
+                    false,
+                    filter.as_deref(),
+                ));
+            }
+            None
+        }
+    }
 }
 
 pub fn resolve_request_tenant_context_from_cache(
@@ -334,6 +385,80 @@ fn read_all_cache_control(resource_name: ResourceName) -> &'static str {
     }
 }
 
+const READ_ALL_CACHE_MAX_ENTRIES: usize = 128;
+const READ_ALL_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const SEARCH_CACHE_MAX_ENTRIES: usize = 256;
+const SEARCH_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+struct CachedPayloadEntry {
+    bytes: Option<actix_web::web::Bytes>,
+    count: usize,
+}
+
+struct BoundedPayloadCache<K> {
+    map: std::collections::HashMap<K, CachedPayloadEntry>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<K: std::cmp::Eq + std::hash::Hash> BoundedPayloadCache<K> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            map: std::collections::HashMap::with_capacity(64),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn insert(&mut self, key: K, val: CachedPayloadEntry) {
+        let sz = val.bytes.as_ref().map_or(0, actix_web::web::Bytes::len);
+        if sz > self.max_bytes / 2 {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old.bytes.as_ref().map_or(0, actix_web::web::Bytes::len));
+        }
+        if self.map.len() >= self.max_entries || self.total_bytes + sz > self.max_bytes {
+            self.map.clear();
+            self.total_bytes = 0;
+        }
+        self.total_bytes += sz;
+        self.map.insert(key, val);
+    }
+}
+
+type ReadAllCacheKey = (u64, ResourceName, u64, String);
+type SearchCacheKey = (u64, ResourceName, u64, u64, String);
+
+static READ_ALL_BYTES_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<BoundedPayloadCache<ReadAllCacheKey>>,
+> = std::sync::OnceLock::new();
+static SEARCH_BYTES_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<BoundedPayloadCache<SearchCacheKey>>,
+> = std::sync::OnceLock::new();
+
+#[inline]
+fn bytes_response_with_cache_control(
+    etag: &str,
+    cache_control: &str,
+    bytes: actix_web::web::Bytes,
+) -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type("application/json")
+        .insert_header((actix_web::http::header::ETAG, etag))
+        .insert_header((actix_web::http::header::CACHE_CONTROL, cache_control))
+        .insert_header((
+            actix_web::http::header::VARY,
+            "Authorization, X-Sangh-Branch, X-Tenant-Id",
+        ))
+        .body(bytes)
+}
+
 async fn read_uncached_resource_from_db(
     resource_name: ResourceName,
     id: Option<String>,
@@ -546,14 +671,18 @@ async fn search_inner(
         }
     };
 
-    let policy_outcome = crate::permissions::enforce_request_permission(
-        req,
-        s_data,
-        crate::permissions::canonical_resource_name(resource_name),
-        crate::permissions::action::READ,
-        crate::permissions::extract_branch_id_from_req(req),
-    )
-    .await;
+    let (policy_outcome, opt_tenant_ctx) = {
+        let cache = s_data.cache.read().await;
+        let po = crate::permissions::enforce_request_permission_from_cache(
+            req,
+            &cache,
+            crate::permissions::canonical_resource_name(resource_name),
+            crate::permissions::action::READ,
+            crate::permissions::extract_branch_id_from_req(req),
+        );
+        let tc = try_resolve_request_tenant_context_from_cache(req, &cache, None);
+        (po, tc)
+    };
 
     if let Some(denied_body) = policy_outcome.denied_body() {
         let msg = denied_body.message.clone();
@@ -635,9 +764,21 @@ async fn search_inner(
         }
     };
 
-    let tenant_ctx = resolve_request_tenant_context(req, s_data).await;
+    let tenant_ctx = match opt_tenant_ctx {
+        Some(tc) => tc,
+        None => resolve_request_tenant_context(req, s_data).await,
+    };
 
-    if !is_uncached_resource(resource_name) && !s_data.cache.read().await.is_fully_loaded(resource_name) {
+    let (need_load_target, need_load_history) = {
+        let cache = s_data.cache.read().await;
+        (
+            !is_uncached_resource(resource_name) && !cache.is_fully_loaded(resource_name),
+            resource_name == ResourceName::VehicleResource
+                && !cache.is_fully_loaded(ResourceName::VehicleHistoryResource),
+        )
+    };
+
+    if need_load_target {
         if let Ok(db_resources) = s_data.db.read_all_resource(resource_name).await {
             let mut cache = s_data.cache.write().await;
             for resource in db_resources {
@@ -649,13 +790,7 @@ async fn search_inner(
         }
     }
 
-    if resource_name == ResourceName::VehicleResource
-        && !s_data
-            .cache
-            .read()
-            .await
-            .is_fully_loaded(ResourceName::VehicleHistoryResource)
-    {
+    if need_load_history {
         if let Ok(hist_resources) = s_data
             .db
             .read_all_resource(ResourceName::VehicleHistoryResource)
@@ -672,6 +807,86 @@ async fn search_inner(
     }
 
     let cache = s_data.cache.read().await;
+    let res_ver_u64 = cache.resource_version(resource_name);
+    let hist_ver_u64 = if resource_name == ResourceName::VehicleResource {
+        cache.resource_version(ResourceName::VehicleHistoryResource)
+    } else {
+        0
+    };
+    let res_ver = res_ver_u64.to_string();
+    let hist_ver = if resource_name == ResourceName::VehicleResource {
+        hist_ver_u64.to_string()
+    } else {
+        String::new()
+    };
+    let etag = crate::http_cache::make_etag(&[
+        "search",
+        &resource_label,
+        &res_ver,
+        &hist_ver,
+        &format!("{tenant_ctx:?}"),
+        &is_super_admin_caller.to_string(),
+        &search_item,
+        &search_query,
+        &limit,
+    ]);
+
+    if crate::http_cache::if_none_match_matches(req, &etag) {
+        let metadata = Some(serde_json::json!({
+            "searchItem": search_item,
+            "searchQuery": search_query,
+            "limit": limit,
+            "notModified": true,
+        }));
+        return (
+            crate::http_cache::json_response_with_etag(req, &etag, &serde_json::Value::Null),
+            resource_label,
+            Some("Matched search cache (304 Not Modified)".to_string()),
+            metadata,
+            false,
+        );
+    }
+
+    let search_cache_key: SearchCacheKey = (
+        cache.instance_id(),
+        resource_name,
+        res_ver_u64,
+        hist_ver_u64,
+        etag.clone(),
+    );
+    if let Some(cache_lock) = SEARCH_BYTES_CACHE.get() {
+        if let Ok(guard) = cache_lock.read() {
+            if let Some(entry) = guard.map.get(&search_cache_key) {
+                let metadata = Some(serde_json::json!({
+                    "searchItem": search_item,
+                    "searchQuery": search_query,
+                    "limit": limit,
+                    "resultCount": entry.count,
+                }));
+                if let Some(ref b) = entry.bytes {
+                    return (
+                        bytes_response_with_cache_control(&etag, "private, no-cache", b.clone()),
+                        resource_label,
+                        Some(format!("Matched {} resource(s)", entry.count)),
+                        metadata,
+                        false,
+                    );
+                } else {
+                    return (
+                        HttpResponse::NotFound().body(format!(
+                            "No resources found for search query: {}",
+                            search_query
+                        )),
+                        resource_label,
+                        Some(format!("No results for '{}'", search_query)),
+                        metadata,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
     let mut db_resources = cache.search_innercontent_scoped(
         resource_name,
         &search_item,
@@ -699,6 +914,8 @@ async fn search_inner(
             sanitize_user_search_results(r);
         }
     }
+    drop(cache);
+
     let result_count = db_resources.1;
     let metadata = Some(serde_json::json!({
         "searchItem": search_item,
@@ -708,6 +925,17 @@ async fn search_inner(
     }));
 
     if result_count == 0 {
+        let lock = SEARCH_BYTES_CACHE
+            .get_or_init(|| std::sync::RwLock::new(BoundedPayloadCache::new(SEARCH_CACHE_MAX_ENTRIES, SEARCH_CACHE_MAX_BYTES)));
+        if let Ok(mut guard) = lock.write() {
+            guard.insert(
+                search_cache_key,
+                CachedPayloadEntry {
+                    bytes: None,
+                    count: 0,
+                },
+            );
+        }
         (
             HttpResponse::NotFound().body(format!(
                 "No resources found for search query: {}",
@@ -719,27 +947,22 @@ async fn search_inner(
             false,
         )
     } else {
-        let res_ver = cache.resource_version(resource_name).to_string();
-        let hist_ver = if resource_name == ResourceName::VehicleResource {
-            cache
-                .resource_version(ResourceName::VehicleHistoryResource)
-                .to_string()
-        } else {
-            String::new()
-        };
-        let etag = crate::http_cache::make_etag(&[
-            "search",
-            &resource_label,
-            &res_ver,
-            &hist_ver,
-            &format!("{tenant_ctx:?}"),
-            &is_super_admin_caller.to_string(),
-            &search_item,
-            &search_query,
-            &limit,
-        ]);
+        let bytes = actix_web::web::Bytes::from(
+            serde_json::to_vec(&db_resources).unwrap_or_else(|_| b"[[],0]".to_vec()),
+        );
+        let lock = SEARCH_BYTES_CACHE
+            .get_or_init(|| std::sync::RwLock::new(BoundedPayloadCache::new(SEARCH_CACHE_MAX_ENTRIES, SEARCH_CACHE_MAX_BYTES)));
+        if let Ok(mut guard) = lock.write() {
+            guard.insert(
+                search_cache_key,
+                CachedPayloadEntry {
+                    bytes: Some(bytes.clone()),
+                    count: result_count,
+                },
+            );
+        }
         (
-            crate::http_cache::json_response_with_etag(req, &etag, &db_resources),
+            bytes_response_with_cache_control(&etag, "private, no-cache", bytes),
             resource_label,
             Some(format!("Matched {} resource(s)", result_count)),
             metadata,
@@ -1075,6 +1298,7 @@ async fn update_inner(
 
         {
             let mut cache = s_data.cache.write().await;
+            cache.upsert_legacy_permission_for_user(target_user_id, stored_res.clone());
             if crate::access::is_user_logged_in_cache(&cache, target_user_id) {
                 crate::access::remove_user_permissions_from_cache(&mut cache, target_user_id);
                 cache.write(resource_name, id, stored_res);
@@ -1164,14 +1388,19 @@ async fn update_inner(
     }
 
     let mut before_state: Option<serde_json::Value> = if !is_uncached_resource(resource_name) {
-        let cached = s_data
-            .cache
-            .read()
-            .await
-            .read(resource_name, id);
-        if let Some(ref existing) = cached {
-            if !tenant_ctx.allows_resource(existing) {
-                let target_b = narayani_core::extract_sangh_branch_from_resource(existing);
+        let cached_opt = {
+            let cache = s_data.cache.read().await;
+            cache
+                .read_ref(resource_name, id)
+                .map(|existing| (tenant_ctx.allows_resource(existing), existing.sangh_branch.clone(), existing.inner_content.clone()))
+        };
+        if let Some((allowed, existing_branch, existing_inner)) = cached_opt {
+            if !allowed {
+                let target_b = existing_branch.or_else(|| {
+                    existing_inner
+                        .as_ref()
+                        .and_then(narayani_core::extract_sangh_branch_from_value)
+                });
                 let body = crate::permissions::build_tenant_denied_body(
                     &format!(
                         "Forbidden: cannot update {} (id {}) because it belongs to another sanghBranch tenant ({}).",
@@ -1194,8 +1423,10 @@ async fn update_inner(
                     audit_required,
                 );
             }
+            existing_inner
+        } else {
+            None
         }
-        cached.and_then(|r| r.inner_content)
     } else {
         None
     };
@@ -1896,6 +2127,10 @@ async fn write_inner(
                 let after_state = db_res.inner_content.clone();
                 if let Some(perm_id) = created.id {
                     let mut cache = s_data.cache.write().await;
+                    cache.upsert_legacy_permission_for_user(
+                        created.inner_content.user_id,
+                        db_res.clone(),
+                    );
                     if crate::access::is_user_logged_in_cache(
                         &cache,
                         created.inner_content.user_id,
@@ -2419,7 +2654,7 @@ async fn write_inner(
 
     if resource_name == ResourceName::UserResource {
         if let Some(ref inner_content) = db_resource.inner_content {
-            if let Err(err) = crate::access::ensure_permission_in_db_for_user(
+            match crate::access::ensure_permission_in_db_for_user(
                 &s_data.db,
                 id,
                 inner_content,
@@ -2427,10 +2662,19 @@ async fn write_inner(
             )
             .await
             {
-                eprintln!(
-                    "Failed to create paired PermissionResource for UserResource {}: {}",
-                    id, err
-                );
+                Ok(perm) => {
+                    s_data
+                        .cache
+                        .write()
+                        .await
+                        .upsert_legacy_permission_for_user(id, perm.to_database_resource());
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Failed to create paired PermissionResource for UserResource {}: {}",
+                        id, err
+                    );
+                }
             }
         }
     }
@@ -2558,14 +2802,18 @@ async fn read_inner(
     };
     let resource_label = resource_name.to_string();
 
-    let policy_outcome = crate::permissions::enforce_request_permission(
-        req,
-        &s_data,
-        crate::permissions::canonical_resource_name(resource_name),
-        crate::permissions::action::READ,
-        crate::permissions::extract_branch_id_from_req(req),
-    )
-    .await;
+    let (policy_outcome, opt_tenant_ctx) = {
+        let cache = s_data.cache.read().await;
+        let po = crate::permissions::enforce_request_permission_from_cache(
+            req,
+            &cache,
+            crate::permissions::canonical_resource_name(resource_name),
+            crate::permissions::action::READ,
+            crate::permissions::extract_branch_id_from_req(req),
+        );
+        let tc = try_resolve_request_tenant_context_from_cache(req, &cache, None);
+        (po, tc)
+    };
 
     if let Some(denied_body) = policy_outcome.denied_body() {
         let msg = denied_body.message.clone();
@@ -2584,7 +2832,10 @@ async fn read_inner(
         crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
     };
 
-    let tenant_ctx = resolve_request_tenant_context(req, &s_data).await;
+    let tenant_ctx = match opt_tenant_ctx {
+        Some(tc) => tc,
+        None => resolve_request_tenant_context(req, &s_data).await,
+    };
     let allow_sms_secrets = is_super_admin(req);
 
     if resource_name == ResourceName::UserResource {
@@ -2605,6 +2856,182 @@ async fn read_inner(
                 false,
             );
         }
+
+        if id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
+            let fields = crate::http_cache::parse_fields_param(req);
+            let qfp = crate::http_cache::query_fingerprint(req);
+            let scope_key = format!(
+                "{:?}:{}:{}",
+                tenant_ctx,
+                allow_sms_secrets,
+                fields.as_ref().map(|f| f.join(",")).unwrap_or_default()
+            );
+
+            let fast_res: Option<(HttpResponse, String)> = {
+                let cache = s_data.cache.read().await;
+                let user_ver_u64 = cache.user_version();
+                if user_ver_u64 > 0 {
+                    let ver_str = user_ver_u64.to_string();
+                    let etag = crate::http_cache::make_etag(&[
+                        &resource_label,
+                        &ver_str,
+                        &scope_key,
+                        &qfp,
+                    ]);
+                    let cache_control = read_all_cache_control(resource_name);
+                    if crate::http_cache::if_none_match_matches(req, &etag) {
+                        Some((
+                            crate::http_cache::json_response_with_cache_control(
+                                req,
+                                &etag,
+                                cache_control,
+                                &serde_json::Value::Null,
+                            ),
+                            "Read UserResource from cache (304 Not Modified)".to_string(),
+                        ))
+                    } else {
+                        let cache_key: ReadAllCacheKey =
+                            (cache.instance_id(), resource_name, user_ver_u64, etag.clone());
+                        let cached_hit = READ_ALL_BYTES_CACHE.get().and_then(|lock| {
+                            lock.read()
+                                .ok()
+                                .and_then(|g| g.map.get(&cache_key).cloned())
+                        });
+                        if let Some(entry) = cached_hit {
+                            if let Some(b) = entry.bytes {
+                                Some((
+                                    bytes_response_with_cache_control(&etag, cache_control, b),
+                                    format!("Read {} UserResource row(s)", entry.count),
+                                ))
+                            } else {
+                                Some((
+                                    HttpResponse::NotFound().body(format!(
+                                        "No resources found for resource name: {} in database",
+                                        resource_label
+                                    )),
+                                    "No UserResource rows found".to_string(),
+                                ))
+                            }
+                        } else {
+                            let derived = cache.derived();
+                            let scoped: Vec<&DatabaseResource> = derived
+                                .user_directory
+                                .users
+                                .iter()
+                                .map(Arc::as_ref)
+                                .filter(|u| {
+                                    crate::http_cache::is_non_null_tombstone(u)
+                                        && tenant_ctx.allows_resource(u)
+                                        && (tenant_ctx.is_super_admin()
+                                            || !u
+                                                .inner_content
+                                                .as_ref()
+                                                .is_some_and(user_payload_targets_super_admin))
+                                })
+                                .collect();
+                            let count = scoped.len();
+                            if count == 0 {
+                                drop(derived);
+                                drop(cache);
+                                let lock = READ_ALL_BYTES_CACHE.get_or_init(|| {
+                                    std::sync::RwLock::new(BoundedPayloadCache::new(
+                                        READ_ALL_CACHE_MAX_ENTRIES,
+                                        READ_ALL_CACHE_MAX_BYTES,
+                                    ))
+                                });
+                                if let Ok(mut guard) = lock.write() {
+                                    guard.insert(
+                                        cache_key,
+                                        CachedPayloadEntry {
+                                            bytes: None,
+                                            count: 0,
+                                        },
+                                    );
+                                }
+                                Some((
+                                    HttpResponse::NotFound().body(format!(
+                                        "No resources found for resource name: {} in database",
+                                        resource_label
+                                    )),
+                                    "No UserResource rows found".to_string(),
+                                ))
+                            } else {
+                                let raw_vec = if let Some(ref f) = fields {
+                                    let projected: Vec<serde_json::Value> = scoped
+                                        .iter()
+                                        .map(|r| crate::http_cache::project_resource_fields(r, f))
+                                        .collect();
+                                    serde_json::to_vec(&projected).unwrap_or_default()
+                                } else {
+                                    serde_json::to_vec(&scoped).unwrap_or_default()
+                                };
+                                drop(derived);
+                                drop(cache);
+                                let bytes = actix_web::web::Bytes::from(raw_vec);
+                                let lock = READ_ALL_BYTES_CACHE.get_or_init(|| {
+                                    std::sync::RwLock::new(BoundedPayloadCache::new(
+                                        READ_ALL_CACHE_MAX_ENTRIES,
+                                        READ_ALL_CACHE_MAX_BYTES,
+                                    ))
+                                });
+                                if let Ok(mut guard) = lock.write() {
+                                    guard.insert(
+                                        cache_key,
+                                        CachedPayloadEntry {
+                                            bytes: Some(bytes.clone()),
+                                            count,
+                                        },
+                                    );
+                                }
+                                Some((
+                                    bytes_response_with_cache_control(&etag, cache_control, bytes),
+                                    format!("Read {} UserResource row(s)", count),
+                                ))
+                            }
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((resp, det)) = fast_res {
+                return (resp, resource_label, resource_id_log, Some(det), false);
+            }
+        } else if let Some(parsed_id) = id.as_deref().and_then(|s| s.parse::<i32>().ok()) {
+            let fast_single: Option<(HttpResponse, String)> = {
+                let cache = s_data.cache.read().await;
+                if cache.user_version() > 0 {
+                    let derived = cache.derived();
+                    match derived.user_directory.by_id.get(&parsed_id) {
+                        Some(u)
+                            if crate::http_cache::is_non_null_tombstone(u)
+                                && tenant_ctx.allows_resource(u)
+                                && (tenant_ctx.is_super_admin()
+                                    || !u
+                                        .inner_content
+                                        .as_ref()
+                                        .is_some_and(user_payload_targets_super_admin)) =>
+                        {
+                            Some((
+                                HttpResponse::Ok().json(u.as_ref()),
+                                format!("Read UserResource {}", parsed_id),
+                            ))
+                        }
+                        _ => Some((
+                            HttpResponse::NotFound()
+                                .body(format!("Resource not found for id: {}", parsed_id)),
+                            format!("UserResource {} not found", parsed_id),
+                        )),
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((resp, det)) = fast_single {
+                return (resp, resource_label, resource_id_log, Some(det), false);
+            }
+        }
+
         let (resp, lbl, rid, det) = read_uncached_resource_from_db(
             ResourceName::UserResource,
             id,
@@ -2684,33 +3111,89 @@ async fn read_inner(
         {
             let cache = s_data.cache.read().await;
             if cache.is_fully_loaded(resource_name) {
-                if let Ok(mut cache_result) = cache.read_all_scoped(resource_name, &tenant_ctx) {
-                    cache_result.retain(|r| crate::http_cache::is_non_null_tombstone(r));
+                let res_ver_u64 = cache.resource_version(resource_name);
+                let res_ver = res_ver_u64.to_string();
+                let etag = crate::http_cache::make_etag(&[
+                    &resource_label,
+                    &res_ver,
+                    &scope_key,
+                    &qfp,
+                ]);
+                let cache_control = read_all_cache_control(resource_name);
+                if crate::http_cache::if_none_match_matches(req, &etag) {
+                    return (
+                        crate::http_cache::json_response_with_cache_control(
+                            req,
+                            &etag,
+                            cache_control,
+                            &serde_json::Value::Null,
+                        ),
+                        resource_label,
+                        resource_id_log,
+                        Some("Read cache (304 Not Modified)".to_string()),
+                        false,
+                    );
+                }
+
+                let cache_key: ReadAllCacheKey =
+                    (cache.instance_id(), resource_name, res_ver_u64, etag.clone());
+                if let Some(cache_lock) = READ_ALL_BYTES_CACHE.get() {
+                    if let Ok(guard) = cache_lock.read() {
+                        if let Some(entry) = guard.map.get(&cache_key) {
+                            if let Some(ref b) = entry.bytes {
+                                return (
+                                    bytes_response_with_cache_control(&etag, cache_control, b.clone()),
+                                    resource_label,
+                                    resource_id_log,
+                                    Some(format!("Read {} row(s) from cache", entry.count)),
+                                    false,
+                                );
+                            } else {
+                                return (
+                                    HttpResponse::NotFound().body(format!(
+                                        "No resources found for resource name: {:?} in database",
+                                        resource_name
+                                    )),
+                                    resource_label,
+                                    resource_id_log,
+                                    Some("No tenant-scoped resources found in cache".to_string()),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let scoped_rows_opt: Option<Vec<&DatabaseResource>> = if resource_name
+                    == ResourceName::VehicleResource
+                    && cache.is_vehicles_index_fresh()
+                {
+                    cache.cache.get(&resource_name).map(|bucket| {
+                        let derived = cache.derived();
+                        let vri = &derived.vehicle_read_index;
+                        let indices = vri.indices_for_tenant(&tenant_ctx);
+                        let mut out = Vec::with_capacity(indices.len());
+                        for &idx in indices.iter() {
+                            let pv = &vri.vehicles[idx];
+                            if let Some(r) = bucket.get(&pv.db_id) {
+                                if crate::http_cache::is_non_null_tombstone(r) {
+                                    out.push(r);
+                                }
+                            }
+                        }
+                        out
+                    })
+                } else {
+                    cache.read_all_scoped(resource_name, &tenant_ctx).ok().map(|mut v| {
+                        v.retain(|r| crate::http_cache::is_non_null_tombstone(r));
+                        v
+                    })
+                };
+
+                if let Some(cache_result) = scoped_rows_opt {
                     if !cache_result.is_empty() {
                         let count = cache_result.len();
-                        let res_ver = cache.resource_version(resource_name).to_string();
-                        let etag = crate::http_cache::make_etag(&[
-                            &resource_label,
-                            &res_ver,
-                            &scope_key,
-                            &qfp,
-                        ]);
-                        if crate::http_cache::if_none_match_matches(req, &etag) {
-                            return (
-                                crate::http_cache::json_response_with_cache_control(
-                                    req,
-                                    &etag,
-                                    read_all_cache_control(resource_name),
-                                    &serde_json::Value::Null,
-                                ),
-                                resource_label,
-                                resource_id_log,
-                                Some(format!("Read {} row(s) from cache (304 Not Modified)", count)),
-                                false,
-                            );
-                        }
-                        let cache_control = read_all_cache_control(resource_name);
-                        let resp = if let Some(ref f) = fields {
+                        let raw_vec = if let Some(ref f) = fields {
                             let projected: Vec<serde_json::Value> = if resource_name
                                 == ResourceName::SettingResource
                                 && !allow_sms_secrets
@@ -2729,12 +3212,7 @@ async fn read_inner(
                                     .map(|r| crate::http_cache::project_resource_fields(r, f))
                                     .collect()
                             };
-                            crate::http_cache::json_response_with_cache_control(
-                                req,
-                                &etag,
-                                cache_control,
-                                &projected,
-                            )
+                            serde_json::to_vec(&projected).unwrap_or_default()
                         } else if resource_name == ResourceName::SettingResource
                             && !allow_sms_secrets
                         {
@@ -2743,26 +3221,49 @@ async fn read_inner(
                             for r in &mut sanitized {
                                 redact_sms_secrets_on_resource(r, false);
                             }
-                            crate::http_cache::json_response_with_cache_control(
-                                req,
-                                &etag,
-                                cache_control,
-                                &sanitized,
-                            )
+                            serde_json::to_vec(&sanitized).unwrap_or_default()
                         } else {
-                            crate::http_cache::json_response_with_cache_control(
-                                req,
-                                &etag,
-                                cache_control,
-                                &cache_result,
-                            )
+                            serde_json::to_vec(&cache_result).unwrap_or_default()
                         };
+                        drop(cache);
+                        let bytes = actix_web::web::Bytes::from(raw_vec);
+                        let lock = READ_ALL_BYTES_CACHE.get_or_init(|| {
+                            std::sync::RwLock::new(BoundedPayloadCache::new(
+                                READ_ALL_CACHE_MAX_ENTRIES,
+                                READ_ALL_CACHE_MAX_BYTES,
+                            ))
+                        });
+                        if let Ok(mut guard) = lock.write() {
+                            guard.insert(
+                                cache_key,
+                                CachedPayloadEntry {
+                                    bytes: Some(bytes.clone()),
+                                    count,
+                                },
+                            );
+                        }
                         return (
-                            resp,
+                            bytes_response_with_cache_control(&etag, cache_control, bytes),
                             resource_label,
                             resource_id_log,
                             Some(format!("Read {} row(s) from cache", count)),
                             false,
+                        );
+                    }
+                    drop(cache);
+                    let lock = READ_ALL_BYTES_CACHE.get_or_init(|| {
+                        std::sync::RwLock::new(BoundedPayloadCache::new(
+                            READ_ALL_CACHE_MAX_ENTRIES,
+                            READ_ALL_CACHE_MAX_BYTES,
+                        ))
+                    });
+                    if let Ok(mut guard) = lock.write() {
+                        guard.insert(
+                            cache_key,
+                            CachedPayloadEntry {
+                                bytes: None,
+                                count: 0,
+                            },
                         );
                     }
                     // Fully loaded cache already contains all tenants' rows; 0 scoped rows means empty for this tenant.
@@ -2910,6 +3411,15 @@ async fn read_inner(
                 &format!("{tenant_ctx:?}"),
                 &allow_sms_secrets.to_string(),
             ]);
+            if crate::http_cache::if_none_match_matches(req, &etag) {
+                return (
+                    crate::http_cache::json_response_with_etag(req, &etag, &serde_json::Value::Null),
+                    resource_label,
+                    resource_id_log,
+                    Some(format!("Cache hit for id {} (304 Not Modified)", parsed_id)),
+                    false,
+                );
+            }
             let resp = if resource_name == ResourceName::SettingResource && !allow_sms_secrets {
                 let mut cloned = resource.clone();
                 redact_sms_secrets_on_resource(&mut cloned, false);
@@ -2922,6 +3432,14 @@ async fn read_inner(
                 resource_label,
                 resource_id_log,
                 Some(format!("Cache hit for id {}", parsed_id)),
+                false,
+            );
+        } else if !is_uncached_resource(resource_name) && cache.is_fully_loaded(resource_name) {
+            return (
+                HttpResponse::NotFound().body(format!("Resource not found for id: {}", parsed_id)),
+                resource_label,
+                resource_id_log,
+                Some(format!("Resource not found for id {}", parsed_id)),
                 false,
             );
         }
@@ -6028,5 +6546,519 @@ mod tests {
                 .as_deref(),
             Some("NYS")
         );
+    }
+
+    #[actix_web::test]
+    async fn test_hot_read_all_user_directory_and_vehicle_search_caches_and_invalidation() {
+        let mut db_state = crate::access::test_helpers::MockDbState::default();
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "id": 1,
+                    "email": "root@platform.com",
+                    "name": "Super Admin",
+                    "role": "SuperAdmin",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "id": 2,
+                    "email": "admin@lb.com",
+                    "name": "LB Admin",
+                    "role": "Admin",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(3),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "id": 3,
+                    "email": "op@other.com",
+                    "name": "Other User",
+                    "role": "User",
+                    "sanghBranch": "Other Branch"
+                })),
+                external_content: None,
+                sangh_branch: Some("Other Branch".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghCode": "LB",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "sms": {
+                        "apiKey": "SECRET-SMS-KEY",
+                        "sender": "NYS-OLD"
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(501),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "id": 501,
+                    "sanghBranch": "Loadboard sthaniya",
+                    "status": "PAID"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(701),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 36012,
+                    "VehicleNumber": "NA-01-KHA-1000",
+                    "NormalizedVehicleNumber": "NA-01-KHA-1000",
+                    "VehicleType": "Tipper",
+                    "SanghBranch": "Loadboard sthaniya",
+                    "isBlacklisted": true,
+                    "metadata": { "tags": ["blacklisted"] }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(702),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 36013,
+                    "VehicleNumber": "LU-02-GA-2000",
+                    "NormalizedVehicleNumber": "LU-02-GA-2000",
+                    "VehicleType": "Truck",
+                    "SanghBranch": "Loadboard sthaniya",
+                    "isBlacklisted": false,
+                    "metadata": { "tags": [] }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(703),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 36014,
+                    "VehicleNumber": "BA-03-CHA-3000",
+                    "NormalizedVehicleNumber": "BA-03-CHA-3000",
+                    "VehicleType": "Bus",
+                    "SanghBranch": "Other Branch",
+                    "isBlacklisted": true,
+                    "metadata": { "tags": ["blacklisted"] }
+                })),
+                external_content: None,
+                sangh_branch: Some("Other Branch".to_string()),
+            },
+        );
+
+        let (s_data, db_guard) =
+            crate::access::test_helpers::create_mock_server_data_with_state(db_state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+            cache.set_permissions_hydrated(true);
+            cache.ensure_reports_fresh();
+        }
+        // Remove userresource & billresource tables from mock DB to prove 0-DB RAM serving
+        {
+            let mut db = db_guard.lock().await;
+            db.tables.remove(ResourceName::UserResource.table_name());
+            db.tables.remove(ResourceName::BillResource.table_name());
+        }
+
+        let super_req = |if_none_match: Option<&str>| {
+            let mut builder = actix_web::test::TestRequest::default();
+            if let Some(etag) = if_none_match {
+                builder = builder.insert_header(("If-None-Match", etag));
+            }
+            let r = builder.to_http_request();
+            r.extensions_mut().insert(crate::auth::Claims {
+                sub: "root@platform.com".to_string(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role: crate::roles::Roles::SuperAdmin,
+                user_id: Some(1),
+                jti: None,
+                role_name: Some("SuperAdmin".to_string()),
+                tenant_id: None,
+                sangh_branch: None,
+                allowed_routes: None,
+            });
+            r
+        };
+        let lb_admin_req = |if_none_match: Option<&str>| {
+            let mut builder = actix_web::test::TestRequest::default();
+            if let Some(etag) = if_none_match {
+                builder = builder.insert_header(("If-None-Match", etag));
+            }
+            let r = builder.to_http_request();
+            r.extensions_mut().insert(crate::auth::Claims {
+                sub: "admin@lb.com".to_string(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role: crate::roles::Roles::Admin,
+                user_id: Some(2),
+                jti: None,
+                role_name: Some("Admin".to_string()),
+                tenant_id: Some("Loadboard sthaniya".to_string()),
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+                allowed_routes: None,
+            });
+            r
+        };
+
+        // 1. UserResource/all & UserResource/{id} served from UserDirectory with 0 DB queries
+        let u_super_resp = read(
+            web::Path::from(("UserResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            super_req(None),
+        )
+        .await;
+        assert_eq!(u_super_resp.status(), actix_web::http::StatusCode::OK);
+        let u_super_etag = u_super_resp
+            .headers()
+            .get(actix_web::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let u_super_items: Vec<DatabaseResource> = parse_http_json(u_super_resp).await;
+        assert_eq!(u_super_items.len(), 3);
+
+        // ETag 304 on UserResource/all
+        let u_super_304 = read(
+            web::Path::from(("UserResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            super_req(Some(&u_super_etag)),
+        )
+        .await;
+        assert_eq!(u_super_304.status(), actix_web::http::StatusCode::NOT_MODIFIED);
+
+        // Tenant Admin sees only non-SuperAdmin users in their branch; SuperAdmin ID -> 404
+        let u_lb_resp = read(
+            web::Path::from(("UserResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            lb_admin_req(None),
+        )
+        .await;
+        assert_eq!(u_lb_resp.status(), actix_web::http::StatusCode::OK);
+        let u_lb_items: Vec<DatabaseResource> = parse_http_json(u_lb_resp).await;
+        assert_eq!(u_lb_items.len(), 1);
+        assert_eq!(u_lb_items[0].id, Some(2));
+
+        let u_hidden_sa = read(
+            web::Path::from(("UserResource".to_string(), Some("1".to_string()))),
+            s_data.clone(),
+            lb_admin_req(None),
+        )
+        .await;
+        assert_eq!(u_hidden_sa.status(), actix_web::http::StatusCode::NOT_FOUND);
+
+        let u_visible_sa = read(
+            web::Path::from(("UserResource".to_string(), Some("1".to_string()))),
+            s_data.clone(),
+            super_req(None),
+        )
+        .await;
+        assert_eq!(u_visible_sa.status(), actix_web::http::StatusCode::OK);
+
+        // Directory update invalidates cached UserResource/all response
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.upsert_user_in_directory(DatabaseResource {
+                id: Some(4),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "id": 4,
+                    "email": "staff@lb.com",
+                    "name": "LB Staff",
+                    "role": "User",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            });
+        }
+        let u_lb_after = read(
+            web::Path::from(("UserResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            lb_admin_req(None),
+        )
+        .await;
+        assert_eq!(u_lb_after.status(), actix_web::http::StatusCode::OK);
+        let u_lb_after_items: Vec<DatabaseResource> = parse_http_json(u_lb_after).await;
+        assert_eq!(u_lb_after_items.len(), 2);
+
+        // 2. SettingResource/all redacts sms.apiKey for Admin, preserves for SuperAdmin (no cache leak), supports 304 + invalidation
+        let set_admin_resp = read(
+            web::Path::from(("SettingResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            lb_admin_req(None),
+        )
+        .await;
+        assert_eq!(set_admin_resp.status(), actix_web::http::StatusCode::OK);
+        let set_admin_etag = set_admin_resp
+            .headers()
+            .get(actix_web::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let set_admin_items: Vec<DatabaseResource> = parse_http_json(set_admin_resp).await;
+        assert_eq!(
+            set_admin_items[0].inner_content.as_ref().unwrap()["sms"]["apiKey"],
+            serde_json::json!("[REDACTED]")
+        );
+
+        let set_super_resp = read(
+            web::Path::from(("SettingResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            super_req(None),
+        )
+        .await;
+        assert_eq!(set_super_resp.status(), actix_web::http::StatusCode::OK);
+        let set_super_items: Vec<DatabaseResource> = parse_http_json(set_super_resp).await;
+        assert_eq!(
+            set_super_items[0].inner_content.as_ref().unwrap()["sms"]["apiKey"],
+            serde_json::json!("SECRET-SMS-KEY")
+        );
+
+        let set_admin_304 = read(
+            web::Path::from(("SettingResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            lb_admin_req(Some(&set_admin_etag)),
+        )
+        .await;
+        assert_eq!(set_admin_304.status(), actix_web::http::StatusCode::NOT_MODIFIED);
+
+        let set_upd_resp = update(
+            web::Path::from((ResourceName::SettingResource, 10)),
+            web::Json(DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghCode": "LB",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "sms": {
+                        "apiKey": "SECRET-SMS-KEY",
+                        "sender": "NYS-NEW"
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            super_req(None),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(set_upd_resp.status(), actix_web::http::StatusCode::OK);
+
+        let set_admin_after_upd = read(
+            web::Path::from(("SettingResource".to_string(), Some("all".to_string()))),
+            s_data.clone(),
+            lb_admin_req(None),
+        )
+        .await;
+        assert_eq!(set_admin_after_upd.status(), actix_web::http::StatusCode::OK);
+        let set_admin_after_items: Vec<DatabaseResource> =
+            parse_http_json(set_admin_after_upd).await;
+        assert_eq!(
+            set_admin_after_items[0].inner_content.as_ref().unwrap()["sms"]["sender"],
+            serde_json::json!("NYS-NEW")
+        );
+        assert_eq!(
+            set_admin_after_items[0].inner_content.as_ref().unwrap()["sms"]["apiKey"],
+            serde_json::json!("[REDACTED]")
+        );
+
+        // 3. BillResource/999999 returns 404 from RAM when fully loaded (billresource table removed)
+        let bill_miss = read(
+            web::Path::from(("BillResource".to_string(), Some("999999".to_string()))),
+            s_data.clone(),
+            lb_admin_req(None),
+        )
+        .await;
+        assert_eq!(bill_miss.status(), actix_web::http::StatusCode::NOT_FOUND);
+
+        // 4. VehicleResource search fast paths (isBlacklisted/true/all, VehicleId, VehicleNumber, 404 miss cache, ETag 304, invalidation)
+        let bl_lb_resp = search(
+            web::Path::from((
+                "VehicleResource".to_string(),
+                "isBlacklisted".to_string(),
+                "true".to_string(),
+                "all".to_string(),
+            )),
+            lb_admin_req(None),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(bl_lb_resp.status(), actix_web::http::StatusCode::OK);
+        let bl_lb_etag = bl_lb_resp
+            .headers()
+            .get(actix_web::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let (bl_lb_items, bl_lb_total): (Vec<DatabaseResource>, usize) =
+            parse_http_json(bl_lb_resp).await;
+        assert_eq!(bl_lb_total, 1);
+        assert_eq!(bl_lb_items.len(), 1);
+        assert_eq!(bl_lb_items[0].id, Some(701));
+
+        let bl_lb_304 = search(
+            web::Path::from((
+                "VehicleResource".to_string(),
+                "isBlacklisted".to_string(),
+                "true".to_string(),
+                "all".to_string(),
+            )),
+            lb_admin_req(Some(&bl_lb_etag)),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(bl_lb_304.status(), actix_web::http::StatusCode::NOT_MODIFIED);
+
+        let bl_super_resp = search(
+            web::Path::from((
+                "VehicleResource".to_string(),
+                "isBlacklisted".to_string(),
+                "true".to_string(),
+                "all".to_string(),
+            )),
+            super_req(None),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(bl_super_resp.status(), actix_web::http::StatusCode::OK);
+        let (_bl_super_items, bl_super_total): (Vec<DatabaseResource>, usize) =
+            parse_http_json(bl_super_resp).await;
+        assert_eq!(bl_super_total, 2);
+
+        let vid_resp = search(
+            web::Path::from((
+                "VehicleResource".to_string(),
+                "VehicleId".to_string(),
+                "36012".to_string(),
+                "20".to_string(),
+            )),
+            lb_admin_req(None),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(vid_resp.status(), actix_web::http::StatusCode::OK);
+        let (vid_items, vid_total): (Vec<DatabaseResource>, usize) =
+            parse_http_json(vid_resp).await;
+        assert_eq!(vid_total, 1);
+        assert_eq!(vid_items[0].id, Some(701));
+
+        let vnum_resp = search(
+            web::Path::from((
+                "VehicleResource".to_string(),
+                "VehicleNumber".to_string(),
+                "NA-01-KHA-1000".to_string(),
+                "20".to_string(),
+            )),
+            lb_admin_req(None),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(vnum_resp.status(), actix_web::http::StatusCode::OK);
+        let (vnum_items, vnum_total): (Vec<DatabaseResource>, usize) =
+            parse_http_json(vnum_resp).await;
+        assert_eq!(vnum_total, 1);
+        assert_eq!(vnum_items[0].id, Some(701));
+
+        // 404 miss is cached consistently
+        for _ in 0..2 {
+            let miss_resp = search(
+                web::Path::from((
+                    "VehicleResource".to_string(),
+                    "status".to_string(),
+                    "missing".to_string(),
+                    "all".to_string(),
+                )),
+                lb_admin_req(None),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(miss_resp.status(), actix_web::http::StatusCode::NOT_FOUND);
+        }
+
+        // Updating vehicle 702 to isBlacklisted=true invalidates search cache
+        let v_upd_resp = update(
+            web::Path::from((ResourceName::VehicleResource, 702)),
+            web::Json(DatabaseResource {
+                id: Some(702),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 36013,
+                    "VehicleNumber": "LU-02-GA-2000",
+                    "NormalizedVehicleNumber": "LU-02-GA-2000",
+                    "VehicleType": "Truck",
+                    "SanghBranch": "Loadboard sthaniya",
+                    "isBlacklisted": true,
+                    "metadata": { "tags": ["blacklisted"] }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            super_req(None),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(v_upd_resp.status(), actix_web::http::StatusCode::OK);
+
+        let bl_lb_after = search(
+            web::Path::from((
+                "VehicleResource".to_string(),
+                "isBlacklisted".to_string(),
+                "true".to_string(),
+                "all".to_string(),
+            )),
+            lb_admin_req(None),
+            s_data,
+        )
+        .await;
+        assert_eq!(bl_lb_after.status(), actix_web::http::StatusCode::OK);
+        let (_bl_after_items, bl_after_total): (Vec<DatabaseResource>, usize) =
+            parse_http_json(bl_lb_after).await;
+        assert_eq!(bl_after_total, 2);
     }
 }

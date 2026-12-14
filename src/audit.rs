@@ -4,7 +4,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::mpsc;
 
@@ -687,6 +687,8 @@ async fn process_audit_batch(
     batch: &mut [AuditTrailEntry],
     worker_store: &RwLock<Vec<AuditTrailEntry>>,
     active_sink: Option<&AuditTrailDbSink>,
+    total_persisted_hint: &AtomicUsize,
+    in_flight_writes: &AtomicUsize,
 ) {
     for entry in batch.iter_mut() {
         prepare_and_sanitize_entry(entry);
@@ -707,7 +709,9 @@ async fn process_audit_batch(
 
     if let Some(sink) = active_sink {
         persist_audit_batch_to_db(sink, batch).await;
+        total_persisted_hint.fetch_add(batch.len(), Ordering::AcqRel);
     }
+    in_flight_writes.fetch_sub(batch.len(), Ordering::AcqRel);
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -946,6 +950,22 @@ impl ParsedAuditFilter {
         }
         true
     }
+
+    fn to_sql_filter(&self) -> narayani_storage::db::AuditSqlFilter {
+        narayani_storage::db::AuditSqlFilter {
+            category: self.category.map(|c| c.as_str().to_string()),
+            action: self.action.map(|a| a.as_str().to_string()),
+            outcome: self.outcome.map(|o| o.as_str().to_string()),
+            resource: self.resource.clone(),
+            resource_id: self.resource_id.clone(),
+            actor: self.actor.clone(),
+            role: self.role.clone(),
+            branch: self.branch.clone(),
+            from: self.from.clone(),
+            to: self.to.clone(),
+            search_lower: self.search_lower.clone(),
+        }
+    }
 }
 
 fn timestamp_in_range(ts: &str, from: Option<&str>, to: Option<&str>) -> bool {
@@ -979,6 +999,9 @@ fn timestamp_in_range(ts: &str, from: Option<&str>, to: Option<&str>) -> bool {
 pub struct AsyncAuditTrailLogger {
     tx: mpsc::UnboundedSender<AuditMsg>,
     store: Arc<RwLock<Vec<AuditTrailEntry>>>,
+    db: RwLock<Option<Arc<crate::db::Database>>>,
+    total_persisted_hint: Arc<AtomicUsize>,
+    in_flight_writes: Arc<AtomicUsize>,
 }
 
 impl AsyncAuditTrailLogger {
@@ -986,6 +1009,10 @@ impl AsyncAuditTrailLogger {
         let (tx, mut rx) = mpsc::unbounded_channel::<AuditMsg>();
         let store = Arc::new(RwLock::new(Vec::new()));
         let worker_store = store.clone();
+        let total_persisted_hint = Arc::new(AtomicUsize::new(0));
+        let worker_total_hint = total_persisted_hint.clone();
+        let in_flight_writes = Arc::new(AtomicUsize::new(0));
+        let worker_in_flight = in_flight_writes.clone();
 
         std::thread::Builder::new()
             .name("async-audit-trail".to_string())
@@ -1024,8 +1051,14 @@ impl AsyncAuditTrailLogger {
                         }
 
                         if !batch.is_empty() {
-                            process_audit_batch(&mut batch, &worker_store, active_sink.as_ref())
-                                .await;
+                            process_audit_batch(
+                                &mut batch,
+                                &worker_store,
+                                active_sink.as_ref(),
+                                &worker_total_hint,
+                                &worker_in_flight,
+                            )
+                            .await;
                         }
 
                         if let Some(new_sink) = next_sink {
@@ -1040,7 +1073,13 @@ impl AsyncAuditTrailLogger {
             })
             .expect("Failed to spawn async-audit-trail thread");
 
-        Self { tx, store }
+        Self {
+            tx,
+            store,
+            db: RwLock::new(None),
+            total_persisted_hint,
+            in_flight_writes,
+        }
     }
 
     pub async fn spawn_persistent(
@@ -1087,6 +1126,10 @@ impl AsyncAuditTrailLogger {
                             merged.push(entry);
                         }
                     }
+                    crate::user_login_index::global_user_login_index()
+                        .ingest_audit_entries(&merged);
+                    self.total_persisted_hint
+                        .store(merged.len(), Ordering::Release);
                     if merged.len() > MAX_IN_MEMORY_AUDIT_ENTRIES {
                         let excess = merged.len() - MAX_IN_MEMORY_AUDIT_ENTRIES;
                         merged.drain(..excess);
@@ -1114,6 +1157,7 @@ impl AsyncAuditTrailLogger {
             }
         }
 
+        *self.db.write().unwrap_or_else(|e| e.into_inner()) = Some(db.clone());
         let _ = self.tx.send(AuditMsg::SetDbSink(Some(AuditTrailDbSink {
             db,
             cache,
@@ -1123,7 +1167,13 @@ impl AsyncAuditTrailLogger {
 
     /// Lock-free, non-blocking enqueue onto the background audit worker channel.
     pub fn record(&self, entry: AuditTrailEntry) {
-        let _ = self.tx.send(AuditMsg::Entry(entry));
+        if entry.action == AuditAction::Login {
+            crate::user_login_index::global_user_login_index().record_audit_login(&entry);
+        }
+        self.in_flight_writes.fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(AuditMsg::Entry(entry)).is_err() {
+            self.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     pub async fn flush(&self) {
@@ -1154,10 +1204,30 @@ impl AsyncAuditTrailLogger {
             })
             .max()
             .map(String::from);
-        (guard.len(), last)
+        let total = self
+            .total_persisted_hint
+            .load(Ordering::Acquire)
+            .max(guard.len());
+        (total, last)
     }
 
-    /// Queries audit entries (newest first) with structured filters and pagination.
+    fn attached_db(&self) -> Option<Arc<crate::db::Database>> {
+        self.db.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn should_query_db(&self, offset: usize, limit: usize) -> Option<Arc<crate::db::Database>> {
+        let db = self.attached_db()?;
+        let mem_len = self.store.read().unwrap_or_else(|e| e.into_inner()).len();
+        let hint = self.total_persisted_hint.load(Ordering::Acquire);
+        if hint > mem_len || offset.saturating_add(limit) > mem_len {
+            Some(db)
+        } else {
+            None
+        }
+    }
+
+    /// Queries audit entries (newest first) with structured filters and pagination without cloning
+    /// matched entries outside the requested page slice.
     pub fn query(&self, params: &AuditTrailQuery) -> Result<AuditTrailPage, String> {
         let filter = ParsedAuditFilter::from_query(params)?;
         let limit = params
@@ -1167,14 +1237,16 @@ impl AsyncAuditTrailLogger {
         let offset = params.offset.unwrap_or(0);
 
         let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
-        let matched: Vec<AuditTrailEntry> = guard
-            .iter()
-            .rev()
-            .filter(|e| filter.matches(e))
-            .cloned()
-            .collect();
-        let total = matched.len();
-        let items = matched.into_iter().skip(offset).take(limit).collect();
+        let mut total = 0usize;
+        let mut items = Vec::with_capacity(limit.min(guard.len()));
+        for e in guard.iter().rev() {
+            if filter.matches(e) {
+                if total >= offset && items.len() < limit {
+                    items.push(e.clone());
+                }
+                total += 1;
+            }
+        }
 
         Ok(AuditTrailPage {
             total,
@@ -1182,6 +1254,42 @@ impl AsyncAuditTrailLogger {
             offset,
             items,
         })
+    }
+
+    /// Queries paginated audit entries, routing to indexed SQL on `audittrailresource` when
+    /// total logs exceed the in-memory `MAX_IN_MEMORY_AUDIT_ENTRIES` window.
+    pub async fn query_async(&self, params: &AuditTrailQuery) -> Result<AuditTrailPage, String> {
+        let filter = ParsedAuditFilter::from_query(params)?;
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_QUERY_LIMIT)
+            .min(MAX_QUERY_LIMIT);
+        let offset = params.offset.unwrap_or(0);
+
+        if let Some(db) = self.should_query_db(offset, limit) {
+            if self.in_flight_writes.load(Ordering::Acquire) > 0 {
+                self.flush().await;
+            }
+            let sql_filter = filter.to_sql_filter();
+            if let Ok((total, rows)) = db.query_audit_trail_page(&sql_filter, limit, offset).await {
+                let mut items = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if let Some(inner) = row.inner_content {
+                        if let Ok(entry) = serde_json::from_value::<AuditTrailEntry>(inner) {
+                            items.push(entry);
+                        }
+                    }
+                }
+                return Ok(AuditTrailPage {
+                    total,
+                    limit,
+                    offset,
+                    items,
+                });
+            }
+        }
+
+        self.query(params)
     }
 
     /// Returns the audit history timeline for a specific `(resource_name, resource_id)` entity.
@@ -1198,24 +1306,34 @@ impl AsyncAuditTrailLogger {
         let effective_limit = limit.min(MAX_QUERY_LIMIT);
 
         let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
-        let matches_entity = |e: &&AuditTrailEntry| {
+        let matches_entity = |e: &AuditTrailEntry| {
             e.resource_name
                 .as_deref()
                 .is_some_and(|r| r.eq_ignore_ascii_case(&canonical_name))
                 && e.resource_id.as_deref() == Some(target_id.as_str())
         };
 
-        let matched: Vec<AuditTrailEntry> = if ascending {
-            guard.iter().filter(matches_entity).cloned().collect()
+        let mut total = 0usize;
+        let mut items = Vec::with_capacity(effective_limit);
+        if ascending {
+            for e in guard.iter() {
+                if matches_entity(e) {
+                    if total >= offset && items.len() < effective_limit {
+                        items.push(e.clone());
+                    }
+                    total += 1;
+                }
+            }
         } else {
-            guard.iter().rev().filter(matches_entity).cloned().collect()
-        };
-        let total = matched.len();
-        let items = matched
-            .into_iter()
-            .skip(offset)
-            .take(effective_limit)
-            .collect();
+            for e in guard.iter().rev() {
+                if matches_entity(e) {
+                    if total >= offset && items.len() < effective_limit {
+                        items.push(e.clone());
+                    }
+                    total += 1;
+                }
+            }
+        }
 
         EntityAuditHistory {
             resource_name: canonical_name,
@@ -1225,6 +1343,54 @@ impl AsyncAuditTrailLogger {
             offset,
             items,
         }
+    }
+
+    pub async fn entity_history_async(
+        &self,
+        resource_name: ResourceName,
+        resource_id: &str,
+        limit: usize,
+        offset: usize,
+        ascending: bool,
+    ) -> EntityAuditHistory {
+        let canonical_name = resource_name.to_string();
+        let target_id = resource_id.trim().to_string();
+        let effective_limit = limit.min(MAX_QUERY_LIMIT);
+
+        if let Some(db) = self.should_query_db(offset, effective_limit) {
+            if self.in_flight_writes.load(Ordering::Acquire) > 0 {
+                self.flush().await;
+            }
+            if let Ok((total, rows)) = db
+                .query_audit_entity_history(
+                    &canonical_name,
+                    &target_id,
+                    effective_limit,
+                    offset,
+                    ascending,
+                )
+                .await
+            {
+                let mut items = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if let Some(inner) = row.inner_content {
+                        if let Ok(entry) = serde_json::from_value::<AuditTrailEntry>(inner) {
+                            items.push(entry);
+                        }
+                    }
+                }
+                return EntityAuditHistory {
+                    resource_name: canonical_name,
+                    resource_id: target_id,
+                    total,
+                    limit: effective_limit,
+                    offset,
+                    items,
+                };
+            }
+        }
+
+        self.entity_history(resource_name, resource_id, limit, offset, ascending)
     }
 
     /// Computes aggregate counts across matching audit trail entries.
@@ -1279,6 +1445,65 @@ impl AsyncAuditTrailLogger {
             by_resource,
             latest_timestamp,
         }
+    }
+
+    pub async fn summarize_async(&self, params: &AuditSummaryQuery) -> AuditTrailSummary {
+        let from = non_empty_trimmed(&params.from);
+        let to = non_empty_trimmed(&params.to);
+        let branch = non_empty_trimmed(&params.branch);
+
+        if let Some(db) = self.should_query_db(0, 1) {
+            if self.in_flight_writes.load(Ordering::Acquire) > 0 {
+                self.flush().await;
+            }
+            match db
+                .query_audit_summary_rows(from.as_deref(), to.as_deref(), branch.as_deref())
+                .await
+            {
+                Ok(rows) => {
+                    let mut total_entries = 0usize;
+                    let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
+                    let mut by_action: BTreeMap<String, usize> = BTreeMap::new();
+                    let mut by_outcome: BTreeMap<String, usize> = BTreeMap::new();
+                    let mut by_resource: BTreeMap<String, usize> = BTreeMap::new();
+                    let mut latest_timestamp: Option<String> = None;
+
+                    for (cat, act, out, res_opt, max_ts_opt, cnt_i64) in rows {
+                        let cnt = cnt_i64.max(0) as usize;
+                        total_entries += cnt;
+                        if !cat.is_empty() {
+                            *by_category.entry(cat).or_insert(0) += cnt;
+                        }
+                        if !act.is_empty() {
+                            *by_action.entry(act).or_insert(0) += cnt;
+                        }
+                        if !out.is_empty() {
+                            *by_outcome.entry(out).or_insert(0) += cnt;
+                        }
+                        if let Some(res) = res_opt.filter(|s| !s.is_empty()) {
+                            *by_resource.entry(res).or_insert(0) += cnt;
+                        }
+                        if let Some(ts) = max_ts_opt.filter(|s| !s.is_empty()) {
+                            if latest_timestamp.as_deref().is_none_or(|cur| ts.as_str() > cur) {
+                                latest_timestamp = Some(ts);
+                            }
+                        }
+                    }
+
+                    return AuditTrailSummary {
+                        total_entries,
+                        by_category,
+                        by_action,
+                        by_outcome,
+                        by_resource,
+                        latest_timestamp,
+                    };
+                }
+                Err(_) => {}
+            }
+        }
+
+        self.summarize(params)
     }
 }
 
@@ -1400,7 +1625,10 @@ pub fn record_http_audit_async(ev: HttpAuditEvent<'_>) {
 
 /// `GET /api/v1/audit` — Admin-only structured query over the audit trail (newest first).
 pub async fn get_audit_trail(query: web::Query<AuditTrailQuery>) -> HttpResponse {
-    match global_audit_logger().query(&query.into_inner()) {
+    match global_audit_logger()
+        .query_async(&query.into_inner())
+        .await
+    {
         Ok(page) => HttpResponse::Ok().json(page),
         Err(msg) => HttpResponse::BadRequest().json(serde_json::json!({
             "success": false,
@@ -1430,19 +1658,17 @@ pub async fn get_entity_audit_history(
     let limit = q.limit.unwrap_or(DEFAULT_QUERY_LIMIT);
     let offset = q.offset.unwrap_or(0);
 
-    let history = global_audit_logger().entity_history(
-        resource_name,
-        &resource_id,
-        limit,
-        offset,
-        ascending,
-    );
+    let history = global_audit_logger()
+        .entity_history_async(resource_name, &resource_id, limit, offset, ascending)
+        .await;
     HttpResponse::Ok().json(history)
 }
 
 /// `GET /api/v1/audit/summary` — Admin-only aggregate counts across the audit trail.
 pub async fn get_audit_summary(query: web::Query<AuditSummaryQuery>) -> HttpResponse {
-    let summary = global_audit_logger().summarize(&query.into_inner());
+    let summary = global_audit_logger()
+        .summarize_async(&query.into_inner())
+        .await;
     HttpResponse::Ok().json(summary)
 }
 
@@ -1930,5 +2156,87 @@ mod tests {
             actix_web::test::call_and_read_body_json(&app, req_summary).await;
         assert_eq!(summary.total_entries, 1);
         assert_eq!(summary.by_category.get("SETTINGS"), Some(&1));
+    }
+
+    #[actix_web::test]
+    async fn audit_logs_exceeding_10000_query_all_pages_entity_history_and_summary() {
+        let mut db_state = crate::access::test_helpers::MockDbState::default();
+        for i in 1..=10_500i32 {
+            let entry = sample_entry(
+                &format!("AUD-BULK-{i}"),
+                &format!(
+                    "2026-11-{:02}T{:02}:{:02}:00Z",
+                    ((i / 1440) % 28) + 1,
+                    (i / 60) % 24,
+                    i % 60
+                ),
+                if i % 3 == 0 {
+                    AuditCategory::Billing
+                } else {
+                    AuditCategory::Resource
+                },
+                AuditAction::Update,
+                AuditOutcome::Success,
+                Some("VehicleResource"),
+                Some(if i <= 10 { "42" } else { "999" }),
+            );
+            db_state.seed(
+                ResourceName::AuditTrailResource,
+                DatabaseResource {
+                    id: Some(i),
+                    resource_name: Some(ResourceName::AuditTrailResource),
+                    inner_content: Some(serde_json::to_value(&entry).unwrap()),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+
+        let (s_data, _state) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(db_state).await;
+        let logger = AsyncAuditTrailLogger::spawn_persistent(s_data.db.clone(), None).await;
+
+        let (summary_count, _) = logger.store_summary();
+        assert_eq!(summary_count, 10_500);
+        // RAM remains bounded at MAX_IN_MEMORY_AUDIT_ENTRIES (10,000)
+        assert_eq!(logger.all().len(), MAX_IN_MEMORY_AUDIT_ENTRIES);
+
+        // Query newest page
+        let p0 = logger
+            .query_async(&AuditTrailQuery {
+                limit: Some(20),
+                offset: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(p0.total, 10_500);
+        assert_eq!(p0.items.len(), 20);
+        assert_eq!(p0.items[0].audit_id, "AUD-BULK-10500");
+
+        // Query beyond 10,000 RAM cutoff (entries 1..500)
+        let p_old = logger
+            .query_async(&AuditTrailQuery {
+                limit: Some(50),
+                offset: Some(10_400),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(p_old.total, 10_500);
+        assert_eq!(p_old.items.len(), 50);
+        assert_eq!(p_old.items[0].audit_id, "AUD-BULK-100");
+
+        // Entity history finds entries in the oldest 10 rows (evicted from 10k RAM)
+        let hist = logger
+            .entity_history_async(ResourceName::VehicleResource, "42", 20, 0, false)
+            .await;
+        assert_eq!(hist.total, 10);
+        assert_eq!(hist.items[0].audit_id, "AUD-BULK-10");
+
+        // Summary aggregates across all 10,500 entries
+        let sum = logger.summarize_async(&AuditSummaryQuery::default()).await;
+        assert_eq!(sum.total_entries, 10_500);
+        assert_eq!(sum.by_resource.get("VehicleResource"), Some(&10_500));
     }
 }

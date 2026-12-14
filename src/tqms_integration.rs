@@ -424,20 +424,80 @@ fn vehicle_matches_search_params(
     vehicle_matches_non_number_filters(inner, params)
 }
 
+fn pv_matches_tqms_precheck(
+    pv: &narayani_storage::ProjectedVehicle,
+    params: &VehicleSearchParameters,
+) -> bool {
+    if let Some(q_owner) = params
+        .owner_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !pv.owners.iter().any(|o| contains_case_insensitive(&o.name, q_owner)) {
+            return false;
+        }
+    }
+
+    if let Some(q_branch) = params
+        .sangh_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !narayani_core::is_all_branches_token(s))
+    {
+        if let Some(ref top) = pv.top_sangh_branch {
+            if !narayani_core::sangh_branch_list_matches(top, q_branch)
+                && !contains_case_insensitive(top, q_branch)
+            {
+                return false;
+            }
+        } else {
+            let owner_branch = pv.owners.iter().any(|o| {
+                !o.sangh_branch.is_empty()
+                    && (narayani_core::sangh_branch_list_matches(&o.sangh_branch, q_branch)
+                        || contains_case_insensitive(&o.sangh_branch, q_branch))
+            });
+            if !owner_branch {
+                return false;
+            }
+        }
+    }
+
+    if let Some(ref q_status) = params.status {
+        if !pv.status.eq_ignore_ascii_case(q_status.as_str()) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn pv_matches_number_str(
+    s: &str,
+    q_raw: &str,
+    q_norm: &str,
+    q_parsed: Option<&crate::vehicle_number::VehicleNumber>,
+) -> bool {
+    if contains_case_insensitive(s, q_raw) {
+        return true;
+    }
+    if !q_norm.is_empty() && normalize_vehicle_num(s).contains(q_norm) {
+        return true;
+    }
+    if let Some(q_vn) = q_parsed {
+        if crate::vehicle_number::parse_vehicle_number(s).as_ref() == Some(q_vn) {
+            return true;
+        }
+    }
+    false
+}
+
 fn search_cache_vehicles_with_id_lookup_scoped(
     cache: &crate::cache::Cache,
     params: &VehicleSearchParameters,
     tqms_items: &[Value],
     tenant: Option<&narayani_core::TenantContext>,
 ) -> Vec<(Option<i32>, Value)> {
-    let Ok(raw_cached_vehicles) = cache.read_all(VehicleResource) else {
-        return Vec::new();
-    };
-    let cached_vehicles: Vec<&DatabaseResource> = raw_cached_vehicles
-        .into_iter()
-        .filter(|res| tenant.is_none_or(|ctx| ctx.allows_resource(res)))
-        .collect();
-
     let normalized_params: std::borrow::Cow<'_, VehicleSearchParameters> = if params
         .vehicle_number
         .as_deref()
@@ -462,11 +522,12 @@ fn search_cache_vehicles_with_id_lookup_scoped(
     let histories_list = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
-    let expansion = params
+    let q_number_raw = params
         .vehicle_number
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let expansion = q_number_raw
         .map(|q| narayani_vehicle_history::VehicleSearchExpansion::from_histories(histories_list.iter().copied(), q));
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(tenant.and_then(|t| t.sangh_branch()));
@@ -476,12 +537,7 @@ fn search_cache_vehicles_with_id_lookup_scoped(
     let mut seen_cache_ids: HashSet<i32> = HashSet::new();
     let mut target_vehicle_ids: HashSet<String> = HashSet::new();
 
-    if let Some(q_raw) = params
-        .vehicle_number
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(q_raw) = q_number_raw {
         target_vehicle_ids.insert(q_raw.to_string());
     }
     if let Some(ref exp) = expansion {
@@ -493,40 +549,57 @@ fn search_cache_vehicles_with_id_lookup_scoped(
         }
     }
 
-    // Pass 1: search cache directly with provided params, canonical VehicleNumber equivalence, and VehicleHistoryResource expansion
-    for res in &cached_vehicles {
-        let Some(inner) = &res.inner_content else {
-            continue;
+    if cache.is_vehicles_index_fresh() {
+        let vri = &derived.vehicle_read_index;
+        let Some(veh_map) = cache.cache.get(&VehicleResource) else {
+            return Vec::new();
         };
-        let direct_match =
-            vehicle_matches_search_params(inner, params, &query_norm_num, query_parsed);
-        let expanded_match = expansion
-            .as_ref()
-            .is_some_and(|exp| exp.matches_vehicle_inner(res.id, inner))
-            && vehicle_matches_non_number_filters(inner, params);
-        let latest_plate_match = params
-            .vehicle_number
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some_and(|q_raw| {
-                let vid = extract_vehicle_id_str(inner);
-                let raw_num = extract_raw_vehicle_num(inner);
-                latest_plate_index
-                    .resolve_latest_vehicle_number(res.id, vid.as_deref(), raw_num)
-                    .is_some_and(|latest| {
-                        let latest_val = Value::String(latest.to_string());
-                        matches_vehicle_number_field(
-                            Some(&latest_val),
-                            q_raw,
-                            &query_norm_num,
-                            query_parsed,
-                        )
-                    })
-            })
-            && vehicle_matches_non_number_filters(inner, params);
+        let scope_ctx = tenant.unwrap_or(&narayani_core::TenantContext::SuperAdmin);
+        let scoped_indices = vri.indices_for_tenant(scope_ctx);
 
-        if direct_match || expanded_match || latest_plate_match {
+        // Pass 1: indexed scan over pre-projected VehicleReadIndex
+        for &idx in scoped_indices.iter() {
+            let pv = &vri.vehicles[idx];
+            if !pv_matches_tqms_precheck(pv, params) {
+                continue;
+            }
+            let direct_match = match q_number_raw {
+                Some(q_raw) => {
+                    pv_matches_number_str(&pv.vehicle_number, q_raw, &query_norm_num, query_parsed)
+                        || pv.extra_plates_norm.iter().any(|p| {
+                            pv_matches_number_str(p, q_raw, &query_norm_num, query_parsed)
+                        })
+                        || (!pv.vehicle_id.is_empty() && pv.vehicle_id == q_raw)
+                        || pv.extra_vehicle_ids.iter().any(|v| v == q_raw)
+                }
+                None => true,
+            };
+            let expanded_match = q_number_raw.is_some()
+                && expansion
+                    .as_ref()
+                    .is_some_and(|exp| pv.matches_expansion(exp));
+            let latest_plate_match = q_number_raw.is_some_and(|q_raw| {
+                let vid_opt = (!pv.vehicle_id.is_empty()).then_some(pv.vehicle_id.as_str());
+                let raw_num = (!pv.vehicle_number.is_empty()).then_some(pv.vehicle_number.as_str());
+                latest_plate_index
+                    .resolve_latest_vehicle_number((pv.db_id > 0).then_some(pv.db_id), vid_opt, raw_num)
+                    .is_some_and(|latest| {
+                        pv_matches_number_str(latest, q_raw, &query_norm_num, query_parsed)
+                    })
+            });
+
+            if !(direct_match || expanded_match || latest_plate_match) {
+                continue;
+            }
+            let Some(res) = veh_map.get(&pv.db_id) else {
+                continue;
+            };
+            let Some(inner) = &res.inner_content else {
+                continue;
+            };
+            if !vehicle_matches_non_number_filters(inner, params) {
+                continue;
+            }
             if let Some(id_str) = extract_vehicle_id_str(inner) {
                 target_vehicle_ids.insert(id_str);
             }
@@ -535,36 +608,119 @@ fn search_cache_vehicles_with_id_lookup_scoped(
                     continue;
                 }
             }
-            matched_resources.push((*res).clone());
+            matched_resources.push(res.clone());
         }
-    }
 
-    // Pass 2: when searched by vehicle number, also search cache by matched VehicleId(s)
-    if params
-        .vehicle_number
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        && !target_vehicle_ids.is_empty()
-    {
-        for res in &cached_vehicles {
-            if res.id.is_some_and(|cid| seen_cache_ids.contains(&cid)) {
-                continue;
+        // Pass 2: O(1) lookup via by_vehicle_id for sibling records sharing matched VehicleIds
+        if q_number_raw.is_some() && !target_vehicle_ids.is_empty() {
+            for vid in &target_vehicle_ids {
+                let vid_lower = narayani_core::normalize_ascii_digits(vid.trim()).to_ascii_lowercase();
+                let Some(idxs) = vri.by_vehicle_id.get(&vid_lower) else {
+                    continue;
+                };
+                for &idx in idxs {
+                    let pv = &vri.vehicles[idx];
+                    if seen_cache_ids.contains(&pv.db_id) || !vri.allows_vehicle(pv, scope_ctx) {
+                        continue;
+                    }
+                    let Some(res) = veh_map.get(&pv.db_id) else {
+                        continue;
+                    };
+                    let Some(inner) = &res.inner_content else {
+                        continue;
+                    };
+                    let Some(exact_vid) = extract_vehicle_id_str(inner) else {
+                        continue;
+                    };
+                    if !target_vehicle_ids.contains(&exact_vid)
+                        || !vehicle_matches_non_number_filters(inner, params)
+                    {
+                        continue;
+                    }
+                    if let Some(cid) = res.id {
+                        seen_cache_ids.insert(cid);
+                    }
+                    matched_resources.push(res.clone());
+                }
             }
+        }
+    } else {
+        let Ok(raw_cached_vehicles) = cache.read_all(VehicleResource) else {
+            return Vec::new();
+        };
+        let cached_vehicles: Vec<&DatabaseResource> = raw_cached_vehicles
+            .into_iter()
+            .filter(|res| tenant.is_none_or(|ctx| ctx.allows_resource(res)))
+            .collect();
+
+        // Pass 1: search cache directly with provided params, canonical VehicleNumber equivalence, and VehicleHistoryResource expansion
+        for res in &cached_vehicles {
             let Some(inner) = &res.inner_content else {
                 continue;
             };
-            let Some(vid) = extract_vehicle_id_str(inner) else {
-                continue;
-            };
-            if !target_vehicle_ids.contains(&vid)
-                || !vehicle_matches_non_number_filters(inner, params)
-            {
-                continue;
+            let direct_match =
+                vehicle_matches_search_params(inner, params, &query_norm_num, query_parsed);
+            let expanded_match = expansion
+                .as_ref()
+                .is_some_and(|exp| exp.matches_vehicle_inner(res.id, inner))
+                && vehicle_matches_non_number_filters(inner, params);
+            let latest_plate_match = params
+                .vehicle_number
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|q_raw| {
+                    let vid = extract_vehicle_id_str(inner);
+                    let raw_num = extract_raw_vehicle_num(inner);
+                    latest_plate_index
+                        .resolve_latest_vehicle_number(res.id, vid.as_deref(), raw_num)
+                        .is_some_and(|latest| {
+                            let latest_val = Value::String(latest.to_string());
+                            matches_vehicle_number_field(
+                                Some(&latest_val),
+                                q_raw,
+                                &query_norm_num,
+                                query_parsed,
+                            )
+                        })
+                })
+                && vehicle_matches_non_number_filters(inner, params);
+
+            if direct_match || expanded_match || latest_plate_match {
+                if let Some(id_str) = extract_vehicle_id_str(inner) {
+                    target_vehicle_ids.insert(id_str);
+                }
+                if let Some(cid) = res.id {
+                    if !seen_cache_ids.insert(cid) {
+                        continue;
+                    }
+                }
+                matched_resources.push((*res).clone());
             }
-            if let Some(cid) = res.id {
-                seen_cache_ids.insert(cid);
+        }
+
+        // Pass 2: when searched by vehicle number, also search cache by matched VehicleId(s)
+        if q_number_raw.is_some() && !target_vehicle_ids.is_empty() {
+            for res in &cached_vehicles {
+                if res.id.is_some_and(|cid| seen_cache_ids.contains(&cid)) {
+                    continue;
+                }
+                let Some(inner) = &res.inner_content else {
+                    continue;
+                };
+                let Some(vid) = extract_vehicle_id_str(inner) else {
+                    continue;
+                };
+                if !target_vehicle_ids.contains(&vid)
+                    || !vehicle_matches_non_number_filters(inner, params)
+                {
+                    continue;
+                }
+                if let Some(cid) = res.id {
+                    seen_cache_ids.insert(cid);
+                }
+                matched_resources.push((*res).clone());
             }
-            matched_resources.push((*res).clone());
         }
     }
 
@@ -778,7 +934,8 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
 
     let mut vehicle_number_updates: Vec<(DatabaseResource, Value, Value)> = Vec::new();
     let uncached_items: Vec<Value> = {
-        let cache = s_data.cache.read().await;
+        crate::views::ensure_reports_fresh_if_needed(&s_data).await;
+    let cache = s_data.cache.read().await;
         let cached = cache.read_all(VehicleResource).unwrap_or_default();
 
         tqms_items
@@ -1994,6 +2151,7 @@ pub async fn search_vehicles(
         }
     }
 
+    crate::views::ensure_reports_fresh_if_needed(&s_data).await;
     let cache = s_data.cache.read().await;
 
     match merge_and_annotate_vehicle_results_scoped(&cache, &params, tqms_result, Some(&tenant_ctx))
@@ -2608,6 +2766,7 @@ pub async fn read_all_vehicle_types(
     }
 
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    crate::views::ensure_reports_fresh_if_needed(&s_data).await;
     let cache = s_data.cache.read().await;
     let v_ver = cache.resource_version(VehicleResource).to_string();
     let etag = crate::http_cache::make_etag(&[
@@ -3263,7 +3422,8 @@ pub async fn batch_vehicle_compliance(
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
     let mut local_by_plate: HashMap<String, Value> = HashMap::new();
     {
-        let cache = s_data.cache.read().await;
+        crate::views::ensure_reports_fresh_if_needed(&s_data).await;
+    let cache = s_data.cache.read().await;
         if let Ok(vehicles) = cache.read_all_scoped(VehicleResource, &tenant_ctx) {
             for v in vehicles {
                 let Some(inner) = v.inner_content.as_ref() else {
@@ -5044,7 +5204,8 @@ mod tests {
             sangh_branch: None,
             status: None,
         };
-        let cache = s_data.cache.read().await;
+        crate::views::ensure_reports_fresh_if_needed(&s_data).await;
+    let cache = s_data.cache.read().await;
         let merged = merge_and_annotate_vehicle_results(&cache, &params, Ok(tqms_payload)).unwrap();
         assert!(merged.pointer("/Data/Data").is_none());
         assert_eq!(merged.pointer("/Data/cache_results/0/cache_id").unwrap(), 9001);
@@ -5110,7 +5271,8 @@ mod tests {
             assert_eq!(guard.inserted.len(), 1, "must not duplicate DB vehicle or intra-batch vehicle");
         }
 
-        let cache = s_data.cache.read().await;
+        crate::views::ensure_reports_fresh_if_needed(&s_data).await;
+    let cache = s_data.cache.read().await;
         assert!(
             cache.read(VehicleResource, 555).is_some(),
             "existing DB vehicle should be warmed into cache"
@@ -5482,7 +5644,8 @@ mod tests {
             assert_eq!(u_inner["metadata"]["blacklisted"], true);
         }
 
-        let cache = s_data.cache.read().await;
+        crate::views::ensure_reports_fresh_if_needed(&s_data).await;
+    let cache = s_data.cache.read().await;
         let cached_all = cache.read_all(VehicleResource).unwrap();
         assert_eq!(cached_all.len(), 5);
     }

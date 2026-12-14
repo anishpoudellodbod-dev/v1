@@ -1,15 +1,20 @@
 use crate::report_index::ReportIndex;
 use narayani_core::{
     extract_branch_code, extract_branch_name, extract_sangh_branch_from_resource,
-    extract_setting_sangh_code, extract_user_sthaniya_branches, normalize_tenant_slug,
-    split_sangh_branches, DatabaseResource, TenantContext, VehicleCategoryLookup,
+    extract_setting_sangh_code, extract_string_or_int, extract_user_sthaniya_branches,
+    normalize_ascii_digits, normalize_key, normalize_tenant_slug, normalize_vehicle_number,
+    normalize_vehicle_search, primary_sangh_branch, split_sangh_branches, DatabaseResource,
+    TenantContext, VehicleCategoryLookup,
 };
 use narayani_date::FiscalYearConfig;
+use narayani_plate::canonical_normalized_key;
 use narayani_settings::{build_tenant_settings_map, AppSettings};
 use narayani_vehicle_history::{
-    VehicleAliasMap, VehicleHistoryCurrentTagsIndex, VehicleHistoryLatestNumberIndex,
+    extract_current_vehicle_number_field, pick_preferred_display_vehicle_number, VehicleAliasMap,
+    VehicleHistoryCurrentTagsIndex, VehicleHistoryLatestNumberIndex, VehicleSearchExpansion,
 };
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -316,6 +321,957 @@ impl ValidBillCachePlateIndex {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct ProjectedOwner {
+    pub name: String,
+    pub name_lower: String,
+    pub name_norm: String,
+    pub owner_type: String,
+    pub phone: String,
+    pub phone_lower: String,
+    pub owner_id: Option<String>,
+    pub identity_number: String,
+    pub identity_lower: String,
+    pub address: String,
+    pub address_norm: String,
+    pub is_dummy_phone: bool,
+    pub owner_key: String,
+    pub sangh_branch: String,
+}
+
+#[inline]
+fn fmt_i64_stack<'a>(n: i64, buf: &'a mut [u8; 24]) -> &'a [u8] {
+    if n == 0 {
+        buf[23] = b'0';
+        return &buf[23..];
+    }
+    let neg = n < 0;
+    let mut mag: u64 = n.unsigned_abs();
+    let mut pos = 24;
+    while mag > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
+
+#[inline]
+fn fmt_u64_stack<'a>(mut n: u64, buf: &'a mut [u8; 24]) -> &'a [u8] {
+    if n == 0 {
+        buf[23] = b'0';
+        return &buf[23..];
+    }
+    let mut pos = 24;
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[pos..]
+}
+
+#[inline]
+pub fn str_contains_case_insensitive(haystack: &str, search_lower: &str) -> bool {
+    if search_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(search_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(search_lower.as_bytes()))
+    } else {
+        haystack.to_lowercase().contains(search_lower)
+    }
+}
+
+#[inline]
+pub fn json_value_contains(value: &Value, search_lower: &str) -> bool {
+    if search_lower.is_empty() {
+        return true;
+    }
+    match value {
+        Value::String(s) => str_contains_case_insensitive(s, search_lower),
+        Value::Array(arr) => arr.iter().any(|v| json_value_contains(v, search_lower)),
+        Value::Object(map) => map.values().any(|v| json_value_contains(v, search_lower)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                let mut buf = [0u8; 24];
+                let bytes = fmt_i64_stack(i, &mut buf);
+                bytes
+                    .windows(search_lower.len())
+                    .any(|w| w.eq_ignore_ascii_case(search_lower.as_bytes()))
+            } else if let Some(u) = n.as_u64() {
+                let mut buf = [0u8; 24];
+                let bytes = fmt_u64_stack(u, &mut buf);
+                bytes
+                    .windows(search_lower.len())
+                    .any(|w| w.eq_ignore_ascii_case(search_lower.as_bytes()))
+            } else {
+                n.to_string()
+                    .as_bytes()
+                    .windows(search_lower.len())
+                    .any(|w| w.eq_ignore_ascii_case(search_lower.as_bytes()))
+            }
+        }
+        Value::Bool(b) => {
+            let s = if *b { "true" } else { "false" };
+            s.contains(search_lower)
+        }
+        Value::Null => false,
+    }
+}
+
+/// Recursively traverses the JSON tree and checks `path` against `query_lower` in one pass.
+pub fn json_matches_path(value: &Value, path: &[&str], query_lower: &str) -> bool {
+    let Some((&current, rest)) = path.split_first() else {
+        return json_value_contains(value, query_lower);
+    };
+
+    match value {
+        Value::Object(map) => {
+            if let Some(v) = map.get(current) {
+                json_matches_path(v, rest, query_lower)
+            } else {
+                map.values()
+                    .any(|v| json_matches_path(v, path, query_lower))
+            }
+        }
+        Value::Array(arr) => {
+            if let Ok(index) = current.parse::<usize>() {
+                arr.get(index)
+                    .is_some_and(|v| json_matches_path(v, rest, query_lower))
+            } else {
+                arr.iter()
+                    .any(|v| json_matches_path(v, path, query_lower))
+            }
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProjectedVehicle {
+    pub db_id: i32,
+    pub vehicle_id: String,
+    pub vehicle_id_lower: String,
+    pub extra_vehicle_ids: Vec<String>,
+    pub vehicle_number: String,
+    pub vehicle_number_lower: String,
+    pub vehicle_number_norm: String,
+    pub current_vehicle_number: Option<String>,
+    pub canonical_plate: String,
+    pub search_plate: String,
+    pub extra_plates_norm: Vec<String>,
+    pub vehicle_type: String,
+    pub vehicle_type_norm: String,
+    pub sangh_branch: String,
+    pub sangh_branch_opt: Option<String>,
+    pub row_tenant_slug: String,
+    pub branch: String,
+    pub branch_lower: String,
+    pub status: String,
+    pub status_lower: String,
+    pub reg_date: String,
+    pub owner_name: String,
+    pub owner_name_norm: String,
+    pub operator_name: String,
+    pub operator_name_norm: String,
+    pub phone: String,
+    pub phone_lower: String,
+    pub email: String,
+    pub address: String,
+    pub address_norm: String,
+    pub member_number: String,
+    pub member_number_lower: String,
+    pub is_dummy_phone_used: bool,
+    pub is_displaced: bool,
+    pub is_blacklisted: bool,
+    pub raw_vehicle_id_exact: Option<String>,
+    pub raw_vehicle_number_exact: Option<String>,
+    pub raw_is_blacklisted_true: bool,
+    pub owners: Vec<ProjectedOwner>,
+    pub top_sangh_branch: Option<String>,
+}
+
+fn pv_s_field(obj: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = obj.get(*k).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(n) = extract_string_or_int(obj.get(*k)) {
+            if !n.is_empty() {
+                return n;
+            }
+        }
+    }
+    String::new()
+}
+
+fn pv_b_field(obj: &Value, keys: &[&str]) -> bool {
+    for k in keys {
+        if let Some(b) = obj.get(*k).and_then(Value::as_bool) {
+            return b;
+        }
+    }
+    false
+}
+
+fn pv_s_field_or_obj_name(obj: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        match obj.get(*k) {
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+            Some(Value::Object(map)) => {
+                for mk in ["name", "Name", "fullName", "FullName"] {
+                    if let Some(s) = map.get(mk).and_then(Value::as_str) {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            return t.to_string();
+                        }
+                    }
+                    if let Some(n) = extract_string_or_int(map.get(mk)) {
+                        if !n.is_empty() {
+                            return n;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+fn pv_normalize_date_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return dt.date_naive().format("%Y-%m-%d").to_string();
+    }
+    if trimmed.len() >= 10
+        && trimmed.as_bytes().get(4) == Some(&b'-')
+        && trimmed.as_bytes().get(7) == Some(&b'-')
+    {
+        let prefix = &trimmed[..10];
+        if prefix.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+            return prefix.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn pv_is_blacklisted(inner: &Value) -> bool {
+    if let Some(meta) = inner.get("metadata") {
+        if meta.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        if meta
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| {
+                tags.iter()
+                    .filter_map(Value::as_str)
+                    .any(|t| t.trim().eq_ignore_ascii_case("blacklisted"))
+            })
+        {
+            return true;
+        }
+    }
+    if inner.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    inner
+        .get("Registration")
+        .and_then(|r| r.get("Status"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("BLACKLISTED"))
+}
+
+fn pv_is_displaced(inner: &Value) -> bool {
+    if inner.get("isDisplaced").and_then(Value::as_bool) == Some(true)
+        || inner.get("is_displaced").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if let Some(meta) = inner.get("metadata") {
+        if meta
+            .get("isDisplaced")
+            .or_else(|| meta.get("is_displaced"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+        if meta
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| {
+                tags.iter()
+                    .filter_map(Value::as_str)
+                    .any(|t| t.trim().eq_ignore_ascii_case("displaced"))
+            })
+        {
+            return true;
+        }
+    }
+    if inner
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter()
+                .filter_map(Value::as_str)
+                .any(|t| t.trim().eq_ignore_ascii_case("displaced"))
+        })
+    {
+        return true;
+    }
+    inner
+        .get("status")
+        .or_else(|| inner.get("Registration").and_then(|r| r.get("Status")))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"))
+}
+
+impl ProjectedVehicle {
+    pub fn from_resource(res: &DatabaseResource) -> Option<Self> {
+        let inner = res.inner_content.as_ref().filter(|v| !v.is_null())?;
+        let db_id = res.id.unwrap_or(0);
+        let vehicle_id = extract_string_or_int(inner.get("VehicleId"))
+            .or_else(|| extract_string_or_int(inner.get("vehicleId")))
+            .unwrap_or_else(|| if db_id > 0 { db_id.to_string() } else { String::new() });
+        let vehicle_id_lower = normalize_ascii_digits(vehicle_id.trim()).to_ascii_lowercase();
+
+        let mut extra_vehicle_ids = Vec::new();
+        for k in ["VehicleId", "vehicleId", "tqmsVehicleId"] {
+            if let Some(v) = extract_string_or_int(inner.get(k)) {
+                let norm = normalize_ascii_digits(v.trim());
+                if !norm.is_empty() && !extra_vehicle_ids.contains(&norm) {
+                    extra_vehicle_ids.push(norm);
+                }
+            }
+        }
+
+        let vehicle_number = pv_s_field(
+            inner,
+            &[
+                "VehicleNumber",
+                "vehicleNumber",
+                "NormalizedVehicleNumber",
+                "normalizedVehicleNumber",
+            ],
+        );
+        let current_vehicle_number = extract_current_vehicle_number_field(inner);
+        let vehicle_number_lower = vehicle_number.to_ascii_lowercase();
+        let ascii_plate = normalize_ascii_digits(vehicle_number.trim());
+        let vehicle_number_norm = normalize_vehicle_number(&ascii_plate).unwrap_or_default();
+        let canonical_plate = canonical_normalized_key(&ascii_plate).unwrap_or_default();
+        let search_plate = normalize_vehicle_search(&vehicle_number);
+
+        let mut extra_plates_norm = Vec::new();
+        for k in [
+            "VehicleNumber",
+            "vehicleNumber",
+            "NormalizedVehicleNumber",
+            "normalizedVehicleNumber",
+        ] {
+            if let Some(s) = inner.get(k).and_then(Value::as_str) {
+                let ascii = normalize_ascii_digits(s.trim());
+                if ascii.is_empty() {
+                    continue;
+                }
+                if let Some(n) = normalize_vehicle_number(&ascii) {
+                    if n != vehicle_number_norm && !extra_plates_norm.contains(&n) {
+                        extra_plates_norm.push(n);
+                    }
+                }
+                if let Some(c) = canonical_normalized_key(&ascii) {
+                    if c != canonical_plate
+                        && c != vehicle_number_norm
+                        && !extra_plates_norm.contains(&c)
+                    {
+                        extra_plates_norm.push(c);
+                    }
+                }
+            }
+        }
+
+        let vehicle_type = pv_s_field(inner, &["VehicleType", "vehicleType", "tqmsVehicleType"]);
+        let vehicle_type_norm = normalize_key(&vehicle_type);
+
+        let branch = res
+            .sangh_branch
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| pv_s_field(inner, &["SanghBranch", "sanghBranch", "sthaniyaBranch"]));
+        let branch_lower = branch.trim().to_ascii_lowercase();
+        let sangh_branch_opt = res
+            .sangh_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| extract_sangh_branch_from_resource(res));
+        let sangh_branch = sangh_branch_opt.clone().unwrap_or_default();
+        let row_tenant_slug = primary_sangh_branch(&sangh_branch)
+            .or_else(|| (!branch.is_empty()).then(|| primary_sangh_branch(&branch)).flatten())
+            .map(|b| normalize_tenant_slug(&b))
+            .unwrap_or_else(|| normalize_tenant_slug(&sangh_branch));
+
+        let top_sangh_branch = inner
+            .get("SanghBranch")
+            .or_else(|| inner.get("sanghBranch"))
+            .or_else(|| inner.get("sangh_branch"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let reg_obj = inner
+            .get("Registration")
+            .or_else(|| inner.get("registration"));
+        let status = reg_obj
+            .and_then(|r| r.get("Status").or_else(|| r.get("status")))
+            .or_else(|| inner.get("status"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ACTIVE")
+            .to_string();
+        let status_lower = status.to_ascii_lowercase();
+
+        let raw_reg_date = reg_obj
+            .and_then(|r| {
+                r.get("Date")
+                    .or_else(|| r.get("RegistrationDate"))
+                    .or_else(|| r.get("RegisteredDate"))
+                    .or_else(|| r.get("date"))
+                    .or_else(|| r.get("registrationDate"))
+            })
+            .or_else(|| inner.get("registrationDate"))
+            .or_else(|| inner.get("RegistrationDate"))
+            .or_else(|| inner.get("registeredAt"))
+            .or_else(|| inner.get("createdAt"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let reg_date = pv_normalize_date_display(raw_reg_date);
+
+        let mut owner_name = pv_s_field_or_obj_name(
+            inner,
+            &[
+                "ownerName",
+                "OwnerName",
+                "customerName",
+                "sawariDhaniName",
+                "sawariDhani",
+                "mainOwner",
+                "owner",
+                "Owner",
+            ],
+        );
+        let mut operator_name = pv_s_field_or_obj_name(
+            inner,
+            &[
+                "sanchalakName",
+                "SanchalakName",
+                "sanchalak_name",
+                "sanchalak",
+                "Sanchalak",
+                "operatorName",
+                "OperatorName",
+                "operator_name",
+                "operator",
+                "Operator",
+            ],
+        );
+        if operator_name.is_empty() {
+            if let Some(meta) = inner.get("metadata") {
+                operator_name = pv_s_field_or_obj_name(
+                    meta,
+                    &[
+                        "sanchalakName",
+                        "SanchalakName",
+                        "sanchalak",
+                        "operatorName",
+                        "OperatorName",
+                    ],
+                );
+            }
+        }
+
+        let mut phone = pv_s_field(
+            inner,
+            &[
+                "phone",
+                "Phone",
+                "ownerPhone",
+                "smsPhone",
+                "mobile",
+                "contactPhone",
+                "phoneNumber",
+            ],
+        );
+        let mut email = pv_s_field(
+            inner,
+            &[
+                "email",
+                "Email",
+                "ownerEmail",
+                "OwnerEmail",
+                "customerEmail",
+            ],
+        );
+        let mut address = pv_s_field(
+            inner,
+            &["address", "Address", "ownerAddress", "OwnerAddress"],
+        );
+        let mut is_dummy_phone_used = pv_b_field(inner, &["isDummyPhoneUsed", "IsDummyPhoneUsed"]);
+
+        if let Some(meta) = inner.get("metadata") {
+            if phone.is_empty() {
+                phone = pv_s_field(meta, &["smsPhone", "phone", "Phone"]);
+            }
+            if email.is_empty() {
+                email = pv_s_field(meta, &["email", "Email"]);
+            }
+            if address.is_empty() {
+                address = pv_s_field(meta, &["address", "Address"]);
+            }
+        }
+
+        let mut projected_owners: Vec<ProjectedOwner> = Vec::new();
+        if let Some(owners) = inner
+            .get("Owners")
+            .or_else(|| inner.get("owners"))
+            .and_then(Value::as_array)
+        {
+            let mut main_owner_entry: Option<&Value> = None;
+            let mut non_sanchalak_named_entry: Option<&Value> = None;
+
+            for o in owners {
+                let otype = pv_s_field(o, &["Type", "type", "role", "Role"]).to_ascii_lowercase();
+                let is_sanchalak_role = otype.contains("sanchalak")
+                    || otype.contains("operator")
+                    || pv_b_field(o, &["isSanchalak", "IsSanchalak", "isOperator", "IsOperator"]);
+                let oname = pv_s_field(o, &["Name", "name", "fullName", "FullName"]);
+
+                if is_sanchalak_role && operator_name.is_empty() && !oname.is_empty() {
+                    operator_name = oname.clone();
+                }
+                if otype.contains("main")
+                    && !is_sanchalak_role
+                    && !oname.is_empty()
+                    && main_owner_entry.is_none()
+                {
+                    main_owner_entry = Some(o);
+                }
+                if !is_sanchalak_role && !oname.is_empty() && non_sanchalak_named_entry.is_none() {
+                    non_sanchalak_named_entry = Some(o);
+                }
+
+                // Collect ProjectedOwner matching vehicles_owners_handler rules
+                let po_name = pv_s_field(o, &["Name", "name"]);
+                let po_phone = pv_s_field(o, &["Phone", "phone"]);
+                let po_owner_id = extract_string_or_int(o.get("OwnerId"))
+                    .or_else(|| extract_string_or_int(o.get("ownerId")))
+                    .filter(|id| id != "0" && !id.is_empty());
+                let po_type = pv_s_field(o, &["Type", "type", "ownerType"]);
+                let po_identity = pv_s_field(
+                    o,
+                    &[
+                        "CitizenshipNumber",
+                        "citizenshipNumber",
+                        "identityNumber",
+                        "IdentityNumber",
+                    ],
+                );
+                let po_addr = pv_s_field(o, &["Address", "address"]);
+                let po_dummy = pv_b_field(o, &["IsDummyPhoneUsed", "isDummyPhoneUsed"]);
+                let po_branch = o
+                    .get("SanghBranch")
+                    .or_else(|| o.get("sanghBranch"))
+                    .or_else(|| o.get("sangh_branch"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                if !(po_name.is_empty() && po_phone.is_empty() && po_owner_id.is_none()) {
+                    let owner_key = if !po_phone.is_empty() && !po_dummy {
+                        format!("phone:{po_phone}")
+                    } else if let Some(ref oid) = po_owner_id {
+                        format!("ownerId:{oid}")
+                    } else {
+                        format!("name:{}", normalize_key(&po_name))
+                    };
+                    projected_owners.push(ProjectedOwner {
+                        name_lower: po_name.to_ascii_lowercase(),
+                        name_norm: normalize_key(&po_name),
+                        name: po_name,
+                        owner_type: if po_type.is_empty() {
+                            "INDIVIDUAL".to_string()
+                        } else {
+                            po_type
+                        },
+                        phone_lower: po_phone.to_ascii_lowercase(),
+                        phone: po_phone,
+                        owner_id: po_owner_id,
+                        identity_lower: po_identity.to_ascii_lowercase(),
+                        identity_number: po_identity,
+                        address_norm: normalize_key(&po_addr),
+                        address: po_addr,
+                        is_dummy_phone: po_dummy,
+                        owner_key,
+                        sangh_branch: po_branch,
+                    });
+                }
+            }
+
+            if owner_name.is_empty() {
+                if let Some(o) = main_owner_entry.or(non_sanchalak_named_entry) {
+                    owner_name = pv_s_field(o, &["Name", "name", "fullName", "FullName"]);
+                    if phone.is_empty() {
+                        phone = pv_s_field(
+                            o,
+                            &["Phone", "phone", "SmsPhone", "smsPhone", "Mobile", "mobile"],
+                        );
+                    }
+                    if address.is_empty() {
+                        address = pv_s_field(o, &["Address", "address"]);
+                    }
+                    if email.is_empty() {
+                        email = pv_s_field(o, &["Email", "email"]);
+                    }
+                    is_dummy_phone_used = is_dummy_phone_used
+                        || pv_b_field(o, &["IsDummyPhoneUsed", "isDummyPhoneUsed"]);
+                }
+            }
+
+            for o in owners {
+                if phone.is_empty() {
+                    phone = pv_s_field(
+                        o,
+                        &["Phone", "phone", "SmsPhone", "smsPhone", "Mobile", "mobile"],
+                    );
+                }
+                if address.is_empty() {
+                    address = pv_s_field(o, &["Address", "address"]);
+                }
+                if email.is_empty() {
+                    email = pv_s_field(o, &["Email", "email"]);
+                }
+                is_dummy_phone_used = is_dummy_phone_used
+                    || pv_b_field(o, &["IsDummyPhoneUsed", "isDummyPhoneUsed"]);
+            }
+        }
+
+        if projected_owners.is_empty() && !(owner_name.is_empty() && phone.is_empty()) {
+            let owner_key = if !phone.is_empty() {
+                format!("phone:{phone}")
+            } else {
+                format!("name:{}", normalize_key(&owner_name))
+            };
+            projected_owners.push(ProjectedOwner {
+                name_lower: owner_name.to_ascii_lowercase(),
+                name_norm: normalize_key(&owner_name),
+                name: owner_name.clone(),
+                owner_type: "INDIVIDUAL".to_string(),
+                phone_lower: phone.to_ascii_lowercase(),
+                phone: phone.clone(),
+                owner_id: None,
+                identity_number: String::new(),
+                identity_lower: String::new(),
+                address_norm: normalize_key(&address),
+                address: address.clone(),
+                is_dummy_phone: false,
+                owner_key,
+                sangh_branch: String::new(),
+            });
+        }
+
+        let member_number = pv_s_field(
+            inner,
+            &["memberNumber", "membershipNumber", "MemberNumber", "memberNo"],
+        );
+        let member_number_lower = member_number.to_ascii_lowercase();
+        let is_displaced = pv_is_displaced(inner);
+        let is_blacklisted = pv_is_blacklisted(inner);
+        let raw_vehicle_id_exact = match inner.get("VehicleId") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        };
+        let raw_vehicle_number_exact = inner
+            .get("VehicleNumber")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let raw_is_blacklisted_true = json_matches_path(inner, &["isBlacklisted"], "true");
+
+        Some(Self {
+            db_id,
+            owner_name_norm: normalize_key(&owner_name),
+            operator_name_norm: normalize_key(&operator_name),
+            phone_lower: phone.to_ascii_lowercase(),
+            address_norm: normalize_key(&address),
+            vehicle_id,
+            vehicle_id_lower,
+            extra_vehicle_ids,
+            vehicle_number,
+            vehicle_number_lower,
+            vehicle_number_norm,
+            current_vehicle_number,
+            canonical_plate,
+            search_plate,
+            extra_plates_norm,
+            vehicle_type,
+            vehicle_type_norm,
+            sangh_branch,
+            sangh_branch_opt,
+            row_tenant_slug,
+            branch,
+            branch_lower,
+            status,
+            status_lower,
+            reg_date,
+            owner_name,
+            operator_name,
+            phone,
+            email,
+            address,
+            member_number,
+            member_number_lower,
+            is_dummy_phone_used,
+            is_displaced,
+            is_blacklisted,
+            raw_vehicle_id_exact,
+            raw_vehicle_number_exact,
+            raw_is_blacklisted_true,
+            owners: projected_owners,
+            top_sangh_branch,
+        })
+    }
+
+    pub fn display_number(&self, latest_plate_index: &VehicleHistoryLatestNumberIndex) -> String {
+        let db_opt = (self.db_id > 0).then_some(self.db_id);
+        let from_history = latest_plate_index.resolve_latest_vehicle_number(
+            db_opt,
+            (!self.vehicle_id.is_empty()).then_some(self.vehicle_id.as_str()),
+            (!self.vehicle_number.is_empty()).then_some(self.vehicle_number.as_str()),
+        );
+        pick_preferred_display_vehicle_number(
+            from_history,
+            self.current_vehicle_number.as_deref(),
+            (!self.vehicle_number.is_empty()).then_some(self.vehicle_number.as_str()),
+        )
+        .unwrap_or_else(|| self.vehicle_number.clone())
+    }
+
+    pub fn matches_expansion(&self, exp: &VehicleSearchExpansion) -> bool {
+        if exp.query_raw.is_empty() {
+            return false;
+        }
+        let db_opt = (self.db_id > 0).then_some(self.db_id);
+        let mut vid_match_candidates = exp.matches_identifiers(
+            db_opt,
+            (!self.vehicle_id.is_empty()).then_some(self.vehicle_id.as_str()),
+            (!self.vehicle_number.is_empty()).then_some(self.vehicle_number.as_str()),
+        );
+        if !vid_match_candidates {
+            for evid in &self.extra_vehicle_ids {
+                if exp.matches_identifiers(db_opt, Some(evid.as_str()), None) {
+                    vid_match_candidates = true;
+                    break;
+                }
+            }
+        }
+        if vid_match_candidates {
+            return true;
+        }
+        if !self.vehicle_number_norm.is_empty()
+            && (exp.matched_norm_numbers.contains(&self.vehicle_number_norm)
+                || exp.matched_canonical_norms.contains(&self.vehicle_number_norm))
+        {
+            return true;
+        }
+        if !self.canonical_plate.is_empty()
+            && (exp.matched_norm_numbers.contains(&self.canonical_plate)
+                || exp.matched_canonical_norms.contains(&self.canonical_plate))
+        {
+            return true;
+        }
+        self.extra_plates_norm.iter().any(|p| {
+            exp.matched_norm_numbers.contains(p) || exp.matched_canonical_norms.contains(p)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VehicleReadIndex {
+    pub built: bool,
+    pub vehicles: Vec<ProjectedVehicle>,
+    pub all_indices: Vec<usize>,
+    pub by_db_id: HashMap<i32, usize>,
+    pub by_vehicle_id: HashMap<String, Vec<usize>>,
+    pub by_plate_norm: HashMap<String, Vec<usize>>,
+    pub by_tenant_slug: HashMap<String, Vec<usize>>,
+    pub blacklisted_indices: Vec<usize>,
+}
+
+impl VehicleReadIndex {
+    pub fn build<'a, I>(resources: I) -> Self
+    where
+        I: IntoIterator<Item = &'a DatabaseResource>,
+    {
+        let mut raw: Vec<&DatabaseResource> = resources.into_iter().collect();
+        raw.sort_by_key(|r| r.id.unwrap_or(0));
+
+        let mut vehicles = Vec::with_capacity(raw.len());
+        let mut all_indices = Vec::with_capacity(raw.len());
+        let mut by_db_id = HashMap::with_capacity(raw.len());
+        let mut by_vehicle_id: HashMap<String, Vec<usize>> = HashMap::with_capacity(raw.len());
+        let mut by_plate_norm: HashMap<String, Vec<usize>> = HashMap::with_capacity(raw.len() * 2);
+        let mut by_tenant_slug: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut blacklisted_indices: Vec<usize> = Vec::new();
+
+        for res in raw {
+            let Some(pv) = ProjectedVehicle::from_resource(res) else {
+                continue;
+            };
+            let idx = vehicles.len();
+            all_indices.push(idx);
+            if pv.raw_is_blacklisted_true {
+                blacklisted_indices.push(idx);
+            }
+            if pv.db_id > 0 {
+                by_db_id.insert(pv.db_id, idx);
+            }
+            if !pv.vehicle_id_lower.is_empty() {
+                by_vehicle_id
+                    .entry(pv.vehicle_id_lower.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            for evid in &pv.extra_vehicle_ids {
+                let lower = evid.to_ascii_lowercase();
+                if lower != pv.vehicle_id_lower {
+                    let vec = by_vehicle_id.entry(lower).or_default();
+                    if vec.last().copied() != Some(idx) {
+                        vec.push(idx);
+                    }
+                }
+            }
+            if !pv.vehicle_number_norm.is_empty() {
+                by_plate_norm
+                    .entry(pv.vehicle_number_norm.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            if !pv.canonical_plate.is_empty() && pv.canonical_plate != pv.vehicle_number_norm {
+                by_plate_norm
+                    .entry(pv.canonical_plate.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            for ep in &pv.extra_plates_norm {
+                let vec = by_plate_norm.entry(ep.clone()).or_default();
+                if vec.last().copied() != Some(idx) {
+                    vec.push(idx);
+                }
+            }
+            if let Some(ref sb) = pv.sangh_branch_opt {
+                for tok in split_sangh_branches(sb) {
+                    let slug = normalize_tenant_slug(&tok);
+                    let key = if slug.is_empty() {
+                        tok.trim().to_ascii_lowercase()
+                    } else {
+                        slug
+                    };
+                    if !key.is_empty() {
+                        let vec = by_tenant_slug.entry(key).or_default();
+                        if vec.last().copied() != Some(idx) {
+                            vec.push(idx);
+                        }
+                    }
+                }
+            }
+            vehicles.push(pv);
+        }
+
+        Self {
+            built: true,
+            vehicles,
+            all_indices,
+            by_db_id,
+            by_vehicle_id,
+            by_plate_norm,
+            by_tenant_slug,
+            blacklisted_indices,
+        }
+    }
+
+    pub fn indices_for_tenant(&self, tenant: &TenantContext) -> Cow<'_, [usize]> {
+        if tenant.is_unrestricted_all_branches() {
+            return Cow::Borrowed(&self.all_indices);
+        }
+        let Some(allowed) = tenant.sangh_branch() else {
+            return Cow::Borrowed(&[]);
+        };
+        let tokens = split_sangh_branches(allowed);
+        if tokens.len() <= 1 {
+            if let Some(tok) = tokens.first() {
+                let slug = normalize_tenant_slug(tok);
+                let key = if slug.is_empty() {
+                    tok.trim().to_ascii_lowercase()
+                } else {
+                    slug
+                };
+                if let Some(vec) = self.by_tenant_slug.get(&key) {
+                    return Cow::Borrowed(vec.as_slice());
+                }
+            }
+            return Cow::Borrowed(&[]);
+        }
+        let mut combined: Vec<usize> = Vec::new();
+        for tok in tokens {
+            let slug = normalize_tenant_slug(&tok);
+            let key = if slug.is_empty() {
+                tok.trim().to_ascii_lowercase()
+            } else {
+                slug
+            };
+            if let Some(vec) = self.by_tenant_slug.get(&key) {
+                combined.extend_from_slice(vec);
+            }
+        }
+        combined.sort_unstable();
+        combined.dedup();
+        Cow::Owned(combined)
+    }
+
+    pub fn allows_vehicle(&self, pv: &ProjectedVehicle, tenant: &TenantContext) -> bool {
+        if tenant.is_unrestricted_all_branches() {
+            return true;
+        }
+        pv.sangh_branch_opt
+            .as_deref()
+            .is_some_and(|b| tenant.allows_branch(Some(b)) || narayani_core::sangh_branch_list_matches(tenant.sangh_branch().unwrap_or(""), b) || split_sangh_branches(b).iter().any(|tok| tenant.allows_branch(Some(tok))))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct DerivedReadIndexes {
     pub fy_config: FiscalYearConfig,
     pub settings_by_tenant: HashMap<String, Arc<AppSettings>>,
@@ -332,6 +1288,7 @@ pub struct DerivedReadIndexes {
     pub history_current_tags_unscoped: Arc<VehicleHistoryCurrentTagsIndex>,
     pub history_current_tags_by_tenant: HashMap<String, Arc<VehicleHistoryCurrentTagsIndex>>,
     pub valid_bill_plates: Arc<ValidBillCachePlateIndex>,
+    pub vehicle_read_index: Arc<VehicleReadIndex>,
 }
 
 impl DerivedReadIndexes {

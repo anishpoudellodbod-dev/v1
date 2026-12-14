@@ -118,6 +118,34 @@ pub async fn record_vehicle_change_scoped(
 
     ensure_vehicle_histories_loaded(s_data).await;
 
+    let b_canon = b_num
+        .as_deref()
+        .and_then(narayani_plate::canonical_vehicle_number);
+    let a_canon = a_num
+        .as_deref()
+        .and_then(narayani_plate::canonical_vehicle_number);
+    let mut precheck_vids: Vec<&str> = Vec::with_capacity(2);
+    if let Some(v) = b_vid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        precheck_vids.push(v);
+    }
+    if let Some(v) = a_vid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        precheck_vids.push(v);
+    }
+    let mut precheck_norms: Vec<&str> = Vec::with_capacity(2);
+    if let Some(n) = b_norm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        precheck_norms.push(n);
+    }
+    if let Some(n) = a_norm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        precheck_norms.push(n);
+    }
+    let mut precheck_canons: Vec<&str> = Vec::with_capacity(2);
+    if let Some(c) = b_canon.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        precheck_canons.push(c);
+    }
+    if let Some(c) = a_canon.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        precheck_canons.push(c);
+    }
+
     let matched = {
         let cache = s_data.cache.read().await;
         cache
@@ -140,6 +168,16 @@ pub async fn record_vehicle_change_scoped(
                     }
                 }
                 let inner = res.inner_content.as_ref()?;
+                if !narayani_vehicle_history::history_json_might_match_identifiers(
+                    inner,
+                    db_id,
+                    &precheck_vids,
+                    &precheck_norms,
+                    &precheck_canons,
+                    explicit_vehicle_uid,
+                ) {
+                    return None;
+                }
                 let chain = VehicleHistoryChain::from_json_value(inner).ok()?;
                 let hit = chain.matches_identifier(
                     db_id,
@@ -211,7 +249,7 @@ pub async fn record_vehicle_change_scoped(
         {
             let mut cache = s_data.cache.write().await;
             cache.write(ResourceName::VehicleHistoryResource, hist_id, updated_res.clone());
-            cache.ensure_reports_fresh();
+            cache.ensure_history_fresh();
         }
         s_data.after_cache_mutated(
             ResourceName::VehicleHistoryResource,
@@ -284,7 +322,7 @@ pub async fn record_vehicle_change_scoped(
     {
         let mut cache = s_data.cache.write().await;
         cache.write(ResourceName::VehicleHistoryResource, created_id, new_res.clone());
-        cache.ensure_reports_fresh();
+        cache.ensure_history_fresh();
     }
     s_data.after_cache_mutated(
         ResourceName::VehicleHistoryResource,

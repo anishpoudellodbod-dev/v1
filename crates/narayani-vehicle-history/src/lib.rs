@@ -1108,6 +1108,203 @@ fn extract_vehicle_array_aliases(inner: &Value) -> (Vec<String>, Vec<String>) {
     (prev_ids, prev_nums)
 }
 
+/// Returns true if raw JSON `inner` of a `VehicleHistoryResource` might match any supplied
+/// identifier, avoiding full `VehicleHistoryChain` struct deserialization on non-matching records.
+pub fn history_json_might_match_identifiers(
+    inner: &Value,
+    db_id: Option<i32>,
+    vids: &[&str],
+    norm_plates: &[&str],
+    canon_plates: &[&str],
+    vehicle_uid: Option<&str>,
+) -> bool {
+    if let Some(uid) = vehicle_uid.map(str::trim).filter(|s| !s.is_empty()) {
+        if inner
+            .get("vehicleUid")
+            .or_else(|| inner.get("vehicle_uid"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(uid))
+        {
+            return true;
+        }
+    }
+
+    if let Some(id) = db_id {
+        if inner
+            .get("currentDbId")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            == Some(id)
+        {
+            return true;
+        }
+        if inner
+            .get("knownDbIds")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()) == Some(id))
+            })
+        {
+            return true;
+        }
+    }
+
+    let vid_matches = |candidate: Option<&str>| -> bool {
+        candidate.is_some_and(|c| !c.is_empty() && vids.iter().any(|q| c.eq_ignore_ascii_case(q)))
+    };
+
+    if !vids.is_empty() {
+        let curr_vid = extract_string_or_int(inner.get("currentVehicleId"));
+        if vid_matches(curr_vid.as_deref()) {
+            return true;
+        }
+        if inner
+            .get("knownVehicleIds")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(|v| extract_string_or_int(Some(v)))
+                    .any(|k| vids.iter().any(|q| k.eq_ignore_ascii_case(q)))
+            })
+        {
+            return true;
+        }
+    }
+
+    let plate_matches = |raw: &str| -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if norm_plates
+            .iter()
+            .any(|q| trimmed.eq_ignore_ascii_case(q))
+            || canon_plates
+                .iter()
+                .any(|q| trimmed.eq_ignore_ascii_case(q))
+        {
+            return true;
+        }
+        if !norm_plates.is_empty() {
+            if let Some(norm) = normalize_vehicle_number(trimmed) {
+                if norm_plates.iter().any(|q| q.eq_ignore_ascii_case(&norm)) {
+                    return true;
+                }
+            }
+        }
+        if !canon_plates.is_empty() {
+            if let Some(canon) = narayani_plate::canonical_vehicle_number(trimmed) {
+                if canon_plates.iter().any(|q| q.eq_ignore_ascii_case(&canon)) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    if !norm_plates.is_empty() || !canon_plates.is_empty() {
+        if extract_current_vehicle_number_field(inner)
+            .as_deref()
+            .is_some_and(&plate_matches)
+        {
+            return true;
+        }
+        for key in ["knownVehicleNumbers", "knownCanonicalVehicleNumbers"] {
+            if inner
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(&plate_matches))
+            {
+                return true;
+            }
+        }
+    }
+
+    let mut cursor = inner.get("head");
+    while let Some(Value::Object(node)) = cursor {
+        if let Some(id) = db_id {
+            if node
+                .get("dbId")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                == Some(id)
+            {
+                return true;
+            }
+        }
+        if !vids.is_empty() {
+            let nvid = extract_string_or_int(node.get("vehicleId"))
+                .or_else(|| extract_string_or_int(node.get("VehicleId")));
+            if vid_matches(nvid.as_deref()) {
+                return true;
+            }
+        }
+        if !norm_plates.is_empty() || !canon_plates.is_empty() {
+            for k in [
+                "normalizedVehicleNumber",
+                "canonicalVehicleNumber",
+                "vehicleNumber",
+                "VehicleNumber",
+            ] {
+                if node.get(k).and_then(Value::as_str).is_some_and(&plate_matches) {
+                    return true;
+                }
+            }
+        }
+        cursor = node.get("next");
+    }
+
+    false
+}
+
+/// Builds a single [`VehicleAliasTarget`] from one `VehicleResource` row without scanning neighbors.
+pub fn build_vehicle_alias_target_from_resource(
+    res: &DatabaseResource,
+) -> Option<VehicleAliasTarget> {
+    let inner = res.inner_content.as_ref()?;
+    let (vid, vnum, vnorm) = extract_vehicle_identifiers(inner);
+    let vehicle_id = vid.unwrap_or_default();
+    let vehicle_number = vnum.unwrap_or_default();
+    let norm_vehicle_number = vnorm.unwrap_or_default();
+    let vehicle_type = extract_str_from_val(
+        inner.get("VehicleType").or_else(|| inner.get("vehicleType")),
+    );
+    let owner_name = extract_vehicle_owner_name(inner);
+    let sangh_branch = extract_vehicle_sangh_branch(inner);
+    let is_displaced = inner
+        .get("isDisplaced")
+        .or_else(|| inner.get("is_displaced"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || inner
+            .get("metadata")
+            .and_then(|m| m.get("isDisplaced").or_else(|| m.get("is_displaced")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || extract_vehicle_tags(inner)
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("displaced"))
+        || inner
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"));
+    let (prev_ids, prev_nums) = extract_vehicle_array_aliases(inner);
+
+    Some(VehicleAliasTarget {
+        db_id: res.id,
+        vehicle_id,
+        vehicle_number,
+        norm_vehicle_number,
+        vehicle_type,
+        owner_name,
+        sangh_branch,
+        is_displaced,
+        previous_vehicle_ids: prev_ids,
+        previous_vehicle_numbers: prev_nums,
+    })
+}
+
 /// O(1) priority-ordered alias resolver used by reports and vehicle reconciliation:
 /// 1. `previousVehicleIds` (`reconciliationAudit` / ownership history / `VehicleHistoryResource`)
 /// 2. `previousVehicleNumbers` (normalized)
@@ -1134,78 +1331,39 @@ impl VehicleAliasMap {
         let mut targets: Vec<Arc<VehicleAliasTarget>> = Vec::new();
 
         for res in vehicles {
-            let Some(inner) = res.inner_content.as_ref() else {
+            let Some(built) = build_vehicle_alias_target_from_resource(res) else {
                 continue;
             };
-            let (vid, vnum, vnorm) = extract_vehicle_identifiers(inner);
-            let vehicle_id = vid.unwrap_or_default();
-            let vehicle_number = vnum.unwrap_or_default();
-            let norm_vehicle_number = vnorm.unwrap_or_default();
-            let vehicle_type = extract_str_from_val(
-                inner.get("VehicleType").or_else(|| inner.get("vehicleType")),
-            );
-            let owner_name = extract_vehicle_owner_name(inner);
-            let sangh_branch = extract_vehicle_sangh_branch(inner);
-            let is_displaced = inner
-                .get("isDisplaced")
-                .or_else(|| inner.get("is_displaced"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || inner
-                    .get("metadata")
-                    .and_then(|m| m.get("isDisplaced").or_else(|| m.get("is_displaced")))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                || extract_vehicle_tags(inner)
-                    .iter()
-                    .any(|t| t.eq_ignore_ascii_case("displaced"))
-                || inner
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"));
-            let (prev_ids, prev_nums) = extract_vehicle_array_aliases(inner);
-
-            let target = Arc::new(VehicleAliasTarget {
-                db_id: res.id,
-                vehicle_id: vehicle_id.clone(),
-                vehicle_number: vehicle_number.clone(),
-                norm_vehicle_number: norm_vehicle_number.clone(),
-                vehicle_type,
-                owner_name,
-                sangh_branch,
-                is_displaced,
-                previous_vehicle_ids: prev_ids.clone(),
-                previous_vehicle_numbers: prev_nums.clone(),
-            });
+            let target = Arc::new(built);
 
             if let Some(id) = res.id {
                 map.by_db_id.insert(id, Arc::clone(&target));
             }
-            if !vehicle_id.is_empty() {
+            if !target.vehicle_id.is_empty() {
                 map.by_curr_vehicle_id
-                    .entry(vehicle_id.to_ascii_lowercase().into_boxed_str())
+                    .entry(target.vehicle_id.to_ascii_lowercase().into_boxed_str())
                     .or_insert_with(|| Arc::clone(&target));
             }
-            if !norm_vehicle_number.is_empty() {
+            if !target.norm_vehicle_number.is_empty() {
                 map.by_curr_plate_norm
-                    .entry(norm_vehicle_number.clone().into_boxed_str())
+                    .entry(target.norm_vehicle_number.clone().into_boxed_str())
                     .or_insert_with(|| Arc::clone(&target));
             }
-            if let Some(canon) = narayani_plate::canonical_normalized_key(&vehicle_number) {
+            if let Some(canon) = narayani_plate::canonical_normalized_key(&target.vehicle_number) {
                 map.by_curr_canonical_norm
                     .entry(canon.into_boxed_str())
                     .or_insert_with(|| Arc::clone(&target));
             }
-            for pid in &prev_ids {
-                if !pid.eq_ignore_ascii_case(&vehicle_id) {
+            for pid in &target.previous_vehicle_ids {
+                if !pid.eq_ignore_ascii_case(&target.vehicle_id) {
                     map.by_prev_vehicle_id
                         .entry(pid.trim().to_ascii_lowercase().into_boxed_str())
                         .or_insert_with(|| Arc::clone(&target));
                 }
             }
-            for pnum in &prev_nums {
+            for pnum in &target.previous_vehicle_numbers {
                 if let Some(pnorm) = normalize_vehicle_number(pnum) {
-                    if pnorm != norm_vehicle_number {
+                    if pnorm != target.norm_vehicle_number {
                         map.by_prev_plate_norm
                             .entry(pnorm.into_boxed_str())
                             .or_insert_with(|| Arc::clone(&target));

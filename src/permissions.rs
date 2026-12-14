@@ -56,16 +56,34 @@ pub async fn find_role_policy_in_db(
     }
 }
 
-/// Hydrates v1.0 role policies from DB into `cache.role_policies`.
+/// Hydrates v1.0 role policies and legacy per-user `PermissionResource` rows from DB into `Cache`.
 pub async fn hydrate_role_policies(s_data: &ServerData) -> usize {
-    match find_all_role_policies_in_db(&s_data.db).await {
-        Ok(policies) => {
-            let mut cache = s_data.cache.write().await;
-            cache.role_policies.clear();
-            let count = policies.len();
-            for pol in policies {
-                cache.upsert_role_policy(pol);
+    match s_data
+        .db
+        .read_all_resource(ResourceName::PermissionResource)
+        .await
+    {
+        Ok(rows) => {
+            let mut policies = Vec::new();
+            let mut legacy_by_user = std::collections::HashMap::new();
+            for row in rows {
+                let Some(ref inner) = row.inner_content else {
+                    continue;
+                };
+                if is_role_permission_payload(inner) {
+                    if let Ok(parsed) = RolePermissionResource::from_database_resource(&row) {
+                        policies.push(parsed);
+                    }
+                } else if let Some(uid) = crate::access::extract_permission_user_id(inner) {
+                    legacy_by_user.insert(uid, row);
+                }
             }
+            let count = policies.len();
+            s_data
+                .cache
+                .write()
+                .await
+                .replace_hydrated_permissions(policies, legacy_by_user);
             count
         }
         Err(err) => {
@@ -194,76 +212,90 @@ fn resolve_tenant_from_cache(cache: &Cache) -> Option<String> {
     None
 }
 
+fn resolve_request_tenant_id_from_req(req: Option<&HttpRequest>) -> Option<String> {
+    let r = req?;
+    let claims_opt = r.extensions().get::<crate::auth::Claims>().cloned();
+    let sangh_hdr = r
+        .headers()
+        .get("X-Sangh-Branch")
+        .and_then(|v| v.to_str().ok());
+    let tid_hdr = r
+        .headers()
+        .get("X-Tenant-Id")
+        .and_then(|v| v.to_str().ok());
+    let paired_hdr = narayani_core::resolve_tenant_header_pair(sangh_hdr, tid_hdr);
+    let hdr_raw = paired_hdr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !narayani_core::is_all_branches_token(s));
+
+    let allow_header_override = claims_opt
+        .as_ref()
+        .is_none_or(|c| c.has_all_branches());
+
+    if allow_header_override {
+        if let Some(raw_hdr) = hdr_raw {
+            let slug = normalize_tenant_id(raw_hdr);
+            if !slug.is_empty() {
+                return Some(slug);
+            }
+        }
+    }
+
+    if let Some(claims) = claims_opt {
+        if !claims.has_all_branches() {
+            if let Some(sb) = claims.effective_sangh_branch() {
+                if let Some(raw_hdr) = hdr_raw {
+                    if narayani_core::sangh_branch_list_matches(sb, raw_hdr) {
+                        let slug = normalize_tenant_id(raw_hdr);
+                        if !slug.is_empty() {
+                            return Some(slug);
+                        }
+                    }
+                }
+                if let Some(primary) = narayani_core::primary_sangh_branch(sb) {
+                    let slug = normalize_tenant_id(&primary);
+                    if !slug.is_empty() {
+                        return Some(slug);
+                    }
+                }
+            }
+        }
+        if let Some(t) = claims
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| {
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case("default")
+                    && !t.eq_ignore_ascii_case("platform")
+                    && !narayani_core::is_all_branches_token(t)
+            })
+        {
+            let slug = normalize_tenant_id(t);
+            if !slug.is_empty() {
+                return Some(slug);
+            }
+        }
+    }
+
+    None
+}
+
+/// Synchronously resolves the tenant slug for a request using an already-held `&Cache` lock.
+pub fn resolve_request_tenant_id_from_cache(req: Option<&HttpRequest>, cache: &Cache) -> String {
+    resolve_request_tenant_id_from_req(req)
+        .or_else(|| resolve_tenant_from_cache(cache))
+        .unwrap_or_else(|| "default".to_string())
+}
+
 /// Resolves the tenant slug for a request.
 /// Header overrides (`X-Tenant-Id` / `X-Sangh-Branch`) are accepted only for unauthenticated
 /// unit-test requests, authenticated `SuperAdmin` callers, `allBranches` callers, or when matching
 /// one of a multi-branch caller's assigned branches.
 pub async fn resolve_request_tenant_id(req: Option<&HttpRequest>, s_data: &ServerData) -> String {
-    if let Some(r) = req {
-        let claims_opt = r.extensions().get::<crate::auth::Claims>().cloned();
-        let sangh_hdr = r
-            .headers()
-            .get("X-Sangh-Branch")
-            .and_then(|v| v.to_str().ok());
-        let tid_hdr = r
-            .headers()
-            .get("X-Tenant-Id")
-            .and_then(|v| v.to_str().ok());
-        let paired_hdr = narayani_core::resolve_tenant_header_pair(sangh_hdr, tid_hdr);
-        let hdr_raw = paired_hdr
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !narayani_core::is_all_branches_token(s));
-
-        let allow_header_override = claims_opt
-            .as_ref()
-            .is_none_or(|c| c.has_all_branches());
-
-        if allow_header_override {
-            if let Some(raw_hdr) = hdr_raw {
-                let slug = normalize_tenant_id(raw_hdr);
-                if !slug.is_empty() {
-                    return slug;
-                }
-            }
-        }
-
-        if let Some(claims) = claims_opt {
-            if !claims.has_all_branches() {
-                if let Some(sb) = claims.effective_sangh_branch() {
-                    if let Some(raw_hdr) = hdr_raw {
-                        if narayani_core::sangh_branch_list_matches(sb, raw_hdr) {
-                            let slug = normalize_tenant_id(raw_hdr);
-                            if !slug.is_empty() {
-                                return slug;
-                            }
-                        }
-                    }
-                    if let Some(primary) = narayani_core::primary_sangh_branch(sb) {
-                        let slug = normalize_tenant_id(&primary);
-                        if !slug.is_empty() {
-                            return slug;
-                        }
-                    }
-                }
-            }
-            if let Some(t) = claims
-                .tenant_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| {
-                    !t.is_empty()
-                        && !t.eq_ignore_ascii_case("default")
-                        && !t.eq_ignore_ascii_case("platform")
-                        && !narayani_core::is_all_branches_token(t)
-                })
-            {
-                let slug = normalize_tenant_id(t);
-                if !slug.is_empty() {
-                    return slug;
-                }
-            }
-        }
+    if let Some(resolved) = resolve_request_tenant_id_from_req(req) {
+        return resolved;
     }
 
     if let Some(t) = {
@@ -688,11 +720,10 @@ fn emit_access_denied_audit(
     });
 }
 
-/// Central v1.0 role-permission enforcement helper used across generic and domain handlers.
-/// Emits an `ACCESS_DENIED` audit entry whenever access is denied.
-pub async fn enforce_request_permission(
+/// Synchronous single-lock variant of [`enforce_request_permission`] using an already-held `&Cache`.
+pub fn enforce_request_permission_from_cache(
     req: &HttpRequest,
-    s_data: &ServerData,
+    cache: &Cache,
     resource: &str,
     action_name: &str,
     branch: Option<i64>,
@@ -701,7 +732,7 @@ pub async fn enforce_request_permission(
     let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
     let norm_act = normalize_action_token(action_name);
 
-    let tenant_id = resolve_request_tenant_id(Some(req), s_data).await;
+    let tenant_id = resolve_request_tenant_id_from_cache(Some(req), cache);
 
     let endpoint = || Some(format!("{} {}", req.method(), req.path()));
 
@@ -765,33 +796,30 @@ pub async fn enforce_request_permission(
         Allowed(bool),
     }
 
-    let lookup_res = {
-        let cache = s_data.cache.read().await;
-        if !cache.has_role_policies_for_tenant(&tenant_id) {
-            PolicyLookupResult::FallbackLegacy
-        } else if let Some(ref snap) = caller {
-            if let Some(policy) = cache.get_role_policy(&tenant_id, &snap.role_name) {
-                if let Some(denial) = evaluate_policy_denial(
+    let lookup_res = if !cache.has_role_policies_for_tenant(&tenant_id) {
+        PolicyLookupResult::FallbackLegacy
+    } else if let Some(ref snap) = caller {
+        if let Some(policy) = cache.get_role_policy(&tenant_id, &snap.role_name) {
+            if let Some(denial) = evaluate_policy_denial(
+                &policy.inner_content,
+                &tenant_id,
+                canon_res,
+                &norm_act,
+                branch,
+            ) {
+                PolicyLookupResult::Denied(Box::new(denial))
+            } else {
+                PolicyLookupResult::Allowed(requires_audit(
                     &policy.inner_content,
-                    &tenant_id,
                     canon_res,
                     &norm_act,
-                    branch,
-                ) {
-                    PolicyLookupResult::Denied(Box::new(denial))
-                } else {
-                    PolicyLookupResult::Allowed(requires_audit(
-                        &policy.inner_content,
-                        canon_res,
-                        &norm_act,
-                    ))
-                }
-            } else {
-                PolicyLookupResult::MissingPolicy
+                ))
             }
         } else {
-            PolicyLookupResult::MissingClaims
+            PolicyLookupResult::MissingPolicy
         }
+    } else {
+        PolicyLookupResult::MissingClaims
     };
 
     match lookup_res {
@@ -997,6 +1025,19 @@ pub async fn enforce_request_permission(
             }
         }
     }
+}
+
+/// Central v1.0 role-permission enforcement helper used across generic and domain handlers.
+/// Emits an `ACCESS_DENIED` audit entry whenever access is denied.
+pub async fn enforce_request_permission(
+    req: &HttpRequest,
+    s_data: &ServerData,
+    resource: &str,
+    action_name: &str,
+    branch: Option<i64>,
+) -> PermissionCheckOutcome {
+    let cache = s_data.cache.read().await;
+    enforce_request_permission_from_cache(req, &cache, resource, action_name, branch)
 }
 
 pub fn caller_role_name(req: &HttpRequest) -> Option<String> {
