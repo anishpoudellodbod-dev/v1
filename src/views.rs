@@ -5564,7 +5564,7 @@ pub async fn vehicles_list_handler(
     ]);
     let assign_fp = cache.member_number_assignments.len().to_string();
     let etag = make_etag(&[
-        "vehicles/list/v4",
+        "vehicles/list/v5",
         &ver_fp,
         &assign_fp,
         &format!("{tenant_ctx:?}"),
@@ -5734,6 +5734,14 @@ pub async fn vehicles_list_handler(
     let fields_filter: Option<Vec<String>> = q
         .fields
         .as_deref()
+        .map(str::trim)
+        .filter(|raw| {
+            !raw.is_empty()
+                && !raw.eq_ignore_ascii_case("compact")
+                && !raw.eq_ignore_ascii_case("full")
+                && !raw.eq_ignore_ascii_case("all")
+                && !raw.eq_ignore_ascii_case("default")
+        })
         .map(|raw| {
             raw.split(',')
                 .map(|s| s.trim().to_string())
@@ -6141,7 +6149,7 @@ pub async fn vehicles_compliance_arrears_handler(
     ]);
     let comp_ver = crate::tqms_integration::compliance_cache_version().to_string();
     let mut etag = make_etag(&[
-        "vehicles/compliance/arrears/v4",
+        "vehicles/compliance/arrears/v5",
         &ver_fp,
         &comp_ver,
         &today_str,
@@ -6245,6 +6253,9 @@ pub async fn vehicles_compliance_arrears_handler(
         }
 
         let display_vehicle_number = pv.display_number(latest_plate_index);
+        if narayani_plate::parse_vehicle_number(&display_vehicle_number).is_none() {
+            continue;
+        }
         let latest_receipt = lookup_latest_receipt(
             &latest_by_vid,
             &latest_by_plate,
@@ -6536,7 +6547,7 @@ pub async fn vehicles_compliance_arrears_handler(
                 }
                 let updated_comp_ver = crate::tqms_integration::compliance_cache_version().to_string();
                 etag = make_etag(&[
-                    "vehicles/compliance/arrears/v4",
+                    "vehicles/compliance/arrears/v5",
                     &ver_fp,
                     &updated_comp_ver,
                     &today_str,
@@ -8882,6 +8893,28 @@ mod tests {
         let vlist: Value = actix_test::read_body_json(actix_test::call_service(&app, req).await).await;
         assert_eq!(vlist["total"], 2);
 
+        let req_compact = actix_test::TestRequest::get()
+            .uri("/api/v1/vehicles/list?page=1&pageSize=10&status=ACTIVE&fields=compact")
+            .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+            .to_request();
+        let vlist_compact: Value =
+            actix_test::read_body_json(actix_test::call_service(&app, req_compact).await).await;
+        assert_eq!(vlist_compact["total"], vlist["total"]);
+        assert_eq!(vlist_compact["rows"], vlist["rows"]);
+        assert!(vlist_compact["rows"][0]["vehicleNumber"].is_string());
+
+        let req_sparse = actix_test::TestRequest::get()
+            .uri("/api/v1/vehicles/list?page=1&pageSize=10&status=ACTIVE&fields=id,vehicleNumber")
+            .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+            .to_request();
+        let vlist_sparse: Value =
+            actix_test::read_body_json(actix_test::call_service(&app, req_sparse).await).await;
+        assert_eq!(vlist_sparse["total"], 2);
+        let sparse_obj = vlist_sparse["rows"][0].as_object().unwrap();
+        assert_eq!(sparse_obj.len(), 2);
+        assert!(sparse_obj.contains_key("id"));
+        assert!(sparse_obj.contains_key("vehicleNumber"));
+
         let req = actix_test::TestRequest::get()
             .uri("/api/v1/vehicles/owners?page=1&pageSize=10&search=Samir")
             .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
@@ -9089,7 +9122,7 @@ mod tests {
 
             // VehicleHistoryResource updates (sangh_branch = None as produced by record_vehicle_change updates)
             for (hid, db_id, vid, old_num, new_num) in [
-                (1, 101, "34482", "RA-9-GA-9990", "Province-5-01-GA-9990"),
+                (1, 101, "34482", "RA-9-GA-9990", "Province-5-01-01-GA-9990"),
                 (2, 102, "34483", "State-3-D-HN-9866", "Bagmati-01-HN-9866"),
                 (3, 103, "34484", "BA-02-KHA-1111", "Province-3-02-KHA-1111"),
                 (4, 104, "34485", "LU-01-KHA-2222", "Lumbini-01-KHA-2222"),
@@ -9189,16 +9222,16 @@ mod tests {
             (
                 "all",
                 vec![
-                    "Province-5-01-GA-9990",
+                    "Province-5-01-01-GA-9990",
                     "Bagmati-01-HN-9866",
                     "Lumbini-01-KHA-2222",
                 ],
             ),
             (
                 "active",
-                vec!["Province-5-01-GA-9990", "Bagmati-01-HN-9866"],
+                vec!["Province-5-01-01-GA-9990", "Bagmati-01-HN-9866"],
             ),
-            ("new", vec!["Province-5-01-GA-9990", "Bagmati-01-HN-9866"]),
+            ("new", vec!["Province-5-01-01-GA-9990", "Bagmati-01-HN-9866"]),
             ("displaced", vec!["Koshi-01-PA-3333"]),
             ("blacklisted", vec!["Bagmati-01-HN-9866"]),
             ("nonMemberBlacklisted", vec!["Province-3-02-KHA-1111"]),
@@ -9228,7 +9261,7 @@ mod tests {
 
         // Also verify searching by the latest plate in members/list works
         let req_search = actix_test::TestRequest::get()
-            .uri("/api/v1/members/list?tab=all&fiscalYear=2083/84&search=Province-5-01-GA-9990")
+            .uri("/api/v1/members/list?tab=all&fiscalYear=2083/84&search=Province-5-01-01-GA-9990")
             .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
             .to_request();
         let search_body: Value =
@@ -9236,7 +9269,7 @@ mod tests {
         assert_eq!(search_body["total"], 1);
         assert_eq!(
             search_body["rows"][0]["vehicleNumber"],
-            "Province-5-01-GA-9990"
+            "Province-5-01-01-GA-9990"
         );
 
         // 2. Other non-generic dedicated routes ALSO resolve and show latest vehicleNumber
@@ -9252,10 +9285,10 @@ mod tests {
             .iter()
             .filter_map(|r| r["vehicleNumber"].as_str().map(String::from))
             .collect();
-        assert!(vlist_nums.contains(&"Province-5-01-GA-9990".to_string()));
+        assert!(vlist_nums.contains(&"Province-5-01-01-GA-9990".to_string()));
         assert!(!vlist_nums.contains(&"RA-9-GA-9990".to_string()));
 
-        for q_str in ["Province-5-01-GA-9990", "RA-9-GA-9990"] {
+        for q_str in ["Province-5-01-01-GA-9990", "RA-9-GA-9990"] {
             let vsearch: Value = actix_test::read_body_json(
                 actix_test::call_service(
                     &app,
@@ -9268,14 +9301,14 @@ mod tests {
             )
             .await;
             assert_eq!(vsearch["total"], 1, "vehicles/list search={q_str}");
-            assert_eq!(vsearch["rows"][0]["vehicleNumber"], "Province-5-01-GA-9990");
+            assert_eq!(vsearch["rows"][0]["vehicleNumber"], "Province-5-01-01-GA-9990");
         }
 
         let owners: Value = actix_test::read_body_json(
             actix_test::call_service(
                 &app,
                 actix_test::TestRequest::get()
-                    .uri("/api/v1/vehicles/owners?search=Province-5-01-GA-9990")
+                    .uri("/api/v1/vehicles/owners?search=Province-5-01-01-GA-9990")
                     .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
                     .to_request(),
             )
@@ -9289,7 +9322,7 @@ mod tests {
             .flat_map(|r| r["vehicles"].as_array().unwrap().clone())
             .filter_map(|v| v["vehicleNumber"].as_str().map(String::from))
             .collect();
-        assert!(owner_plates.contains(&"Province-5-01-GA-9990".to_string()));
+        assert!(owner_plates.contains(&"Province-5-01-01-GA-9990".to_string()));
         assert!(!owner_plates.contains(&"RA-9-GA-9990".to_string()));
 
         let arrears: Value = actix_test::read_body_json(
@@ -9304,7 +9337,7 @@ mod tests {
         )
         .await;
         assert_eq!(arrears["total"], 1);
-        assert_eq!(arrears["rows"][0]["vehicleNumber"], "Province-5-01-GA-9990");
+        assert_eq!(arrears["rows"][0]["vehicleNumber"], "Province-5-01-01-GA-9990");
 
         let req_blist = actix_test::TestRequest::get()
             .uri("/api/v1/bills/list?fiscalYear=2083/84&page=1&pageSize=20")
@@ -9319,13 +9352,13 @@ mod tests {
             .filter_map(|r| r["vehicleNumber"].as_str().map(String::from))
             .collect();
         assert!(blist_nums.contains(&"RA-9-GA-9990".to_string()));
-        assert!(!blist_nums.contains(&"Province-5-01-GA-9990".to_string()));
+        assert!(!blist_nums.contains(&"Province-5-01-01-GA-9990".to_string()));
 
         let blist_search: Value = actix_test::read_body_json(
             actix_test::call_service(
                 &app,
                 actix_test::TestRequest::get()
-                    .uri("/api/v1/bills/list?fiscalYear=2083/84&search=Province-5-01-GA-9990")
+                    .uri("/api/v1/bills/list?fiscalYear=2083/84&search=Province-5-01-01-GA-9990")
                     .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
                     .to_request(),
             )
@@ -9373,7 +9406,7 @@ mod tests {
             .filter_map(|r| r["vehicleNumber"].as_str().map(String::from))
             .collect();
         assert!(ov_plates.contains(&"RA-9-GA-9990".to_string()));
-        assert!(!ov_plates.contains(&"Province-5-01-GA-9990".to_string()));
+        assert!(!ov_plates.contains(&"Province-5-01-01-GA-9990".to_string()));
 
         // Generic /api/v1/read/VehicleResource/all STILL returns raw unchanged stored data
         let req_read = actix_test::TestRequest::get()
@@ -9387,7 +9420,7 @@ mod tests {
             .filter_map(|r| r["inner_content"]["VehicleNumber"].as_str().map(String::from))
             .collect();
         assert!(read_nums.contains(&"RA-9-GA-9990".to_string()));
-        assert!(!read_nums.contains(&"Province-5-01-GA-9990".to_string()));
+        assert!(!read_nums.contains(&"Province-5-01-01-GA-9990".to_string()));
 
         // 3. Stale plate on BillResource + VehicleResource.currentVehicleNumber -> members/list shows currentVehicleNumber (not stale bill plate)
         {
@@ -9538,7 +9571,7 @@ mod tests {
                     resource_name: Some(ResourceName::VehicleResource),
                     inner_content: Some(json!({
                         "VehicleId": "49991",
-                        "VehicleNumber": "TEST-99-KA-9991",
+                        "VehicleNumber": "BA-99-KA-9991",
                         "VehicleType": "Truck",
                         "sanghBranch": "Loadboard sthaniya",
                         "Registration": { "Status": "ACTIVE" },
@@ -9888,7 +9921,7 @@ mod tests {
             actix_test::call_service(
                 &app,
                 actix_test::TestRequest::get()
-                    .uri("/api/v1/vehicles/compliance/arrears?view=insurance&search=TEST-99-KA-9991&sortBy=vehicleNumber&sortOrder=asc&hydrateCompliance=false")
+                    .uri("/api/v1/vehicles/compliance/arrears?view=insurance&search=BA-99-KA-9991&sortBy=vehicleNumber&sortOrder=asc&hydrateCompliance=false")
                     .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
                     .to_request(),
             )
@@ -13387,5 +13420,164 @@ mod tests {
             body_updated["permissions"]["inner_content"]["Allowed"][0]["resources"],
             json!(["VehicleResource"])
         );
+    }
+
+    #[actix_web::test]
+    async fn test_vehicles_compliance_arrears_excludes_invalid_vehicle_numbers_across_views() {
+        let mut db_state = MockDbState::default();
+        db_state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "schemaVersion": 1,
+                    "sanghCode": "LB",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(9301),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "93001",
+                    "VehicleNumber": "NA-6-KHA-5702",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Registration": { "Status": "ACTIVE" },
+                    "Owners": [{ "Name": "Valid Zonal Owner", "Type": "Main Owner", "Phone": "9800000011" }],
+                    "Compliance": {
+                        "Insurance": { "ExpiryAd": "2020-01-01", "Company": "Valid Ins" }
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(9302),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "93002",
+                    "VehicleNumber": "Ga Pra-12-12-GHA-1223",
+                    "VehicleType": "Bus",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Registration": { "Status": "ACTIVE" },
+                    "Owners": [{ "Name": "Valid Provincial Owner", "Type": "Main Owner", "Phone": "9800000012" }]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        for (id, vid, plate) in [
+            (9303, "93003", ""),
+            (9304, "93004", "N/A"),
+            (9305, "93005", "INVALID-123"),
+            (9306, "93006", "State-4-E-AA-5699"),
+        ] {
+            db_state.seed(
+                ResourceName::VehicleResource,
+                DatabaseResource {
+                    id: Some(id),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": vid,
+                        "VehicleNumber": plate,
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Invalid Plate Owner", "Type": "Main Owner", "Phone": "9800000099" }],
+                        "Compliance": {
+                            "Insurance": { "ExpiryAd": "2020-01-01", "Company": "Excluded Ins" }
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+
+        let (s_data, _db_arc) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(db_state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db_runtime(&s_data.db).await;
+            cache.ensure_reports_fresh();
+        }
+        let _ = crate::permissions::hydrate_role_policies(&s_data).await;
+
+        let admin_tok = crate::auth::create_jwt_with_tenant_context(
+            "arrears-admin@narayani.test",
+            &Roles::Admin,
+            Some(10),
+            Some("Admin".into()),
+            Some("loadboard-sthaniya".into()),
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data)
+                .service(
+                    web::scope("/api/v1/vehicles")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route(
+                            "/compliance/arrears",
+                            web::get().to(vehicles_compliance_arrears_handler),
+                        ),
+                ),
+        )
+        .await;
+
+        for uri in [
+            "/api/v1/vehicles/compliance/arrears?view=membership&sortBy=vehicleNumber&sortOrder=asc",
+            "/api/v1/vehicles/compliance/arrears?view=neverBilled&sortBy=vehicleNumber&sortOrder=asc",
+            "/api/v1/vehicles/compliance/arrears?view=insurance&hydrateCompliance=false&sortBy=vehicleNumber&sortOrder=asc",
+        ] {
+            let resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri(uri)
+                    .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value = actix_test::read_body_json(resp).await;
+            assert_eq!(body["total"], json!(2), "failed on uri {uri}: {body}");
+            let plates: Vec<&str> = body["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|r| r["vehicleNumber"].as_str())
+                .collect();
+            assert_eq!(plates, vec!["Ga Pra-12-12-GHA-1223", "NA-6-KHA-5702"]);
+        }
+
+        let search_embossed = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/vehicles/compliance/arrears?view=membership&search=State-4-E-AA-5699")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(search_embossed.status(), StatusCode::OK);
+        let search_body: Value = actix_test::read_body_json(search_embossed).await;
+        assert_eq!(search_body["total"], json!(0));
+        assert_eq!(search_body["rows"], json!([]));
     }
 }
