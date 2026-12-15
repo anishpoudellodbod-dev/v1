@@ -377,6 +377,7 @@ mod tests {
         assert_eq!(merged_v.total, 2900.0);
         assert_eq!(merged_v.period_months, 2);
         assert_eq!(merged_v.period_end, "2026-12-20");
+        assert_eq!(merged_v.owner_name, "Ram");
 
         // Member transactions extraAmount calculation (2500 total - 2000 items = 500 extra)
         let mt = member_transactions::compute_member_transactions(

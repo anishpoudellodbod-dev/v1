@@ -98,11 +98,57 @@ pub struct MahasangActiveContext<'a> {
 
 struct VehicleAggregate {
     latest_rank: (Option<NaiveDate>, Option<NaiveDate>, Option<NaiveDate>, i32),
-    earliest_start: Option<NaiveDate>,
     bill_count: usize,
     all_receipt_numbers: Vec<String>,
     all_notes: Vec<String>,
+    all_plates: Vec<String>,
     row: MahasangRow,
+}
+
+struct DisjointSet {
+    parent: Vec<usize>,
+}
+
+impl DisjointSet {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let gp = self.parent[self.parent[x]];
+            self.parent[x] = gp;
+            x = gp;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
+}
+
+struct FilteredMahasangReceipt<'a> {
+    r: &'a narayani_storage::ProjectedReceipt,
+    target_db_id: Option<i32>,
+    target_owner_name: String,
+    target_vehicle_type: String,
+    target_prev_numbers: Vec<String>,
+    from_history: Option<String>,
+    from_cache_valid_bill: Option<String>,
+    curr_vnum: String,
+    receipt_is_active: bool,
+    membership_income: f64,
+    other_income: f64,
+    latest_rank: (Option<NaiveDate>, Option<NaiveDate>, Option<NaiveDate>, i32),
+    first_rank: (bool, Option<NaiveDate>, i32),
+    identity_keys: Vec<String>,
 }
 
 fn non_empty_trimmed_str(s: &str) -> Option<&str> {
@@ -113,6 +159,36 @@ fn non_empty_trimmed_str(s: &str) -> Option<&str> {
 fn plate_in_set(plate: &str, set: &HashSet<String>) -> bool {
     normalize_vehicle_number(plate).is_some_and(|n| set.contains(&n))
         || canonical_normalized_key(plate).is_some_and(|c| set.contains(&c))
+}
+
+fn canonical_or_norm_plate_key(plate: &str) -> Option<String> {
+    let t = plate.trim();
+    if t.is_empty() {
+        return None;
+    }
+    canonical_normalized_key(t)
+        .or_else(|| normalize_vehicle_number(t))
+        .map(|k| format!("plate:{k}"))
+}
+
+fn push_unique_identity_key(keys: &mut Vec<String>, key: String) {
+    if !keys.contains(&key) {
+        keys.push(key);
+    }
+}
+
+fn push_unique_plate(plates: &mut Vec<String>, plate: &str) {
+    let t = plate.trim();
+    if t.is_empty() || t == "—" {
+        return;
+    }
+    let t_norm = normalize_vehicle_number(t);
+    if !plates.iter().any(|existing| {
+        existing.eq_ignore_ascii_case(t)
+            || (t_norm.is_some() && normalize_vehicle_number(existing) == t_norm)
+    }) {
+        plates.push(t.to_string());
+    }
 }
 
 pub fn build_mahasang_rows(
@@ -219,7 +295,16 @@ pub fn build_mahasang_rows_with_context(
             None => Box::new(index.receipts.values()),
         };
 
-    let mut by_vehicle: HashMap<String, VehicleAggregate> = HashMap::new();
+    let active_sets = match (
+        ctx.active_db_ids_ref.or(ctx.active_db_ids.as_ref()),
+        ctx.active_vehicle_ids_ref.or(ctx.active_vehicle_ids.as_ref()),
+        ctx.active_plates_ref.or(ctx.active_plates.as_ref()),
+    ) {
+        (Some(a_db), Some(a_vids), Some(a_plates)) => Some((a_db, a_vids, a_plates)),
+        _ => None,
+    };
+
+    let mut candidates: Vec<FilteredMahasangReceipt<'_>> = Vec::new();
     for r in iter_receipts {
         if !matches_status_filter(r, req.status.as_deref(), true) {
             continue;
@@ -318,92 +403,35 @@ pub fn build_mahasang_rows_with_context(
         )
         .unwrap_or_else(|| raw_plate_candidate.to_string());
 
-        if let (Some(a_db), Some(a_vids), Some(a_plates)) = (
-            ctx.active_db_ids_ref.or(ctx.active_db_ids.as_ref()),
-            ctx.active_vehicle_ids_ref.or(ctx.active_vehicle_ids.as_ref()),
-            ctx.active_plates_ref.or(ctx.active_plates.as_ref()),
-        ) {
+        let receipt_is_active = if let Some((a_db, a_vids, a_plates)) = active_sets {
             let receipt_plate_in_active = (!r.vehicle_number_norm.is_empty()
                 && a_plates.contains(&r.vehicle_number_norm))
                 || (!r.canonical_plate.is_empty() && a_plates.contains(&r.canonical_plate));
-            let is_active = target_db_id.is_some_and(|id| a_db.contains(&id))
+            target_db_id.is_some_and(|id| a_db.contains(&id))
                 || target_vid.is_some_and(|v| a_vids.contains(v))
                 || (!r.vehicle_id.is_empty() && a_vids.contains(&r.vehicle_id))
                 || (!curr_vnum.is_empty() && plate_in_set(&curr_vnum, a_plates))
                 || (!raw_plate_candidate.is_empty()
                     && raw_plate_candidate != curr_vnum
                     && plate_in_set(raw_plate_candidate, a_plates))
-                || receipt_plate_in_active;
-            if !is_active {
-                continue;
-            }
-        }
-
-        let curr_norm = if curr_vnum == r.vehicle_number && !r.vehicle_number_norm.is_empty() {
-            Some(r.vehicle_number_norm.clone())
+                || receipt_plate_in_active
         } else {
-            normalize_vehicle_number(&curr_vnum)
+            true
         };
-        let receipt_norm =
-            (!r.vehicle_number_norm.is_empty()).then_some(r.vehicle_number_norm.as_str());
-        let (prev_vnum, resolved_vt, resolved_owner, resolved_phone) =
-            if let Some(res) = resolved {
-                let target = res.target;
-                let prev_num = if !r.vehicle_number.is_empty()
-                    && receipt_norm != curr_norm.as_deref()
-                {
-                    r.vehicle_number.clone()
-                } else {
-                    target
-                        .previous_vehicle_numbers
-                        .iter()
-                        .rev()
-                        .find(|p| normalize_vehicle_number(p) != curr_norm)
-                        .cloned()
-                        .unwrap_or_else(|| "—".to_string())
-                };
-                let vt = if !r.vehicle_type.is_empty() {
-                    r.vehicle_type.clone()
-                } else {
-                    target.vehicle_type.clone()
-                };
-                let owner = if !r.customer_name.is_empty() {
-                    r.customer_name.clone()
-                } else {
-                    target.owner_name.clone()
-                };
-                let phone = if !r.customer_phone.is_empty() {
-                    r.customer_phone.clone()
-                } else {
-                    "—".to_string()
-                };
-                (prev_num, vt, owner, phone)
-            } else {
-                let prev_num = if !r.vehicle_number.is_empty()
-                    && receipt_norm != curr_norm.as_deref()
-                {
-                    r.vehicle_number.clone()
-                } else {
-                    "—".to_string()
-                };
-                let phone = if !r.customer_phone.is_empty() {
-                    r.customer_phone.clone()
-                } else {
-                    "—".to_string()
-                };
-                (
-                    prev_num,
-                    r.vehicle_type.clone(),
-                    r.customer_name.clone(),
-                    phone,
-                )
-            };
 
+        let resolved_vt = if !r.vehicle_type.is_empty() {
+            r.vehicle_type.as_str()
+        } else {
+            resolved
+                .as_ref()
+                .map(|res| res.target.vehicle_type.as_str())
+                .unwrap_or("")
+        };
         if let Some(ref set) = vt_set {
             let vt_norm_cow = if resolved_vt == r.vehicle_type && !r.vehicle_type_norm.is_empty() {
                 std::borrow::Cow::Borrowed(r.vehicle_type_norm.as_str())
             } else {
-                std::borrow::Cow::Owned(normalize_key(&resolved_vt))
+                std::borrow::Cow::Owned(normalize_key(resolved_vt))
             };
             if !set.contains(vt_norm_cow.as_ref()) {
                 continue;
@@ -415,148 +443,325 @@ pub fn build_mahasang_rows_with_context(
         let membership_income = if !is_general { paid_total } else { 0.0 };
         let other_income = if is_general { paid_total } else { 0.0 };
 
-        let dedup_key = if let Some(db_id) = target_db_id {
-            format!("db:{db_id}")
-        } else if curr_vnum == r.vehicle_number && !r.canonical_plate.is_empty() {
-            format!("plate:{}", r.canonical_plate)
-        } else if let Some(canon) = canonical_normalized_key(&curr_vnum) {
-            format!("plate:{canon}")
-        } else if let Some(norm) = curr_norm {
-            format!("plate:{norm}")
-        } else if let Some(vid) = vid_lookup {
-            format!("vid:{}", vid.trim().to_ascii_lowercase())
-        } else if !r.vehicle_number_norm.is_empty() {
-            format!("plate:{}", r.vehicle_number_norm)
-        } else {
-            format!("rcpt:{}", r.receipt_id)
-        };
+        let mut identity_keys: Vec<String> = Vec::with_capacity(6);
+        if let Some(pk) = canonical_or_norm_plate_key(&curr_vnum) {
+            push_unique_identity_key(&mut identity_keys, pk);
+        }
+        if let Some(pk) = canonical_or_norm_plate_key(&r.vehicle_number) {
+            push_unique_identity_key(&mut identity_keys, pk);
+        }
+        if let Some(db_id) = target_db_id.filter(|&id| id > 0) {
+            push_unique_identity_key(&mut identity_keys, format!("db:{db_id}"));
+        }
+        if let Some(vid) = vid_lookup.map(str::trim).filter(|s| !s.is_empty() && *s != "0") {
+            push_unique_identity_key(&mut identity_keys, format!("vid:{}", vid.to_ascii_lowercase()));
+        }
+        let r_vid_t = r.vehicle_id.trim();
+        if !r_vid_t.is_empty() && r_vid_t != "0" {
+            push_unique_identity_key(
+                &mut identity_keys,
+                format!("vid:{}", r_vid_t.to_ascii_lowercase()),
+            );
+        }
 
-        let receipt_rank = (r.period_end, r.billing_date, r.payment_date, r.receipt_id);
-        match by_vehicle.get_mut(&dedup_key) {
-            None => {
-                let all_receipt_numbers = if r.receipt_number.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![r.receipt_number.clone()]
-                };
-                let all_notes = if r.note.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![r.note.clone()]
-                };
-                by_vehicle.insert(
-                    dedup_key,
-                    VehicleAggregate {
-                        latest_rank: receipt_rank,
-                        earliest_start: r.period_start,
-                        bill_count: 1,
-                        all_receipt_numbers,
-                        all_notes,
-                        row: MahasangRow {
-                            id: r.receipt_id.to_string(),
-                            vehicle_number: curr_vnum,
-                            previous_vehicle_number: prev_vnum,
-                            vehicle_type: resolved_vt,
-                            owner_name: resolved_owner,
-                            operator_name: r.operator_name.clone(),
-                            owner_phone: resolved_phone,
-                            note: r.note.clone(),
-                            receipt_number: r.receipt_number.clone(),
-                            membership_income,
-                            other_income,
-                            total: paid_total,
-                            period_months: r.billing_months,
-                            payment_method: r.payment_method.clone(),
-                            billing_date: r.billing_date_str.clone(),
-                            period_start: r.period_start_str.clone(),
-                            period_end: r.period_end_str.clone(),
-                            status: r.status.clone(),
-                        },
-                    },
-                );
-            }
-            Some(agg) => {
-                agg.bill_count += 1;
-                agg.row.membership_income = round2(agg.row.membership_income + membership_income);
-                agg.row.other_income = round2(agg.row.other_income + other_income);
-                agg.row.total = round2(agg.row.membership_income + agg.row.other_income);
-                agg.row.period_months += r.billing_months;
-
-                if !r.receipt_number.trim().is_empty()
-                    && !agg.all_receipt_numbers.contains(&r.receipt_number)
-                {
-                    agg.all_receipt_numbers.push(r.receipt_number.clone());
+        let (target_owner_name, target_vehicle_type, target_prev_numbers) =
+            if let Some(res) = resolved {
+                let target = res.target;
+                if let Some(pk) = canonical_or_norm_plate_key(&target.vehicle_number) {
+                    push_unique_identity_key(&mut identity_keys, pk);
                 }
-                if !r.note.trim().is_empty() && !agg.all_notes.contains(&r.note) {
-                    agg.all_notes.push(r.note.clone());
-                }
-
-                if let Some(new_start) = r.period_start {
-                    let take_earlier = agg.earliest_start.is_none_or(|prev| new_start < prev);
-                    if take_earlier && !r.period_start_str.is_empty() {
-                        agg.earliest_start = Some(new_start);
-                        agg.row.period_start = r.period_start_str.clone();
-                    }
-                } else if agg.row.period_start.is_empty() && !r.period_start_str.is_empty() {
-                    agg.row.period_start = r.period_start_str.clone();
-                }
-
-                if non_empty_trimmed_str(&agg.row.previous_vehicle_number).is_none() {
-                    if let Some(p) = non_empty_trimmed_str(&prev_vnum) {
-                        agg.row.previous_vehicle_number = p.to_string();
+                for p in &target.previous_vehicle_numbers {
+                    if let Some(pk) = canonical_or_norm_plate_key(p) {
+                        push_unique_identity_key(&mut identity_keys, pk);
                     }
                 }
-
-                if receipt_rank > agg.latest_rank {
-                    agg.latest_rank = receipt_rank;
-                    agg.row.id = r.receipt_id.to_string();
-                    agg.row.receipt_number = r.receipt_number.clone();
-                    agg.row.billing_date = r.billing_date_str.clone();
-                    agg.row.payment_method = r.payment_method.clone();
-                    agg.row.period_end = r.period_end_str.clone();
-                    agg.row.status = r.status.clone();
-                    if let Some(p) = non_empty_trimmed_str(&prev_vnum) {
-                        agg.row.previous_vehicle_number = p.to_string();
-                    }
-                    if let Some(vt) = non_empty_trimmed_str(&resolved_vt) {
-                        agg.row.vehicle_type = vt.to_string();
-                    }
-                    if let Some(owner) = non_empty_trimmed_str(&resolved_owner) {
-                        agg.row.owner_name = owner.to_string();
-                    }
-                    if let Some(op) = non_empty_trimmed_str(&r.operator_name) {
-                        agg.row.operator_name = op.to_string();
-                    }
-                    if let Some(ph) = non_empty_trimmed_str(&resolved_phone) {
-                        agg.row.owner_phone = ph.to_string();
-                    }
-                    if !r.note.trim().is_empty() {
-                        agg.row.note = r.note.clone();
-                    }
-                } else {
-                    if agg.row.vehicle_type.trim().is_empty() && !resolved_vt.trim().is_empty() {
-                        agg.row.vehicle_type = resolved_vt;
-                    }
-                    if agg.row.owner_name.trim().is_empty() && !resolved_owner.trim().is_empty() {
-                        agg.row.owner_name = resolved_owner;
-                    }
-                    if agg.row.operator_name.trim().is_empty() && !r.operator_name.trim().is_empty()
-                    {
-                        agg.row.operator_name = r.operator_name.clone();
-                    }
-                    if non_empty_trimmed_str(&agg.row.owner_phone).is_none() {
-                        agg.row.owner_phone = resolved_phone;
-                    }
-                    if agg.row.note.trim().is_empty() && !r.note.trim().is_empty() {
-                        agg.row.note = r.note.clone();
+                for pid in &target.previous_vehicle_ids {
+                    let pt = pid.trim();
+                    if !pt.is_empty() && pt != "0" {
+                        push_unique_identity_key(
+                            &mut identity_keys,
+                            format!("vid:{}", pt.to_ascii_lowercase()),
+                        );
                     }
                 }
+                (
+                    target.owner_name.clone(),
+                    target.vehicle_type.clone(),
+                    target.previous_vehicle_numbers.clone(),
+                )
+            } else {
+                (String::new(), String::new(), Vec::new())
+            };
+
+        if identity_keys.is_empty() {
+            identity_keys.push(format!("rcpt:{}", r.receipt_id));
+        }
+
+        let first_date = r.billing_date.or(r.payment_date).or(r.period_start);
+        candidates.push(FilteredMahasangReceipt {
+            r,
+            target_db_id,
+            target_owner_name,
+            target_vehicle_type,
+            target_prev_numbers,
+            from_history: from_history.map(str::to_string),
+            from_cache_valid_bill: from_cache_valid_bill.map(str::to_string),
+            curr_vnum,
+            receipt_is_active,
+            membership_income,
+            other_income,
+            latest_rank: (r.period_end, r.billing_date, r.payment_date, r.receipt_id),
+            first_rank: (first_date.is_none(), first_date, r.receipt_id),
+            identity_keys,
+        });
+    }
+
+    let mut uf = DisjointSet::new(candidates.len());
+    let mut key_to_first_idx: HashMap<String, usize> = HashMap::with_capacity(candidates.len() * 2);
+    for (i, cand) in candidates.iter().enumerate() {
+        for key in &cand.identity_keys {
+            if let Some(&first_idx) = key_to_first_idx.get(key) {
+                uf.union(first_idx, i);
+            } else {
+                key_to_first_idx.insert(key.clone(), i);
             }
         }
     }
 
-    let mut matched: Vec<VehicleAggregate> = by_vehicle
-        .into_values()
+    let mut components: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut root_to_comp: HashMap<usize, usize> = HashMap::new();
+    for i in 0..candidates.len() {
+        let root = uf.find(i);
+        if let Some(&comp_idx) = root_to_comp.get(&root) {
+            components[comp_idx].1.push(i);
+        } else {
+            let comp_idx = components.len();
+            root_to_comp.insert(root, comp_idx);
+            components.push((root, vec![i]));
+        }
+    }
+
+    let mut aggregates: Vec<VehicleAggregate> = Vec::with_capacity(components.len());
+    for (_, comp_indices) in components {
+        if active_sets.is_some()
+            && !comp_indices
+                .iter()
+                .any(|&i| candidates[i].receipt_is_active)
+        {
+            continue;
+        }
+
+        let mut bill_count = 0usize;
+        let mut membership_income = 0.0f64;
+        let mut other_income = 0.0f64;
+        let mut period_months = 0i32;
+        let mut all_receipt_numbers: Vec<String> = Vec::new();
+        let mut all_notes: Vec<String> = Vec::new();
+        let mut all_plates: Vec<String> = Vec::new();
+
+        let mut earliest_start: Option<NaiveDate> = None;
+        let mut earliest_start_str = String::new();
+        let mut latest_cand_idx = comp_indices[0];
+        let mut first_bill_cand_idx: Option<usize> = None;
+        let mut latest_history_plate: Option<(&FilteredMahasangReceipt<'_>, &str)> = None;
+        let mut latest_cache_valid_plate: Option<(&FilteredMahasangReceipt<'_>, &str)> = None;
+        let mut best_target_owner: Option<((i32, (Option<NaiveDate>, Option<NaiveDate>, Option<NaiveDate>, i32)), &str)> = None;
+        let mut latest_cust_owner: Option<((Option<NaiveDate>, Option<NaiveDate>, Option<NaiveDate>, i32), &str)> = None;
+
+        for &idx in &comp_indices {
+            let cand = &candidates[idx];
+            let r = cand.r;
+            bill_count += 1;
+            membership_income = round2(membership_income + cand.membership_income);
+            other_income = round2(other_income + cand.other_income);
+            period_months += r.billing_months;
+
+            if !r.receipt_number.trim().is_empty() && !all_receipt_numbers.contains(&r.receipt_number)
+            {
+                all_receipt_numbers.push(r.receipt_number.clone());
+            }
+            if !r.note.trim().is_empty() && !all_notes.contains(&r.note) {
+                all_notes.push(r.note.clone());
+            }
+            push_unique_plate(&mut all_plates, &cand.curr_vnum);
+            push_unique_plate(&mut all_plates, &r.vehicle_number);
+            for p in &cand.target_prev_numbers {
+                push_unique_plate(&mut all_plates, p);
+            }
+
+            if let Some(new_start) = r.period_start {
+                if (earliest_start.is_none_or(|prev| new_start < prev))
+                    && !r.period_start_str.is_empty()
+                {
+                    earliest_start = Some(new_start);
+                    earliest_start_str = r.period_start_str.clone();
+                }
+            } else if earliest_start_str.is_empty() && !r.period_start_str.is_empty() {
+                earliest_start_str = r.period_start_str.clone();
+            }
+
+            if cand.latest_rank > candidates[latest_cand_idx].latest_rank {
+                latest_cand_idx = idx;
+            }
+            if !r.receipt_number.trim().is_empty()
+                && first_bill_cand_idx.is_none_or(|best| cand.first_rank < candidates[best].first_rank)
+            {
+                first_bill_cand_idx = Some(idx);
+            }
+
+            if let Some(hp) = cand.from_history.as_deref().and_then(non_empty_trimmed_str) {
+                if latest_history_plate
+                    .is_none_or(|(best_c, _)| cand.latest_rank > best_c.latest_rank)
+                {
+                    latest_history_plate = Some((cand, hp));
+                }
+            }
+            if let Some(cp) = cand
+                .from_cache_valid_bill
+                .as_deref()
+                .and_then(non_empty_trimmed_str)
+            {
+                if latest_cache_valid_plate
+                    .is_none_or(|(best_c, _)| cand.latest_rank > best_c.latest_rank)
+                {
+                    latest_cache_valid_plate = Some((cand, cp));
+                }
+            }
+
+            if let Some(owner) = non_empty_trimmed_str(&cand.target_owner_name) {
+                let rank_key = (cand.target_db_id.unwrap_or(0), cand.latest_rank);
+                if best_target_owner.is_none_or(|(best_k, _)| rank_key > best_k) {
+                    best_target_owner = Some((rank_key, owner));
+                }
+            }
+            if let Some(cust) = non_empty_trimmed_str(&r.customer_name) {
+                if latest_cust_owner.is_none_or(|(best_k, _)| cand.latest_rank > best_k) {
+                    latest_cust_owner = Some((cand.latest_rank, cust));
+                }
+            }
+        }
+
+        let latest_cand = &candidates[latest_cand_idx];
+        let latest_r = latest_cand.r;
+        let first_receipt_number = first_bill_cand_idx
+            .map(|idx| candidates[idx].r.receipt_number.clone())
+            .unwrap_or_else(|| latest_r.receipt_number.clone());
+
+        let final_vehicle_number = latest_history_plate
+            .map(|(_, hp)| hp.to_string())
+            .or_else(|| latest_cache_valid_plate.map(|(_, cp)| cp.to_string()))
+            .or_else(|| {
+                non_empty_trimmed_str(&latest_cand.curr_vnum).map(str::to_string)
+            })
+            .or_else(|| {
+                comp_indices
+                    .iter()
+                    .filter_map(|&i| non_empty_trimmed_str(&candidates[i].curr_vnum))
+                    .next()
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+
+        let final_vnum_norm = normalize_vehicle_number(&final_vehicle_number);
+        let mut by_first_order = comp_indices.clone();
+        by_first_order.sort_by_key(|&i| candidates[i].first_rank);
+
+        let previous_vehicle_number = by_first_order
+            .iter()
+            .filter_map(|&i| non_empty_trimmed_str(&candidates[i].r.vehicle_number))
+            .find(|p| normalize_vehicle_number(p) != final_vnum_norm)
+            .map(str::to_string)
+            .or_else(|| {
+                comp_indices
+                    .iter()
+                    .rev()
+                    .flat_map(|&i| candidates[i].target_prev_numbers.iter().rev())
+                    .find(|p| {
+                        non_empty_trimmed_str(p).is_some()
+                            && normalize_vehicle_number(p) != final_vnum_norm
+                    })
+                    .cloned()
+            })
+            .unwrap_or_else(|| "—".to_string());
+
+        let owner_from_final_plate = (!final_vehicle_number.is_empty())
+            .then(|| aliases.resolve(None, Some(&final_vehicle_number)))
+            .flatten()
+            .and_then(|res| non_empty_trimmed_str(&res.target.owner_name).map(str::to_string));
+
+        let final_owner_name = owner_from_final_plate
+            .or_else(|| best_target_owner.map(|(_, o)| o.to_string()))
+            .or_else(|| non_empty_trimmed_str(&latest_r.customer_name).map(str::to_string))
+            .or_else(|| latest_cust_owner.map(|(_, c)| c.to_string()))
+            .unwrap_or_default();
+
+        let pick_latest_then_any =
+            |extract: for<'r, 'd> fn(&'r FilteredMahasangReceipt<'d>) -> Option<&'r str>| -> String {
+            if let Some(val) = extract(latest_cand) {
+                return val.to_string();
+            }
+            let mut best: Option<(&(Option<NaiveDate>, Option<NaiveDate>, Option<NaiveDate>, i32), &str)> = None;
+            for &i in &comp_indices {
+                if let Some(val) = extract(&candidates[i]) {
+                    if best.is_none_or(|(rk, _)| candidates[i].latest_rank > *rk) {
+                        best = Some((&candidates[i].latest_rank, val));
+                    }
+                }
+            }
+            best.map(|(_, s)| s.to_string()).unwrap_or_default()
+        };
+
+        let final_vehicle_type = pick_latest_then_any(|c| {
+            non_empty_trimmed_str(&c.r.vehicle_type)
+                .or_else(|| non_empty_trimmed_str(&c.target_vehicle_type))
+        });
+        let final_operator_name =
+            pick_latest_then_any(|c| non_empty_trimmed_str(&c.r.operator_name));
+        let final_owner_phone = {
+            let ph = pick_latest_then_any(|c| non_empty_trimmed_str(&c.r.customer_phone));
+            if ph.is_empty() {
+                "—".to_string()
+            } else {
+                ph
+            }
+        };
+        let final_note = pick_latest_then_any(|c| {
+            let t = c.r.note.trim();
+            (!t.is_empty()).then_some(c.r.note.as_str())
+        });
+
+        let total = round2(membership_income + other_income);
+        aggregates.push(VehicleAggregate {
+            latest_rank: latest_cand.latest_rank,
+            bill_count,
+            all_receipt_numbers,
+            all_notes,
+            all_plates,
+            row: MahasangRow {
+                id: latest_r.receipt_id.to_string(),
+                vehicle_number: final_vehicle_number,
+                previous_vehicle_number,
+                vehicle_type: final_vehicle_type,
+                owner_name: final_owner_name,
+                operator_name: final_operator_name,
+                owner_phone: final_owner_phone,
+                note: final_note,
+                receipt_number: first_receipt_number,
+                membership_income,
+                other_income,
+                total,
+                period_months,
+                payment_method: latest_r.payment_method.clone(),
+                billing_date: latest_r.billing_date_str.clone(),
+                period_start: earliest_start_str,
+                period_end: latest_r.period_end_str.clone(),
+                status: latest_r.status.clone(),
+            },
+        });
+    }
+
+    let mut matched: Vec<VehicleAggregate> = aggregates
+        .into_iter()
         .filter(|agg| {
             let Some(ref sq) = search_q else {
                 return true;
@@ -564,6 +769,10 @@ pub fn build_mahasang_rows_with_context(
             (!agg.row.vehicle_number.is_empty() && normalize_key(&agg.row.vehicle_number).contains(sq))
                 || (!agg.row.previous_vehicle_number.is_empty()
                     && normalize_key(&agg.row.previous_vehicle_number).contains(sq))
+                || agg
+                    .all_plates
+                    .iter()
+                    .any(|p| !p.is_empty() && normalize_key(p).contains(sq))
                 || (!agg.row.owner_name.is_empty() && normalize_key(&agg.row.owner_name).contains(sq))
                 || (!agg.row.operator_name.is_empty()
                     && normalize_key(&agg.row.operator_name).contains(sq))
@@ -587,6 +796,10 @@ pub fn build_mahasang_rows_with_context(
                         && normalize_vehicle_search(&agg.row.vehicle_number).contains(sp))
                         || (!agg.row.previous_vehicle_number.is_empty()
                             && normalize_vehicle_search(&agg.row.previous_vehicle_number).contains(sp))
+                        || agg
+                            .all_plates
+                            .iter()
+                            .any(|p| !p.is_empty() && normalize_vehicle_search(p).contains(sp))
                 })
         })
         .collect();

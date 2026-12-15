@@ -760,7 +760,7 @@ pub async fn post_mahasang_handler(
         let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
         let body_json = serde_json::to_string(&filter_req).unwrap_or_default();
         let body_etag = crate::http_cache::make_etag(&[
-            "reports/mahasang/post/v2",
+            "reports/mahasang/post/v3",
             tenant_ctx.sangh_branch().unwrap_or(""),
             &body_json,
         ]);
@@ -795,7 +795,7 @@ pub async fn get_mahasang_handler(
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
         let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-        let etag_tag = format!("reports/mahasang/v3|{tenant_ctx:?}");
+        let etag_tag = format!("reports/mahasang/v4|{tenant_ctx:?}");
         let etag = report_etag(&cache, &caller, &etag_tag, &req);
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(
@@ -1831,7 +1831,8 @@ mod tests {
         assert_eq!(rows[0]["periodMonths"], 4);
         assert_eq!(rows[0]["periodStart"], "2026-11-01");
         assert_eq!(rows[0]["periodEnd"], "2027-01-31");
-        assert_eq!(rows[0]["receiptNumber"], "MAIN.702");
+        assert_eq!(rows[0]["receiptNumber"], "MAIN.701");
+        assert_eq!(rows[0]["ownerName"], "Multi Bill Owner");
 
         // 2. GET /api/v1/reports/mahasang matches POST
         let get_body: serde_json::Value = actix_test::read_body_json(
@@ -1946,6 +1947,267 @@ mod tests {
             .await;
             assert_eq!(tx_body["profile"]["vehicleNumber"], "LATEST-HIST-7001");
             assert_eq!(tx_body["rows"].as_array().unwrap().len(), 2);
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_mahasang_multi_change_vehicle_shows_single_row_first_bill_latest_plate_and_latest_owner() {
+        let mut mock_db = MockDbState::default();
+        mock_db.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "integrations": { "tqms": { "SanghBranch": "Loadboard sthaniya" } },
+                    "reports": { "mahasang": { "defaultVehicleTypes": [] } }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({ "id": "1", "name": "Main Branch", "BranchCode": "MAIN", "sanghBranch": "Loadboard sthaniya" })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": "1",
+                    "name": "LB Admin",
+                    "email": "admin@lb.com",
+                    "branchId": "1",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        // Two separate VehicleResource records linked via VehicleHistoryResource chains (OLD-8101 -> MID-8101 -> LATEST-8101)
+        mock_db.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(601),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "8101",
+                    "VehicleNumber": "OLD-8101",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Owners": [{ "Name": "Old Vehicle Owner", "Phone": "9800008101" }]
+                })),
+                external_content: Some(json!({ "createdTime": "2026-10-01T00:00:00Z" })),
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(602),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "8102",
+                    "VehicleNumber": "LATEST-8101",
+                    "VehicleType": "Truck",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "Owners": [{ "Name": "Latest Vehicle Owner", "Phone": "9800008102" }]
+                })),
+                external_content: Some(json!({ "createdTime": "2026-11-18T00:00:00Z" })),
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        let mut chain = crate::vehicle_history::VehicleHistoryChain::new("VHIST-8101".to_string());
+        chain.prepend_node(
+            crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+            Some(601),
+            Some(&json!({ "VehicleId": "8101", "VehicleNumber": "OLD-8101" })),
+            Some(&json!({ "VehicleId": "8101", "VehicleNumber": "MID-8101" })),
+            None,
+            None,
+        );
+        chain.prepend_node(
+            crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+            Some(602),
+            Some(&json!({ "VehicleId": "8101", "VehicleNumber": "MID-8101" })),
+            Some(&json!({ "VehicleId": "8102", "VehicleNumber": "LATEST-8101" })),
+            None,
+            None,
+        );
+        mock_db.seed(
+            ResourceName::VehicleHistoryResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::VehicleHistoryResource),
+                inner_content: Some(chain.to_json_value()),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        // 3 valid bills across all 3 plate versions
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(801),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.801",
+                    "billingType": "MEMBERSHIP",
+                    "fiscalYear": "2083/84",
+                    "status": "PAID",
+                    "paymentMethod": "CASH",
+                    "billingDate": "2026-11-01",
+                    "periodStart": "2026-11-01",
+                    "periodEnd": "2026-11-30",
+                    "billingMonths": 1,
+                    "total": 1000.0,
+                    "customerName": "Old Bill Customer",
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "8101", "vehicleNumber": "OLD-8101", "vehicleType": "Truck" },
+                    "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 1000.0 }],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(802),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.802",
+                    "billingType": "MEMBERSHIP",
+                    "fiscalYear": "2083/84",
+                    "status": "PAID",
+                    "paymentMethod": "ONLINE",
+                    "billingDate": "2026-11-10",
+                    "periodStart": "2026-12-01",
+                    "periodEnd": "2026-12-31",
+                    "billingMonths": 1,
+                    "total": 1500.0,
+                    "customerName": "Mid Bill Customer",
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "8101", "vehicleNumber": "MID-8101", "vehicleType": "Truck" },
+                    "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 1500.0 }],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(803),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.803",
+                    "billingType": "GENERAL",
+                    "fiscalYear": "2083/84",
+                    "status": "PAID",
+                    "paymentMethod": "ONLINE",
+                    "billingDate": "2026-11-20",
+                    "periodStart": "2026-11-20",
+                    "periodEnd": "2027-01-31",
+                    "billingMonths": 1,
+                    "total": 400.0,
+                    "customerName": "Bill Three Customer",
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "8102", "vehicleNumber": "LATEST-8101", "vehicleType": "Truck" },
+                    "items": [{ "feeHeadId": "116", "title": "सदस्यता शुल्क", "amount": 400.0 }],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        let (s_data, _state) = create_mock_server_data_with_state(mock_db).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+        }
+        let lb_tok = create_jwt_with_context(
+            "admin@lb.com",
+            &Roles::Admin,
+            Some(1),
+            Some("Admin".into()),
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1/reports")
+                    .wrap(AuthMiddleware::with_roles(&[
+                        Roles::User,
+                        Roles::Admin,
+                        Roles::Operator,
+                    ]))
+                    .configure(configure_routes),
+            ),
+        )
+        .await;
+
+        let post_body: serde_json::Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::post()
+                    .uri("/api/v1/reports/mahasang")
+                    .insert_header(("Authorization", format!("Bearer {lb_tok}")))
+                    .set_json(json!({ "fiscalYear": "2083/84" }))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(post_body["pagination"]["total"], 1);
+        assert_eq!(post_body["summary"]["totalBills"], 3);
+        assert_eq!(post_body["summary"]["totalMembership"], 2500.0);
+        assert_eq!(post_body["summary"]["totalOther"], 400.0);
+
+        let row = &post_body["rows"][0];
+        assert_eq!(row["receiptNumber"], "MAIN.801");
+        assert_eq!(row["vehicleNumber"], "LATEST-8101");
+        assert_eq!(row["ownerName"], "Latest Vehicle Owner");
+        assert_eq!(row["membershipIncome"], 2500.0);
+        assert_eq!(row["otherIncome"], 400.0);
+        assert_eq!(row["total"], 2900.0);
+        assert_eq!(row["periodMonths"], 3);
+        assert_eq!(row["periodStart"], "2026-11-01");
+        assert_eq!(row["periodEnd"], "2027-01-31");
+
+        for q in ["OLD-8101", "MID-8101", "LATEST-8101", "MAIN.803"] {
+            let search_body: serde_json::Value = actix_test::read_body_json(
+                actix_test::call_service(
+                    &app,
+                    actix_test::TestRequest::post()
+                        .uri("/api/v1/reports/mahasang")
+                        .insert_header(("Authorization", format!("Bearer {lb_tok}")))
+                        .set_json(json!({ "fiscalYear": "2083/84", "search": q }))
+                        .to_request(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(search_body["pagination"]["total"], 1, "search={q}");
+            assert_eq!(search_body["rows"][0]["receiptNumber"], "MAIN.801");
+            assert_eq!(search_body["rows"][0]["vehicleNumber"], "LATEST-8101");
+            assert_eq!(search_body["rows"][0]["ownerName"], "Latest Vehicle Owner");
         }
     }
 }

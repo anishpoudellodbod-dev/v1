@@ -2270,7 +2270,7 @@ pub async fn members_counts_handler(
         ResourceName::VehicleHistoryResource,
     ]);
     let etag = make_etag(&[
-        "members/counts/v2",
+        "members/counts/v3",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -2297,6 +2297,7 @@ pub async fn members_counts_handler(
             "displaced": buckets.scoped_displaced.len(),
             "blacklisted": buckets.blacklisted_count,
             "nonMemberBlacklisted": buckets.non_member_blacklisted,
+            "allBlacklisted": buckets.blacklisted_count + buckets.non_member_blacklisted,
         }
     });
     json_response_with_etag(&req, &etag, &payload)
@@ -2828,7 +2829,7 @@ pub async fn members_list_handler(
         ]);
         let assign_fp = cache.member_number_assignments.len().to_string();
         let etag = make_etag(&[
-            "members/list/v8",
+            "members/list/v9",
             &ver_fp,
             &assign_fp,
             &format!("{tenant_ctx:?}"),
@@ -2854,6 +2855,7 @@ pub async fn members_list_handler(
         "displaced" => "displaced",
         "blacklisted" => "blacklisted",
         "nonmemberblacklisted" | "non_member_blacklisted" => "nonmemberblacklisted",
+        "allblacklisted" | "all_blacklisted" | "all-blacklisted" => "allblacklisted",
         _ => "all",
     };
 
@@ -2892,35 +2894,40 @@ pub async fn members_list_handler(
                 "displaced" => {
                     materialize_member_rows(&s_data, &ctx, &ctx.scoped_displaced, false).await
                 }
-                "blacklisted" => {
-                    let sources: Vec<DatabaseResource> = ctx
-                        .total_users
-                        .iter()
-                        .filter(|v| v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted))
-                        .cloned()
-                        .collect();
+                "blacklisted" | "nonmemberblacklisted" | "allblacklisted" => {
+                    let include_members = canonical_tab != "nonmemberblacklisted";
+                    let include_non_members = canonical_tab != "blacklisted";
+                    let mut sources: Vec<DatabaseResource> = if include_members {
+                        ctx.total_users
+                            .iter()
+                            .filter(|v| v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted))
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if include_non_members {
+                        let cache = s_data.cache.read().await;
+                        let non_member_sources: Vec<DatabaseResource> = cache
+                            .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|v| {
+                                is_non_null_tombstone(v)
+                                    && v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted)
+                                    && !vehicle_matches_member_key_set(
+                                        v,
+                                        &ctx.m_ids,
+                                        &ctx.m_vids,
+                                        &ctx.m_plates,
+                                    )
+                            })
+                            .cloned()
+                            .collect();
+                        drop(cache);
+                        sources.extend(non_member_sources);
+                    }
                     materialize_member_rows(&s_data, &ctx, &sources, false).await
-                }
-                "nonmemberblacklisted" => {
-                    let cache = s_data.cache.read().await;
-                    let owned_sources: Vec<DatabaseResource> = cache
-                        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|v| {
-                            is_non_null_tombstone(v)
-                                && v.inner_content.as_ref().is_some_and(is_vehicle_blacklisted)
-                                && !vehicle_matches_member_key_set(
-                                    v,
-                                    &ctx.m_ids,
-                                    &ctx.m_vids,
-                                    &ctx.m_plates,
-                                )
-                        })
-                        .cloned()
-                        .collect();
-                    drop(cache);
-                    materialize_member_rows(&s_data, &ctx, &owned_sources, false).await
                 }
                 _ => materialize_member_rows(&s_data, &ctx, &ctx.total_users, false).await,
             };
@@ -3053,7 +3060,7 @@ pub async fn members_list_handler(
         ]);
         let assign_fp = cache.member_number_assignments.len().to_string();
         make_etag(&[
-            "members/list/v8",
+            "members/list/v9",
             &ver_fp,
             &assign_fp,
             &format!("{tenant_ctx:?}"),
@@ -9187,6 +9194,16 @@ mod tests {
         assert_eq!(counts["counts"]["inactive"], 1);
         assert_eq!(counts["counts"]["blacklisted"], 1);
         assert_eq!(counts["counts"]["nonMemberBlacklisted"], 1);
+        assert_eq!(counts["counts"]["allBlacklisted"], 2);
+
+        let req_mem_blk = actix_test::TestRequest::get()
+            .uri("/api/v1/members/list?tab=blacklisted&fiscalYear=2083/84")
+            .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+            .to_request();
+        let mem_blk: Value = actix_test::read_body_json(actix_test::call_service(&app, req_mem_blk).await).await;
+        assert_eq!(mem_blk["total"], 1);
+        assert!(!mem_blk["rows"][0]["memberNumber"].as_str().unwrap_or("").is_empty());
+        assert_eq!(mem_blk["rows"][0]["isBlacklisted"], true);
 
         let req_non_mem = actix_test::TestRequest::get()
             .uri("/api/v1/members/list?tab=nonMemberBlacklisted&fiscalYear=2083/84")
@@ -9196,6 +9213,28 @@ mod tests {
         assert_eq!(non_mem["total"], 1);
         assert_eq!(non_mem["rows"][0]["vehicleNumber"], "BA-02-KHA-1111");
         assert_eq!(non_mem["rows"][0]["isBlacklisted"], true);
+
+        for all_blk_tab in ["all_blacklisted", "allBlacklisted"] {
+            let req_all_blk = actix_test::TestRequest::get()
+                .uri(&format!(
+                    "/api/v1/members/list?tab={all_blk_tab}&fiscalYear=2083/84"
+                ))
+                .insert_header(("Authorization", format!("Bearer {lb_admin_tok}")))
+                .to_request();
+            let all_blk: Value =
+                actix_test::read_body_json(actix_test::call_service(&app, req_all_blk).await).await;
+            assert_eq!(all_blk["total"], 2);
+            let rows = all_blk["rows"].as_array().unwrap();
+            assert!(rows.iter().all(|r| r["isBlacklisted"] == true && r["status"] == "BLACKLISTED"));
+            assert!(rows.iter().any(|r| {
+                r["vehicleNumber"] == "BA-02-KHA-1111"
+                    && r["memberNumber"].as_str() == Some("")
+            }));
+            assert!(rows.iter().any(|r| {
+                r["vehicleNumber"] != "BA-02-KHA-1111"
+                    && !r["memberNumber"].as_str().unwrap_or("").is_empty()
+            }));
+        }
 
         let req_fy_legacy = actix_test::TestRequest::get()
             .uri("/api/v1/members/2083/84")
@@ -9556,6 +9595,10 @@ mod tests {
             ("displaced", vec!["Koshi-01-PA-3333"]),
             ("blacklisted", vec!["Bagmati-01-HN-9866"]),
             ("nonMemberBlacklisted", vec!["Province-3-02-KHA-1111"]),
+            (
+                "all_blacklisted",
+                vec!["Bagmati-01-HN-9866", "Province-3-02-KHA-1111"],
+            ),
         ] {
             let req = actix_test::TestRequest::get()
                 .uri(&format!(

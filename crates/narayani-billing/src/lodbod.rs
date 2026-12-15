@@ -116,19 +116,6 @@ pub struct CreatedByInfo {
 
 pub const REQUIRED_STHANIYA_BRANCH: &str = "Loadboard sthaniya";
 
-// TEMPORARY ONE-OFF TEST OVERRIDE (scheduled for removal after ~3h testing):
-// In Lodbod integrations only, treat any sangh/branch containing "lodbod"
-// (case-insensitive) as "Loadboard sthaniya".
-#[inline]
-pub fn normalize_lodbod_test_sangh_branch(branch: &str) -> &str {
-    let trimmed = branch.trim();
-    if trimmed.to_ascii_lowercase().contains("lodbod") {
-        REQUIRED_STHANIYA_BRANCH
-    } else {
-        trimmed
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LodbodVehicleQuery {
     #[serde(rename = "vehicleId")]
@@ -944,9 +931,7 @@ where
     let mut yearly_coverages: Vec<(BillDurationCoverage, Option<(i32, i32)>)> = Vec::new();
 
     let norm_req_num = normalize_vehicle_number(&narayani_core::normalize_ascii_digits(vehicle_number));
-    let target_branch_trimmed = target_branch
-        .map(normalize_lodbod_test_sangh_branch)
-        .filter(|s| !s.is_empty());
+    let target_branch_trimmed = target_branch.map(str::trim).filter(|s| !s.is_empty());
 
     let mut all_vids: HashSet<String> = history_vehicle_ids
         .iter()
@@ -4286,26 +4271,6 @@ mod tests {
         );
         assert!(hist_far[0].billing_period.contains(".."));
         assert!(fees_far[0].periods.is_empty());
-    }
-
-    #[test]
-    fn test_temporary_lodbod_sangh_alias_override() {
-        assert_eq!(normalize_lodbod_test_sangh_branch("lodbod"), "Loadboard sthaniya");
-        assert_eq!(normalize_lodbod_test_sangh_branch("LODBOD"), "Loadboard sthaniya");
-        assert_eq!(
-            normalize_lodbod_test_sangh_branch("  lodbod sthaniya  "),
-            "Loadboard sthaniya"
-        );
-        assert_eq!(
-            normalize_lodbod_test_sangh_branch("My Lodbod Sangh 01"),
-            "Loadboard sthaniya"
-        );
-        assert_eq!(
-            normalize_lodbod_test_sangh_branch("Loadboard sthaniya"),
-            "Loadboard sthaniya"
-        );
-        assert_eq!(normalize_lodbod_test_sangh_branch("Lumbini sangh"), "Lumbini sangh");
-        assert_eq!(normalize_lodbod_test_sangh_branch("   "), "");
     }
 }
 

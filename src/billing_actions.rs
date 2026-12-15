@@ -1227,8 +1227,7 @@ pub async fn get_vehicle_billing_details(
         let q_id = query.vehicle_id.trim();
         let q_num = query.vehicle_number.trim();
         let q_norm = normalize_vehicle_number(q_num);
-        // TEMPORARY ONE-OFF TEST OVERRIDE (remove after ~3h testing)
-        let q_branch = normalize_lodbod_test_sangh_branch(&query.sthaniya_branch);
+        let q_branch = query.sthaniya_branch.trim();
 
         // Fetch freshest vehicle data from TQMS without holding any cache lock across await.
         let tqms_vehicle = match s_data
@@ -1341,7 +1340,7 @@ pub async fn get_vehicle_billing_details(
         .or_else(|| {
             body.vehicles
                 .first()
-                .map(|q| normalize_lodbod_test_sangh_branch(&q.sthaniya_branch).to_string())
+                .map(|q| q.sthaniya_branch.trim().to_string())
         });
 
     record_lodbod_audit_and_log(LodbodAuditRecord {
@@ -1668,15 +1667,7 @@ pub async fn submit_vehicle_payment(
     let actor = resolve_lodbod_actor(&req, true);
     let req_id = extract_request_id(&req);
 
-    let mut payload = body.into_inner();
-
-    // TEMPORARY ONE-OFF TEST OVERRIDE (remove after ~3h testing)
-    if let Some(ref mut sb) = payload.sangh_branch {
-        let mapped = normalize_lodbod_test_sangh_branch(sb);
-        if mapped != sb.as_str() {
-            *sb = mapped.to_string();
-        }
-    }
+    let payload = body.into_inner();
 
     // Idempotency check via header or fallback key (scoped by sanghBranch when present)
     let req_branch_key = payload
@@ -12755,150 +12746,5 @@ mod tests {
         )
         .await;
         assert_eq!(del_arch_resp.status(), StatusCode::FORBIDDEN);
-    }
-
-    #[actix_web::test]
-    async fn test_lodbod_temporary_sangh_alias_maps_lodbod_to_loadboard_sthaniya() {
-        let mut db_state = crate::access::test_helpers::MockDbState::default();
-        db_state.seed(
-            ResourceName::VehicleResource,
-            DatabaseResource {
-                id: Some(7101),
-                resource_name: Some(ResourceName::VehicleResource),
-                inner_content: Some(serde_json::json!({
-                    "VehicleId": 71001,
-                    "VehicleNumber": "NA-7-KHA-7101",
-                    "VehicleType": "Bus",
-                    "sanghBranch": REQUIRED_STHANIYA_BRANCH,
-                    "Registration": { "Status": "ACTIVE" },
-                    "Owners": [{
-                        "Name": "Lodbod Alias Owner",
-                        "Type": "Main Owner",
-                        "Phone": "9800071001",
-                        "SanghBranch": REQUIRED_STHANIYA_BRANCH
-                    }]
-                })),
-                external_content: None,
-                sangh_branch: Some(REQUIRED_STHANIYA_BRANCH.to_string()),
-            },
-        );
-        db_state.seed(
-            ResourceName::SettingResource,
-            DatabaseResource {
-                id: Some(1),
-                resource_name: Some(ResourceName::SettingResource),
-                inner_content: Some(serde_json::json!({
-                    "fiscalYear": "2082/2083",
-                    "sanghBranch": REQUIRED_STHANIYA_BRANCH,
-                    "integrations": { "lodbod": { "enabled": true } }
-                })),
-                external_content: None,
-                sangh_branch: Some(REQUIRED_STHANIYA_BRANCH.to_string()),
-            },
-        );
-        db_state.seed(
-            ResourceName::BillingRuleResource,
-            DatabaseResource {
-                id: Some(45),
-                resource_name: Some(ResourceName::BillingRuleResource),
-                inner_content: Some(serde_json::json!({
-                    "id": 45,
-                    "title": "Sadahitkosh Sulka",
-                    "amount": 2000,
-                    "billingPeriodType": "MONTH",
-                    "fiscalYear": "2082/2083",
-                    "status": "ACTIVE",
-                    "sanghBranch": REQUIRED_STHANIYA_BRANCH
-                })),
-                external_content: None,
-                sangh_branch: Some(REQUIRED_STHANIYA_BRANCH.to_string()),
-            },
-        );
-
-        let (s_data, _db_arc) =
-            crate::access::test_helpers::create_offline_mock_server_data_with_state(db_state).await;
-        {
-            let mut cache = s_data.cache.write().await;
-            cache.load_from_db_runtime(&s_data.db).await;
-        }
-
-        let details_resp = get_vehicle_billing_details(
-            actix_web::test::TestRequest::post()
-                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
-                .to_http_request(),
-            web::Json(GetVehicleBillingDetailsRequest {
-                vehicles: vec![LodbodVehicleQuery {
-                    vehicle_id: "71001".to_string(),
-                    sthaniya_branch: "lodbod test sangh".to_string(),
-                    vehicle_number: "NA-7-KHA-7101".to_string(),
-                }],
-            }),
-            s_data.clone(),
-        )
-        .await;
-        assert_eq!(details_resp.status(), StatusCode::OK);
-        let details_bytes = actix_web::body::to_bytes(details_resp.into_body())
-            .await
-            .unwrap();
-        let details_parsed: ApiResponse<Vec<VehicleBillingDetails>> =
-            serde_json::from_slice(&details_bytes).unwrap();
-        assert_eq!(details_parsed.data.len(), 1);
-        assert_eq!(details_parsed.data[0].vehicle_status, "ELIGIBLE");
-        assert_eq!(
-            details_parsed.data[0].sthaniya_branch.as_deref(),
-            Some(REQUIRED_STHANIYA_BRANCH)
-        );
-        assert!(!details_parsed.data[0].fees.is_empty());
-
-        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let pay_resp = submit_vehicle_payment(
-            actix_web::test::TestRequest::post()
-                .uri("/api/integrations/lodbod/v1/payments/vehicle-receipts?forced=true")
-                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
-                .to_http_request(),
-            web::Json(SubmitVehiclePaymentRequest {
-                lodbod_payment_reference_id: format!("LB-ALIAS-{uniq}"),
-                esewa_transaction_id: format!("ESEWA-ALIAS-{uniq}"),
-                payment_verified_by: "LODBOD".to_string(),
-                payment_verified_at: "2025-10-28T11:30:00+05:45".to_string(),
-                vehicle_id: "71001".to_string(),
-                vehicle_number: "NA-7-KHA-7101".to_string(),
-                paid_amount: "2000.00".to_string(),
-                currency: "NPR".to_string(),
-                selected_fees: vec![SelectedFee {
-                    fee_id: "FEE-01".to_string(),
-                    fee_title: "Sadahitkosh Sulka".to_string(),
-                    fiscal_year: "2082/2083".to_string(),
-                    billing_period_type: "MONTH".to_string(),
-                    amount: None,
-                    periods: vec![SelectedFeePeriod {
-                        period_id: "2082-04".to_string(),
-                        amount: "2000.00".to_string(),
-                    }],
-                }],
-                sangh_branch: Some("LODBOD-01".to_string()),
-            }),
-            s_data.clone(),
-        )
-        .await;
-        assert_eq!(pay_resp.status(), StatusCode::CREATED);
-
-        let cache = s_data.cache.read().await;
-        let created_bill = cache
-            .read_all(ResourceName::BillResource)
-            .unwrap()
-            .into_iter()
-            .find(|b| {
-                b.inner_content
-                    .as_ref()
-                    .and_then(|v| v.get("lodbodPaymentReferenceId"))
-                    .and_then(Value::as_str)
-                    == Some(&format!("LB-ALIAS-{uniq}"))
-            })
-            .expect("created bill in cache");
-        assert_eq!(
-            created_bill.sangh_branch.as_deref(),
-            Some(REQUIRED_STHANIYA_BRANCH)
-        );
     }
 }

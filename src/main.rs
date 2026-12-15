@@ -1026,7 +1026,7 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         "/api/v1/members/counts",
         "Bearer JWT (User|Admin|Operator|SuperAdmin)",
         serde_json::json!({ "query": { "fiscalYear": ctx.fiscal_year } }),
-        serde_json::json!({ "fiscalYear": ctx.fiscal_year, "counts": { "total": 0, "active": 0, "new": 0, "inactive": 0, "displaced": 0, "blacklisted": 0, "nonMemberBlacklisted": 0 } }),
+        serde_json::json!({ "fiscalYear": ctx.fiscal_year, "counts": { "total": 0, "active": 0, "new": 0, "inactive": 0, "displaced": 0, "blacklisted": 0, "nonMemberBlacklisted": 0, "allBlacklisted": 0 } }),
     );
     push_route(
         &mut routes,
