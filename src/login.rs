@@ -292,6 +292,11 @@ async fn login_inner(
         serde_json::json!(effective_branches),
     );
 
+    let user_branch_id = crate::permissions::resolve_user_branch_id_from_value(&user_resource);
+    if let Some(ref bid) = user_branch_id {
+        response_data.insert("branchId".to_owned(), serde_json::json!(bid));
+    }
+
     let mut loaded_perm_inner: Option<serde_json::Value> = None;
 
     if is_super_admin {
@@ -332,8 +337,39 @@ async fn login_inner(
             }
         };
 
-        if let Some(policy) = role_policy {
-            if let Ok(pol_json) = serde_json::to_value(&policy) {
+        let cached_override = {
+            let cache = s_data.cache.read().await;
+            candidate_tenants
+                .iter()
+                .find_map(|tid| cache.get_user_permission_override(tid, user_id).cloned())
+        };
+        let user_override = match cached_override {
+            Some(o) => Some(o),
+            None => {
+                let mut found = None;
+                for tid in &candidate_tenants {
+                    if let Ok(Some(o)) = crate::permissions::find_user_override_in_db(
+                        &s_data.db,
+                        tid,
+                        user_id,
+                    )
+                    .await
+                    {
+                        s_data
+                            .cache
+                            .write()
+                            .await
+                            .upsert_user_permission_override(o.clone());
+                        found = Some(o);
+                        break;
+                    }
+                }
+                found
+            }
+        };
+
+        if let Some(ref policy) = role_policy {
+            if let Ok(pol_json) = serde_json::to_value(policy) {
                 response_data.insert("permissionPolicy".to_owned(), pol_json);
             }
             if let Ok(pr_json) = serde_json::to_value(policy.to_database_resource()) {
@@ -342,7 +378,7 @@ async fn login_inner(
             if let Ok(Some(user_perm)) = crate::access::find_permission_by_user_id_in_db(&s_data.db, user_id).await {
                 loaded_perm_inner = serde_json::to_value(&user_perm.inner_content).ok();
             }
-        } else if is_builtin_legacy_role {
+        } else if user_override.is_none() && is_builtin_legacy_role {
             let permission_resource =
                 match crate::access::load_permission_on_login(&s_data, &user, &role).await {
                     Ok(perm) => perm,
@@ -364,6 +400,23 @@ async fn login_inner(
                 response_data.insert("permissionResource".to_owned(), perm_json);
             }
         }
+
+        if role_policy.is_some()
+            || user_override.is_some()
+            || crate::permissions::synthesize_safe_role_baseline(&tenant_id, &raw_role_name).is_some()
+        {
+            let eff = crate::permissions::resolve_effective_policy(
+                &tenant_id,
+                Some(user_id),
+                &raw_role_name,
+                user_branch_id.as_deref(),
+                role_policy.as_ref().map(|r| &r.inner_content),
+                user_override.as_ref().map(|o| &o.inner_content),
+            );
+            if let Ok(eff_json) = serde_json::to_value(&eff) {
+                response_data.insert("effectivePermissions".to_owned(), eff_json);
+            }
+        }
     }
 
     let allowed_routes = if is_super_admin {
@@ -375,7 +428,7 @@ async fn login_inner(
         response_data.insert("allowedRoutes".to_owned(), serde_json::json!(routes));
     }
 
-    let token = match auth::create_jwt_with_tenant_and_routes(
+    let token = match auth::create_jwt_with_tenant_routes_and_branch(
         &credentials.email,
         &role,
         Some(user_id),
@@ -383,6 +436,7 @@ async fn login_inner(
         Some(tenant_id.clone()),
         effective_sangh_branch.clone(),
         allowed_routes,
+        user_branch_id,
     ) {
         Ok(token) => token,
         Err(error) => {

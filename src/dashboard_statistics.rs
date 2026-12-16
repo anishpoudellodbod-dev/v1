@@ -2085,6 +2085,7 @@ mod tests {
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("Branch Alpha".to_string()),
             allowed_routes: None,
+            branch_id: None,
         });
 
         let spoof_resp = get_dashboard_statistics(
@@ -2117,6 +2118,7 @@ mod tests {
                 tenant_id: None,
                 sangh_branch: None,
                 allowed_routes: None,
+                branch_id: None,
             });
             req
         };
@@ -2284,6 +2286,7 @@ mod tests {
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("Branch Alpha".to_string()),
             allowed_routes: None,
+            branch_id: None,
         });
 
         let http_resp = get_dashboard_statistics(

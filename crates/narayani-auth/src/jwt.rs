@@ -41,6 +41,14 @@ pub struct Claims {
         skip_serializing_if = "Option::is_none"
     )]
     pub allowed_routes: Option<Vec<String>>,
+    /// Assigned tenant branch ID for the authenticated user (nullable for SuperAdmin / unassigned).
+    #[serde(
+        rename = "branchId",
+        alias = "branch_id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub branch_id: Option<String>,
 }
 
 impl Claims {
@@ -300,6 +308,28 @@ pub fn create_jwt_with_tenant_and_routes(
     sangh_branch: Option<String>,
     allowed_routes: Option<Vec<String>>,
 ) -> Result<String, JwtError> {
+    create_jwt_with_tenant_routes_and_branch(
+        user_email,
+        role,
+        user_id,
+        role_name,
+        tenant_id,
+        sangh_branch,
+        allowed_routes,
+        None,
+    )
+}
+
+pub fn create_jwt_with_tenant_routes_and_branch(
+    user_email: &str,
+    role: &Roles,
+    user_id: Option<i32>,
+    role_name: Option<String>,
+    tenant_id: Option<String>,
+    sangh_branch: Option<String>,
+    allowed_routes: Option<Vec<String>>,
+    branch_id: Option<String>,
+) -> Result<String, JwtError> {
     let now = Utc::now();
     let expiration = now
         .checked_add_signed(Duration::hours(24))
@@ -330,6 +360,9 @@ pub fn create_jwt_with_tenant_and_routes(
             .map(|b| b.trim().to_string())
             .filter(|b| !b.is_empty()),
         allowed_routes: normalized_routes,
+        branch_id: branch_id
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty()),
     };
 
     encode(&Header::new(Algorithm::RS512), &claims, get_encoding_key())
@@ -490,6 +523,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         };
 
         let token = encode(&Header::new(Algorithm::RS512), &expired_claims, get_encoding_key())

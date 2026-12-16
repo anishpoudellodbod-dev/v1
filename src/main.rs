@@ -3072,6 +3072,7 @@ async fn main() -> std::io::Result<()> {
                         web::resource("/modify/{id}")
                             .route(web::put().to(billing_actions::modify_bill))
                             .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
                                 roles::Roles::Admin,
                                 roles::Roles::Operator,
                                 roles::Roles::SuperAdmin,
@@ -3081,6 +3082,7 @@ async fn main() -> std::io::Result<()> {
                         web::resource("/repair/{id}")
                             .route(web::put().to(billing_actions::repair_bill))
                             .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
                                 roles::Roles::Admin,
                                 roles::Roles::Operator,
                                 roles::Roles::SuperAdmin,
@@ -3089,12 +3091,23 @@ async fn main() -> std::io::Result<()> {
                     .service(
                         web::resource("/delete/{id}")
                             .route(web::delete().to(billing_actions::delete_bill))
-                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
+                            .route(web::post().to(billing_actions::delete_bill))
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
+                                roles::Roles::Admin,
+                                roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
+                            ])),
                     )
                     .service(
                         web::resource("/rollback/{id}")
                             .route(web::post().to(billing_actions::rollback_bill))
-                            .wrap(middleware::AuthMiddleware::with_role(roles::Roles::SuperAdmin)),
+                            .wrap(middleware::AuthMiddleware::with_roles(&[
+                                roles::Roles::User,
+                                roles::Roles::Admin,
+                                roles::Roles::Operator,
+                                roles::Roles::SuperAdmin,
+                            ])),
                     )
                     .service(
                         web::resource("/logs")

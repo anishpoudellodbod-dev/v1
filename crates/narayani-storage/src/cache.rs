@@ -31,8 +31,12 @@ pub struct Cache {
     /// v1.0 role-per-tenant permission policies keyed by `(normalized_tenant_id, role_lower)`,
     /// kept isolated from `self.cache` so legacy `PermissionResource` session cache stays clean.
     pub role_policies: HashMap<(String, String), narayani_auth::RolePermissionResource>,
+    /// v1.0 per-user permission overrides keyed by `(normalized_tenant_id, user_id)`.
+    pub user_permission_overrides:
+        HashMap<(String, i32), narayani_auth::UserPermissionOverrideResource>,
     permissions_hydrated: bool,
     missing_role_policies: HashSet<(String, String)>,
+    missing_user_overrides: HashSet<(String, i32)>,
     legacy_permissions_by_user: HashMap<i32, Option<DatabaseResource>>,
     /// Derived secondary indexes kept in sync on mutations/startup
     pub fy_config: FiscalYearConfig,
@@ -73,8 +77,10 @@ impl Default for Cache {
             cache: HashMap::new(),
             fully_loaded: HashSet::new(),
             role_policies: HashMap::new(),
+            user_permission_overrides: HashMap::new(),
             permissions_hydrated: false,
             missing_role_policies: HashSet::new(),
+            missing_user_overrides: HashSet::new(),
             legacy_permissions_by_user: HashMap::new(),
             fy_config: FiscalYearConfig::default(),
             report_index: ReportIndex::default(),
@@ -303,10 +309,13 @@ impl Cache {
     pub fn replace_hydrated_permissions(
         &mut self,
         role_policies: Vec<narayani_auth::RolePermissionResource>,
+        user_overrides: Vec<narayani_auth::UserPermissionOverrideResource>,
         legacy_by_user: HashMap<i32, DatabaseResource>,
     ) {
         self.role_policies.clear();
+        self.user_permission_overrides.clear();
         self.missing_role_policies.clear();
+        self.missing_user_overrides.clear();
         self.legacy_permissions_by_user.clear();
         for mut policy in role_policies {
             let tenant_key = narayani_auth::normalize_tenant_id(&policy.inner_content.tenant_id);
@@ -314,11 +323,110 @@ impl Cache {
             policy.inner_content.tenant_id = tenant_key.clone();
             self.role_policies.insert((tenant_key, role_key), policy);
         }
+        for mut ov in user_overrides {
+            if let Some(uid) = ov.inner_content.user_id_i32() {
+                let tenant_key = narayani_auth::normalize_tenant_id(&ov.inner_content.tenant_id);
+                ov.inner_content.tenant_id = tenant_key.clone();
+                self.user_permission_overrides
+                    .insert((tenant_key, uid), ov);
+            }
+        }
         for (uid, row) in legacy_by_user {
             self.legacy_permissions_by_user.insert(uid, Some(row));
         }
         self.permissions_hydrated = true;
         self.bump_version(Some(ResourceName::PermissionResource));
+    }
+
+    pub fn upsert_user_permission_override(
+        &mut self,
+        mut ov: narayani_auth::UserPermissionOverrideResource,
+    ) {
+        let Some(uid) = ov.inner_content.user_id_i32() else {
+            return;
+        };
+        let tenant_key = narayani_auth::normalize_tenant_id(&ov.inner_content.tenant_id);
+        ov.inner_content.tenant_id = tenant_key.clone();
+        self.missing_user_overrides.remove(&(tenant_key.clone(), uid));
+        if let Some(existing) = self
+            .user_permission_overrides
+            .get(&(tenant_key.clone(), uid))
+        {
+            if existing.id == ov.id && existing.inner_content == ov.inner_content {
+                return;
+            }
+        }
+        self.user_permission_overrides
+            .insert((tenant_key, uid), ov);
+        self.bump_version(Some(ResourceName::PermissionResource));
+    }
+
+    pub fn remove_user_permission_override(
+        &mut self,
+        tenant_id: &str,
+        user_id: i32,
+    ) -> Option<narayani_auth::UserPermissionOverrideResource> {
+        let tenant_key = narayani_auth::normalize_tenant_id(tenant_id);
+        let removed = self
+            .user_permission_overrides
+            .remove(&(tenant_key.clone(), user_id));
+        if self.permissions_hydrated {
+            self.missing_user_overrides.insert((tenant_key, user_id));
+        } else {
+            self.missing_user_overrides.remove(&(tenant_key, user_id));
+        }
+        if removed.is_some() {
+            self.bump_version(Some(ResourceName::PermissionResource));
+        }
+        removed
+    }
+
+    pub fn remove_user_permission_override_by_id(
+        &mut self,
+        id: i32,
+    ) -> Option<narayani_auth::UserPermissionOverrideResource> {
+        let target_key = self
+            .user_permission_overrides
+            .iter()
+            .find(|(_, v)| v.id == Some(id))
+            .map(|(k, _)| k.clone())?;
+        let removed = self.user_permission_overrides.remove(&target_key);
+        if removed.is_some() {
+            if self.permissions_hydrated {
+                self.missing_user_overrides.insert(target_key);
+            } else {
+                self.missing_user_overrides.remove(&target_key);
+            }
+            self.bump_version(Some(ResourceName::PermissionResource));
+        }
+        removed
+    }
+
+    pub fn get_user_permission_override(
+        &self,
+        tenant_id: &str,
+        user_id: i32,
+    ) -> Option<&narayani_auth::UserPermissionOverrideResource> {
+        let tenant_key = narayani_auth::normalize_tenant_id(tenant_id);
+        self.user_permission_overrides.get(&(tenant_key, user_id))
+    }
+
+    pub fn has_user_overrides_for_tenant(&self, tenant_id: &str) -> bool {
+        let tenant_key = narayani_auth::normalize_tenant_id(tenant_id);
+        self.user_permission_overrides
+            .keys()
+            .any(|(t, _)| t == &tenant_key)
+    }
+
+    #[inline]
+    pub fn is_user_override_known_missing(&self, tenant_id: &str, user_id: i32) -> bool {
+        let tenant_key = narayani_auth::normalize_tenant_id(tenant_id);
+        self.missing_user_overrides.contains(&(tenant_key, user_id))
+    }
+
+    pub fn mark_user_override_missing(&mut self, tenant_id: &str, user_id: i32) {
+        let tenant_key = narayani_auth::normalize_tenant_id(tenant_id);
+        self.missing_user_overrides.insert((tenant_key, user_id));
     }
 
     pub fn get_role_policy(
@@ -1328,10 +1436,33 @@ impl Cache {
             }
             ResourceName::PermissionResource => {
                 self.missing_role_policies.clear();
-                if let Some(uid) = resource.inner_content.as_ref().and_then(Self::extract_perm_user_id) {
-                    self.legacy_permissions_by_user.insert(uid, Some(resource.clone()));
+                self.missing_user_overrides.clear();
+                if let Some(ref inner) = resource.inner_content {
+                    if narayani_auth::is_user_permission_override_payload(inner) {
+                        if let Ok(parsed) =
+                            narayani_auth::UserPermissionOverrideResource::from_database_resource(
+                                &resource,
+                            )
+                        {
+                            self.upsert_user_permission_override(parsed);
+                        }
+                    } else if narayani_auth::is_role_permission_payload(inner) {
+                        if let Ok(parsed) =
+                            narayani_auth::RolePermissionResource::from_database_resource(
+                                &resource,
+                            )
+                        {
+                            self.upsert_role_policy(parsed);
+                        }
+                    } else if let Some(uid) = Self::extract_perm_user_id(inner) {
+                        self.legacy_permissions_by_user
+                            .insert(uid, Some(resource.clone()));
+                    }
                 }
-                self.cache.entry(resource_name).or_default().insert(id, resource);
+                self.cache
+                    .entry(resource_name)
+                    .or_default()
+                    .insert(id, resource);
                 return;
             }
             _ => {
@@ -1780,8 +1911,15 @@ impl Cache {
                 }
                 ResourceName::PermissionResource => {
                     self.missing_role_policies.clear();
-                    if let Some(uid) = rem.inner_content.as_ref().and_then(Self::extract_perm_user_id) {
-                        self.legacy_permissions_by_user.remove(&uid);
+                    self.missing_user_overrides.clear();
+                    if let Some(ref inner) = rem.inner_content {
+                        if narayani_auth::is_user_permission_override_payload(inner) {
+                            let _ = self.remove_user_permission_override_by_id(id);
+                        } else if narayani_auth::is_role_permission_payload(inner) {
+                            let _ = self.remove_role_policy_by_id(id);
+                        } else if let Some(uid) = Self::extract_perm_user_id(inner) {
+                            self.legacy_permissions_by_user.remove(&uid);
+                        }
                     }
                 }
                 ResourceName::VehicleResource => {
@@ -3330,6 +3468,7 @@ mod tests {
                 tenant_id: "default".to_string(),
                 role: "Admin".to_string(),
                 status: "ACTIVE".to_string(),
+                branch_scope: None,
                 branch_ids: Vec::new(),
                 allow: std::collections::BTreeMap::new(),
                 deny: std::collections::BTreeMap::new(),

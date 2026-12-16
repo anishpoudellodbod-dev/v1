@@ -665,6 +665,8 @@ pub async fn bootstrap_handler(
         NeedRoleOrLegacyDb {
             resolved_user_id: Option<i32>,
             check_role_policy_db: bool,
+            cached_user_override: Option<narayani_auth::UserPermissionOverrideResource>,
+            check_user_override_db: bool,
         },
         Unresolved,
     }
@@ -704,7 +706,7 @@ pub async fn bootstrap_handler(
         let user_ver = cache.user_version();
         let instance_id = cache.instance_id();
         let etag = make_etag(&[
-            "bootstrap/v5",
+            "bootstrap/v6",
             &cache_ver,
             &user_ver.to_string(),
             caller_sub,
@@ -745,28 +747,59 @@ pub async fn bootstrap_handler(
             .and_then(|u| u.id)
             .or_else(|| claims_opt.as_ref().and_then(|c| c.user_id));
 
+        let cached_user_branch_id = cached_user_row
+            .as_ref()
+            .and_then(|u| u.inner_content.as_ref())
+            .and_then(crate::permissions::resolve_user_branch_id_from_value)
+            .or_else(|| {
+                claims_opt
+                    .as_ref()
+                    .and_then(|c| c.branch_id.clone())
+                    .filter(|s| !s.trim().is_empty())
+            });
+
         let perm_state = if caller_is_super_admin {
-            CachedPermState::Resolved(json!({
-                "superAdmin": true,
-                "tenantId": tenant_id,
-                "role": narayani_auth::PLATFORM_SUPER_ADMIN_ROLE,
-                "schemaVersion": narayani_auth::PERMISSION_SCHEMA_VERSION,
-                "status": "ACTIVE",
-                "branchIds": [],
-                "allow": {},
-                "deny": {},
-                "requireAudit": []
-            }))
-        } else if let Some(pol) = cache.get_role_policy(&tenant_id, &caller_role) {
-            CachedPermState::Resolved(serde_json::to_value(pol).unwrap_or(Value::Null))
+            let eff = narayani_auth::resolve_effective_policy(
+                &tenant_id,
+                uid_from_cache,
+                narayani_auth::PLATFORM_SUPER_ADMIN_ROLE,
+                cached_user_branch_id.as_deref(),
+                None,
+                None,
+            );
+            CachedPermState::Resolved(serde_json::to_value(eff).unwrap_or(Value::Null))
         } else {
-            let role_known_missing = cache.is_permissions_hydrated()
-                || cache.is_role_policy_known_missing(&tenant_id, &caller_role);
-            if !role_known_missing {
+            let cached_role_pol = cache.get_role_policy(&tenant_id, &caller_role).cloned();
+            let cached_user_ov = uid_from_cache
+                .and_then(|uid| cache.get_user_permission_override(&tenant_id, uid).cloned());
+            let hydrated = cache.is_permissions_hydrated();
+            let role_known_missing =
+                hydrated || cache.is_role_policy_known_missing(&tenant_id, &caller_role);
+            let ov_known_missing = hydrated
+                || uid_from_cache
+                    .is_none_or(|uid| cache.is_user_override_known_missing(&tenant_id, uid));
+            let has_v1 = cache.has_role_policies_for_tenant(&tenant_id)
+                || cache.has_user_overrides_for_tenant(&tenant_id)
+                || cached_role_pol.is_some()
+                || cached_user_ov.is_some();
+
+            if !role_known_missing || !ov_known_missing {
                 CachedPermState::NeedRoleOrLegacyDb {
                     resolved_user_id: uid_from_cache,
-                    check_role_policy_db: true,
+                    check_role_policy_db: cached_role_pol.is_none() && !role_known_missing,
+                    cached_user_override: cached_user_ov,
+                    check_user_override_db: !ov_known_missing,
                 }
+            } else if has_v1 {
+                let eff = narayani_auth::resolve_effective_policy(
+                    &tenant_id,
+                    uid_from_cache,
+                    &caller_role,
+                    cached_user_branch_id.as_deref(),
+                    cached_role_pol.as_ref().map(|p| &p.inner_content),
+                    cached_user_ov.as_ref().map(|o| &o.inner_content),
+                );
+                CachedPermState::Resolved(serde_json::to_value(eff).unwrap_or(Value::Null))
             } else if let Some(uid) = uid_from_cache {
                 if let Some(p) = crate::access::get_active_permission_from_cache(&cache, uid) {
                     CachedPermState::Resolved(serde_json::to_value(p).unwrap_or(Value::Null))
@@ -779,12 +812,28 @@ pub async fn bootstrap_handler(
                         None => Value::Null,
                     };
                     CachedPermState::Resolved(val)
-                } else if cache.is_permissions_hydrated() {
-                    CachedPermState::Resolved(Value::Null)
+                } else if hydrated {
+                    let eff = narayani_auth::resolve_effective_policy(
+                        &tenant_id,
+                        Some(uid),
+                        &caller_role,
+                        cached_user_branch_id.as_deref(),
+                        None,
+                        None,
+                    );
+                    if crate::permissions::synthesize_safe_role_baseline(&tenant_id, &caller_role)
+                        .is_some()
+                    {
+                        CachedPermState::Resolved(serde_json::to_value(eff).unwrap_or(Value::Null))
+                    } else {
+                        CachedPermState::Resolved(Value::Null)
+                    }
                 } else {
                     CachedPermState::NeedRoleOrLegacyDb {
                         resolved_user_id: Some(uid),
                         check_role_policy_db: false,
+                        cached_user_override: cached_user_ov,
+                        check_user_override_db: false,
                     }
                 }
             } else {
@@ -1038,9 +1087,17 @@ pub async fn bootstrap_handler(
         .map(|i| s_field(i, &["email", "username"]))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| caller_sub.to_string());
-    let user_branch_id = user_inner
-        .map(|i| s_field(i, &["branchId", "branch_id"]))
-        .filter(|s| !s.is_empty());
+    let raw_user_branch_id = user_inner
+        .and_then(crate::permissions::resolve_user_branch_id_from_value)
+        .or_else(|| {
+            claims_opt
+                .as_ref()
+                .and_then(|c| c.branch_id.clone())
+                .filter(|s| !s.trim().is_empty())
+        });
+    let explicit_assigned_branch_id = raw_user_branch_id
+        .as_deref()
+        .map(|bid| collapsed_branch_id_map.get(bid).cloned().unwrap_or_else(|| bid.to_string()));
 
     let permissions_val: Value = match perm_state {
         CachedPermState::Resolved(v) => v,
@@ -1048,9 +1105,11 @@ pub async fn bootstrap_handler(
         CachedPermState::NeedRoleOrLegacyDb {
             resolved_user_id: cached_uid,
             check_role_policy_db,
+            cached_user_override,
+            check_user_override_db,
         } => {
             let effective_uid = resolved_user_id.or(cached_uid);
-            let role_val = if check_role_policy_db {
+            let role_pol = if check_role_policy_db {
                 match crate::permissions::find_role_policy_in_db(
                     &s_data.db,
                     &tenant_id,
@@ -1060,7 +1119,7 @@ pub async fn bootstrap_handler(
                 {
                     Ok(Some(pol)) => {
                         s_data.cache.write().await.upsert_role_policy(pol.clone());
-                        Some(serde_json::to_value(pol).unwrap_or(Value::Null))
+                        Some(pol)
                     }
                     Ok(None) => {
                         s_data
@@ -1076,11 +1135,67 @@ pub async fn bootstrap_handler(
                     }
                 }
             } else {
+                s_data
+                    .cache
+                    .read()
+                    .await
+                    .get_role_policy(&tenant_id, &caller_role)
+                    .cloned()
+            };
+
+            let user_ov = if cached_user_override.is_some() {
+                cached_user_override
+            } else if check_user_override_db {
+                if let Some(uid) = effective_uid {
+                    match crate::permissions::find_user_override_in_db(&s_data.db, &tenant_id, uid)
+                        .await
+                    {
+                        Ok(Some(ov)) => {
+                            s_data
+                                .cache
+                                .write()
+                                .await
+                                .upsert_user_permission_override(ov.clone());
+                            Some(ov)
+                        }
+                        Ok(None) => {
+                            s_data
+                                .cache
+                                .write()
+                                .await
+                                .mark_user_override_missing(&tenant_id, uid);
+                            None
+                        }
+                        Err(_) => {
+                            had_db_error = true;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
                 None
             };
 
-            if let Some(v) = role_val {
-                v
+            let has_v1 = {
+                let cache = s_data.cache.read().await;
+                cache.has_role_policies_for_tenant(&tenant_id)
+                    || cache.has_user_overrides_for_tenant(&tenant_id)
+                    || role_pol.is_some()
+                    || user_ov.is_some()
+            };
+
+            if has_v1 {
+                let eff = narayani_auth::resolve_effective_policy(
+                    &tenant_id,
+                    effective_uid,
+                    &caller_role,
+                    explicit_assigned_branch_id.as_deref(),
+                    role_pol.as_ref().map(|p| &p.inner_content),
+                    user_ov.as_ref().map(|o| &o.inner_content),
+                );
+                serde_json::to_value(eff).unwrap_or(Value::Null)
             } else if let Some(uid) = effective_uid {
                 let (cached_legacy, hydrated) = {
                     let cache = s_data.cache.read().await;
@@ -1108,7 +1223,21 @@ pub async fn bootstrap_handler(
                 if let Some(v) = cached_legacy {
                     v
                 } else if hydrated {
-                    Value::Null
+                    if crate::permissions::synthesize_safe_role_baseline(&tenant_id, &caller_role)
+                        .is_some()
+                    {
+                        let eff = narayani_auth::resolve_effective_policy(
+                            &tenant_id,
+                            Some(uid),
+                            &caller_role,
+                            explicit_assigned_branch_id.as_deref(),
+                            None,
+                            None,
+                        );
+                        serde_json::to_value(eff).unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    }
                 } else {
                     match crate::access::find_permission_by_user_id_in_db(&s_data.db, uid).await {
                         Ok(Some(p)) => {
@@ -1144,9 +1273,8 @@ pub async fn bootstrap_handler(
         sthaniya_branches = crate::access::collect_all_known_sthaniya_branches(&s_data).await;
     }
 
-    let reconciled_branch_id = user_branch_id
-        .map(|bid| collapsed_branch_id_map.get(&bid).cloned().unwrap_or(bid))
-        .filter(|bid| branches.iter().any(|b| b.id == *bid))
+    let reconciled_branch_id = explicit_assigned_branch_id
+        .filter(|bid| branches.is_empty() || branches.iter().any(|b| b.id == *bid))
         .or_else(|| {
             branches
                 .iter()
@@ -1708,15 +1836,70 @@ pub async fn bills_list_handler(
     let claims_opt = req.extensions().get::<Claims>().cloned();
     let users = ensure_user_directory_loaded(&s_data).await;
 
-    let (tenant_ctx, caller, etag) = {
+    let (tenant_ctx, caller, eff_perm_opt, allowed_branch_names_lower, empty_branch_scope, etag) = {
         let cache = s_data.cache.read().await;
         let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
             &req,
             &cache,
             non_empty_opt(q.sangh_branch.as_deref()),
         );
-        let caller =
+        let mut caller =
             resolve_caller_branch_context(claims_opt.as_ref(), &users, &cache.report_index);
+        let eff_perm_opt =
+            crate::permissions::resolve_effective_policy_from_cache(&req, &cache, None);
+        let mut allowed_names_lower: HashSet<String> = HashSet::new();
+        let mut empty_branch_scope = false;
+        let mut eff_branch_fp = String::new();
+
+        if let Some(ref eff) = eff_perm_opt {
+            eff_branch_fp = format!("{}:{}", eff.branch_scope, eff.branch_ids.join(","));
+            if !eff.super_admin {
+                if eff.branch_scope == "ALL_BRANCHES" || eff.branch_ids.iter().any(|b| b == "*") {
+                    caller.is_admin = true;
+                    caller.allowed_branch_ids.clear();
+                } else {
+                    caller.is_admin = true;
+                    let mut tokens = eff.branch_ids.clone();
+                    if tokens.is_empty() {
+                        empty_branch_scope = true;
+                    } else {
+                        for bid in &eff.branch_ids {
+                            if let Some(bdef) = cache.report_index.branches_by_id.get(bid.as_str()) {
+                                if !bdef.name_lower.is_empty() {
+                                    allowed_names_lower.insert(bdef.name_lower.clone());
+                                    tokens.push(bdef.name_lower.clone());
+                                }
+                            }
+                            if let Ok(branch_rows) = cache.read_all(ResourceName::BranchResource) {
+                                for br in branch_rows {
+                                    let row_id = br.id.map(|i| i.to_string()).or_else(|| {
+                                        br.inner_content
+                                            .as_ref()
+                                            .and_then(|i| narayani_core::extract_string_or_int(i.get("id")))
+                                    });
+                                    if row_id.as_deref() == Some(bid.as_str()) {
+                                        if let Some(name) = br
+                                            .inner_content
+                                            .as_ref()
+                                            .and_then(|i| i.get("name").or_else(|| i.get("branchName")))
+                                            .and_then(Value::as_str)
+                                        {
+                                            let nl = normalize_key(name);
+                                            if !nl.is_empty() {
+                                                allowed_names_lower.insert(nl.clone());
+                                                tokens.push(nl);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    caller.allowed_branch_ids = tokens;
+                }
+            }
+        }
+
         let qfp = query_fingerprint(&req);
         let ver_fp = cache.resources_version_fingerprint(&[
             ResourceName::BillResource,
@@ -1724,20 +1907,54 @@ pub async fn bills_list_handler(
             ResourceName::BillingRuleResource,
             ResourceName::SettingResource,
             ResourceName::VehicleHistoryResource,
+            ResourceName::PermissionResource,
         ]);
         let etag = make_etag(&[
-            "bills/list/v4",
+            "bills/list/v5",
             &ver_fp,
             &cache.user_version().to_string(),
             &format!("{tenant_ctx:?}"),
             caller.assigned_branch_name.as_deref().unwrap_or(""),
+            &eff_branch_fp,
             &qfp,
         ]);
         if if_none_match_matches(&req, &etag) {
             return json_response_with_etag(&req, &etag, &Value::Null);
         }
-        (tenant_ctx, caller, etag)
+        (tenant_ctx, caller, eff_perm_opt, allowed_names_lower, empty_branch_scope, etag)
     };
+
+    if let Some(ref eff) = eff_perm_opt {
+        if !eff.super_admin
+            && eff.branch_scope != "ALL_BRANCHES"
+            && !eff.branch_ids.iter().any(|b| b == "*")
+        {
+            if let Some(req_branch) = q
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            {
+                let req_norm = normalize_key(req_branch);
+                let allowed = eff.branch_ids.iter().any(|bid| bid.eq_ignore_ascii_case(req_branch))
+                    || allowed_branch_names_lower.contains(&req_norm);
+                if !allowed {
+                    return HttpResponse::Forbidden().json(json!({
+                        "success": false,
+                        "code": "BRANCH_SCOPE_DENIED",
+                        "message": format!(
+                            "Forbidden: branch '{}' is outside your allowed branches [{}] (branchScope={}).",
+                            req_branch,
+                            eff.branch_ids.join(", "),
+                            eff.branch_scope
+                        ),
+                        "requiredBranch": req_branch,
+                        "allowedBranches": eff.branch_ids,
+                    }));
+                }
+            }
+        }
+    }
 
     let cache = s_data.cache.read().await;
 
@@ -1803,6 +2020,9 @@ pub async fn bills_list_handler(
     };
 
     for r in candidates_iter {
+        if empty_branch_scope {
+            continue;
+        }
         if !tenant_ctx.allows_branch(Some(&r.sangh_branch)) {
             continue;
         }
@@ -6974,8 +7194,16 @@ pub async fn bills_by_vehicle_handler(
     query: web::Query<BillsByVehicleQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    if let Some(denied) = enforce_read_resource(&req, &s_data, ResourceName::BillResource).await {
-        return denied;
+    let perm_outcome = crate::permissions::enforce_any_request_permission(
+        &req,
+        &s_data,
+        "BillResource",
+        &[narayani_auth::action::CREATE, narayani_auth::action::READ],
+        crate::permissions::extract_branch_id_from_req(&req),
+    )
+    .await;
+    if let Some(denied_body) = perm_outcome.denied_body() {
+        return crate::permissions::forbidden_response(denied_body);
     }
 
     let q = query.into_inner();

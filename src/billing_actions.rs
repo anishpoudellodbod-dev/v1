@@ -3858,6 +3858,157 @@ pub async fn create_bill(
     HttpResponse::Created().json(resource)
 }
 
+/// Enforces bill mutation permissions (`REPAIR_INVOICE`/`UPDATE`/`CANCEL`/`DELETE`/`VOID`),
+/// effective branch scope (`OWN_BRANCH`/`SPECIFIC_BRANCHES`/`ALL_BRANCHES`), and creator ownership
+/// for non-admin callers.
+async fn enforce_bill_mutation_access(
+    req: &HttpRequest,
+    s_data: &ServerData,
+    original_bill: Option<&DatabaseResource>,
+    allowed_actions: &[&str],
+    legacy_roles: &[crate::roles::Roles],
+    legacy_message: &str,
+) -> Result<bool, HttpResponse> {
+    let bill_branch_id = original_bill
+        .and_then(|b| b.inner_content.as_ref())
+        .and_then(crate::permissions::extract_branch_id_from_value)
+        .or_else(|| crate::permissions::extract_branch_id_from_req(req));
+
+    let primary_action = allowed_actions
+        .first()
+        .copied()
+        .unwrap_or(crate::permissions::action::READ);
+
+    let perm_check = crate::permissions::enforce_any_request_permission(
+        req,
+        s_data,
+        "BillResource",
+        allowed_actions,
+        bill_branch_id,
+    )
+    .await;
+
+    if let Some(denied_body) = perm_check.denied_body() {
+        return Err(api_forbidden_from_body("PERMISSION_DENIED", denied_body, req));
+    }
+
+    match perm_check {
+        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
+        crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
+            if let Some(claims) = req.extensions().get::<crate::auth::Claims>() {
+                let role_ok = legacy_roles.contains(&claims.role)
+                    || crate::actions::is_super_admin(req);
+                if !role_ok {
+                    let denied = crate::permissions::build_role_denied_body(
+                        crate::permissions::caller_role_name(req).as_deref(),
+                        legacy_roles,
+                        Some(format!("{} {}", req.method(), req.path())),
+                        Some("BillResource"),
+                        Some(primary_action),
+                        Some(legacy_message),
+                    );
+                    return Err(api_forbidden_from_body("PERMISSION_DENIED", denied, req));
+                }
+            }
+            Ok(true)
+        }
+        crate::permissions::PermissionCheckOutcome::Allowed {
+            audit_required,
+            super_admin,
+            ..
+        } => {
+            if !super_admin {
+                let Some(bill) = original_bill else {
+                    return Ok(audit_required);
+                };
+                let (bfilter_opt, eff_opt) = {
+                    let cache = s_data.cache.read().await;
+                    (
+                        crate::permissions::resolve_effective_bill_branch_filter(req, &cache),
+                        crate::permissions::resolve_effective_policy_from_cache(req, &cache, None),
+                    )
+                };
+                if let Some(ref bfilter) = bfilter_opt {
+                    if !bfilter.allows_bill_resource(bill) {
+                        let denied = crate::permissions::build_tenant_denied_body(
+                            &format!(
+                                "Forbidden: bill branch is outside your allowed branches [{}] (branchScope={}).",
+                                bfilter.allowed_ids.join(", "),
+                                bfilter.branch_scope
+                            ),
+                            Some("BillResource"),
+                            Some(primary_action),
+                            bill_branch_id.map(|i| i.to_string()),
+                            bfilter.allowed_ids.clone(),
+                            false,
+                        );
+                        return Err(api_forbidden_from_body("BRANCH_SCOPE_DENIED", denied, req));
+                    }
+                }
+                if let (Some(claims), Some(eff)) =
+                    (req.extensions().get::<crate::auth::Claims>(), eff_opt.as_ref())
+                {
+                    let is_admin_caller =
+                        claims.role.is_admin_or_above() || eff.branch_scope == "ALL_BRANCHES";
+                    if !is_admin_caller {
+                        if let Some(inner) = bill.inner_content.as_ref() {
+                            let created_by_val = inner.get("createdBy");
+                            let creator_id = created_by_val
+                                .and_then(|c| c.get("id").or_else(|| (!c.is_object()).then_some(c)))
+                                .and_then(|v| narayani_core::extract_string_or_int(Some(v)))
+                                .or_else(|| {
+                                    narayani_core::extract_string_or_int(
+                                        inner.get("createdById").or_else(|| inner.get("createdByUserId")),
+                                    )
+                                })
+                                .or_else(|| narayani_core::extract_string_or_int(inner.get("userId")));
+                            let creator_email = created_by_val
+                                .and_then(|c| {
+                                    c.get("email")
+                                        .or_else(|| c.get("username"))
+                                        .and_then(Value::as_str)
+                                })
+                                .or_else(|| {
+                                    inner
+                                        .get("createdByEmail")
+                                        .or_else(|| inner.get("createdByUsername"))
+                                        .and_then(Value::as_str)
+                                })
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty());
+
+                            if creator_id.is_some() || creator_email.is_some() {
+                                let id_matches = creator_id.as_deref().is_some_and(|cid| {
+                                    claims.user_id.is_some_and(|uid| uid.to_string() == cid.trim())
+                                });
+                                let email_matches = creator_email
+                                    .as_deref()
+                                    .is_some_and(|ce| ce == claims.sub.trim().to_ascii_lowercase());
+                                if !id_matches && !email_matches {
+                                    let denied = crate::permissions::build_tenant_denied_body(
+                                        "Forbidden: branch user can only modify bills they created unless granted broader cross-user access.",
+                                        Some("BillResource"),
+                                        Some(primary_action),
+                                        None,
+                                        eff.branch_ids.clone(),
+                                        false,
+                                    );
+                                    return Err(api_forbidden_from_body(
+                                        "BILL_OWNERSHIP_DENIED",
+                                        denied,
+                                        req,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(audit_required)
+        }
+    }
+}
+
 /// Modify a bill resource while keeping original intact
 /// PUT /api/v1/bills/modify/{id}
 pub async fn modify_bill(
@@ -3871,28 +4022,43 @@ pub async fn modify_bill(
     let mut new_resource = updated_resource.into_inner();
     new_resource.resource_name = Some(ResourceName::BillResource);
 
-    let mod_branch_id = new_resource
-        .inner_content
-        .as_ref()
-        .and_then(crate::permissions::extract_branch_id_from_value)
-        .or_else(|| crate::permissions::extract_branch_id_from_req(&req));
-    let perm_check = crate::permissions::enforce_request_permission(
+    let original_opt = {
+        let cache = s_data.cache.read().await;
+        cache.read(ResourceName::BillResource, old_id)
+    };
+    let original_opt = match original_opt {
+        Some(o) => Some(o),
+        None => s_data
+            .db
+            .read_resource(ResourceName::BillResource, old_id)
+            .await
+            .ok()
+            .filter(|o| o.id.is_some()),
+    };
+
+    let mod_audit_required = match enforce_bill_mutation_access(
         &req,
         &s_data,
-        "BillResource",
-        crate::permissions::action::CORRECT,
-        mod_branch_id,
+        original_opt.as_ref(),
+        &[
+            crate::permissions::action::UPDATE,
+            crate::permissions::action::CORRECT,
+        ],
+        &[
+            crate::roles::Roles::Admin,
+            crate::roles::Roles::Operator,
+            crate::roles::Roles::SuperAdmin,
+        ],
+        "Modifying bills requires UPDATE or CORRECT permission.",
     )
-    .await;
-    if let Some(denied_body) = perm_check.denied_body() {
-        return api_forbidden_from_body("PERMISSION_DENIED", denied_body, &req);
-    }
-    let mod_audit_required = match perm_check {
-        crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
-            audit_required
-        }
-        crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
-        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
+    .await
+    {
+        Ok(aud) => aud,
+        Err(resp) => return resp,
+    };
+
+    let Some(original) = original_opt else {
+        return HttpResponse::NotFound().body("Original bill not found");
     };
 
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
@@ -3983,20 +4149,6 @@ pub async fn modify_bill(
             Err(_) => return branch_unavailable_response(extract_request_id(&req)),
         }
     }
-
-    // Read original bill
-    let original = {
-        let cache = s_data.cache.read().await;
-        cache.read(ResourceName::BillResource, old_id)
-    };
-
-    let original = match original {
-        Some(o) => o,
-        None => match s_data.db.read_resource(ResourceName::BillResource, old_id).await {
-            Ok(o) if o.id.is_some() => o,
-            _ => return HttpResponse::NotFound().body("Original bill not found"),
-        },
-    };
 
     if !tenant_ctx.allows_resource(&original) {
         let orig_b = narayani_core::extract_sangh_branch_from_resource(&original);
@@ -4379,28 +4531,25 @@ pub async fn repair_bill(
         },
     };
 
-    let branch_id = original
-        .inner_content
-        .as_ref()
-        .and_then(crate::permissions::extract_branch_id_from_value)
-        .or_else(|| crate::permissions::extract_branch_id_from_req(&req));
-    let perm_check = crate::permissions::enforce_request_permission(
+    let audit_required = match enforce_bill_mutation_access(
         &req,
         &s_data,
-        "BillResource",
-        crate::permissions::action::CORRECT,
-        branch_id,
+        Some(&original),
+        &[
+            crate::permissions::action::REPAIR_INVOICE,
+            crate::permissions::action::CORRECT,
+        ],
+        &[
+            crate::roles::Roles::Admin,
+            crate::roles::Roles::Operator,
+            crate::roles::Roles::SuperAdmin,
+        ],
+        "Repairing bills requires REPAIR_INVOICE or CORRECT permission.",
     )
-    .await;
-    if let Some(denied_body) = perm_check.denied_body() {
-        return api_forbidden_from_body("PERMISSION_DENIED", denied_body, &req);
-    }
-    let audit_required = match perm_check {
-        crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
-            audit_required
-        }
-        crate::permissions::PermissionCheckOutcome::FallbackLegacy => true,
-        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
+    .await
+    {
+        Ok(aud) => aud,
+        Err(resp) => return resp,
     };
 
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
@@ -4654,57 +4803,40 @@ pub async fn delete_bill(
     let started_at = std::time::Instant::now();
     let id = path.into_inner();
 
-    let existing = {
+    let existing_opt = {
         let cache = s_data.cache.read().await;
         cache.read(ResourceName::BillResource, id)
     };
-
-    let del_branch_id = crate::permissions::extract_branch_id_from_req(&req).or_else(|| {
-        existing
-            .as_ref()
-            .and_then(|r| r.inner_content.as_ref())
-            .and_then(crate::permissions::extract_branch_id_from_value)
-    });
-    let perm_check = crate::permissions::enforce_request_permission(
-        &req,
-        &s_data,
-        "BillResource",
-        crate::permissions::action::DELETE,
-        del_branch_id,
-    )
-    .await;
-    if let Some(denied_body) = perm_check.denied_body() {
-        return api_forbidden_from_body("PERMISSION_DENIED", denied_body, &req);
-    }
-    let del_audit_required = match perm_check {
-        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
-        crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
-            audit_required
-        }
-        crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-            if req.extensions().get::<crate::auth::Claims>().is_some()
-                && !crate::actions::is_super_admin(&req)
-            {
-                let denied = crate::permissions::build_role_denied_body(
-                    crate::permissions::caller_role_name(&req).as_deref(),
-                    &[crate::roles::Roles::SuperAdmin],
-                    Some(format!("{} {}", req.method(), req.path())),
-                    Some("BillResource"),
-                    Some(crate::permissions::action::DELETE),
-                    Some("Deleting bills requires SuperAdmin access."),
-                );
-                return api_forbidden_from_body("PERMISSION_DENIED", denied, &req);
-            }
-            true
-        }
+    let existing_opt = match existing_opt {
+        Some(r) => Some(r),
+        None => s_data
+            .db
+            .read_resource(ResourceName::BillResource, id)
+            .await
+            .ok()
+            .filter(|r| r.id.is_some()),
     };
 
-    let mut resource = match existing {
+    let del_audit_required = match enforce_bill_mutation_access(
+        &req,
+        &s_data,
+        existing_opt.as_ref(),
+        &[
+            crate::permissions::action::DELETE,
+            crate::permissions::action::CANCEL,
+        ],
+        &[crate::roles::Roles::SuperAdmin],
+        "Deleting bills requires SuperAdmin access.",
+    )
+    .await
+    {
+        Ok(aud) => aud,
+        Err(resp) => return resp,
+    };
+
+    let mut resource = match existing_opt {
         Some(r) => r,
-        None => match s_data.db.read_resource(ResourceName::BillResource, id).await {
-            Ok(r) if r.id.is_some() => r,
-            _ => return HttpResponse::NotFound().body("Bill not found"),
-        },
+        None => return HttpResponse::NotFound().body("Bill not found"),
     };
 
     let cancel_blocked = {
@@ -4821,39 +4953,41 @@ pub async fn rollback_bill(
     let started_at = std::time::Instant::now();
     let log_or_bill_id = path.into_inner();
 
-    let rb_branch_id = crate::permissions::extract_branch_id_from_req(&req);
-    let perm_check = crate::permissions::enforce_request_permission(
+    let target_bill_id = crate::log::peek_rollback_bill_id(&log_or_bill_id);
+    let target_bill_opt = match target_bill_id {
+        Some(bid) => {
+            let cached = {
+                let cache = s_data.cache.read().await;
+                cache.read(ResourceName::BillResource, bid)
+            };
+            match cached {
+                Some(b) => Some(b),
+                None => s_data
+                    .db
+                    .read_resource(ResourceName::BillResource, bid)
+                    .await
+                    .ok()
+                    .filter(|b| b.id.is_some()),
+            }
+        }
+        None => None,
+    };
+
+    let rb_audit_required = match enforce_bill_mutation_access(
         &req,
         &s_data,
-        "BillResource",
-        crate::permissions::action::VOID,
-        rb_branch_id,
+        target_bill_opt.as_ref(),
+        &[
+            crate::permissions::action::VOID,
+            crate::permissions::action::CANCEL,
+        ],
+        &[crate::roles::Roles::SuperAdmin],
+        "Rolling back bills requires SuperAdmin access.",
     )
-    .await;
-    if let Some(denied_body) = perm_check.denied_body() {
-        return api_forbidden_from_body("PERMISSION_DENIED", denied_body, &req);
-    }
-    let rb_audit_required = match perm_check {
-        crate::permissions::PermissionCheckOutcome::Denied { .. } => unreachable!(),
-        crate::permissions::PermissionCheckOutcome::Allowed { audit_required, .. } => {
-            audit_required
-        }
-        crate::permissions::PermissionCheckOutcome::FallbackLegacy => {
-            if req.extensions().get::<crate::auth::Claims>().is_some()
-                && !crate::actions::is_super_admin(&req)
-            {
-                let denied = crate::permissions::build_role_denied_body(
-                    crate::permissions::caller_role_name(&req).as_deref(),
-                    &[crate::roles::Roles::SuperAdmin],
-                    Some(format!("{} {}", req.method(), req.path())),
-                    Some("BillResource"),
-                    Some(crate::permissions::action::VOID),
-                    Some("Rolling back bills requires SuperAdmin access."),
-                );
-                return api_forbidden_from_body("PERMISSION_DENIED", denied, &req);
-            }
-            true
-        }
+    .await
+    {
+        Ok(aud) => aud,
+        Err(resp) => return resp,
     };
 
     let admin_user = req
@@ -10289,6 +10423,7 @@ mod tests {
                 tenant_id: None,
                 sangh_branch: Some("Loadboard sthaniya".to_string()),
                 allowed_routes: None,
+                branch_id: None,
             });
             req
         };
@@ -10305,6 +10440,7 @@ mod tests {
                 tenant_id: None,
                 sangh_branch: None,
                 allowed_routes: None,
+                branch_id: None,
             });
             req
         };
@@ -10476,6 +10612,7 @@ mod tests {
                 tenant_id: Some("loadboard-sthaniya".to_string()),
                 sangh_branch: None,
                 allowed_routes: None,
+                branch_id: None,
             });
             req
         };

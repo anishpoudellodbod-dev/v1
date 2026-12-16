@@ -1163,6 +1163,7 @@ mod tests {
             tenant_id: sangh_branch.map(|b| b.to_ascii_lowercase().replace(' ', "-")),
             sangh_branch: sangh_branch.map(str::to_string),
             allowed_routes: None,
+            branch_id: None,
         }
     }
 

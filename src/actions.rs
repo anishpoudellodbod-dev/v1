@@ -807,6 +807,15 @@ async fn search_inner(
     }
 
     let cache = s_data.cache.read().await;
+    let bill_branch_filter = if resource_name == ResourceName::BillResource {
+        crate::permissions::resolve_effective_bill_branch_filter(req, &cache)
+    } else {
+        None
+    };
+    let branch_fp = bill_branch_filter
+        .as_ref()
+        .map(|f| f.cache_fp.as_str())
+        .unwrap_or("");
     let res_ver_u64 = cache.resource_version(resource_name);
     let hist_ver_u64 = if resource_name == ResourceName::VehicleResource {
         cache.resource_version(ResourceName::VehicleHistoryResource)
@@ -826,6 +835,7 @@ async fn search_inner(
         &hist_ver,
         &format!("{tenant_ctx:?}"),
         &is_super_admin_caller.to_string(),
+        branch_fp,
         &search_item,
         &search_query,
         &limit,
@@ -887,13 +897,29 @@ async fn search_inner(
         }
     }
 
-    let mut db_resources = cache.search_innercontent_scoped(
-        resource_name,
-        &search_item,
-        &search_query,
-        ulimit,
-        &tenant_ctx,
-    );
+    let mut db_resources = if let Some(ref bfilter) = bill_branch_filter {
+        let mut all = cache.search_innercontent_scoped(
+            resource_name,
+            &search_item,
+            &search_query,
+            usize::MAX,
+            &tenant_ctx,
+        );
+        all.0.retain(|r| bfilter.allows_bill_resource(r));
+        all.1 = all.0.len();
+        if all.0.len() > ulimit {
+            all.0.truncate(ulimit);
+        }
+        all
+    } else {
+        cache.search_innercontent_scoped(
+            resource_name,
+            &search_item,
+            &search_query,
+            ulimit,
+            &tenant_ctx,
+        )
+    };
     if resource_name == ResourceName::SettingResource && !is_super_admin_caller {
         for r in &mut db_resources.0 {
             redact_sms_secrets_on_resource(r, false);
@@ -3115,13 +3141,23 @@ async fn read_inner(
         );
         {
             let cache = s_data.cache.read().await;
+            let bill_branch_filter = if resource_name == ResourceName::BillResource {
+                crate::permissions::resolve_effective_bill_branch_filter(req, &cache)
+            } else {
+                None
+            };
+            let branch_fp = bill_branch_filter
+                .as_ref()
+                .map(|f| f.cache_fp.as_str())
+                .unwrap_or("");
+            let scoped_cache_key = format!("{}:{}", scope_key, branch_fp);
             if cache.is_fully_loaded(resource_name) {
                 let res_ver_u64 = cache.resource_version(resource_name);
                 let res_ver = res_ver_u64.to_string();
                 let etag = crate::http_cache::make_etag(&[
                     &resource_label,
                     &res_ver,
-                    &scope_key,
+                    &scoped_cache_key,
                     &qfp,
                 ]);
                 let cache_control = read_all_cache_control(resource_name);
@@ -3190,7 +3226,12 @@ async fn read_inner(
                     })
                 } else {
                     cache.read_all_scoped(resource_name, &tenant_ctx).ok().map(|mut v| {
-                        v.retain(|r| crate::http_cache::is_non_null_tombstone(r));
+                        v.retain(|r| {
+                            crate::http_cache::is_non_null_tombstone(r)
+                                && bill_branch_filter
+                                    .as_ref()
+                                    .is_none_or(|f| f.allows_bill_resource(r))
+                        });
                         v
                     })
                 };
@@ -3311,16 +3352,30 @@ async fn read_inner(
             cache.mark_fully_loaded(resource_name);
         }
 
-        let (mut scoped_rows, res_ver): (Vec<DatabaseResource>, u64) = {
+        let (mut scoped_rows, res_ver, branch_fp): (Vec<DatabaseResource>, u64, String) = {
             let cache = s_data.cache.read().await;
+            let bill_branch_filter = if resource_name == ResourceName::BillResource {
+                crate::permissions::resolve_effective_bill_branch_filter(req, &cache)
+            } else {
+                None
+            };
             let rows = cache
                 .read_all_scoped(resource_name, &tenant_ctx)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|r| crate::http_cache::is_non_null_tombstone(r))
+                .filter(|r| {
+                    crate::http_cache::is_non_null_tombstone(r)
+                        && bill_branch_filter
+                            .as_ref()
+                            .is_none_or(|f| f.allows_bill_resource(r))
+                })
                 .cloned()
                 .collect();
-            (rows, cache.resource_version(resource_name))
+            let bfp = bill_branch_filter
+                .as_ref()
+                .map(|f| f.cache_fp.clone())
+                .unwrap_or_default();
+            (rows, cache.resource_version(resource_name), bfp)
         };
 
         if is_empty_all || scoped_rows.is_empty() {
@@ -3341,7 +3396,8 @@ async fn read_inner(
         }
         let count = scoped_rows.len();
         let ver_str = res_ver.to_string();
-        let etag = crate::http_cache::make_etag(&[&resource_label, &ver_str, &scope_key, &qfp]);
+        let scoped_cache_key = format!("{}:{}", scope_key, branch_fp);
+        let etag = crate::http_cache::make_etag(&[&resource_label, &ver_str, &scoped_cache_key, &qfp]);
         let cache_control = read_all_cache_control(resource_name);
         let response = if let Some(ref f) = fields {
             let projected: Vec<serde_json::Value> = scoped_rows
@@ -3407,6 +3463,33 @@ async fn read_inner(
                     Some(format!("Cross-tenant read denied for id {}", parsed_id)),
                     false,
                 );
+            }
+            if resource_name == ResourceName::BillResource {
+                if let Some(bfilter) =
+                    crate::permissions::resolve_effective_bill_branch_filter(req, &cache)
+                {
+                    if !bfilter.allows_bill_resource(resource) {
+                        let body = crate::permissions::build_tenant_denied_body(
+                            &format!(
+                                "Forbidden: bill {} belongs to a branch outside your allowed branches [{}].",
+                                parsed_id,
+                                bfilter.allowed_ids.join(", ")
+                            ),
+                            Some("BillResource"),
+                            Some(crate::permissions::action::READ),
+                            None,
+                            bfilter.allowed_ids,
+                            false,
+                        );
+                        return (
+                            crate::permissions::forbidden_response(body),
+                            resource_label,
+                            resource_id_log,
+                            Some(format!("Branch-scoped bill read denied for id {}", parsed_id)),
+                            false,
+                        );
+                    }
+                }
             }
             let res_ver = cache.resource_version(resource_name).to_string();
             let etag = crate::http_cache::make_etag(&[
@@ -3476,6 +3559,39 @@ async fn read_inner(
             Some(format!("Resource not found for id {}", parsed_id)),
             false,
         );
+    }
+
+    if resource_name == ResourceName::BillResource {
+        let denied_opt = {
+            let cache = s_data.cache.read().await;
+            crate::permissions::resolve_effective_bill_branch_filter(req, &cache).and_then(
+                |bfilter| {
+                    (!bfilter.allows_bill_resource(&db_resource)).then(|| {
+                        crate::permissions::build_tenant_denied_body(
+                            &format!(
+                                "Forbidden: bill {} belongs to a branch outside your allowed branches [{}].",
+                                parsed_id,
+                                bfilter.allowed_ids.join(", ")
+                            ),
+                            Some("BillResource"),
+                            Some(crate::permissions::action::READ),
+                            None,
+                            bfilter.allowed_ids,
+                            false,
+                        )
+                    })
+                },
+            )
+        };
+        if let Some(body) = denied_opt {
+            return (
+                crate::permissions::forbidden_response(body),
+                resource_label,
+                resource_id_log,
+                Some(format!("Branch-scoped bill read denied for id {}", parsed_id)),
+                false,
+            );
+        }
     }
 
     let mut response_resource = db_resource.clone();
@@ -3833,6 +3949,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
 
         assert!(is_admin(&req));
@@ -3852,6 +3969,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
 
         assert!(!is_admin(&req));
@@ -3871,6 +3989,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
 
         assert!(!is_admin(&req));
@@ -4023,6 +4142,7 @@ mod tests {
                 tenant_id: None,
                 sangh_branch: sb,
                 allowed_routes: None,
+                branch_id: None,
             });
         }
         req
@@ -4258,6 +4378,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
 
         let operator_req = actix_web::test::TestRequest::default().to_http_request();
@@ -4272,6 +4393,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
 
         // 1. Write SettingResource
@@ -4924,6 +5046,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
         let self_upd = update(
             web::Path::from((ResourceName::UserResource, 1)),
@@ -5320,6 +5443,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: Some("Loadboard sthaniya".to_string()),
             allowed_routes: None,
+            branch_id: None,
         });
         let super_req = actix_web::test::TestRequest::default().to_http_request();
         super_req.extensions_mut().insert(crate::auth::Claims {
@@ -5333,6 +5457,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
 
         let secret_1 = "SecretPassInitial123!";
@@ -5538,6 +5663,7 @@ mod tests {
                 tenant_id: Some("loadboard-sthaniya".to_string()),
                 sangh_branch: None,
                 allowed_routes: None,
+                branch_id: None,
             });
             req
         };
@@ -5714,6 +5840,7 @@ mod tests {
             tenant_id: Some("loadboard-sthaniya".to_string()),
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
         let super_unfiltered_other = actix_web::test::TestRequest::default().to_http_request();
         super_unfiltered_other.extensions_mut().insert(crate::auth::Claims {
@@ -5727,6 +5854,7 @@ mod tests {
             tenant_id: Some("another-tenant".to_string()),
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
         assert_eq!(
             delete(
@@ -5822,6 +5950,7 @@ mod tests {
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("Branch Alpha".to_string()),
             allowed_routes: None,
+            branch_id: None,
         });
 
         let alpha_all = read(
@@ -5901,6 +6030,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
         let super_beta_resp = read(
             web::Path::from(("VehicleResource".to_string(), Some("all".to_string()))),
@@ -5959,6 +6089,7 @@ mod tests {
                 tenant_id: None,
                 sangh_branch: None,
                 allowed_routes: None,
+                branch_id: None,
             });
             r
         };
@@ -6038,6 +6169,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
         let single_304 = read(
             web::Path::from(("VehicleResource".to_string(), Some("701".to_string()))),
@@ -6201,6 +6333,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
 
         let make_user_payload = |email: &str, role: &str, branch: Option<&str>| DatabaseResource {
@@ -6723,6 +6856,7 @@ mod tests {
                 tenant_id: None,
                 sangh_branch: None,
                 allowed_routes: None,
+                branch_id: None,
             });
             r
         };
@@ -6743,6 +6877,7 @@ mod tests {
                 tenant_id: Some("Loadboard sthaniya".to_string()),
                 sangh_branch: Some("Loadboard sthaniya".to_string()),
                 allowed_routes: None,
+                branch_id: None,
             });
             r
         };

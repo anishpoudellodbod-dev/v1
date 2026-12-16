@@ -110,6 +110,22 @@ pub fn resolve_caller_branch_context(
         }
     }
 
+    if branch_id.is_none() {
+        if let Some(claim_bid) = claims
+            .branch_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            branch_id = Some(claim_bid.to_string());
+            if branch_name.is_none() {
+                if let Some(bdef) = index.branches_by_id.get(claim_bid) {
+                    branch_name = Some(bdef.name.clone());
+                }
+            }
+        }
+    }
+
     let branch_lower = branch_name.as_deref().map(normalize_key).filter(|s| !s.is_empty());
 
     CallerBranchContext {

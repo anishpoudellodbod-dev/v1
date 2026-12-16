@@ -348,6 +348,15 @@ pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String
             .to_string(),
     );
     statements.push(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_permissionresource_tenant_user_override \
+         ON permissionresource (\
+             (lower(btrim(COALESCE(inner_content->>'tenantId', inner_content->>'tenant_id', '')))),\
+             (COALESCE(inner_content->>'userId', inner_content->>'user_id'))\
+         ) WHERE inner_content IS NOT NULL \
+           AND upper(btrim(COALESCE(inner_content->>'scopeType', inner_content->>'scope_type', ''))) = 'USER_OVERRIDE';"
+            .to_string(),
+    );
+    statements.push(
         "DO $$ BEGIN \
          IF EXISTS ( \
              SELECT 1 FROM pg_indexes \
@@ -631,6 +640,7 @@ impl Database {
                      FROM permissionresource \
                      WHERE inner_content IS NOT NULL \
                        AND COALESCE(inner_content->>'userId', inner_content->>'user_id') = $1 \
+                       AND upper(btrim(COALESCE(inner_content->>'scopeType', inner_content->>'scope_type', ''))) <> 'USER_OVERRIDE' \
                      LIMIT 1;";
         let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
         let uid_str = user_id.to_string();
@@ -651,6 +661,8 @@ impl Database {
         let query = "SELECT id, inner_content, external_content, sangh_branch \
                      FROM permissionresource \
                      WHERE inner_content IS NOT NULL \
+                       AND upper(btrim(COALESCE(inner_content->>'scopeType', inner_content->>'scope_type', ''))) <> 'USER_OVERRIDE' \
+                       AND COALESCE(inner_content->>'userId', inner_content->>'user_id', '') = '' \
                        AND (\
                            lower(btrim(COALESCE(inner_content->>'tenantId', inner_content->>'tenant_id', ''))) = $1 \
                            OR btrim(regexp_replace(lower(btrim(COALESCE(inner_content->>'tenantId', inner_content->>'tenant_id', ''))), '[^a-z0-9]+', '-', 'g'), '-') = $1\
@@ -661,6 +673,33 @@ impl Database {
         let tenant_arg = tenant_id_slug.trim().to_ascii_lowercase();
         let role_arg = role.trim().to_string();
         let rows_res = conn.client().query(query, &[&tenant_arg, &role_arg]).await;
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|r| Self::row_to_resource(ResourceName::PermissionResource, &r)))
+    }
+
+    /// Indexed point-lookup for v1.0 per-user `USER_OVERRIDE` in `permissionresource` by `(tenantId, userId)`.
+    pub async fn find_user_permission_override(
+        &self,
+        tenant_id_slug: &str,
+        user_id: i32,
+    ) -> Result<Option<DatabaseResource>, DbError> {
+        let query = "SELECT id, inner_content, external_content, sangh_branch \
+                     FROM permissionresource \
+                     WHERE inner_content IS NOT NULL \
+                       AND upper(btrim(COALESCE(inner_content->>'scopeType', inner_content->>'scope_type', ''))) = 'USER_OVERRIDE' \
+                       AND (\
+                           lower(btrim(COALESCE(inner_content->>'tenantId', inner_content->>'tenant_id', ''))) = $1 \
+                           OR btrim(regexp_replace(lower(btrim(COALESCE(inner_content->>'tenantId', inner_content->>'tenant_id', ''))), '[^a-z0-9]+', '-', 'g'), '-') = $1\
+                       ) \
+                       AND COALESCE(inner_content->>'userId', inner_content->>'user_id') = $2 \
+                     LIMIT 1;";
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let tenant_arg = tenant_id_slug.trim().to_ascii_lowercase();
+        let uid_str = user_id.to_string();
+        let rows_res = conn.client().query(query, &[&tenant_arg, &uid_str]).await;
         let rows = conn.finish(rows_res).await?;
         Ok(rows
             .into_iter()

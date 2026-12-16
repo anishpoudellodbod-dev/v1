@@ -81,6 +81,11 @@ pub fn get_active_permission_from_cache(cache: &Cache, user_id: i32) -> Option<P
         let Some(inner_val) = &resource.inner_content else {
             continue;
         };
+        if narayani_auth::is_user_permission_override_payload(inner_val)
+            || narayani_auth::is_role_permission_payload(inner_val)
+        {
+            continue;
+        }
         if extract_permission_user_id(inner_val) == Some(user_id) {
             if let Ok(perm) = PermissionResource::from_database_resource(resource) {
                 return Some(perm);
@@ -103,6 +108,11 @@ pub fn remove_user_permissions_from_cache(cache: &mut Cache, user_id: i32) -> bo
         .iter()
         .filter_map(|(&perm_id, resource)| {
             let inner = resource.inner_content.as_ref()?;
+            if narayani_auth::is_user_permission_override_payload(inner)
+                || narayani_auth::is_role_permission_payload(inner)
+            {
+                return None;
+            }
             if extract_permission_user_id(inner) == Some(user_id) {
                 Some(perm_id)
             } else {
@@ -178,14 +188,14 @@ pub async fn find_permission_by_user_id_in_db(
         .map_err(|e| format!("Failed to read PermissionResource table: {e:?}"))?;
 
     if let Some(resource) = resource_opt {
-        if resource
-            .inner_content
-            .as_ref()
-            .and_then(extract_permission_user_id)
-            == Some(user_id)
-        {
-            let parsed = PermissionResource::from_database_resource(&resource)?;
-            return Ok(Some(parsed));
+        if let Some(inner) = resource.inner_content.as_ref() {
+            if !narayani_auth::is_user_permission_override_payload(inner)
+                && !narayani_auth::is_role_permission_payload(inner)
+                && extract_permission_user_id(inner) == Some(user_id)
+            {
+                let parsed = PermissionResource::from_database_resource(&resource)?;
+                return Ok(Some(parsed));
+            }
         }
     }
     Ok(None)
@@ -673,21 +683,31 @@ pub async fn get_my_permission(
         }));
     };
 
-    let cache = s_data.cache.read().await;
-    match get_active_permission_from_cache(&cache, user_id) {
-        Some(perm) => HttpResponse::Ok().json(perm),
-        None => crate::permissions::unauthorized_response(
-            crate::permissions::build_unauthorized_body(
-                "NO_ACTIVE_PERMISSION_RESOURCE",
-                &format!(
-                    "No active PermissionResource is loaded for user '{}' (userId {}). Log in again or ask an Admin or SuperAdmin to assign a PermissionResource.",
-                    claims.sub, user_id
-                ),
-                Some(format!("{} {}", req.method(), req.path())),
-                &format!("active PermissionResource for userId {}", user_id),
-            ),
-        ),
+    let legacy_opt = {
+        let cache = s_data.cache.read().await;
+        get_active_permission_from_cache(&cache, user_id)
+    };
+    if let Some(perm) = legacy_opt {
+        return HttpResponse::Ok().json(perm);
     }
+
+    if let Some(effective) =
+        crate::permissions::resolve_effective_policy_for_request(&req, &s_data).await
+    {
+        return HttpResponse::Ok().json(effective);
+    }
+
+    crate::permissions::unauthorized_response(
+        crate::permissions::build_unauthorized_body(
+            "NO_ACTIVE_PERMISSION_RESOURCE",
+            &format!(
+                "No active PermissionResource is loaded for user '{}' (userId {}). Log in again or ask an Admin or SuperAdmin to assign a PermissionResource.",
+                claims.sub, user_id
+            ),
+            Some(format!("{} {}", req.method(), req.path())),
+            &format!("active PermissionResource for userId {}", user_id),
+        ),
+    )
 }
 
 /// `GET /api/v1/access/user/{user_id}` — Admin-only lookup from DB (does not pollute login cache).
@@ -2038,6 +2058,7 @@ pub(crate) mod test_helpers {
         SelectSettingConflictCandidates,
         SelectPermissionByUserId,
         SelectPermissionByTenantRole,
+        SelectUserPermissionOverride,
         AuditCount(Vec<AuditParamTag>),
         AuditPage {
             ascending: bool,
@@ -2111,6 +2132,8 @@ pub(crate) mod test_helpers {
                 QueryKind::SelectBranchConflictCandidates
             } else if table == "settingresource" && lower.contains("inner_content->>'sanghcode'") {
                 QueryKind::SelectSettingConflictCandidates
+            } else if table == "permissionresource" && lower.contains("'user_override'") && lower.contains("inner_content->>'userid'") {
+                QueryKind::SelectUserPermissionOverride
             } else if table == "permissionresource" && lower.contains("inner_content->>'userid'") {
                 QueryKind::SelectPermissionByUserId
             } else if table == "permissionresource" && lower.contains("inner_content->>'tenantid'") {
@@ -2430,7 +2453,8 @@ pub(crate) mod test_helpers {
                                         );
                                     }
                                     QueryKind::SelectBranchConflictCandidates
-                                    | QueryKind::SelectPermissionByTenantRole => {
+                                    | QueryKind::SelectPermissionByTenantRole
+                                    | QueryKind::SelectUserPermissionOverride => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25, 25]));
                                         push_pg_msg(
                                             &mut resp_buf,
@@ -2932,10 +2956,70 @@ pub(crate) mod test_helpers {
                                         .get("permissionresource")
                                         .and_then(|rows| {
                                             rows.iter().find(|r| {
+                                                let Some(inner) = r.inner_content.as_ref() else {
+                                                    return false;
+                                                };
                                                 st.row_visible_under_mock_rls(r)
+                                                    && !narayani_auth::is_user_permission_override_payload(inner)
+                                                    && !narayani_auth::is_role_permission_payload(inner)
                                                     && target_uid.is_some()
-                                                    && r.inner_content.as_ref().and_then(extract_permission_user_id)
-                                                        == target_uid
+                                                    && extract_permission_user_id(inner) == target_uid
+                                            })
+                                        })
+                                        .cloned();
+                                    if let Some(r) = found {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
+                                    } else {
+                                        push_pg_msg(&mut resp_buf, b'C', b"SELECT 0\0");
+                                    }
+                                }
+                                QueryKind::SelectUserPermissionOverride => {
+                                    let target_tenant = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).trim().to_ascii_lowercase())
+                                        .unwrap_or_default();
+                                    let target_uid: Option<i32> = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .and_then(|b| String::from_utf8_lossy(b).trim().parse::<i32>().ok());
+                                    let found = st
+                                        .tables
+                                        .get("permissionresource")
+                                        .and_then(|rows| {
+                                            rows.iter().find(|r| {
+                                                if !st.row_visible_under_mock_rls(r) {
+                                                    return false;
+                                                }
+                                                let Some(inner) = r.inner_content.as_ref() else {
+                                                    return false;
+                                                };
+                                                if !narayani_auth::is_user_permission_override_payload(inner) {
+                                                    return false;
+                                                }
+                                                let tid = inner
+                                                    .get("tenantId")
+                                                    .or_else(|| inner.get("tenant_id"))
+                                                    .and_then(Value::as_str)
+                                                    .map(narayani_auth::normalize_tenant_id)
+                                                    .unwrap_or_default();
+                                                let uid = extract_permission_user_id(inner);
+                                                tid == target_tenant && target_uid.is_some() && uid == target_uid
                                             })
                                         })
                                         .cloned();
@@ -2982,6 +3066,9 @@ pub(crate) mod test_helpers {
                                                 let Some(inner) = r.inner_content.as_ref() else {
                                                     return false;
                                                 };
+                                                if !narayani_auth::is_role_permission_payload(inner) {
+                                                    return false;
+                                                }
                                                 let tid = inner
                                                     .get("tenantId")
                                                     .or_else(|| inner.get("tenant_id"))
@@ -4226,6 +4313,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: Some("Branch A".to_string()),
             allowed_routes: None,
+            branch_id: None,
         });
 
         let super_req = web_test::TestRequest::default().to_http_request();
@@ -4240,6 +4328,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
 
         // Tenant Admin of Branch A cannot reassign user 402 to Branch B or delete users
@@ -4417,6 +4506,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: Some("Loadboard sthaniya".to_string()),
             allowed_routes: None,
+            branch_id: None,
         });
 
         let super_req = actix_web::test::TestRequest::default().to_http_request();
@@ -4431,6 +4521,7 @@ mod tests {
             tenant_id: None,
             sangh_branch: None,
             allowed_routes: None,
+            branch_id: None,
         });
 
         // Tenant Admin is rejected (403) on PermissionResource grant
@@ -4650,6 +4741,7 @@ mod tests {
                 tenant_id: tid.to_string(),
                 role: "Cashier".to_string(),
                 status: "ACTIVE".to_string(),
+                branch_scope: None,
                 branch_ids: vec![],
                 allow: std::collections::BTreeMap::from([(
                     "VehicleResource".to_string(),
@@ -4679,6 +4771,7 @@ mod tests {
                 tenant_id: "branch-alpha".to_string(),
                 role: "Admin".to_string(),
                 status: "ACTIVE".to_string(),
+                branch_scope: None,
                 branch_ids: vec![],
                 allow: std::collections::BTreeMap::from([
                     ("VehicleResource".to_string(), vec!["READ".to_string()]),
@@ -4707,6 +4800,7 @@ mod tests {
             tenant_id: "branch-gamma".to_string(),
             role: "Cashier".to_string(),
             status: "INACTIVE".to_string(),
+            branch_scope: None,
             branch_ids: vec![],
             allow: std::collections::BTreeMap::from([(
                 "VehicleResource".to_string(),
@@ -4742,6 +4836,7 @@ mod tests {
             tenant_id: Some("platform".to_string()),
             sangh_branch: Some("all".to_string()),
             allowed_routes: None,
+            branch_id: None,
         });
 
         // 1. Fails with 400 when Branch Gamma lacks an ACTIVE valid PermissionResource
@@ -4944,6 +5039,7 @@ mod tests {
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("Branch Alpha".to_string()),
             allowed_routes: None,
+            branch_id: None,
         });
 
         let super_req = actix_web::test::TestRequest::default().to_http_request();
@@ -4958,6 +5054,7 @@ mod tests {
             tenant_id: Some("platform".to_string()),
             sangh_branch: Some("all".to_string()),
             allowed_routes: None,
+            branch_id: None,
         });
 
         // 1. Non-SuperAdmin cannot select/assign allBranches (neither boolean nor "all"/"*" token)
@@ -5134,6 +5231,7 @@ mod tests {
                 tenant_id: tid.to_string(),
                 role: "Cashier".to_string(),
                 status: "ACTIVE".to_string(),
+                branch_scope: None,
                 branch_ids: vec![],
                 allow: std::collections::BTreeMap::from([(
                     "VehicleResource".to_string(),
@@ -5163,6 +5261,7 @@ mod tests {
                 tenant_id: "branch-alpha".to_string(),
                 role: "Admin".to_string(),
                 status: "ACTIVE".to_string(),
+                branch_scope: None,
                 branch_ids: vec![],
                 allow: std::collections::BTreeMap::from([
                     ("VehicleResource".to_string(), vec!["READ".to_string()]),
@@ -5296,6 +5395,7 @@ mod tests {
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("Branch Alpha, Branch Beta".to_string()),
             allowed_routes: None,
+            branch_id: None,
         };
 
         let multi_req = actix_web::test::TestRequest::default().to_http_request();
@@ -5364,6 +5464,7 @@ mod tests {
             tenant_id: Some("branch-alpha".to_string()),
             sangh_branch: Some("all".to_string()),
             allowed_routes: None,
+            branch_id: None,
         };
 
         let all_admin_req = actix_web::test::TestRequest::default().to_http_request();

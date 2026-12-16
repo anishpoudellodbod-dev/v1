@@ -893,6 +893,7 @@ mod tests {
                 tenant_id: Some("loadboard-sthaniya".to_string()),
                 sangh_branch: None,
                 allowed_routes: None,
+                branch_id: None,
             });
             req
         };
@@ -957,6 +958,7 @@ mod tests {
                 tenant_id: None,
                 sangh_branch: None,
                 allowed_routes: None,
+                branch_id: None,
             });
             req
         };
@@ -1135,6 +1137,7 @@ mod tests {
                 tenant_id: Some("loadboard-sthaniya".to_string()),
                 sangh_branch: None,
                 allowed_routes: None,
+                branch_id: None,
             });
             req
         };
@@ -1250,6 +1253,7 @@ mod tests {
                 tenant_id: Some("loadboard-sthaniya".to_string()),
                 sangh_branch: None,
                 allowed_routes: None,
+                branch_id: None,
             });
             req
         };

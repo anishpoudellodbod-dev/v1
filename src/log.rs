@@ -81,6 +81,16 @@ pub fn get_logs_for_bill(bill_id: i32) -> Vec<BillLogEntry> {
     store.iter().filter(|l| l.bill_id == bill_id).cloned().collect()
 }
 
+pub fn peek_rollback_bill_id(log_id_or_bill_id: &str) -> Option<i32> {
+    {
+        let store = get_log_store().read().unwrap();
+        if let Some(entry) = store.iter().find(|l| l.id == log_id_or_bill_id) {
+            return Some(entry.bill_id);
+        }
+    }
+    log_id_or_bill_id.trim().parse::<i32>().ok()
+}
+
 pub async fn rollback_action(
     log_id_or_bill_id: &str,
     admin_user: &str,
