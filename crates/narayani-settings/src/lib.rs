@@ -5,8 +5,8 @@ use narayani_core::{
 };
 use narayani_date::{
     ad_date_str_to_bs_ymd, extract_bill_inferred_fiscal_year,
-    extract_bill_period_start_fiscal_year, parse_fiscal_year_start,
-    parse_naive_date_converting_bs_to_ad,
+    extract_bill_period_start_fiscal_year, format_bs_fiscal_year_full, parse_fiscal_year_start,
+    parse_naive_date_converting_bs_to_ad, DEFAULT_FISCAL_YEAR_START,
 };
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -1665,14 +1665,116 @@ pub fn evaluate_insurance_eligibility(
 pub fn current_bs_fiscal_year_start_year() -> i32 {
     let today_str = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
     if let Some((bs_year, bs_month, _)) = ad_date_str_to_bs_ymd(&today_str) {
-        if bs_month >= 4 {
-            bs_year
-        } else {
-            bs_year - 1
-        }
+        let computed = if bs_month >= 4 { bs_year } else { bs_year - 1 };
+        computed.max(DEFAULT_FISCAL_YEAR_START)
     } else {
-        2083
+        DEFAULT_FISCAL_YEAR_START
     }
+}
+
+/// Deterministically extracts the configured active fiscal year `(start_year, "YYYY/YYYY")`
+/// from `SettingResource` rows sorted by `(is_structured_setting_object, id)` descending.
+/// Returns `None` when no `SettingResource` explicitly configures an active fiscal year.
+pub fn extract_active_fiscal_year_from_resources<'a, I>(resources: I) -> Option<(i32, String)>
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    let try_parse = |s: &str| -> Option<(i32, String)> {
+        let y = parse_fiscal_year_start(s.trim())?;
+        Some((y, format_bs_fiscal_year_full(y)))
+    };
+
+    let mut sorted: Vec<(bool, i32, &Value)> = resources
+        .into_iter()
+        .filter_map(|r| {
+            let inner = r.inner_content.as_ref()?;
+            Some((is_structured_setting_object(inner), r.id.unwrap_or(0), inner))
+        })
+        .collect();
+    sorted.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+
+    for (_, _, inner) in sorted {
+        if let Some(fy_obj) = inner.get("fiscalYear").and_then(Value::as_object) {
+            if let Some(active_fys) = fy_obj.get("activeFiscalYears").and_then(Value::as_array) {
+                for item in active_fys {
+                    if let Some(s) = item.as_str() {
+                        if let Some(parsed) = try_parse(s) {
+                            return Some(parsed);
+                        }
+                    } else if let Some(obj) = item.as_object() {
+                        for k in ["fiscalYear", "code", "label", "name"] {
+                            if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                                if let Some(parsed) = try_parse(s) {
+                                    return Some(parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for key in [
+                "selectedFiscalYear",
+                "currentFiscalYear",
+                "activeFiscalYear",
+                "active",
+            ] {
+                if let Some(s) = fy_obj.get(key).and_then(Value::as_str) {
+                    if let Some(parsed) = try_parse(s) {
+                        return Some(parsed);
+                    }
+                }
+            }
+            if let Some(years) = fy_obj.get("years").and_then(Value::as_array) {
+                for entry in years {
+                    let is_active = entry.get("isCurrent").and_then(Value::as_bool) == Some(true)
+                        || entry.get("isActive").and_then(Value::as_bool) == Some(true)
+                        || entry
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|st| st.trim().eq_ignore_ascii_case("ACTIVE"));
+                    if is_active {
+                        for k in ["fiscalYear", "code", "label", "name"] {
+                            if let Some(s) = entry.get(k).and_then(Value::as_str) {
+                                if let Some(parsed) = try_parse(s) {
+                                    return Some(parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(years) = inner.get("fiscalYears").and_then(Value::as_array) {
+            for entry in years {
+                let is_active = entry.get("isCurrent").and_then(Value::as_bool) == Some(true)
+                    || entry.get("isActive").and_then(Value::as_bool) == Some(true)
+                    || entry
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|st| st.trim().eq_ignore_ascii_case("ACTIVE"));
+                if is_active {
+                    for k in ["name", "code", "fiscalYear", "label"] {
+                        if let Some(s) = entry.get(k).and_then(Value::as_str) {
+                            if let Some(parsed) = try_parse(s) {
+                                return Some(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for key in ["selectedFiscalYear", "currentFiscalYear", "activeFiscalYear"] {
+            if let Some(s) = inner.get(key).and_then(Value::as_str) {
+                if let Some(parsed) = try_parse(s) {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 pub fn format_bs_fiscal_year_short(start_year: i32) -> String {

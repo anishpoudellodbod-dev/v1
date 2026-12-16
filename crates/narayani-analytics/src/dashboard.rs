@@ -1016,23 +1016,9 @@ fn compute_member_key_buckets<'a>(
         &vehicle_histories,
     );
 
-    let settings: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::SettingResource)
-        .unwrap_or_default();
-    let mut fy_config = if !cache.is_reports_dirty()
-        && query.requested_start_month().is_none()
-        && query.requested_start_day().is_none()
-    {
-        cache.derived().fy_config.clone()
-    } else {
-        let mut cfg = FiscalYearConfig::from_settings(&settings)
-            .with_start_month_day(query.requested_start_month(), query.requested_start_day());
-        let billing_rules: Vec<&DatabaseResource> = cache
-            .read_all(ResourceName::BillingRuleResource)
-            .unwrap_or_default();
-        cfg.apply_billing_rules(&billing_rules);
-        cfg
-    };
+    let mut fy_config = cache
+        .fy_config_for_tenant(tenant)
+        .with_start_month_day(query.requested_start_month(), query.requested_start_day());
 
     let custom_range = if query.has_custom_date_range() {
         parse_custom_date_range(query.requested_start_date(), query.requested_end_date())
@@ -1158,6 +1144,9 @@ fn compute_member_key_buckets<'a>(
 
     let members: Vec<&DatabaseResource> = cache
         .read_all_scoped(ResourceName::MemberResource, tenant)
+        .unwrap_or_default();
+    let settings: Vec<&DatabaseResource> = cache
+        .read_all(ResourceName::SettingResource)
         .unwrap_or_default();
     let member_displaced = if is_displaced_tagging_enabled_in_resources(settings.iter().copied()) {
         collect_displaced_refs(

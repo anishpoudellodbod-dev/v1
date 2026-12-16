@@ -6,9 +6,14 @@ use narayani_core::{
     normalize_vehicle_search, primary_sangh_branch, split_sangh_branches, DatabaseResource,
     TenantContext, VehicleCategoryLookup,
 };
-use narayani_date::FiscalYearConfig;
+use narayani_date::{
+    format_bs_fiscal_year_full, FiscalYearConfig, DEFAULT_FISCAL_YEAR_START,
+};
 use narayani_plate::canonical_normalized_key;
-use narayani_settings::{build_tenant_settings_map, AppSettings};
+use narayani_settings::{
+    build_tenant_settings_map, extract_active_fiscal_year_from_resources,
+    format_bs_fiscal_year_short, is_structured_setting_object, AppSettings,
+};
 use narayani_vehicle_history::{
     extract_current_vehicle_number_field, pick_preferred_display_vehicle_number, VehicleAliasMap,
     VehicleHistoryCurrentTagsIndex, VehicleHistoryLatestNumberIndex, VehicleSearchExpansion,
@@ -1330,9 +1335,37 @@ impl VehicleReadIndex {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecomputedActiveFiscalYear {
+    pub start_year: i32,
+    pub full: String,
+    pub short: String,
+}
+
+impl PrecomputedActiveFiscalYear {
+    pub fn from_start_year(start_year: i32) -> Self {
+        Self {
+            start_year,
+            full: format_bs_fiscal_year_full(start_year),
+            short: format_bs_fiscal_year_short(start_year),
+        }
+    }
+}
+
+impl Default for PrecomputedActiveFiscalYear {
+    fn default() -> Self {
+        Self::from_start_year(DEFAULT_FISCAL_YEAR_START)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DerivedReadIndexes {
     pub fy_config: FiscalYearConfig,
+    pub active_fy_by_tenant: HashMap<String, PrecomputedActiveFiscalYear>,
+    pub unscoped_active_fy: Option<PrecomputedActiveFiscalYear>,
+    pub default_active_fy: PrecomputedActiveFiscalYear,
+    pub fy_config_by_tenant: HashMap<String, Arc<FiscalYearConfig>>,
+    pub unscoped_fy_config: Arc<FiscalYearConfig>,
     pub settings_by_tenant: HashMap<String, Arc<AppSettings>>,
     pub default_settings: Arc<AppSettings>,
     pub category_lookup: Arc<VehicleCategoryLookup>,
@@ -1424,6 +1457,175 @@ impl DerivedReadIndexes {
         I: IntoIterator<Item = &'a DatabaseResource>,
     {
         build_tenant_settings_map(settings)
+    }
+
+    pub fn sort_settings_for_fiscal_year<'a>(
+        settings: &[&'a DatabaseResource],
+    ) -> Vec<&'a DatabaseResource> {
+        let mut sorted: Vec<&'a DatabaseResource> = settings.to_vec();
+        sorted.sort_by(|a, b| {
+            let ka = (
+                a.inner_content
+                    .as_ref()
+                    .is_some_and(is_structured_setting_object),
+                a.id.unwrap_or(0),
+            );
+            let kb = (
+                b.inner_content
+                    .as_ref()
+                    .is_some_and(is_structured_setting_object),
+                b.id.unwrap_or(0),
+            );
+            kb.cmp(&ka)
+        });
+        sorted
+    }
+
+    pub fn build_tenant_fiscal_year_indexes(
+        settings: &[&DatabaseResource],
+        rules: &[&DatabaseResource],
+    ) -> (
+        HashMap<String, PrecomputedActiveFiscalYear>,
+        Option<PrecomputedActiveFiscalYear>,
+        PrecomputedActiveFiscalYear,
+        HashMap<String, Arc<FiscalYearConfig>>,
+        Arc<FiscalYearConfig>,
+    ) {
+        let sorted_settings = Self::sort_settings_for_fiscal_year(settings);
+        let mut sorted_rules: Vec<&DatabaseResource> = rules.to_vec();
+        sorted_rules.sort_by_key(|r| r.id.unwrap_or(0));
+
+        let mut unscoped_settings: Vec<&DatabaseResource> = Vec::new();
+        let mut by_tenant_settings: HashMap<String, Vec<&DatabaseResource>> = HashMap::new();
+        for &res in &sorted_settings {
+            if let Some(sb) = extract_sangh_branch_from_resource(res) {
+                for tok in split_sangh_branches(&sb) {
+                    let slug = normalize_tenant_slug(&tok);
+                    if !slug.is_empty() {
+                        by_tenant_settings.entry(slug).or_default().push(res);
+                    }
+                }
+            } else {
+                unscoped_settings.push(res);
+            }
+        }
+
+        let mut unscoped_rules: Vec<&DatabaseResource> = Vec::new();
+        let mut by_tenant_rules: HashMap<String, Vec<&DatabaseResource>> = HashMap::new();
+        for &rule in &sorted_rules {
+            if let Some(sb) = extract_sangh_branch_from_resource(rule) {
+                for tok in split_sangh_branches(&sb) {
+                    let slug = normalize_tenant_slug(&tok);
+                    if !slug.is_empty() {
+                        by_tenant_rules.entry(slug).or_default().push(rule);
+                    }
+                }
+            } else {
+                unscoped_rules.push(rule);
+            }
+        }
+
+        let unscoped_active_fy =
+            extract_active_fiscal_year_from_resources(unscoped_settings.iter().copied())
+                .map(|(y, _)| PrecomputedActiveFiscalYear::from_start_year(y));
+
+        let default_active_fy =
+            extract_active_fiscal_year_from_resources(sorted_settings.iter().copied())
+                .map(|(y, _)| PrecomputedActiveFiscalYear::from_start_year(y))
+                .unwrap_or_default();
+
+        let mut unscoped_cfg = FiscalYearConfig::from_settings(&unscoped_settings);
+        unscoped_cfg.apply_billing_rules(&unscoped_rules);
+        let unscoped_fy_config = Arc::new(unscoped_cfg);
+
+        let mut all_slugs: HashSet<String> = HashSet::with_capacity(
+            by_tenant_settings.len() + by_tenant_rules.len(),
+        );
+        all_slugs.extend(by_tenant_settings.keys().cloned());
+        all_slugs.extend(by_tenant_rules.keys().cloned());
+
+        let mut active_fy_by_tenant = HashMap::with_capacity(by_tenant_settings.len());
+        let mut fy_config_by_tenant = HashMap::with_capacity(all_slugs.len());
+
+        for slug in all_slugs {
+            let t_settings = by_tenant_settings.get(&slug);
+            if let Some(rows) = t_settings {
+                if let Some((y, _)) = extract_active_fiscal_year_from_resources(rows.iter().copied()) {
+                    active_fy_by_tenant.insert(
+                        slug.clone(),
+                        PrecomputedActiveFiscalYear::from_start_year(y),
+                    );
+                }
+            }
+
+            let mut combined_settings: Vec<&DatabaseResource> = Vec::with_capacity(
+                t_settings.map_or(0, Vec::len) + unscoped_settings.len(),
+            );
+            if let Some(rows) = t_settings {
+                combined_settings.extend(rows.iter().copied());
+            }
+            combined_settings.extend(unscoped_settings.iter().copied());
+
+            let t_rules = by_tenant_rules.get(&slug);
+            let mut combined_rules: Vec<&DatabaseResource> = Vec::with_capacity(
+                t_rules.map_or(0, Vec::len) + unscoped_rules.len(),
+            );
+            if let Some(rows) = t_rules {
+                combined_rules.extend(rows.iter().copied());
+            }
+            combined_rules.extend(unscoped_rules.iter().copied());
+
+            let mut cfg = FiscalYearConfig::from_settings(&combined_settings);
+            cfg.apply_billing_rules(&combined_rules);
+            fy_config_by_tenant.insert(slug, Arc::new(cfg));
+        }
+
+        (
+            active_fy_by_tenant,
+            unscoped_active_fy,
+            default_active_fy,
+            fy_config_by_tenant,
+            unscoped_fy_config,
+        )
+    }
+
+    pub fn active_fy_for_branch(&self, branch: Option<&str>) -> PrecomputedActiveFiscalYear {
+        let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.default_active_fy.clone();
+        };
+        for tok in split_sangh_branches(b) {
+            let slug = normalize_tenant_slug(&tok);
+            if !slug.is_empty() {
+                if let Some(fy) = self.active_fy_by_tenant.get(&slug) {
+                    return fy.clone();
+                }
+            }
+        }
+        self.unscoped_active_fy.clone().unwrap_or_default()
+    }
+
+    pub fn active_fy_for_tenant(&self, ctx: &TenantContext) -> PrecomputedActiveFiscalYear {
+        if ctx.is_unrestricted_all_branches() {
+            return self.default_active_fy.clone();
+        }
+        self.active_fy_for_branch(ctx.sangh_branch())
+    }
+
+    pub fn fy_config_for_tenant(&self, ctx: &TenantContext) -> FiscalYearConfig {
+        if ctx.is_unrestricted_all_branches() {
+            return self.fy_config.clone();
+        }
+        if let Some(branch) = ctx.sangh_branch() {
+            for tok in split_sangh_branches(branch) {
+                let slug = normalize_tenant_slug(&tok);
+                if !slug.is_empty() {
+                    if let Some(cfg) = self.fy_config_by_tenant.get(&slug) {
+                        return (**cfg).clone();
+                    }
+                }
+            }
+        }
+        (*self.unscoped_fy_config).clone()
     }
 
     pub fn history_latest_for_tenant(

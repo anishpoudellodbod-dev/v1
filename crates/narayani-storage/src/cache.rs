@@ -1,15 +1,21 @@
 use crate::derived::{
     json_matches_path, str_contains_case_insensitive, DerivedReadIndexes,
-    KnownBranchesSet, TenantCodeRegistry, UserDirectory, ValidBillCachePlateIndex,
-    VehicleReadIndex,
+    KnownBranchesSet, PrecomputedActiveFiscalYear, TenantCodeRegistry, UserDirectory,
+    ValidBillCachePlateIndex, VehicleReadIndex,
 };
 use crate::report_index::ReportIndex;
 use arc_swap::{ArcSwap, Guard};
 use futures_util::future::join_all;
 use narayani_core::resource::{DatabaseResource, ResourceName};
-use narayani_core::{extract_sangh_branch_from_resource, TenantContext};
+use narayani_core::{
+    extract_sangh_branch_from_resource, normalize_tenant_slug, split_sangh_branches,
+    TenantContext,
+};
 use narayani_date::FiscalYearConfig;
-use narayani_settings::{build_tenant_settings_map, load_settings_from_resources, AppSettings};
+use narayani_settings::{
+    build_tenant_settings_map, extract_active_fiscal_year_from_resources,
+    load_settings_from_resources, AppSettings,
+};
 use narayani_vehicle_history::VehicleAliasMap;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -36,6 +42,8 @@ pub struct Cache {
     pub member_number_assignments: HashMap<(String, String), String>,
     /// Independent serial sequence counters keyed by `(sangh_code_upper, branch_code_upper)`.
     pub member_number_sequences: HashMap<(String, String), i32>,
+    /// Independent bill receipt sequence counters keyed by `(tenant_slug_lower, branch_code_upper, billing_entity_id_upper)`.
+    pub bill_receipt_sequences: HashMap<(String, String, String), i32>,
     /// Fingerprint of inputs when global member-number backfill last ran.
     pub member_number_backfill_fp: String,
     settings_cache: Option<Arc<AppSettings>>,
@@ -73,6 +81,7 @@ impl Default for Cache {
             vehicle_aliases: VehicleAliasMap::default(),
             member_number_assignments: HashMap::new(),
             member_number_sequences: HashMap::new(),
+            bill_receipt_sequences: HashMap::new(),
             member_number_backfill_fp: String::new(),
             settings_cache: None,
             derived: ArcSwap::from_pointee(DerivedReadIndexes::default()),
@@ -1181,6 +1190,54 @@ impl Cache {
         assigned
     }
 
+    pub fn record_bill_receipt_sequence(
+        &mut self,
+        tenant_slug: &str,
+        branch_code: &str,
+        billing_entity_id: &str,
+        seq: i32,
+    ) {
+        let t_key = tenant_slug.trim().to_ascii_lowercase();
+        let b_key = branch_code.trim().to_ascii_uppercase();
+        let e_raw = billing_entity_id.trim();
+        let e_key = if e_raw.is_empty() {
+            "DEFAULT".to_string()
+        } else {
+            e_raw.to_ascii_uppercase()
+        };
+        let entry = self
+            .bill_receipt_sequences
+            .entry((t_key, b_key, e_key))
+            .or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+    }
+
+    pub fn next_bill_receipt_sequence_in_memory(
+        &mut self,
+        tenant_slug: &str,
+        branch_code: &str,
+        billing_entity_id: &str,
+        floor_seq: i32,
+    ) -> i32 {
+        let t_key = tenant_slug.trim().to_ascii_lowercase();
+        let b_key = branch_code.trim().to_ascii_uppercase();
+        let e_raw = billing_entity_id.trim();
+        let e_key = if e_raw.is_empty() {
+            "DEFAULT".to_string()
+        } else {
+            e_raw.to_ascii_uppercase()
+        };
+        let entry = self
+            .bill_receipt_sequences
+            .entry((t_key, b_key, e_key))
+            .or_insert(0);
+        let next = (*entry).max(floor_seq.max(0)) + 1;
+        *entry = next;
+        next
+    }
+
     pub fn try_write(
         &mut self,
         resource_name: ResourceName,
@@ -1793,8 +1850,16 @@ impl Cache {
             .collect();
         let dir_users = self.collect_directory_users();
 
-        let mut fy = FiscalYearConfig::from_settings(&settings_vec);
+        let sorted_settings = DerivedReadIndexes::sort_settings_for_fiscal_year(&settings_vec);
+        let mut fy = FiscalYearConfig::from_settings(&sorted_settings);
         fy.apply_billing_rules(&rules_vec);
+        let (
+            active_fy_by_tenant,
+            unscoped_active_fy,
+            default_active_fy,
+            fy_config_by_tenant,
+            unscoped_fy_config,
+        ) = DerivedReadIndexes::build_tenant_fiscal_year_indexes(&settings_vec, &rules_vec);
         let (settings_by_tenant, default_settings) =
             build_tenant_settings_map(settings_vec.iter().copied());
         self.settings_cache = Some(Arc::clone(&default_settings));
@@ -1845,6 +1910,11 @@ impl Cache {
 
         let next_derived = DerivedReadIndexes {
             fy_config: fy,
+            active_fy_by_tenant,
+            unscoped_active_fy,
+            default_active_fy,
+            fy_config_by_tenant,
+            unscoped_fy_config,
             settings_by_tenant,
             default_settings,
             category_lookup: Arc::new(self.report_index.category_lookup.clone()),
@@ -2113,10 +2183,28 @@ impl Cache {
         let dir_users = self.collect_directory_users();
 
         if self.settings_dirty {
+            let rules_vec: Vec<&DatabaseResource> = self
+                .cache
+                .get(&ResourceName::BillingRuleResource)
+                .into_iter()
+                .flat_map(|m| m.values())
+                .collect();
             let (s_map, d_set) = build_tenant_settings_map(settings_vec.iter().copied());
             self.settings_cache = Some(Arc::clone(&d_set));
             next.settings_by_tenant = s_map;
             next.default_settings = d_set;
+            let (
+                active_fy_by_tenant,
+                unscoped_active_fy,
+                default_active_fy,
+                fy_config_by_tenant,
+                unscoped_fy_config,
+            ) = DerivedReadIndexes::build_tenant_fiscal_year_indexes(&settings_vec, &rules_vec);
+            next.active_fy_by_tenant = active_fy_by_tenant;
+            next.unscoped_active_fy = unscoped_active_fy;
+            next.default_active_fy = default_active_fy;
+            next.fy_config_by_tenant = fy_config_by_tenant;
+            next.unscoped_fy_config = unscoped_fy_config;
         }
         if self.users_dirty {
             next.user_directory = Arc::new(UserDirectory::from_resources(
@@ -2218,6 +2306,18 @@ impl Cache {
             self.settings_cache = Some(Arc::clone(&d_set));
             next.settings_by_tenant = s_map;
             next.default_settings = d_set;
+            let (
+                active_fy_by_tenant,
+                unscoped_active_fy,
+                default_active_fy,
+                fy_config_by_tenant,
+                unscoped_fy_config,
+            ) = DerivedReadIndexes::build_tenant_fiscal_year_indexes(&settings_vec, &rules_vec);
+            next.active_fy_by_tenant = active_fy_by_tenant;
+            next.unscoped_active_fy = unscoped_active_fy;
+            next.default_active_fy = default_active_fy;
+            next.fy_config_by_tenant = fy_config_by_tenant;
+            next.unscoped_fy_config = unscoped_fy_config;
         }
 
         if self.categories_dirty || self.dimensions_dirty {
@@ -2329,6 +2429,139 @@ impl Cache {
             )
             .unwrap_or_default(),
         )
+    }
+
+    fn compute_live_active_fy_for_branch(&self, branch: Option<&str>) -> PrecomputedActiveFiscalYear {
+        let settings_vec: Vec<&DatabaseResource> = self
+            .cache
+            .get(&ResourceName::SettingResource)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .collect();
+        let Some(branch_str) = branch.map(str::trim).filter(|s| !s.is_empty()) else {
+            return extract_active_fiscal_year_from_resources(settings_vec)
+                .map(|(y, _)| PrecomputedActiveFiscalYear::from_start_year(y))
+                .unwrap_or_default();
+        };
+        let requested_slugs: HashSet<String> = split_sangh_branches(branch_str)
+            .into_iter()
+            .map(|t| normalize_tenant_slug(&t))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut tenant_rows: Vec<&DatabaseResource> = Vec::new();
+        let mut unscoped_rows: Vec<&DatabaseResource> = Vec::new();
+        for res in settings_vec {
+            if let Some(sb) = extract_sangh_branch_from_resource(res) {
+                let matches = split_sangh_branches(&sb).into_iter().any(|t| {
+                    let slug = normalize_tenant_slug(&t);
+                    !slug.is_empty() && requested_slugs.contains(&slug)
+                });
+                if matches {
+                    tenant_rows.push(res);
+                }
+            } else {
+                unscoped_rows.push(res);
+            }
+        }
+        extract_active_fiscal_year_from_resources(tenant_rows)
+            .or_else(|| extract_active_fiscal_year_from_resources(unscoped_rows))
+            .map(|(y, _)| PrecomputedActiveFiscalYear::from_start_year(y))
+            .unwrap_or_default()
+    }
+
+    /// Returns the launch-precomputed active fiscal year for `branch` (or falls back to a
+    /// tenant-scoped live scan if `SettingResource` has pending dirty updates), defaulting to `2083/2084`.
+    pub fn active_fiscal_year_for_branch(&self, branch: Option<&str>) -> PrecomputedActiveFiscalYear {
+        if !self.settings_dirty {
+            return self.derived.load().active_fy_for_branch(branch);
+        }
+        self.compute_live_active_fy_for_branch(branch)
+    }
+
+    /// Returns the launch-precomputed active fiscal year for `ctx`, strictly isolated per tenant
+    /// scope and falling back to unscoped settings -> `2083/2084`.
+    pub fn active_fiscal_year_for_tenant(&self, ctx: &TenantContext) -> PrecomputedActiveFiscalYear {
+        if !self.settings_dirty {
+            return self.derived.load().active_fy_for_tenant(ctx);
+        }
+        if ctx.is_unrestricted_all_branches() {
+            return self.compute_live_active_fy_for_branch(None);
+        }
+        self.compute_live_active_fy_for_branch(ctx.sangh_branch())
+    }
+
+    /// Returns a tenant-scoped `FiscalYearConfig` (precomputed at launch in O(1) when clean).
+    pub fn fy_config_for_tenant(&self, ctx: &TenantContext) -> FiscalYearConfig {
+        if !self.settings_dirty && !self.bills_fy_dirty {
+            return self.derived.load().fy_config_for_tenant(ctx);
+        }
+        let settings_vec: Vec<&DatabaseResource> = self
+            .cache
+            .get(&ResourceName::SettingResource)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .collect();
+        let rules_vec: Vec<&DatabaseResource> = self
+            .cache
+            .get(&ResourceName::BillingRuleResource)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .collect();
+        let sorted_settings = DerivedReadIndexes::sort_settings_for_fiscal_year(&settings_vec);
+        let mut sorted_rules = rules_vec;
+        sorted_rules.sort_by_key(|r| r.id.unwrap_or(0));
+
+        if ctx.is_unrestricted_all_branches() {
+            let mut cfg = FiscalYearConfig::from_settings(&sorted_settings);
+            cfg.apply_billing_rules(&sorted_rules);
+            return cfg;
+        }
+
+        let mut tenant_settings: Vec<&DatabaseResource> = Vec::new();
+        let mut unscoped_settings: Vec<&DatabaseResource> = Vec::new();
+        for res in sorted_settings {
+            if extract_sangh_branch_from_resource(res).is_none() {
+                unscoped_settings.push(res);
+            } else if ctx.allows_resource(res) {
+                tenant_settings.push(res);
+            }
+        }
+        tenant_settings.extend(unscoped_settings);
+
+        let filtered_rules: Vec<&DatabaseResource> = sorted_rules
+            .into_iter()
+            .filter(|r| extract_sangh_branch_from_resource(r).is_none() || ctx.allows_resource(r))
+            .collect();
+
+        let mut cfg = FiscalYearConfig::from_settings(&tenant_settings);
+        cfg.apply_billing_rules(&filtered_rules);
+        cfg
+    }
+
+    /// Returns `(global_default_full_fy, map_of_tenant_slug_to_full_fy)` from the precomputed index.
+    pub fn precomputed_tenant_active_fiscal_years(&self) -> (String, HashMap<String, String>) {
+        if !self.settings_dirty {
+            let d = self.derived.load();
+            let by_tenant = d
+                .active_fy_by_tenant
+                .iter()
+                .map(|(k, v)| (k.clone(), v.full.clone()))
+                .collect();
+            return (d.default_active_fy.full.clone(), by_tenant);
+        }
+        let settings_vec: Vec<&DatabaseResource> = self
+            .cache
+            .get(&ResourceName::SettingResource)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .collect();
+        let (active_fy_by_tenant, _, default_active_fy, _, _) =
+            DerivedReadIndexes::build_tenant_fiscal_year_indexes(&settings_vec, &[]);
+        let by_tenant = active_fy_by_tenant
+            .into_iter()
+            .map(|(k, v)| (k, v.full))
+            .collect();
+        (default_active_fy.full, by_tenant)
     }
 
     pub fn cached_settings_ref(&self) -> Arc<AppSettings> {
@@ -3334,5 +3567,122 @@ mod tests {
             cache.resource_version(ResourceName::VehicleResource),
             ver_before + 1
         );
+    }
+
+    #[test]
+    fn test_precomputed_tenant_active_fiscal_years_and_dirty_refresh() {
+        let mut cache = Cache::new();
+        // Empty cache falls back to 2083/2084 across all scopes.
+        let empty_fy = cache.active_fiscal_year_for_tenant(&TenantContext::SuperAdmin);
+        assert_eq!(empty_fy.start_year, 2083);
+        assert_eq!(empty_fy.full, "2083/2084");
+        assert_eq!(empty_fy.short, "2083/84");
+
+        // Seed Tenant A = 2084/2085, Tenant B = 2082/2083, Tenant C has no SettingResource.
+        cache.write(
+            ResourceName::SettingResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghBranch": "Alpha Sthaniya",
+                    "fiscalYear": { "activeFiscalYears": ["2084/2085"] }
+                })),
+                external_content: None,
+                sangh_branch: Some("Alpha Sthaniya".into()),
+            },
+        );
+        cache.write(
+            ResourceName::SettingResource,
+            2,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghBranch": "Beta Sthaniya",
+                    "fiscalYear": { "activeFiscalYears": ["2082/2083"] }
+                })),
+                external_content: None,
+                sangh_branch: Some("Beta Sthaniya".into()),
+            },
+        );
+
+        let alpha_ctx = TenantContext::tenant("Alpha Sthaniya");
+        let beta_ctx = TenantContext::tenant("Beta Sthaniya");
+        let gamma_ctx = TenantContext::tenant("Gamma Sthaniya");
+
+        // Even while settings_dirty is true, helpers isolate tenants and default Gamma to 2083/2084.
+        assert_eq!(cache.active_fiscal_year_for_tenant(&alpha_ctx).full, "2084/2085");
+        assert_eq!(cache.active_fiscal_year_for_tenant(&beta_ctx).full, "2082/2083");
+        assert_eq!(cache.active_fiscal_year_for_tenant(&gamma_ctx).full, "2083/2084");
+
+        // Launch-style precomputation via rebuild_derived_indexes populates ArcSwap indexes.
+        cache.rebuild_derived_indexes();
+        let (_, by_tenant) = cache.precomputed_tenant_active_fiscal_years();
+        assert_eq!(by_tenant.get("alpha-sthaniya").map(String::as_str), Some("2084/2085"));
+        assert_eq!(by_tenant.get("beta-sthaniya").map(String::as_str), Some("2082/2083"));
+        assert!(!by_tenant.contains_key("gamma-sthaniya"));
+
+        assert_eq!(cache.active_fiscal_year_for_tenant(&alpha_ctx).short, "2084/85");
+        assert_eq!(cache.active_fiscal_year_for_tenant(&beta_ctx).short, "2082/83");
+        assert_eq!(cache.active_fiscal_year_for_tenant(&gamma_ctx).short, "2083/84");
+
+        assert_eq!(
+            cache.fy_config_for_tenant(&alpha_ctx).default_or_fallback(),
+            "2084/2085"
+        );
+        assert_eq!(
+            cache.fy_config_for_tenant(&beta_ctx).default_or_fallback(),
+            "2082/2083"
+        );
+        assert_eq!(
+            cache.fy_config_for_tenant(&gamma_ctx).default_or_fallback(),
+            "2083/2084"
+        );
+
+        // Mutating Alpha's SettingResource updates immediately while dirty and after incremental refresh.
+        cache.write(
+            ResourceName::SettingResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghBranch": "Alpha Sthaniya",
+                    "fiscalYear": { "activeFiscalYears": ["2085/2086"] }
+                })),
+                external_content: None,
+                sangh_branch: Some("Alpha Sthaniya".into()),
+            },
+        );
+        assert_eq!(cache.active_fiscal_year_for_tenant(&alpha_ctx).full, "2085/2086");
+        cache.ensure_branches_and_settings_fresh();
+        assert_eq!(cache.active_fiscal_year_for_tenant(&alpha_ctx).full, "2085/2086");
+        assert_eq!(cache.active_fiscal_year_for_tenant(&beta_ctx).full, "2082/2083");
+        assert_eq!(cache.active_fiscal_year_for_tenant(&gamma_ctx).full, "2083/2084");
+
+        // Adding an unscoped fallback setting acts as fallback for Gamma without overriding Alpha or Beta.
+        cache.write(
+            ResourceName::SettingResource,
+            3,
+            DatabaseResource {
+                id: Some(3),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "fiscalYear": { "currentFiscalYear": "2083/84" }
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        cache.ensure_reports_fresh();
+        assert_eq!(cache.active_fiscal_year_for_tenant(&alpha_ctx).full, "2085/2086");
+        assert_eq!(cache.active_fiscal_year_for_tenant(&beta_ctx).full, "2082/2083");
+        assert_eq!(cache.active_fiscal_year_for_tenant(&gamma_ctx).full, "2083/2084");
     }
 }

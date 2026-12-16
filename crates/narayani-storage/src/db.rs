@@ -412,6 +412,13 @@ pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String
              PRIMARY KEY (tenant_slug, vehicle_key),\
              UNIQUE (sangh_code, branch_code, seq),\
              UNIQUE (member_number)\
+         );\
+         CREATE TABLE IF NOT EXISTS bill_receipt_sequences (\
+             tenant_slug TEXT NOT NULL,\
+             branch_code TEXT NOT NULL,\
+             billing_entity_id TEXT NOT NULL,\
+             last_seq INTEGER NOT NULL DEFAULT 0,\
+             PRIMARY KEY (tenant_slug, branch_code, billing_entity_id)\
          );"
             .to_string(),
     );
@@ -2176,6 +2183,42 @@ impl Database {
         conn.finish(out_res).await
     }
 
+    pub async fn next_bill_receipt_sequence(
+        &self,
+        tenant_slug: &str,
+        branch_code: &str,
+        billing_entity_id: &str,
+        floor_seq: i32,
+    ) -> Result<i32, DbError> {
+        let t_slug = tenant_slug.trim().to_ascii_lowercase();
+        let b_key = branch_code.trim().to_ascii_uppercase();
+        let e_raw = billing_entity_id.trim();
+        let e_key = if e_raw.is_empty() {
+            "DEFAULT".to_string()
+        } else {
+            e_raw.to_ascii_uppercase()
+        };
+        let floor = floor_seq.max(0);
+
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let res: Result<i32, tokio_postgres::Error> = async {
+            let row = conn
+                .client()
+                .query_one(
+                    "INSERT INTO bill_receipt_sequences (tenant_slug, branch_code, billing_entity_id, last_seq) \
+                     VALUES ($1, $2, $3, $4::int4 + 1) \
+                     ON CONFLICT (tenant_slug, branch_code, billing_entity_id) \
+                     DO UPDATE SET last_seq = GREATEST(bill_receipt_sequences.last_seq, $4::int4) + 1 \
+                     RETURNING last_seq;",
+                    &[&t_slug, &b_key, &e_key, &floor],
+                )
+                .await?;
+            Ok(row.get(0))
+        }
+        .await;
+        conn.finish(res).await
+    }
+
     pub async fn rekey_member_number_assignment(
         &self,
         tenant_slug: &str,
@@ -2262,6 +2305,7 @@ mod tests {
         assert!(joined.contains("idx_settingresource_sangh_code_unique"));
         assert!(joined.contains("member_number_sequences"));
         assert!(joined.contains("member_number_assignments"));
+        assert!(joined.contains("bill_receipt_sequences"));
         assert!(joined.contains("idx_userresource_tenant_email_unique"));
     }
 

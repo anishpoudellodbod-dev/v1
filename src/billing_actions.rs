@@ -364,90 +364,16 @@ fn get_pdf_broker() -> &'static Arc<PdfPubSubBroker> {
     })
 }
 
+fn resolve_selected_fiscal_year_for_branch_from_cache(
+    cache: &crate::cache::Cache,
+    branch: Option<&str>,
+) -> String {
+    cache.active_fiscal_year_for_branch(branch).full
+}
+
+#[allow(dead_code)]
 fn resolve_selected_fiscal_year_from_cache(cache: &crate::cache::Cache) -> String {
-    if let Some(app_settings) = crate::settings::load_settings_from_cache(cache) {
-        if let Some(fy) = app_settings
-            .fiscal_year
-            .active_fiscal_years
-            .iter()
-            .map(|s| s.trim())
-            .find(|s| !s.is_empty() && narayani_date::parse_fiscal_year_start(s).is_some())
-        {
-            return fy.to_string();
-        }
-    }
-
-    if let Ok(settings_res) = cache.read_all(ResourceName::SettingResource) {
-        let mut sorted: Vec<&DatabaseResource> = settings_res;
-        sorted.sort_by_key(|r| std::cmp::Reverse(r.id.unwrap_or(0)));
-        for res in sorted {
-            let Some(inner) = res.inner_content.as_ref() else {
-                continue;
-            };
-            if let Some(fy_obj) = inner.get("fiscalYear").and_then(Value::as_object) {
-                for key in ["selectedFiscalYear", "currentFiscalYear", "activeFiscalYear"] {
-                    if let Some(s) = fy_obj.get(key).and_then(Value::as_str).map(str::trim) {
-                        if !s.is_empty() && narayani_date::parse_fiscal_year_start(s).is_some() {
-                            return s.to_string();
-                        }
-                    }
-                }
-                if let Some(years) = fy_obj.get("years").and_then(Value::as_array) {
-                    for entry in years {
-                        let is_active = entry.get("isCurrent").and_then(Value::as_bool) == Some(true)
-                            || entry.get("isActive").and_then(Value::as_bool) == Some(true)
-                            || entry
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .is_some_and(|st| st.trim().eq_ignore_ascii_case("ACTIVE"));
-                        if is_active {
-                            for k in ["fiscalYear", "code", "label", "name"] {
-                                if let Some(s) = entry.get(k).and_then(Value::as_str).map(str::trim)
-                                {
-                                    if !s.is_empty()
-                                        && narayani_date::parse_fiscal_year_start(s).is_some()
-                                    {
-                                        return s.to_string();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(years) = inner.get("fiscalYears").and_then(Value::as_array) {
-                for entry in years {
-                    let is_active = entry.get("isCurrent").and_then(Value::as_bool) == Some(true)
-                        || entry.get("isActive").and_then(Value::as_bool) == Some(true)
-                        || entry
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .is_some_and(|st| st.trim().eq_ignore_ascii_case("ACTIVE"));
-                    if is_active {
-                        for k in ["fiscalYear", "code", "label", "name"] {
-                            if let Some(s) = entry.get(k).and_then(Value::as_str).map(str::trim) {
-                                if !s.is_empty()
-                                    && narayani_date::parse_fiscal_year_start(s).is_some()
-                                {
-                                    return s.to_string();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            for key in ["selectedFiscalYear", "currentFiscalYear", "activeFiscalYear"] {
-                if let Some(s) = inner.get(key).and_then(Value::as_str).map(str::trim) {
-                    if !s.is_empty() && narayani_date::parse_fiscal_year_start(s).is_some() {
-                        return s.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    let cur = crate::settings::current_bs_fiscal_year_start_year();
-    format!("{}/{}", cur, cur + 1)
+    resolve_selected_fiscal_year_for_branch_from_cache(cache, None)
 }
 
 fn get_idempotency_store() -> &'static narayani_billing::IdempotencyCache<SubmitVehiclePaymentRequest, VehiclePaymentResult> {
@@ -458,6 +384,398 @@ fn get_reconciliation_store() -> &'static RwLock<HashMap<String, Vec<VehiclePaym
     RECONCILIATION_STORE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+
+fn normalize_bill_counter_tenant_slug(res: &DatabaseResource) -> String {
+    narayani_core::extract_sangh_branch_from_resource(res)
+        .and_then(|sb| {
+            narayani_core::primary_sangh_branch(&sb)
+                .map(|p| narayani_core::normalize_tenant_slug(&p))
+                .or_else(|| Some(narayani_core::normalize_tenant_slug(&sb)))
+        })
+        .unwrap_or_default()
+}
+
+fn counter_branch_fields_from_inner(inner: &Value) -> (String, String, String) {
+    let mut b_id = narayani_core::extract_string_or_int(
+        inner.get("branchId").or_else(|| inner.get("branch_id")),
+    )
+    .unwrap_or_default();
+    let mut b_code = inner
+        .get("BranchCode")
+        .or_else(|| inner.get("branchCode"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let mut b_name = inner
+        .get("branchName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+
+    if let Some(b_str) = inner.get("branch").and_then(Value::as_str) {
+        if b_name.is_empty() {
+            b_name = b_str.trim().to_string();
+        }
+    } else if let Some(b_obj) = inner.get("branch").and_then(Value::as_object) {
+        if b_id.is_empty() {
+            b_id = narayani_core::extract_string_or_int(
+                b_obj.get("id").or_else(|| b_obj.get("branchId")),
+            )
+            .unwrap_or_default();
+        }
+        if b_code.is_empty() {
+            b_code = b_obj
+                .get("BranchCode")
+                .or_else(|| b_obj.get("branchCode"))
+                .or_else(|| b_obj.get("code"))
+                .or_else(|| b_obj.get("codeNumber"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+        }
+        if b_name.is_empty() {
+            b_name = b_obj
+                .get("name")
+                .or_else(|| b_obj.get("branchName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+        }
+    }
+    (b_id, b_code, b_name)
+}
+
+fn find_matching_branch_for_bill<'a>(
+    cache: &'a crate::cache::Cache,
+    tenant_slug: &str,
+    b_id: &str,
+    b_code: &str,
+    b_name: &str,
+) -> Option<&'a DatabaseResource> {
+    if b_id.is_empty() && b_code.is_empty() && b_name.is_empty() {
+        return None;
+    }
+    let map = cache.cache.get(&ResourceName::BranchResource)?;
+    let mut best: Option<(u8, i32, &DatabaseResource)> = None;
+    for res in map.values() {
+        let Some(inner) = res.inner_content.as_ref() else {
+            continue;
+        };
+        let res_slug = normalize_bill_counter_tenant_slug(res);
+        let tenant_rank = if tenant_slug.is_empty() {
+            if res_slug.is_empty() { 2 } else { 1 }
+        } else if res_slug == tenant_slug {
+            2
+        } else if res_slug.is_empty() {
+            1
+        } else {
+            continue;
+        };
+
+        let id_match = !b_id.is_empty()
+            && (res.id.is_some_and(|i| i.to_string() == b_id)
+                || narayani_core::extract_string_or_int(inner.get("id"))
+                    .is_some_and(|i| i == b_id));
+        let code_match = !b_code.is_empty()
+            && narayani_core::extract_branch_code(inner)
+                .is_some_and(|c| c.eq_ignore_ascii_case(b_code));
+        let name_match = !b_name.is_empty()
+            && narayani_core::extract_branch_name(inner)
+                .is_some_and(|n| n.eq_ignore_ascii_case(b_name));
+
+        let field_rank = if id_match {
+            3
+        } else if code_match {
+            2
+        } else if name_match {
+            1
+        } else {
+            continue;
+        };
+
+        let score = tenant_rank * 10 + field_rank;
+        let rid = res.id.unwrap_or(i32::MAX);
+        if best
+            .as_ref()
+            .is_none_or(|(bs, bid, _)| score > *bs || (score == *bs && rid < *bid))
+        {
+            best = Some((score, rid, res));
+        }
+    }
+    best.map(|(_, _, r)| r)
+}
+
+fn resolve_bill_branch_code_from_cache(
+    cache: &crate::cache::Cache,
+    tenant_slug: &str,
+    inner: &Value,
+) -> (String, Option<DatabaseResource>) {
+    let (b_id, b_code, b_name) = counter_branch_fields_from_inner(inner);
+    let matched = find_matching_branch_for_bill(cache, tenant_slug, &b_id, &b_code, &b_name);
+    let resolved_code = if !b_code.is_empty() {
+        b_code
+    } else {
+        matched
+            .and_then(|r| r.inner_content.as_ref())
+            .and_then(narayani_core::extract_branch_code)
+            .unwrap_or_default()
+    };
+    (resolved_code, matched.cloned())
+}
+
+fn resolve_bill_billing_entity_id_from_cache(
+    cache: &crate::cache::Cache,
+    tenant_slug: &str,
+    inner: &Value,
+    matched_branch: Option<&DatabaseResource>,
+) -> String {
+    if let Some(id) = narayani_core::extract_string_or_int(
+        inner
+            .get("billingEntityId")
+            .or_else(|| inner.get("billing_entity_id")),
+    ) {
+        return id;
+    }
+    if let Some(be) = inner.get("billingEntity").or_else(|| inner.get("billing_entity")) {
+        if let Some(id) = be
+            .as_object()
+            .and_then(|o| narayani_core::extract_string_or_int(o.get("id").or_else(|| o.get("billingEntityId"))))
+            .or_else(|| be.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+        {
+            return id;
+        }
+    }
+    if let Some(items) = inner.get("items").and_then(Value::as_array) {
+        for item in items {
+            if let Some(id) = narayani_core::extract_string_or_int(
+                item.get("billingEntityId")
+                    .or_else(|| item.get("billing_entity_id")),
+            ) {
+                return id;
+            }
+        }
+        if let Some(rules_map) = cache.cache.get(&ResourceName::BillingRuleResource) {
+            for item in items {
+                let Some(rule_id) = narayani_core::extract_string_or_int(
+                    item.get("ruleId")
+                        .or_else(|| item.get("billingRuleId"))
+                        .or_else(|| item.get("rule_id")),
+                ) else {
+                    continue;
+                };
+                for rule in rules_map.values() {
+                    let res_slug = normalize_bill_counter_tenant_slug(rule);
+                    if !tenant_slug.is_empty() && !res_slug.is_empty() && res_slug != tenant_slug {
+                        continue;
+                    }
+                    let Some(r_inner) = rule.inner_content.as_ref() else {
+                        continue;
+                    };
+                    let matches_rule = rule.id.is_some_and(|i| i.to_string() == rule_id)
+                        || narayani_core::extract_string_or_int(r_inner.get("id"))
+                            .is_some_and(|i| i == rule_id);
+                    if matches_rule {
+                        if let Some(be_id) = narayani_core::extract_string_or_int(
+                            r_inner
+                                .get("billingEntityId")
+                                .or_else(|| r_inner.get("billing_entity_id")),
+                        ) {
+                            return be_id;
+                        }
+                    }
+                }
+            }
+        }
+        for item in items {
+            if let Some(be) = item.get("billingEntity") {
+                if let Some(id) = be
+                    .as_object()
+                    .and_then(|o| narayani_core::extract_string_or_int(o.get("id").or_else(|| o.get("billingEntityId"))))
+                    .or_else(|| be.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                {
+                    return id;
+                }
+            }
+        }
+    }
+    if let Some(b_inner) = matched_branch.and_then(|b| b.inner_content.as_ref()) {
+        if let Some(arr) = b_inner
+            .get("billingEntityIds")
+            .or_else(|| b_inner.get("billing_entity_ids"))
+            .and_then(Value::as_array)
+        {
+            for v in arr {
+                if let Some(id) = narayani_core::extract_string_or_int(Some(v)) {
+                    return id;
+                }
+            }
+        }
+    }
+    if let Some(entities_map) = cache.cache.get(&ResourceName::BillingEntityResource) {
+        let mut best: Option<(u8, bool, i32, String)> = None;
+        for res in entities_map.values() {
+            let Some(e_inner) = res.inner_content.as_ref() else {
+                continue;
+            };
+            let res_slug = normalize_bill_counter_tenant_slug(res);
+            let tenant_rank = if tenant_slug.is_empty() {
+                if res_slug.is_empty() { 2 } else { 1 }
+            } else if res_slug == tenant_slug {
+                2
+            } else if res_slug.is_empty() {
+                1
+            } else {
+                continue;
+            };
+            let is_default = e_inner
+                .get("Default")
+                .or_else(|| e_inner.get("default"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let eid = narayani_core::extract_string_or_int(e_inner.get("id"))
+                .or_else(|| res.id.map(|i| i.to_string()))
+                .unwrap_or_default();
+            if eid.is_empty() {
+                continue;
+            }
+            let rid = res.id.unwrap_or(i32::MAX);
+            if best.as_ref().is_none_or(|(bt, bd, bid, _)| {
+                (tenant_rank, is_default, std::cmp::Reverse(rid))
+                    > (*bt, *bd, std::cmp::Reverse(*bid))
+            }) {
+                best = Some((tenant_rank, is_default, rid, eid));
+            }
+        }
+        if let Some((_, _, _, eid)) = best {
+            return eid;
+        }
+    }
+    "DEFAULT".to_string()
+}
+
+fn parse_receipt_seq_for_branch(receipt_num: &str, branch_code: &str) -> Option<i32> {
+    let (pfx, num_part) = receipt_num.trim().rsplit_once('.')?;
+    if !pfx.trim().eq_ignore_ascii_case(branch_code.trim()) {
+        return None;
+    }
+    num_part.trim().parse::<i32>().ok().filter(|&n| n > 0)
+}
+
+/// Assigns a server-generated `receiptNumber` formatted as `{branchCode}.{seq}` scoped to
+/// `(tenant, branch, billingEntity)`, ensuring new branches and distinct billing entities start at `1`.
+pub(crate) async fn assign_server_bill_receipt_number(
+    s_data: &ServerData,
+    resource: &mut DatabaseResource,
+) -> Option<String> {
+    let tenant_slug = normalize_bill_counter_tenant_slug(resource);
+    let (branch_code_display, billing_entity_id, floor_seq) = {
+        let inner = resource.inner_content.as_ref()?;
+        if inner.is_null() {
+            return None;
+        }
+        let cache = s_data.cache.read().await;
+        let (branch_code_display, matched_branch) =
+            resolve_bill_branch_code_from_cache(&cache, &tenant_slug, inner);
+        if branch_code_display.is_empty() {
+            return None;
+        }
+        let billing_entity_id = resolve_bill_billing_entity_id_from_cache(
+            &cache,
+            &tenant_slug,
+            inner,
+            matched_branch.as_ref(),
+        );
+        let branch_key_upper = branch_code_display.to_ascii_uppercase();
+        let entity_key_upper = billing_entity_id.to_ascii_uppercase();
+
+        let mut floor_seq = cache
+            .bill_receipt_sequences
+            .get(&(
+                tenant_slug.clone(),
+                branch_key_upper.clone(),
+                entity_key_upper.clone(),
+            ))
+            .copied()
+            .unwrap_or(0);
+
+        if let Some(bills_map) = cache.cache.get(&ResourceName::BillResource) {
+            for bill in bills_map.values() {
+                let Some(b_inner) = bill.inner_content.as_ref() else {
+                    continue;
+                };
+                if normalize_bill_counter_tenant_slug(bill) != tenant_slug {
+                    continue;
+                }
+                let (b_code, b_branch_match) =
+                    resolve_bill_branch_code_from_cache(&cache, &tenant_slug, b_inner);
+                if !b_code.eq_ignore_ascii_case(&branch_code_display) {
+                    continue;
+                }
+                let b_entity = resolve_bill_billing_entity_id_from_cache(
+                    &cache,
+                    &tenant_slug,
+                    b_inner,
+                    b_branch_match.as_ref(),
+                );
+                if !b_entity.eq_ignore_ascii_case(&billing_entity_id) {
+                    continue;
+                }
+                let raw_rcp = b_inner
+                    .get("receiptNumber")
+                    .or_else(|| b_inner.get("billNumber"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(seq) = parse_receipt_seq_for_branch(raw_rcp, &branch_code_display) {
+                    if seq > floor_seq {
+                        floor_seq = seq;
+                    }
+                }
+            }
+        }
+        (branch_code_display, billing_entity_id, floor_seq)
+    };
+
+    let next_seq = match s_data
+        .db
+        .next_bill_receipt_sequence(&tenant_slug, &branch_code_display, &billing_entity_id, floor_seq)
+        .await
+    {
+        Ok(seq) => {
+            s_data.cache.write().await.record_bill_receipt_sequence(
+                &tenant_slug,
+                &branch_code_display,
+                &billing_entity_id,
+                seq,
+            );
+            seq
+        }
+        Err(_) => s_data
+            .cache
+            .write()
+            .await
+            .next_bill_receipt_sequence_in_memory(
+                &tenant_slug,
+                &branch_code_display,
+                &billing_entity_id,
+                floor_seq,
+            ),
+    };
+
+    let receipt_number = format!("{branch_code_display}.{next_seq}");
+    if let Some(ref mut inner) = resource.inner_content {
+        if let Some(map) = inner.as_object_mut() {
+            map.insert(
+                "receiptNumber".to_string(),
+                Value::String(receipt_number.clone()),
+            );
+        }
+    }
+    Some(receipt_number)
+}
 
 fn get_next_receipt_number() -> String {
     let counter = RECEIPT_COUNTER.get_or_init(|| {
@@ -786,7 +1104,7 @@ async fn resolve_single_vehicle_billing_details(
         let default_sangh = crate::settings::resolve_tqms_sangh_branch_from_cache(&cache)
             .unwrap_or_else(|| REQUIRED_STHANIYA_BRANCH.to_string());
         let has_sangh_rules = has_billing_rule_for_sangh(&cache, requested_branch, &default_sangh);
-        let selected_fy = resolve_selected_fiscal_year_from_cache(&cache);
+        let selected_fy = resolve_selected_fiscal_year_for_branch_from_cache(&cache, Some(requested_branch));
 
         let vehicles_map = cache.cache.get(&ResourceName::VehicleResource);
 
@@ -1919,11 +2237,11 @@ pub async fn submit_vehicle_payment(
         }
     }
 
-    let fiscal_year_id = payload
+    let explicit_fiscal_year_id = payload
         .selected_fees
         .first()
-        .map(|f| f.fiscal_year.as_str())
-        .unwrap_or("2083/84");
+        .map(|f| f.fiscal_year.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     // Attempt to resolve vehicle, validate sanghBranch, and check for duplicate bill in a single scoped lock
     let req_branch = payload
@@ -1970,11 +2288,24 @@ pub async fn submit_vehicle_payment(
         duplicate_bill_id,
         sequence_violations,
         esewa_branch_json,
+        resolved_default_fy_short,
     ) = {
         let cache = s_data.cache.read().await;
         match resolve_and_validate_cached_vehicle_branch(&cache, q_id, &q_norm, req_branch) {
-            Err(_) => (true, None, None, None, None, Value::Null),
+            Err(_) => (
+                true,
+                None,
+                None,
+                None,
+                None,
+                Value::Null,
+                cache.active_fiscal_year_for_branch(req_branch).short,
+            ),
             Ok((matched_vehicle, resolved_branch)) => {
+                let effective_branch_for_fy = req_branch.or(resolved_branch.as_deref());
+                let precomputed_fy_short = cache
+                    .active_fiscal_year_for_branch(effective_branch_for_fy)
+                    .short;
                 let resolved_meta = matched_vehicle
                     .and_then(|v_res| v_res.inner_content.as_ref())
                     .map(|v_inner| {
@@ -2088,10 +2419,12 @@ pub async fn submit_vehicle_payment(
                     dup_id,
                     seq_err,
                     esewa_branch_json,
+                    precomputed_fy_short,
                 )
             }
         }
     };
+    let fiscal_year_id = explicit_fiscal_year_id.unwrap_or(resolved_default_fy_short);
 
     if branch_unavailable {
         record_lodbod_audit_and_log(LodbodAuditRecord {
@@ -3208,10 +3541,14 @@ pub async fn create_bill(
 
                         if let Some(ref fy) = bill_fy_str {
                             if crate::dashboard_statistics::parse_fiscal_year_start(fy).is_some() {
+                                let bill_branch = extract_bill_sangh_branch(candidate_inner);
+                                let current_start = cache
+                                    .active_fiscal_year_for_branch(bill_branch.as_deref())
+                                    .start_year;
                                 let fy_access = crate::settings::check_fiscal_year_billing_access(
                                     &app_settings.fiscal_year,
                                     fy,
-                                    crate::settings::current_bs_fiscal_year_start_year(),
+                                    current_start,
                                 );
                                 if !fy_access.allowed {
                                     rule_err = Some(CreateBillRuleError::FiscalYearDenied(fy_access));
@@ -3453,6 +3790,8 @@ pub async fn create_bill(
         }
     }
 
+    let _ = assign_server_bill_receipt_number(&s_data, &mut resource).await;
+
     let id = match s_data.db.create_resource(ResourceName::BillResource, &resource).await {
         Ok(id) => id,
         Err(err) => {
@@ -3590,10 +3929,16 @@ pub async fn modify_bill(
                     .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()));
                 if let Some(fy) = fy_str {
                     if crate::dashboard_statistics::parse_fiscal_year_start(fy).is_some() {
+                        let bill_branch = req_branch
+                            .as_deref()
+                            .or_else(|| b_res.as_ref().ok().and_then(|o| o.as_deref()));
+                        let current_start = cache
+                            .active_fiscal_year_for_branch(bill_branch)
+                            .start_year;
                         let access = crate::settings::check_fiscal_year_billing_access(
                             &app_settings.fiscal_year,
                             fy,
-                            crate::settings::current_bs_fiscal_year_start_year(),
+                            current_start,
                         );
                         if !access.allowed {
                             fy_err = Some(access);
@@ -3692,6 +4037,7 @@ pub async fn modify_bill(
     if let Some(ref mut inner) = new_resource.inner_content {
         inner["supersedesBillId"] = Value::Number(old_id.into());
     }
+    let _ = assign_server_bill_receipt_number(&s_data, &mut new_resource).await;
 
     let new_id = match s_data.db.create_resource(ResourceName::BillResource, &new_resource).await {
         Ok(id) => id,
@@ -6080,9 +6426,14 @@ mod tests {
             let _ = server_io.flush().await;
 
             let mut next_id: i32 = 500;
+            let mut bill_seqs: HashMap<(Vec<u8>, Vec<u8>, Vec<u8>), i32> = HashMap::new();
             let mut stmt_returning: std::collections::HashMap<String, bool> =
                 std::collections::HashMap::new();
+            let mut stmt_bill_seq: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
             let mut portal_returning: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
+            let mut portal_bill_seq: std::collections::HashMap<String, Option<(Vec<u8>, Vec<u8>, Vec<u8>, i32)>> =
                 std::collections::HashMap::new();
             let mut resp_buf: Vec<u8> = Vec::new();
 
@@ -6116,7 +6467,8 @@ mod tests {
                         let mut pos = 0;
                         let stmt_name = read_cstr_local(&body, &mut pos);
                         let sql_str = read_cstr_local(&body, &mut pos);
-                        stmt_returning.insert(stmt_name, sql_str.contains("RETURNING"));
+                        stmt_returning.insert(stmt_name.clone(), sql_str.contains("RETURNING"));
+                        stmt_bill_seq.insert(stmt_name, sql_str.contains("bill_receipt_sequences"));
                         // ParseComplete ('1', len=4)
                         resp_buf.extend_from_slice(&[b'1', 0, 0, 0, 4]);
                     }
@@ -6124,8 +6476,27 @@ mod tests {
                         if body.first() == Some(&b'S') {
                             let mut pos = 1;
                             let stmt_name = read_cstr_local(&body, &mut pos);
+                            let is_bill_seq = stmt_bill_seq.get(&stmt_name).copied().unwrap_or(false);
                             let is_ret = stmt_returning.get(&stmt_name).copied().unwrap_or(false);
-                            if is_ret {
+                            if is_bill_seq {
+                                // ParameterDescription ('t', count=4, TEXT=25, TEXT=25, TEXT=25, INT4=23)
+                                resp_buf.extend_from_slice(&[
+                                    b't', 0, 0, 0, 22, 0, 4, 0, 0, 0, 25, 0, 0, 0, 25, 0, 0, 0,
+                                    25, 0, 0, 0, 23,
+                                ]);
+                                // RowDescription ('T', 1 field "last_seq\0", INT4=23, fmt=1 binary)
+                                let col_name = b"last_seq\0";
+                                let rd_len = (4 + 2 + col_name.len() + 18) as i32;
+                                resp_buf.push(b'T');
+                                resp_buf.extend_from_slice(&rd_len.to_be_bytes());
+                                resp_buf.extend_from_slice(&1u16.to_be_bytes());
+                                resp_buf.extend_from_slice(col_name);
+                                resp_buf.extend_from_slice(&[0u8; 6]);
+                                resp_buf.extend_from_slice(&23i32.to_be_bytes());
+                                resp_buf.extend_from_slice(&4i16.to_be_bytes());
+                                resp_buf.extend_from_slice(&(-1i32).to_be_bytes());
+                                resp_buf.extend_from_slice(&1i16.to_be_bytes());
+                            } else if is_ret {
                                 // ParameterDescription ('t', len=18, count=3, JSONB=3802, JSONB=3802, TEXT=25)
                                 resp_buf.extend_from_slice(&[
                                     b't', 0, 0, 0, 18, 0, 3, 0, 0, 0x0e, 0xda, 0, 0, 0x0e, 0xda,
@@ -6151,14 +6522,69 @@ mod tests {
                         let mut pos = 0;
                         let portal_name = read_cstr_local(&body, &mut pos);
                         let stmt_name = read_cstr_local(&body, &mut pos);
+                        let is_bill_seq = stmt_bill_seq.get(&stmt_name).copied().unwrap_or(false);
                         let is_ret = stmt_returning.get(&stmt_name).copied().unwrap_or(false);
-                        portal_returning.insert(portal_name, is_ret);
+                        portal_returning.insert(portal_name.clone(), is_ret);
+                        if is_bill_seq && pos + 2 <= body.len() {
+                            let fmt_cnt = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+                            pos += 2 + fmt_cnt * 2;
+                            let mut p_vecs: Vec<Vec<u8>> = Vec::new();
+                            if pos + 2 <= body.len() {
+                                let val_cnt =
+                                    u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+                                pos += 2;
+                                for _ in 0..val_cnt {
+                                    if pos + 4 > body.len() {
+                                        break;
+                                    }
+                                    let len = i32::from_be_bytes([
+                                        body[pos],
+                                        body[pos + 1],
+                                        body[pos + 2],
+                                        body[pos + 3],
+                                    ]);
+                                    pos += 4;
+                                    if len >= 0 && pos + (len as usize) <= body.len() {
+                                        p_vecs.push(body[pos..pos + (len as usize)].to_vec());
+                                        pos += len as usize;
+                                    } else {
+                                        p_vecs.push(Vec::new());
+                                    }
+                                }
+                            }
+                            let p0 = p_vecs.first().cloned().unwrap_or_default();
+                            let p1 = p_vecs.get(1).cloned().unwrap_or_default();
+                            let p2 = p_vecs.get(2).cloned().unwrap_or_default();
+                            let floor = p_vecs
+                                .get(3)
+                                .filter(|b| b.len() >= 4)
+                                .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                                .unwrap_or(0)
+                                .max(0);
+                            portal_bill_seq.insert(portal_name, Some((p0, p1, p2, floor)));
+                        } else {
+                            portal_bill_seq.insert(portal_name, None);
+                        }
                         // BindComplete ('2', len=4)
                         resp_buf.extend_from_slice(&[b'2', 0, 0, 0, 4]);
                     }
                     b'E' => {
                         let mut pos = 0;
                         let portal_name = read_cstr_local(&body, &mut pos);
+                        if let Some(Some((p0, p1, p2, floor))) =
+                            portal_bill_seq.get(&portal_name).cloned()
+                        {
+                            let entry = bill_seqs.entry((p0, p1, p2)).or_insert(0);
+                            let next = (*entry).max(floor) + 1;
+                            *entry = next;
+                            let val_bytes = next.to_be_bytes();
+                            resp_buf.extend_from_slice(&[
+                                b'D', 0, 0, 0, 14, 0, 1, 0, 0, 0, 4, val_bytes[0], val_bytes[1],
+                                val_bytes[2], val_bytes[3],
+                            ]);
+                            resp_buf.extend_from_slice(b"C\x00\x00\x00\x0fINSERT 0 1\0");
+                            continue;
+                        }
                         let is_ret = portal_returning.get(&portal_name).copied().unwrap_or(false);
                         if is_ret {
                             next_id += 1;
@@ -12746,5 +13172,445 @@ mod tests {
         )
         .await;
         assert_eq!(del_arch_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[actix_web::test]
+    async fn test_bill_receipt_counter_scoped_per_tenant_branch_and_billing_entity_using_mock_db() {
+        use crate::access::test_helpers::{create_mock_server_data_with_state, MockDbState};
+        use crate::roles::Roles;
+        use crate::auth::create_jwt_with_tenant_context;
+        use crate::middleware::AuthMiddleware;
+        use actix_web::{test as actix_test, App};
+        use serde_json::json;
+
+        let mut state = MockDbState::default();
+        let tenant_1 = "Loadboard sthaniya";
+        let tenant_2 = "Pokhara sangh";
+
+        // Settings for Tenant 1 & Tenant 2 (active FY 2083/84)
+        state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "schemaVersion": 1,
+                    "sanghCode": "LB",
+                    "sanghBranch": tenant_1,
+                    "fiscalYear": { "activeFiscalYears": ["2083/2084"] }
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_1.to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "schemaVersion": 1,
+                    "sanghCode": "PKR",
+                    "sanghBranch": tenant_2,
+                    "fiscalYear": { "activeFiscalYears": ["2083/2084"] }
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_2.to_string()),
+            },
+        );
+
+        // Branches: Tenant 1 has MAIN (id=1, entity 10), BR2 (id=2, entity 10), BR3 (id=3, entity 10).
+        // Tenant 2 also has MAIN (id=4, entity 10).
+        for (bid, code, name, entity_id, sangh) in [
+            (1, "MAIN", "Main Branch", 10, tenant_1),
+            (2, "BR2", "Second Branch", 10, tenant_1),
+            (3, "BR3", "Third Branch", 10, tenant_1),
+            (4, "MAIN", "Pokhara Main", 10, tenant_2),
+        ] {
+            state.seed(
+                ResourceName::BranchResource,
+                DatabaseResource {
+                    id: Some(bid),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(json!({
+                        "code": code,
+                        "name": name,
+                        "status": "ACTIVE",
+                        "sanghBranch": sangh,
+                        "billingEntityIds": [entity_id]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(sangh.to_string()),
+                },
+            );
+        }
+
+        // Seed vehicles in Tenant 1 & Tenant 2
+        for (db_id, vid, plate, sangh) in [
+            (1, 5001, "BA-1-KHA-5001", tenant_1),
+            (2, 5002, "BA-1-KHA-5002", tenant_1),
+            (3, 5003, "BA-1-KHA-5003", tenant_1),
+            (4, 6001, "GA-1-KHA-6001", tenant_2),
+        ] {
+            state.seed(
+                ResourceName::VehicleResource,
+                DatabaseResource {
+                    id: Some(db_id),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": vid,
+                        "VehicleNumber": plate,
+                        "NormalizedVehicleNumber": plate,
+                        "VehicleType": "Truck",
+                        "sanghBranch": sangh,
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Test Owner", "Phone": "9800000001", "SanghBranch": sangh }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(sangh.to_string()),
+                },
+            );
+        }
+
+        let (s_data, db_state) = create_mock_server_data_with_state(state).await;
+        s_data.cache.write().await.load_from_db(&s_data.db).await;
+
+        let admin_t1_tok = create_jwt_with_tenant_context(
+            "admin@loadboard.test",
+            &Roles::Admin,
+            Some(10),
+            Some("Admin".to_string()),
+            Some("loadboard-sthaniya".to_string()),
+            Some(tenant_1.to_string()),
+        )
+        .unwrap();
+        let admin_t2_tok = create_jwt_with_tenant_context(
+            "admin@pokhara.test",
+            &Roles::Admin,
+            Some(20),
+            Some("Admin".to_string()),
+            Some("pokhara-sangh".to_string()),
+            Some(tenant_2.to_string()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/bills").service(
+                        web::resource("/create")
+                            .route(web::post().to(create_bill))
+                            .wrap(AuthMiddleware::with_roles(&[
+                                Roles::User,
+                                Roles::Admin,
+                                Roles::Operator,
+                                Roles::SuperAdmin,
+                            ])),
+                    ),
+                )
+                .service(
+                    web::scope("/api/v1")
+                        .wrap(AuthMiddleware::with_roles(&[
+                            Roles::User,
+                            Roles::Admin,
+                            Roles::Operator,
+                            Roles::SuperAdmin,
+                        ]))
+                        .route(
+                            "/create/{resource_name}",
+                            web::post().to(crate::actions::write),
+                        ),
+                ),
+        )
+        .await;
+
+        let make_bill = |vid: &str, vnum: &str, sangh: &str, branch: Value, entity_id: &str, date: &str, client_rcp: Option<&str>| {
+            let mut inner = json!({
+                "sanghBranch": sangh,
+                "billingDate": date,
+                "fiscalYear": "2083/84",
+                "paymentMethod": "CASH",
+                "status": "PAID",
+                "total": 500,
+                "branch": branch,
+                "vehicle": { "id": vid, "vehicleNumber": vnum },
+                "items": [{ "title": "Renewal Fee", "amount": 500, "ruleId": "10", "billingEntityId": entity_id }]
+            });
+            if let Some(rcp) = client_rcp {
+                inner["receiptNumber"] = Value::String(rcp.to_string());
+            }
+            DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(inner),
+                external_content: None,
+                sangh_branch: Some(sangh.to_string()),
+            }
+        };
+
+        // 1. Tenant 1, Branch MAIN (id=1), BillingEntity 10 -> starts at MAIN.1, then MAIN.2 (even if client passed MAIN.999)
+        let r1 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_t1_tok}")))
+                .set_json(make_bill(
+                    "5001",
+                    "BA-1-KHA-5001",
+                    tenant_1,
+                    json!({ "id": "1", "name": "Main Branch", "BranchCode": "MAIN" }),
+                    "10",
+                    "2026-10-01",
+                    Some("MAIN.999"),
+                ))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r1.status(), StatusCode::CREATED);
+        let j1: Value = actix_test::read_body_json(r1).await;
+        assert_eq!(j1["inner_content"]["receiptNumber"], "MAIN.1");
+
+        let r2 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_t1_tok}")))
+                .set_json(make_bill(
+                    "5002",
+                    "BA-1-KHA-5002",
+                    tenant_1,
+                    json!({ "id": "1", "name": "Main Branch" }),
+                    "10",
+                    "2026-10-02",
+                    None,
+                ))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r2.status(), StatusCode::CREATED);
+        let j2: Value = actix_test::read_body_json(r2).await;
+        assert_eq!(j2["inner_content"]["receiptNumber"], "MAIN.2");
+
+        // 2. Duplicate bill is rejected -> must NOT burn counter (MAIN.3 stays unused)
+        let r_dup = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_t1_tok}")))
+                .set_json(make_bill(
+                    "5002",
+                    "BA-1-KHA-5002",
+                    tenant_1,
+                    json!({ "id": "1", "name": "Main Branch" }),
+                    "10",
+                    "2026-10-02",
+                    None,
+                ))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_dup.status(), StatusCode::CONFLICT);
+
+        // 3. New Branch BR2 in SAME Tenant 1 with SAME BillingEntity 10 -> starts fresh at BR2.1, BR2.2!
+        let r_br2_1 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_t1_tok}")))
+                .set_json(make_bill(
+                    "5001",
+                    "BA-1-KHA-5001",
+                    tenant_1,
+                    json!({ "id": "2", "name": "Second Branch", "BranchCode": "BR2" }),
+                    "10",
+                    "2026-10-03",
+                    None,
+                ))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_br2_1.status(), StatusCode::CREATED);
+        let j_br2_1: Value = actix_test::read_body_json(r_br2_1).await;
+        assert_eq!(j_br2_1["inner_content"]["receiptNumber"], "BR2.1");
+
+        // Also test generic POST /api/v1/create/BillResource continues BR2 Entity 10 at BR2.2
+        let r_br2_2 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/create/BillResource")
+                .insert_header(("Authorization", format!("Bearer {admin_t1_tok}")))
+                .set_json(make_bill(
+                    "5003",
+                    "BA-1-KHA-5003",
+                    tenant_1,
+                    json!({ "id": "2", "name": "Second Branch" }),
+                    "10",
+                    "2026-10-04",
+                    Some("WRONG.888"),
+                ))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_br2_2.status(), StatusCode::OK);
+        let j_br2_2: Value = actix_test::read_body_json(r_br2_2).await;
+        assert_eq!(j_br2_2["inner_content"]["receiptNumber"], "BR2.2");
+
+        // 4. Different BillingEntity (20) inside Tenant 1 Branch MAIN -> starts fresh at MAIN.1, MAIN.2!
+        let r_be20_1 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_t1_tok}")))
+                .set_json(make_bill(
+                    "5001",
+                    "BA-1-KHA-5001",
+                    tenant_1,
+                    json!({ "id": "1", "name": "Main Branch", "BranchCode": "MAIN" }),
+                    "20",
+                    "2026-10-05",
+                    None,
+                ))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_be20_1.status(), StatusCode::CREATED);
+        let j_be20_1: Value = actix_test::read_body_json(r_be20_1).await;
+        assert_eq!(j_be20_1["inner_content"]["receiptNumber"], "MAIN.1");
+
+        // 5. Tenant 2, SAME branch code MAIN & SAME BillingEntity 10 -> isolated, starts fresh at MAIN.1!
+        let r_t2 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_t2_tok}")))
+                .set_json(make_bill(
+                    "6001",
+                    "GA-1-KHA-6001",
+                    tenant_2,
+                    json!({ "id": "4", "name": "Pokhara Main", "BranchCode": "MAIN" }),
+                    "10",
+                    "2026-10-06",
+                    None,
+                ))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_t2.status(), StatusCode::CREATED);
+        let j_t2: Value = actix_test::read_body_json(r_t2).await;
+        assert_eq!(j_t2["inner_content"]["receiptNumber"], "MAIN.1");
+
+        // 6. Seed historical bill MAIN.50 in Tenant 1 Branch MAIN BillingEntity 10 -> next bill in
+        //    (Tenant 1, MAIN, 10) becomes MAIN.51, while a new branch BR3 in Tenant 1 starts at BR3.1!
+        {
+            let hist_bill = DatabaseResource {
+                id: Some(900),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "sanghBranch": tenant_1,
+                    "billingDate": "2026-10-07",
+                    "fiscalYear": "2083/84",
+                    "receiptNumber": "MAIN.50",
+                    "paymentMethod": "CASH",
+                    "status": "PAID",
+                    "total": 500,
+                    "branch": { "id": "1", "name": "Main Branch", "BranchCode": "MAIN" },
+                    "vehicle": { "id": "5001", "vehicleNumber": "BA-1-KHA-5001" },
+                    "items": [{ "title": "Historical Fee", "amount": 500, "ruleId": "10", "billingEntityId": "10" }]
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_1.to_string()),
+            };
+            s_data
+                .cache
+                .write()
+                .await
+                .write(ResourceName::BillResource, 900, hist_bill);
+        }
+
+        let r_main_after_hist = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_t1_tok}")))
+                .set_json(make_bill(
+                    "5003",
+                    "BA-1-KHA-5003",
+                    tenant_1,
+                    json!({ "id": "1", "name": "Main Branch", "BranchCode": "MAIN" }),
+                    "10",
+                    "2026-10-08",
+                    None,
+                ))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_main_after_hist.status(), StatusCode::CREATED);
+        let j_main_after_hist: Value = actix_test::read_body_json(r_main_after_hist).await;
+        assert_eq!(j_main_after_hist["inner_content"]["receiptNumber"], "MAIN.51");
+
+        let r_br3 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_t1_tok}")))
+                .set_json(make_bill(
+                    "5001",
+                    "BA-1-KHA-5001",
+                    tenant_1,
+                    json!({ "id": "3", "name": "Third Branch", "BranchCode": "BR3" }),
+                    "10",
+                    "2026-10-09",
+                    None,
+                ))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_br3.status(), StatusCode::CREATED);
+        let j_br3: Value = actix_test::read_body_json(r_br3).await;
+        assert_eq!(j_br3["inner_content"]["receiptNumber"], "BR3.1");
+
+        // Verify exact sequence state stored inside MockDbState
+        let guard = db_state.lock().await;
+        assert_eq!(
+            guard.bill_receipt_sequences.get(&(
+                "loadboard-sthaniya".to_string(),
+                "MAIN".to_string(),
+                "10".to_string()
+            )),
+            Some(&51)
+        );
+        assert_eq!(
+            guard.bill_receipt_sequences.get(&(
+                "loadboard-sthaniya".to_string(),
+                "MAIN".to_string(),
+                "20".to_string()
+            )),
+            Some(&1)
+        );
+        assert_eq!(
+            guard.bill_receipt_sequences.get(&(
+                "loadboard-sthaniya".to_string(),
+                "BR2".to_string(),
+                "10".to_string()
+            )),
+            Some(&2)
+        );
+        assert_eq!(
+            guard.bill_receipt_sequences.get(&(
+                "loadboard-sthaniya".to_string(),
+                "BR3".to_string(),
+                "10".to_string()
+            )),
+            Some(&1)
+        );
+        assert_eq!(
+            guard.bill_receipt_sequences.get(&(
+                "pokhara-sangh".to_string(),
+                "MAIN".to_string(),
+                "10".to_string()
+            )),
+            Some(&1)
+        );
     }
 }

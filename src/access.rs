@@ -1921,6 +1921,7 @@ pub(crate) mod test_helpers {
         pub rls_history: Vec<(String, String)>,
         pub member_number_sequences: BTreeMap<(String, String), i32>,
         pub member_number_assignments: BTreeMap<(String, String), (String, String, i32, String)>,
+        pub bill_receipt_sequences: BTreeMap<(String, String, String), i32>,
     }
 
     impl MockDbState {
@@ -2057,6 +2058,7 @@ pub(crate) mod test_helpers {
         RekeyMemberAssignment,
         UpsertMemberSeqRegister,
         UpsertMemberSeqNext,
+        UpsertBillReceiptSeqNext,
         InsertMemberAssignment,
     }
 
@@ -2076,6 +2078,8 @@ pub(crate) mod test_helpers {
             QueryKind::UpsertMemberSeqRegister
         } else if lower.starts_with("insert into member_number_sequences") {
             QueryKind::UpsertMemberSeqNext
+        } else if lower.starts_with("insert into bill_receipt_sequences") {
+            QueryKind::UpsertBillReceiptSeqNext
         } else if lower.starts_with("insert into member_number_assignments") {
             QueryKind::InsertMemberAssignment
         } else if lower.contains("from audittrailresource") && lower.contains("max(inner_content->>'timestamp')") && !lower.contains("group by") {
@@ -2555,6 +2559,18 @@ pub(crate) mod test_helpers {
                                     }
                                     QueryKind::UpsertMemberSeqNext => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25, 25]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[("last_seq", 23, 4)]),
+                                        );
+                                    }
+                                    QueryKind::UpsertBillReceiptSeqNext => {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b't',
+                                            &build_param_desc(&[25, 25, 25, 23]),
+                                        );
                                         push_pg_msg(
                                             &mut resp_buf,
                                             b'T',
@@ -3379,6 +3395,42 @@ pub(crate) mod test_helpers {
                                         &mut resp_buf,
                                         b'D',
                                         &build_data_row(&[Some(val.to_be_bytes().to_vec())]),
+                                    );
+                                    push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
+                                }
+                                QueryKind::UpsertBillReceiptSeqNext => {
+                                    let t_slug = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let b_code = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let e_key = params
+                                        .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let floor = params
+                                        .get(3)
+                                        .and_then(|p| p.as_ref())
+                                        .filter(|b| b.len() >= 4)
+                                        .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                                        .unwrap_or(0)
+                                        .max(0);
+                                    let entry = st
+                                        .bill_receipt_sequences
+                                        .entry((t_slug, b_code, e_key))
+                                        .or_insert(0);
+                                    let next = (*entry).max(floor) + 1;
+                                    *entry = next;
+                                    push_pg_msg(
+                                        &mut resp_buf,
+                                        b'D',
+                                        &build_data_row(&[Some(next.to_be_bytes().to_vec())]),
                                     );
                                     push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
                                 }

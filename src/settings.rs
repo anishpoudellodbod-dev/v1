@@ -359,9 +359,9 @@ pub async fn get_fiscal_year_selector_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
-    let current_start = current_bs_fiscal_year_start_year();
-    {
+    let current_start = {
         let cache = s_data.cache.read().await;
+        let current_start = cache.active_fiscal_year_for_tenant(&tenant_ctx).start_year;
         let etag = settings_etag(
             &cache,
             &tenant_ctx,
@@ -377,7 +377,8 @@ pub async fn get_fiscal_year_selector_handler(
                 &Value::Null,
             );
         }
-    }
+        current_start
+    };
     let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
@@ -405,9 +406,9 @@ pub async fn check_fiscal_year_access_handler(
 ) -> HttpResponse {
     let fy = path.into_inner();
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
-    let current_start = current_bs_fiscal_year_start_year();
-    {
+    let current_start = {
         let cache = s_data.cache.read().await;
+        let current_start = cache.active_fiscal_year_for_tenant(&tenant_ctx).start_year;
         let etag = settings_etag(
             &cache,
             &tenant_ctx,
@@ -423,7 +424,8 @@ pub async fn check_fiscal_year_access_handler(
                 &Value::Null,
             );
         }
-    }
+        current_start
+    };
     let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();

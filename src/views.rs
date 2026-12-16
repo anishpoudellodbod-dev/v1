@@ -28,7 +28,7 @@ use narayani_date::{
 };
 use narayani_plate::canonical_normalized_key;
 use narayani_settings::{
-    current_bs_fiscal_year_start_year, generate_fiscal_year_selector, load_settings_from_resources,
+    generate_fiscal_year_selector, load_settings_from_resources,
     resolve_sangh_code_from_resources,
 };
 use narayani_storage::{ProjectedReceipt, ReportIndex};
@@ -659,8 +659,6 @@ pub async fn bootstrap_handler(
         .as_ref()
         .map(Claims::effective_role_name)
         .unwrap_or_else(|| "User".to_string());
-    let current_start = current_bs_fiscal_year_start_year();
-    let current_start_str = current_start.to_string();
 
     enum CachedPermState {
         Resolved(Value),
@@ -675,6 +673,7 @@ pub async fn bootstrap_handler(
         instance_id: u64,
         etag: String,
         tenant_id: String,
+        current_start: i32,
         cached_user_row: Option<DatabaseResource>,
         perm_state: CachedPermState,
         sthaniya_branches: Vec<String>,
@@ -700,10 +699,12 @@ pub async fn bootstrap_handler(
             ResourceName::PermissionResource,
             ResourceName::UserResource,
         ]);
+        let current_start = cache.active_fiscal_year_for_tenant(&tenant_ctx).start_year;
+        let current_start_str = current_start.to_string();
         let user_ver = cache.user_version();
         let instance_id = cache.instance_id();
         let etag = make_etag(&[
-            "bootstrap/v4",
+            "bootstrap/v5",
             &cache_ver,
             &user_ver.to_string(),
             caller_sub,
@@ -958,6 +959,7 @@ pub async fn bootstrap_handler(
             instance_id,
             etag,
             tenant_id,
+            current_start,
             cached_user_row,
             perm_state,
             sthaniya_branches,
@@ -974,6 +976,7 @@ pub async fn bootstrap_handler(
         instance_id,
         etag,
         tenant_id,
+        current_start,
         cached_user_row,
         perm_state,
         mut sthaniya_branches,
@@ -1370,7 +1373,8 @@ pub async fn dashboard_overview_handler(
     let total_receipts_count = matching_receipts.len();
 
     // Income trend by BS month in FY order
-    let start_bs_year = parse_fiscal_year_start(&buckets.fiscal_year).unwrap_or_else(current_bs_fiscal_year_start_year);
+    let start_bs_year = parse_fiscal_year_start(&buckets.fiscal_year)
+        .unwrap_or_else(|| cache.active_fiscal_year_for_tenant(&tenant_ctx).start_year);
     let mut month_slots: Vec<(String, String, f64, usize)> = BS_FY_MONTHS
         .iter()
         .map(|&(m, label)| {
@@ -7450,7 +7454,7 @@ pub async fn active_billing_rules_handler(
     }
 
     let settings = cache.cached_settings_for_tenant(&tenant_ctx);
-    let current_start = current_bs_fiscal_year_start_year();
+    let current_start = cache.active_fiscal_year_for_tenant(&tenant_ctx).start_year;
     let fy_selector = generate_fiscal_year_selector(&settings.fiscal_year.selector, current_start);
     let requested_fy = q
         .fiscal_year
@@ -14253,5 +14257,248 @@ mod tests {
 
         assert_eq!(rows[2]["id"], json!(9403));
         assert_eq!(rows[2]["vehicleNumber"], json!(""));
+    }
+
+    #[actix_web::test]
+    async fn test_precomputed_tenant_fiscal_years_across_bootstrap_settings_rules_and_statistics() {
+        let mut state = MockDbState::default();
+        // Tenant Alpha -> active FY 2084/2085
+        state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "schemaVersion": 1,
+                    "sanghBranch": "Alpha Sangh",
+                    "fiscalYear": {
+                        "activeFiscalYears": ["2084/2085"],
+                        "selector": { "yearsBack": 4, "yearsForward": 1, "archivedYears": [] }
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Alpha Sangh".into()),
+            },
+        );
+        // Tenant Beta -> active FY 2082/2083
+        state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "schemaVersion": 1,
+                    "sanghBranch": "Beta Sangh",
+                    "fiscalYear": {
+                        "activeFiscalYears": ["2082/2083"],
+                        "selector": { "yearsBack": 4, "yearsForward": 1, "archivedYears": [] }
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Beta Sangh".into()),
+            },
+        );
+        // Tenant Gamma -> no SettingResource seeded; defaults to 2083/2084 (2083/84)
+
+        for (id, name) in [
+            (1, "Alpha Sangh"),
+            (2, "Beta Sangh"),
+            (3, "Gamma Sangh"),
+        ] {
+            state.seed(
+                ResourceName::BranchResource,
+                DatabaseResource {
+                    id: Some(id),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(json!({
+                        "code": format!("BR-{id}"),
+                        "name": format!("{name} Main"),
+                        "status": "ACTIVE",
+                        "sanghBranch": name,
+                        "billingEntityIds": ["1"]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(name.into()),
+                },
+            );
+            state.seed(
+                ResourceName::BillingRuleResource,
+                DatabaseResource {
+                    id: Some(id * 10 + 1),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(json!({
+                        "status": "ACTIVE",
+                        "resourceType": "FEE_RULE",
+                        "fiscalYear": "2084/85",
+                        "sanghBranch": name,
+                        "feeHead": { "id": 1, "name": "Alpha Rule" }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(name.into()),
+                },
+            );
+            state.seed(
+                ResourceName::BillingRuleResource,
+                DatabaseResource {
+                    id: Some(id * 10 + 2),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(json!({
+                        "status": "ACTIVE",
+                        "resourceType": "FEE_RULE",
+                        "fiscalYear": "2083/84",
+                        "sanghBranch": name,
+                        "feeHead": { "id": 2, "name": "Gamma Rule" }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(name.into()),
+                },
+            );
+            state.seed(
+                ResourceName::BillingRuleResource,
+                DatabaseResource {
+                    id: Some(id * 10 + 3),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(json!({
+                        "status": "ACTIVE",
+                        "resourceType": "FEE_RULE",
+                        "fiscalYear": "2082/83",
+                        "sanghBranch": name,
+                        "feeHead": { "id": 3, "name": "Beta Rule" }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(name.into()),
+                },
+            );
+        }
+
+        let (s_data, _) = create_mock_server_data_with_state(state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+
+            // Dashboard statistics uses each tenant's launch-precomputed active fiscal year when fiscalYear is omitted.
+            let q = crate::dashboard_statistics::DashboardQuery::default();
+            let stats_alpha = crate::dashboard_statistics::compute_statistics_with_query_and_tenant(
+                &q,
+                &cache,
+                &[],
+                crate::dashboard_statistics::current_date(),
+                &TenantContext::tenant("Alpha Sangh"),
+            );
+            let stats_beta = crate::dashboard_statistics::compute_statistics_with_query_and_tenant(
+                &q,
+                &cache,
+                &[],
+                crate::dashboard_statistics::current_date(),
+                &TenantContext::tenant("Beta Sangh"),
+            );
+            let stats_delta = crate::dashboard_statistics::compute_statistics_with_query_and_tenant(
+                &q,
+                &cache,
+                &[],
+                crate::dashboard_statistics::current_date(),
+                &TenantContext::tenant("Delta Sangh"),
+            );
+            assert_eq!(stats_alpha.fiscal_year, "2084/2085");
+            assert_eq!(stats_beta.fiscal_year, "2082/2083");
+            assert_eq!(stats_delta.fiscal_year, "2083/2084");
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/bootstrap")
+                        .wrap(AuthMiddleware::with_roles(&[Roles::Admin, Roles::SuperAdmin]))
+                        .route("", web::get().to(bootstrap_handler)),
+                )
+                .service(
+                    web::scope("/api/v1/settings")
+                        .wrap(AuthMiddleware::with_roles(&[Roles::Admin, Roles::SuperAdmin]))
+                        .route(
+                            "/fiscal-year/selector",
+                            web::get().to(crate::settings::get_fiscal_year_selector_handler),
+                        ),
+                )
+                .service(
+                    web::scope("/api/v1/billing-rules")
+                        .wrap(AuthMiddleware::with_roles(&[Roles::Admin, Roles::SuperAdmin]))
+                        .route("/active", web::get().to(active_billing_rules_handler)),
+                ),
+        )
+        .await;
+
+        let make_admin_tok = |slug: &str, name: &str| {
+            crate::auth::create_jwt_with_tenant_context(
+                &format!("admin@{slug}.test"),
+                &Roles::Admin,
+                Some(100),
+                Some("Admin".into()),
+                Some(slug.into()),
+                Some(name.into()),
+            )
+            .unwrap()
+        };
+
+        for (slug, name, expected_short, expected_rule_name) in [
+            ("alpha-sangh", "Alpha Sangh", "2084/85", "Alpha Rule"),
+            ("beta-sangh", "Beta Sangh", "2082/83", "Beta Rule"),
+            ("gamma-sangh", "Gamma Sangh", "2083/84", "Gamma Rule"),
+        ] {
+            let tok = make_admin_tok(slug, name);
+
+            let boot_resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/bootstrap")
+                    .insert_header(("Authorization", format!("Bearer {tok}")))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(boot_resp.status(), StatusCode::OK);
+            let boot_json: Value = actix_test::read_body_json(boot_resp).await;
+            assert_eq!(
+                boot_json["fiscalYears"]["current"],
+                json!(expected_short),
+                "bootstrap fiscalYears.current mismatch for {name}"
+            );
+
+            let sel_resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/settings/fiscal-year/selector")
+                    .insert_header(("Authorization", format!("Bearer {tok}")))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(sel_resp.status(), StatusCode::OK);
+            let sel_json: Value = actix_test::read_body_json(sel_resp).await;
+            assert_eq!(
+                sel_json["current_fiscal_year"],
+                json!(expected_short),
+                "selector current_fiscal_year mismatch for {name}"
+            );
+
+            let rules_resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/billing-rules/active?resourceType=FEE_RULE")
+                    .insert_header(("Authorization", format!("Bearer {tok}")))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(rules_resp.status(), StatusCode::OK);
+            let rules_json: Value = actix_test::read_body_json(rules_resp).await;
+            assert_eq!(
+                rules_json["fiscalYear"],
+                json!(expected_short),
+                "billing-rules/active fiscalYear mismatch for {name}"
+            );
+            assert_eq!(rules_json["total"], json!(1));
+            assert_eq!(
+                rules_json["items"][0]["inner_content"]["feeHead"]["name"],
+                json!(expected_rule_name)
+            );
+        }
     }
 }

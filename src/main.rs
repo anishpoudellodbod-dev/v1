@@ -214,19 +214,27 @@ fn extract_sample_context(
         .and_then(|r| r.id)
         .unwrap_or(1);
 
-    let fiscal_year = first_inner_str(
-        samples,
-        resource::ResourceName::BillResource,
-        &["fiscalYear"],
-    )
-    .or_else(|| {
-        first_inner_str(
-            samples,
-            resource::ResourceName::SettingResource,
-            &["activeFiscalYear", "fiscalYear"],
-        )
-    })
-    .unwrap_or_else(|| "2082/2083".to_string());
+    let fiscal_year = samples
+        .get(&resource::ResourceName::SettingResource)
+        .and_then(|rows| {
+            let refs: Vec<&resource::DatabaseResource> = rows.iter().collect();
+            narayani_settings::extract_active_fiscal_year_from_resources(refs).map(|(_, full)| full)
+        })
+        .or_else(|| {
+            first_inner_str(
+                samples,
+                resource::ResourceName::BillResource,
+                &["fiscalYear"],
+            )
+        })
+        .or_else(|| {
+            first_inner_str(
+                samples,
+                resource::ResourceName::SettingResource,
+                &["activeFiscalYear", "fiscalYear"],
+            )
+        })
+        .unwrap_or_else(|| narayani_date::DEFAULT_FISCAL_YEAR_FULL.to_string());
 
     let branch = first_inner_str(
         samples,
@@ -2725,7 +2733,13 @@ async fn main() -> std::io::Result<()> {
     let mut cache = cache::Cache::new();
     println!("Loading cache from database...");
     cache.load_from_db_runtime(&db).await;
-    println!("Cache loaded from database");
+    let (precomputed_default_fy, precomputed_tenant_fys) =
+        cache.precomputed_tenant_active_fiscal_years();
+    println!(
+        "Cache loaded from database (default active FY: {}, precomputed tenant scopes: {})",
+        precomputed_default_fy,
+        precomputed_tenant_fys.len()
+    );
     let loaded_pdf_templates = billing_actions::hydrate_branch_pdf_templates_from_cache(&cache);
     if loaded_pdf_templates > 0 {
         println!("Hydrated {loaded_pdf_templates} branch PDF receipt template(s)");

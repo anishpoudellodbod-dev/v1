@@ -468,6 +468,20 @@ pub fn parse_fiscal_year_start(raw: &str) -> Option<i32> {
     }
 }
 
+/// Canonical default BS fiscal year start year (`2083`) used when no `SettingResource`
+/// or `BillingRuleResource` specifies an active fiscal year.
+pub const DEFAULT_FISCAL_YEAR_START: i32 = 2083;
+/// Canonical default BS fiscal year full display string (`"2083/2084"`).
+pub const DEFAULT_FISCAL_YEAR_FULL: &str = "2083/2084";
+/// Canonical default BS fiscal year short display string (`"2083/84"`).
+pub const DEFAULT_FISCAL_YEAR_SHORT: &str = "2083/84";
+
+/// Formats a BS start year into canonical 4-digit `"YYYY/YYYY"` form (e.g. `2083` -> `"2083/2084"`).
+#[inline]
+pub fn format_bs_fiscal_year_full(start_year: i32) -> String {
+    format!("{:04}/{:04}", start_year, start_year + 1)
+}
+
 /// Canonicalizes BS fiscal year inputs (`"2083/2084"`, `"2083-84"`, `"२०८३-८४"`, `"2083"`)
 /// into `"2083/84"` form. Non-parseable strings are returned trimmed.
 pub fn canonical_fiscal_year_short(raw: &str) -> String {
@@ -811,6 +825,24 @@ impl FiscalYearConfig {
                             }
                         }
                     }
+                    for key in [
+                        "selectedFiscalYear",
+                        "currentFiscalYear",
+                        "currentFiscalYearId",
+                        "activeFiscalYear",
+                        "active",
+                    ] {
+                        if let Some(val) = fy_obj.get(key).and_then(Value::as_str).map(str::trim) {
+                            if !val.is_empty() {
+                                if parse_fiscal_year_start(val).is_some() {
+                                    self.register_group(val, &[val]);
+                                }
+                                if self.default_fiscal_year.is_none() {
+                                    self.default_fiscal_year = Some(val.to_string());
+                                }
+                            }
+                        }
+                    }
                     for (sub_k, sub_v) in fy_obj {
                         if sub_k != "activeFiscalYears"
                             && sub_k != "selector"
@@ -1116,6 +1148,10 @@ impl FiscalYearConfig {
         trimmed.to_string()
     }
 
+    pub fn default_fiscal_year(&self) -> Option<&str> {
+        self.default_fiscal_year.as_deref()
+    }
+
     pub fn default_or_fallback(&self) -> String {
         self.resolve_target_fiscal_year(None)
     }
@@ -1224,9 +1260,10 @@ impl FiscalYearConfig {
 
         infer_bs_fiscal_year_from_date(current_date, self.start_month, self.start_day)
             .and_then(|short| {
-                parse_fiscal_year_start(&short).map(|y| format!("{:04}/{:04}", y, y + 1))
+                parse_fiscal_year_start(&short)
+                    .map(|y| format_bs_fiscal_year_full(y.max(DEFAULT_FISCAL_YEAR_START)))
             })
-            .unwrap_or_else(|| "2083/2084".to_string())
+            .unwrap_or_else(|| DEFAULT_FISCAL_YEAR_FULL.to_string())
     }
 }
 
@@ -1486,5 +1523,59 @@ mod tests {
         println!(
             "[PERF][narayani-date] parse_lookup_resolve iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
         );
+    }
+
+    #[test]
+    fn test_default_fiscal_year_2083_2084_floor_and_settings_keys() {
+        // Pre-Shrawan-2083 wall-clock dates must fall back to DEFAULT_FISCAL_YEAR_FULL ("2083/2084"),
+        // never "2082/2083", when no SettingResource or BillingRuleResource configures a fiscal year.
+        let unconfigured = FiscalYearConfig::default();
+        assert_eq!(
+            unconfigured.resolve_target_fiscal_year_for_date(
+                None,
+                crate::DateParams::from("2026-04-19").into(),
+            ),
+            DEFAULT_FISCAL_YEAR_FULL
+        );
+        assert_eq!(
+            unconfigured.resolve_target_fiscal_year_for_date(
+                None,
+                crate::DateParams::from("2027-08-01").into(),
+            ),
+            "2084/2085"
+        );
+
+        // Explicit currentFiscalYear / active inside fiscalYear object must populate default_fiscal_year.
+        let setting_cur = narayani_core::DatabaseResource {
+            id: Some(1),
+            resource_name: Some(narayani_core::ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "fiscalYear": { "currentFiscalYear": "2084/85" }
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        let cfg_cur = FiscalYearConfig::from_settings(&[&setting_cur]);
+        assert_eq!(cfg_cur.default_fiscal_year(), Some("2084/85"));
+        assert_eq!(
+            cfg_cur.resolve_target_fiscal_year_for_date(
+                None,
+                crate::DateParams::from("2026-10-01").into(),
+            ),
+            "2084/85"
+        );
+
+        let setting_active = narayani_core::DatabaseResource {
+            id: Some(2),
+            resource_name: Some(narayani_core::ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "fiscalYear": { "active": "2082/2083" }
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        let cfg_active = FiscalYearConfig::from_settings(&[&setting_active]);
+        assert_eq!(cfg_active.default_fiscal_year(), Some("2082/2083"));
+        assert_eq!(cfg_active.default_or_fallback(), "2082/2083");
     }
 }

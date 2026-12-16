@@ -2619,6 +2619,11 @@ async fn write_inner(
                 );
             }
         }
+        if resource_name == ResourceName::BillResource {
+            let _ =
+                crate::billing_actions::assign_server_bill_receipt_number(&s_data, &mut db_resource)
+                    .await;
+        }
         match s_data
             .db
             .create_resource_scoped_db(resource_name, &db_resource, &tenant_ctx)
