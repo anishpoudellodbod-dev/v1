@@ -1393,12 +1393,15 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
             serde_json::json!({ "body": { "inner_content": sample_inner } }),
             serde_json::json!({ "id": sample_id, "resource": canonical }),
         );
-        if !matches!(
-            resource,
-            resource::ResourceName::PermissionResource
-                | resource::ResourceName::ArchivedBillResource
-                | resource::ResourceName::AuditTrailResource
-        ) {
+        // TEMPORARY(2h data-ingestion): Expose create-batch for all resources while TEMP_ALLOW_BATCH_CREATE_ALL_RESOURCES is true.
+        if actions::TEMP_ALLOW_BATCH_CREATE_ALL_RESOURCES
+            || !matches!(
+                resource,
+                resource::ResourceName::PermissionResource
+                    | resource::ResourceName::ArchivedBillResource
+                    | resource::ResourceName::AuditTrailResource
+            )
+        {
             push_route(
                 &mut routes,
                 "POST",

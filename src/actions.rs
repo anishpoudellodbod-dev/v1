@@ -4226,6 +4226,13 @@ async fn delete_inner(
 
 const MAX_BATCH_CREATE_ITEMS: usize = 1000;
 
+// TEMPORARY(2h data-ingestion): Allows POST /api/v1/create-batch/{ResourceName}
+// for ALL ResourceName variants (including PermissionResource, AuditTrailResource,
+// and ArchivedBillResource) to ingest data from the old platform.
+// To revert after ingestion: set this to `false` or delete `TEMP_ALLOW_BATCH_CREATE_ALL_RESOURCES`
+// blocks tagged with `TEMPORARY(2h data-ingestion)`.
+pub(crate) const TEMP_ALLOW_BATCH_CREATE_ALL_RESOURCES: bool = true;
+
 fn parse_batch_create_payload(
     raw: serde_json::Value,
 ) -> Result<(Vec<DatabaseResource>, bool, bool), (&'static str, String)> {
@@ -4465,27 +4472,30 @@ pub async fn write_batch(
         return crate::permissions::forbidden_response(body);
     }
 
-    if resource_name == ResourceName::AuditTrailResource {
-        let body = crate::permissions::build_role_denied_body(
-            crate::permissions::caller_role_name(&req).as_deref(),
-            &[],
-            Some(format!("{} {}", req.method(), req.path())),
-            Some(crate::permissions::canonical_resource_name(resource_name)),
-            Some(crate::permissions::action::CREATE),
-            Some("AuditTrailResource entries are append-only and managed internally by the server."),
-        );
-        return crate::permissions::forbidden_response(body);
-    }
+    // TEMPORARY(2h data-ingestion): Skip restricted-resource blocks while migrating all tables.
+    if !TEMP_ALLOW_BATCH_CREATE_ALL_RESOURCES {
+        if resource_name == ResourceName::AuditTrailResource {
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(&req).as_deref(),
+                &[],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some(crate::permissions::canonical_resource_name(resource_name)),
+                Some(crate::permissions::action::CREATE),
+                Some("AuditTrailResource entries are append-only and managed internally by the server."),
+            );
+            return crate::permissions::forbidden_response(body);
+        }
 
-    if matches!(
-        resource_name,
-        ResourceName::PermissionResource | ResourceName::ArchivedBillResource
-    ) {
-        return HttpResponse::BadRequest().json(serde_json::json!({
-            "success": false,
-            "error": "UNSUPPORTED_BATCH_RESOURCE",
-            "message": format!("{} does not support batch creation", resource_label),
-        }));
+        if matches!(
+            resource_name,
+            ResourceName::PermissionResource | ResourceName::ArchivedBillResource
+        ) {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "success": false,
+                "error": "UNSUPPORTED_BATCH_RESOURCE",
+                "message": format!("{} does not support batch creation", resource_label),
+            }));
+        }
     }
 
     let (mut items, preserve_receipt_number, skip_vehicle_history) =
@@ -4527,16 +4537,27 @@ pub async fn write_batch(
         .and_then(crate::permissions::extract_branch_id_from_value)
         .or_else(|| crate::permissions::extract_branch_id_from_req(&req));
 
-    let policy_outcome = crate::permissions::enforce_request_permission(
-        &req,
-        &s_data,
-        crate::permissions::canonical_resource_name(resource_name),
-        crate::permissions::action::CREATE,
-        first_branch_id,
-    )
-    .await;
-    if let Some(denied_body) = policy_outcome.denied_body() {
-        return crate::permissions::forbidden_response(denied_body);
+    // TEMPORARY(2h data-ingestion): Allow Admin/SuperAdmin batch ingestion for special resources
+    // without requiring synthetic AuditTrailResource:CREATE / ArchivedBillResource:CREATE policy rules.
+    let skip_temp_perm_check = TEMP_ALLOW_BATCH_CREATE_ALL_RESOURCES
+        && matches!(
+            resource_name,
+            ResourceName::PermissionResource
+                | ResourceName::AuditTrailResource
+                | ResourceName::ArchivedBillResource
+        );
+    if !skip_temp_perm_check {
+        let policy_outcome = crate::permissions::enforce_request_permission(
+            &req,
+            &s_data,
+            crate::permissions::canonical_resource_name(resource_name),
+            crate::permissions::action::CREATE,
+            first_branch_id,
+        )
+        .await;
+        if let Some(denied_body) = policy_outcome.denied_body() {
+            return crate::permissions::forbidden_response(denied_body);
+        }
     }
 
     let tenant_ctx = resolve_request_tenant_context(&req, &s_data).await;
@@ -5021,6 +5042,17 @@ pub async fn write_batch(
                 let rid = created_ids[idx];
                 item.id = Some(rid);
                 cache.upsert_user_in_directory(item.clone());
+                stored_generic.push((rid, item));
+            }
+        } else if TEMP_ALLOW_BATCH_CREATE_ALL_RESOURCES
+            && resource_name == ResourceName::PermissionResource
+        {
+            // TEMPORARY(2h data-ingestion): Keep batch-ingested PermissionResource rows live in cache.
+            let mut cache = s_data.cache.write().await;
+            for (idx, mut item) in items.into_iter().enumerate() {
+                let rid = created_ids[idx];
+                item.id = Some(rid);
+                cache.write(ResourceName::PermissionResource, rid, item.clone());
                 stored_generic.push((rid, item));
             }
         }
@@ -9062,6 +9094,7 @@ mod tests {
                 .insert_header(("Authorization", format!("Bearer {admin_tok}")))
                 .set_json(serde_json::json!([
                     {
+                        "branchId": 2,
                         "billingDate": "2026-10-28",
                         "total": 1000,
                         "paymentMethod": "CASH",
@@ -9080,26 +9113,67 @@ mod tests {
         {
             let cache = s_data.cache.read().await;
             let saved_bill = cache.read_ref(ResourceName::BillResource, bill_id).unwrap();
-            assert!(saved_bill
-                .inner_content
-                .as_ref()
-                .unwrap()["receiptNumber"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty()));
+            assert_eq!(
+                saved_bill.inner_content.as_ref().unwrap()["receiptNumber"],
+                "BR1.1"
+            );
+            assert!(cache.report_index.receipts.contains_key(&bill_id));
         }
 
-        // 3. Guards: AuditTrailResource -> 403, SuperAdmin UserResource by tenant Admin -> 403,
+        // 3. Guards: AuditTrailResource/PermissionResource/ArchivedBillResource (toggled during temporary ingestion),
+        //    SuperAdmin UserResource by tenant Admin -> 403,
         //    empty sanghCode SettingResource -> 400, invalid payload / >1000 -> 400, Branch conflict -> 409
-        let r_audit = web_test::call_service(
-            &app,
-            web_test::TestRequest::post()
-                .uri("/api/v1/create-batch/AuditTrailResource")
-                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
-                .set_json(serde_json::json!([{ "summary": "tamper" }]))
-                .to_request(),
-        )
-        .await;
-        assert_eq!(r_audit.status(), actix_web::http::StatusCode::FORBIDDEN);
+        if !TEMP_ALLOW_BATCH_CREATE_ALL_RESOURCES {
+            let r_audit = web_test::call_service(
+                &app,
+                web_test::TestRequest::post()
+                    .uri("/api/v1/create-batch/AuditTrailResource")
+                    .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                    .set_json(serde_json::json!([{ "summary": "tamper" }]))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(r_audit.status(), actix_web::http::StatusCode::FORBIDDEN);
+        } else {
+            let r_audit = web_test::call_service(
+                &app,
+                web_test::TestRequest::post()
+                    .uri("/api/v1/create-batch/AuditTrailResource")
+                    .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                    .set_json(serde_json::json!([{ "action": "CREATE", "summary": "ingested audit", "sanghBranch": tenant }]))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(r_audit.status(), actix_web::http::StatusCode::OK);
+            let j_audit: serde_json::Value = web_test::read_body_json(r_audit).await;
+            assert_eq!(j_audit["count"], 1);
+
+            let r_perm = web_test::call_service(
+                &app,
+                web_test::TestRequest::post()
+                    .uri("/api/v1/create-batch/PermissionResource")
+                    .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                    .set_json(serde_json::json!([{ "userId": 500, "permissions": {}, "sanghBranch": tenant }]))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(r_perm.status(), actix_web::http::StatusCode::OK);
+            let j_perm: serde_json::Value = web_test::read_body_json(r_perm).await;
+            assert_eq!(j_perm["count"], 1);
+
+            let r_arch = web_test::call_service(
+                &app,
+                web_test::TestRequest::post()
+                    .uri("/api/v1/create-batch/ArchivedBillResource")
+                    .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                    .set_json(serde_json::json!([{ "receiptNumber": "OLD-1", "total": 500, "sanghBranch": tenant }]))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(r_arch.status(), actix_web::http::StatusCode::OK);
+            let j_arch: serde_json::Value = web_test::read_body_json(r_arch).await;
+            assert_eq!(j_arch["count"], 1);
+        }
 
         let r_sa_user = web_test::call_service(
             &app,
