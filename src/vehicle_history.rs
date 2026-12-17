@@ -148,59 +148,75 @@ pub async fn record_vehicle_change_scoped(
 
     let matched = {
         let cache = s_data.cache.read().await;
-        cache
-            .read_all(ResourceName::VehicleHistoryResource)
-            .ok()
-            .into_iter()
-            .flat_map(|items| items.into_iter())
-            .find_map(|res| {
-                if let Some(ref ctx) = match_tenant_ctx {
-                    if let Some(existing_sb) = res
-                        .sangh_branch
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != "*")
-                    {
-                        let _ = existing_sb;
-                        if !ctx.allows_resource(res) {
-                            return None;
+        let indexed_hit = cache
+            .find_vehicle_history_indexed(
+                effective_tenant.as_deref(),
+                db_id,
+                a_vid.as_deref().or(b_vid.as_deref()),
+                a_norm.as_deref().or(b_norm.as_deref()),
+            )
+            .and_then(|res| {
+                let inner = res.inner_content.as_ref()?;
+                let chain = VehicleHistoryChain::from_json_value(inner).ok()?;
+                Some((res.clone(), chain))
+            });
+        if indexed_hit.is_some() || explicit_vehicle_uid.is_none() {
+            indexed_hit
+        } else {
+            cache
+                .read_all(ResourceName::VehicleHistoryResource)
+                .ok()
+                .into_iter()
+                .flat_map(|items| items.into_iter())
+                .find_map(|res| {
+                    if let Some(ref ctx) = match_tenant_ctx {
+                        if let Some(existing_sb) = res
+                            .sangh_branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != "*")
+                        {
+                            let _ = existing_sb;
+                            if !ctx.allows_resource(res) {
+                                return None;
+                            }
                         }
                     }
-                }
-                let inner = res.inner_content.as_ref()?;
-                if !narayani_vehicle_history::history_json_might_match_identifiers(
-                    inner,
-                    db_id,
-                    &precheck_vids,
-                    &precheck_norms,
-                    &precheck_canons,
-                    explicit_vehicle_uid,
-                ) {
-                    return None;
-                }
-                let chain = VehicleHistoryChain::from_json_value(inner).ok()?;
-                let hit = chain.matches_identifier(
-                    db_id,
-                    b_vid.as_deref(),
-                    b_norm.as_deref(),
-                    explicit_vehicle_uid,
-                ) || chain.matches_identifier(
-                    db_id,
-                    a_vid.as_deref(),
-                    a_norm.as_deref(),
-                    explicit_vehicle_uid,
-                ) || b_num
-                    .as_deref()
-                    .is_some_and(|n| chain.matches_vehicle_number_raw(n))
-                    || a_num
+                    let inner = res.inner_content.as_ref()?;
+                    if !narayani_vehicle_history::history_json_might_match_identifiers(
+                        inner,
+                        db_id,
+                        &precheck_vids,
+                        &precheck_norms,
+                        &precheck_canons,
+                        explicit_vehicle_uid,
+                    ) {
+                        return None;
+                    }
+                    let chain = VehicleHistoryChain::from_json_value(inner).ok()?;
+                    let hit = chain.matches_identifier(
+                        db_id,
+                        b_vid.as_deref(),
+                        b_norm.as_deref(),
+                        explicit_vehicle_uid,
+                    ) || chain.matches_identifier(
+                        db_id,
+                        a_vid.as_deref(),
+                        a_norm.as_deref(),
+                        explicit_vehicle_uid,
+                    ) || b_num
                         .as_deref()
-                        .is_some_and(|n| chain.matches_vehicle_number_raw(n));
-                if hit {
-                    Some(((*res).clone(), chain))
-                } else {
-                    None
-                }
-            })
+                        .is_some_and(|n| chain.matches_vehicle_number_raw(n))
+                        || a_num
+                            .as_deref()
+                            .is_some_and(|n| chain.matches_vehicle_number_raw(n));
+                    if hit {
+                        Some(((*res).clone(), chain))
+                    } else {
+                        None
+                    }
+                })
+        }
     };
 
     if let Some((existing_res, mut chain)) = matched {
@@ -322,7 +338,6 @@ pub async fn record_vehicle_change_scoped(
     {
         let mut cache = s_data.cache.write().await;
         cache.write(ResourceName::VehicleHistoryResource, created_id, new_res.clone());
-        cache.ensure_history_fresh();
     }
     s_data.after_cache_mutated(
         ResourceName::VehicleHistoryResource,

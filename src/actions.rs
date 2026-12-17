@@ -2233,29 +2233,9 @@ async fn persist_vehicle_resource_upsert_or_create(
         if let Some(ref target_vid) = incoming_vid {
             let cache = s_data.cache.read().await;
             cache
-                .read_all(ResourceName::VehicleResource)
-                .ok()
-                .and_then(|rows| {
-                    rows.into_iter()
-                        .filter(|r| crate::http_cache::is_non_null_tombstone(r))
-                        .filter(|r| {
-                            let row_slug = narayani_core::extract_sangh_branch_from_resource(r)
-                                .map(|b| narayani_core::normalize_tenant_slug(&b))
-                                .unwrap_or_default();
-                            row_slug == incoming_branch_slug
-                        })
-                        .filter(|r| {
-                            r.inner_content.as_ref().is_some_and(|inner| {
-                                narayani_core::extract_string_or_int(inner.get("VehicleId"))
-                                    .or_else(|| {
-                                        narayani_core::extract_string_or_int(inner.get("vehicleId"))
-                                    })
-                                    .is_some_and(|v| v == *target_vid)
-                            })
-                        })
-                        .filter_map(|r| r.id.map(|id| (id, r.inner_content.clone())))
-                        .max_by_key(|(id, _)| *id)
-                })
+                .find_vehicle_indexed(Some(&incoming_branch_slug), Some(target_vid), None)
+                .filter(|r| crate::http_cache::is_non_null_tombstone(r))
+                .and_then(|r| r.id.map(|id| (id, r.inner_content.clone())))
         } else {
             None
         };
@@ -4242,6 +4222,470 @@ async fn delete_inner(
         false,
         audit_required,
     )
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+pub enum BatchCreateInput {
+    Array(Vec<DatabaseResource>),
+    Wrapped {
+        items: Vec<DatabaseResource>,
+        #[serde(rename = "preserveReceiptNumber", alias = "preserve_receipt_number", default)]
+        preserve_receipt_number: Option<bool>,
+        #[serde(rename = "skipVehicleHistory", alias = "skip_vehicle_history", default)]
+        skip_vehicle_history: Option<bool>,
+    },
+}
+
+const MAX_BATCH_CREATE_ITEMS: usize = 1000;
+
+/// Bulk-creates up to 1,000 resources in a single PostgreSQL `UNNEST` insert and a single cache write lock.
+pub async fn write_batch(
+    path: web::Path<ResourceName>,
+    body: web::Json<BatchCreateInput>,
+    req: actix_web::HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let started_at = std::time::Instant::now();
+    let resource_name = path.into_inner();
+    let resource_label = resource_name.to_string();
+
+    if !is_admin(&req) && !is_super_admin(&req) {
+        let body = crate::permissions::build_role_denied_body(
+            crate::permissions::caller_role_name(&req).as_deref(),
+            &[Roles::Admin, Roles::SuperAdmin],
+            Some(format!("{} {}", req.method(), req.path())),
+            Some(crate::permissions::canonical_resource_name(resource_name)),
+            Some(crate::permissions::action::CREATE),
+            Some("Batch creation requires Admin or SuperAdmin role."),
+        );
+        return crate::permissions::forbidden_response(body);
+    }
+
+    if matches!(
+        resource_name,
+        ResourceName::PermissionResource | ResourceName::ArchivedBillResource
+    ) {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "success": false,
+            "error": "UNSUPPORTED_BATCH_RESOURCE",
+            "message": format!("{} does not support batch creation", resource_label),
+        }));
+    }
+
+    let (mut items, preserve_receipt_number, skip_vehicle_history) = match body.into_inner() {
+        BatchCreateInput::Array(v) => (v, false, false),
+        BatchCreateInput::Wrapped {
+            items,
+            preserve_receipt_number,
+            skip_vehicle_history,
+        } => (
+            items,
+            preserve_receipt_number.unwrap_or(false),
+            skip_vehicle_history.unwrap_or(false),
+        ),
+    };
+
+    if items.is_empty() {
+        return HttpResponse::Ok().json(serde_json::json!({
+            "success": true,
+            "resourceName": resource_label,
+            "count": 0,
+            "ids": Vec::<i32>::new(),
+        }));
+    }
+
+    if items.len() > MAX_BATCH_CREATE_ITEMS {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "success": false,
+            "error": "BATCH_TOO_LARGE",
+            "message": format!(
+                "Batch size {} exceeds maximum of {}",
+                items.len(),
+                MAX_BATCH_CREATE_ITEMS
+            ),
+        }));
+    }
+
+    let first_branch_id = items
+        .first()
+        .and_then(|r| r.inner_content.as_ref())
+        .and_then(crate::permissions::extract_branch_id_from_value)
+        .or_else(|| crate::permissions::extract_branch_id_from_req(&req));
+
+    let policy_outcome = crate::permissions::enforce_request_permission(
+        &req,
+        &s_data,
+        crate::permissions::canonical_resource_name(resource_name),
+        crate::permissions::action::CREATE,
+        first_branch_id,
+    )
+    .await;
+    if let Some(denied_body) = policy_outcome.denied_body() {
+        return crate::permissions::forbidden_response(denied_body);
+    }
+
+    let tenant_ctx = resolve_request_tenant_context(&req, &s_data).await;
+    for item in &mut items {
+        item.resource_name = Some(resource_name);
+        if let Err(msg) = tenant_ctx.enforce_write_on_resource(item) {
+            let req_b = narayani_core::extract_sangh_branch_from_resource(item);
+            let denied = crate::permissions::build_tenant_denied_body(
+                &msg,
+                Some(crate::permissions::canonical_resource_name(resource_name)),
+                Some(crate::permissions::action::CREATE),
+                req_b,
+                Vec::new(),
+                false,
+            );
+            return crate::permissions::forbidden_response(denied);
+        }
+    }
+
+    let actor_email = req
+        .extensions()
+        .get::<crate::auth::Claims>()
+        .map(|c| c.sub.clone());
+
+    let result_ids: Vec<i32> = if resource_name == ResourceName::VehicleResource {
+        // Ensure VehicleResource cache is populated once so O(1) lookup can split updates vs inserts
+        if !s_data
+            .cache
+            .read()
+            .await
+            .is_fully_loaded(ResourceName::VehicleResource)
+        {
+            if let Ok(db_vehicles) = s_data
+                .db
+                .read_all_resource(ResourceName::VehicleResource)
+                .await
+            {
+                let mut cache = s_data.cache.write().await;
+                for v in db_vehicles {
+                    if let Some(vid) = v.id {
+                        cache.write(ResourceName::VehicleResource, vid, v);
+                    }
+                }
+                cache.mark_fully_loaded(ResourceName::VehicleResource);
+            }
+        }
+
+        enum SlotAction {
+            UpdateExisting(usize),
+            CreateNew(usize),
+        }
+
+        let mut updates: Vec<(i32, DatabaseResource)> = Vec::new();
+        let mut new_items: Vec<DatabaseResource> = Vec::new();
+        let mut slot_actions: Vec<SlotAction> = Vec::with_capacity(items.len());
+        let mut batch_vid_to_new_idx: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+
+        {
+            let cache = s_data.cache.read().await;
+            for item in items.iter() {
+                let b_slug = narayani_core::extract_sangh_branch_from_resource(item)
+                    .map(|b| narayani_core::normalize_tenant_slug(&b))
+                    .unwrap_or_default();
+                let vid_opt = item.inner_content.as_ref().and_then(|inner| {
+                    narayani_core::extract_string_or_int(inner.get("VehicleId"))
+                        .or_else(|| narayani_core::extract_string_or_int(inner.get("vehicleId")))
+                });
+                let existing_id = vid_opt.as_deref().and_then(|vid| {
+                    cache
+                        .find_vehicle_indexed(Some(&b_slug), Some(vid), None)
+                        .filter(|r| crate::http_cache::is_non_null_tombstone(r))
+                        .and_then(|r| r.id)
+                });
+
+                if let Some(eid) = existing_id {
+                    let mut upd = item.clone();
+                    upd.id = Some(eid);
+                    let uidx = updates.len();
+                    updates.push((eid, upd));
+                    slot_actions.push(SlotAction::UpdateExisting(uidx));
+                } else if let Some(vid) = vid_opt {
+                    let key = (b_slug, vid);
+                    if let Some(&prev_new_idx) = batch_vid_to_new_idx.get(&key) {
+                        new_items[prev_new_idx] = item.clone();
+                        slot_actions.push(SlotAction::CreateNew(prev_new_idx));
+                    } else {
+                        let nidx = new_items.len();
+                        batch_vid_to_new_idx.insert(key, nidx);
+                        new_items.push(item.clone());
+                        slot_actions.push(SlotAction::CreateNew(nidx));
+                    }
+                } else {
+                    let nidx = new_items.len();
+                    new_items.push(item.clone());
+                    slot_actions.push(SlotAction::CreateNew(nidx));
+                }
+            }
+        }
+
+        if !updates.is_empty() {
+            if let Err(err) = s_data
+                .db
+                .update_resources_batch(ResourceName::VehicleResource, &updates)
+                .await
+            {
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "success": false,
+                    "error": "DB_BATCH_UPDATE_ERROR",
+                    "message": err.to_string(),
+                }));
+            }
+        }
+
+        let created_ids = if !new_items.is_empty() {
+            match s_data
+                .db
+                .create_resources_batch(ResourceName::VehicleResource, &new_items)
+                .await
+            {
+                Ok((ids, errs)) if errs.is_empty() && ids.len() == new_items.len() => ids,
+                Ok((_, errs)) => {
+                    return HttpResponse::InternalServerError().json(serde_json::json!({
+                        "success": false,
+                        "error": "DB_BATCH_CREATE_ERROR",
+                        "message": errs.join("; "),
+                    }));
+                }
+                Err(err) => {
+                    return HttpResponse::InternalServerError().json(serde_json::json!({
+                        "success": false,
+                        "error": "DB_BATCH_CREATE_ERROR",
+                        "message": err.to_string(),
+                    }));
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut hist_to_create: Vec<DatabaseResource> = if !skip_vehicle_history {
+            Vec::with_capacity(new_items.len())
+        } else {
+            Vec::new()
+        };
+
+        {
+            let mut cache = s_data.cache.write().await;
+            for (eid, upd) in &updates {
+                cache.write(ResourceName::VehicleResource, *eid, upd.clone());
+            }
+            for (nidx, item) in new_items.iter().enumerate() {
+                let nid = created_ids[nidx];
+                let mut stored = item.clone();
+                stored.id = Some(nid);
+                cache.write(ResourceName::VehicleResource, nid, stored.clone());
+                if !skip_vehicle_history {
+                    let mut chain = crate::vehicle_history::VehicleHistoryChain::new(
+                        crate::vehicle_history::generate_vehicle_uid(),
+                    );
+                    chain.prepend_node(
+                        crate::vehicle_history::VehicleChangeType::Create,
+                        Some(nid),
+                        None,
+                        stored.inner_content.as_ref(),
+                        actor_email.clone(),
+                        None,
+                    );
+                    hist_to_create.push(DatabaseResource {
+                        id: None,
+                        resource_name: Some(ResourceName::VehicleHistoryResource),
+                        inner_content: Some(chain.to_json_value()),
+                        external_content: None,
+                        sangh_branch: stored.sangh_branch.clone(),
+                    });
+                }
+            }
+        }
+
+        if !hist_to_create.is_empty() {
+            if let Ok((hids, errs)) = s_data
+                .db
+                .create_resources_batch(ResourceName::VehicleHistoryResource, &hist_to_create)
+                .await
+            {
+                if errs.is_empty() && hids.len() == hist_to_create.len() {
+                    let mut cache = s_data.cache.write().await;
+                    for (idx, mut hres) in hist_to_create.into_iter().enumerate() {
+                        let hid = hids[idx];
+                        hres.id = Some(hid);
+                        cache.write(ResourceName::VehicleHistoryResource, hid, hres);
+                    }
+                }
+            }
+        }
+
+        crate::dashboard_statistics::invalidate_db_vehicles_cache();
+
+        slot_actions
+            .into_iter()
+            .map(|act| match act {
+                SlotAction::UpdateExisting(uidx) => updates[uidx].0,
+                SlotAction::CreateNew(nidx) => created_ids[nidx],
+            })
+            .collect()
+    } else if resource_name == ResourceName::BillResource {
+        if !preserve_receipt_number {
+            for item in &mut items {
+                crate::billing_actions::stamp_bill_creator_from_request(&req, &s_data, item).await;
+                let _ = crate::billing_actions::assign_server_bill_receipt_number(&s_data, item)
+                    .await;
+            }
+        }
+
+        let created_ids = match s_data
+            .db
+            .create_resources_batch(ResourceName::BillResource, &items)
+            .await
+        {
+            Ok((ids, errs)) if errs.is_empty() && ids.len() == items.len() => ids,
+            Ok((_, errs)) => {
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "success": false,
+                    "error": "DB_BATCH_CREATE_ERROR",
+                    "message": errs.join("; "),
+                }));
+            }
+            Err(err) => {
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "success": false,
+                    "error": "DB_BATCH_CREATE_ERROR",
+                    "message": err.to_string(),
+                }));
+            }
+        };
+
+        {
+            let mut cache = s_data.cache.write().await;
+            for (idx, mut item) in items.into_iter().enumerate() {
+                let bid = created_ids[idx];
+                item.id = Some(bid);
+                if preserve_receipt_number {
+                    if let Some(ref b_inner) = item.inner_content {
+                        let tenant_slug =
+                            crate::billing_actions::normalize_bill_counter_tenant_slug(&item);
+                        let (b_code, b_branch_match) =
+                            crate::billing_actions::resolve_bill_branch_code_from_cache(
+                                &cache,
+                                &tenant_slug,
+                                b_inner,
+                            );
+                        if !b_code.is_empty() {
+                            let b_entity =
+                                crate::billing_actions::resolve_bill_billing_entity_id_from_cache(
+                                    &cache,
+                                    &tenant_slug,
+                                    b_inner,
+                                    b_branch_match.as_ref(),
+                                );
+                            let raw_rcp = b_inner
+                                .get("receiptNumber")
+                                .or_else(|| b_inner.get("billNumber"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            if let Some(seq) =
+                                crate::billing_actions::parse_receipt_seq_for_branch(raw_rcp, &b_code)
+                            {
+                                cache.record_bill_receipt_sequence(
+                                    &tenant_slug,
+                                    &b_code,
+                                    &b_entity,
+                                    seq,
+                                );
+                            }
+                        }
+                    }
+                }
+                let _ = cache.try_write(ResourceName::BillResource, bid, item);
+            }
+        }
+        created_ids
+    } else {
+        if resource_name == ResourceName::BranchResource {
+            for item in &items {
+                if let Some(ref inner) = item.inner_content.as_ref().filter(|v| !v.is_null()) {
+                    if let Err(msg) = narayani_core::validate_branch_resource_payload(inner) {
+                        return HttpResponse::BadRequest().json(serde_json::json!({
+                            "success": false,
+                            "error": "VALIDATION_ERROR",
+                            "message": msg,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let created_ids = match s_data.db.create_resources_batch(resource_name, &items).await {
+            Ok((ids, errs)) if errs.is_empty() && ids.len() == items.len() => ids,
+            Ok((_, errs)) => {
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "success": false,
+                    "error": "DB_BATCH_CREATE_ERROR",
+                    "message": errs.join("; "),
+                }));
+            }
+            Err(err) => {
+                let status_resp = if err.is_invalid_input() {
+                    HttpResponse::BadRequest().json(serde_json::json!({
+                        "success": false,
+                        "error": "VALIDATION_ERROR",
+                        "message": err.to_string(),
+                    }))
+                } else if err.is_conflict() {
+                    HttpResponse::Conflict().json(serde_json::json!({
+                        "success": false,
+                        "error": "CONFLICT",
+                        "message": err.to_string(),
+                    }))
+                } else {
+                    HttpResponse::InternalServerError().json(serde_json::json!({
+                        "success": false,
+                        "error": "DB_BATCH_CREATE_ERROR",
+                        "message": err.to_string(),
+                    }))
+                };
+                return status_resp;
+            }
+        };
+
+        if !is_uncached_resource(resource_name) {
+            let mut cache = s_data.cache.write().await;
+            for (idx, mut item) in items.into_iter().enumerate() {
+                let rid = created_ids[idx];
+                item.id = Some(rid);
+                let _ = cache.try_write(resource_name, rid, item);
+            }
+        } else if resource_name == ResourceName::UserResource {
+            let mut cache = s_data.cache.write().await;
+            for (idx, mut item) in items.into_iter().enumerate() {
+                item.id = Some(created_ids[idx]);
+                cache.upsert_user_in_directory(item);
+            }
+        }
+        created_ids
+    };
+
+    crate::log::record_http_action_async(
+        Some(&req),
+        crate::log::ResourceActionKind::Create,
+        Some(resource_label.clone()),
+        None,
+        200,
+        started_at,
+        Some(format!("Batch created {} {} items", result_ids.len(), resource_label)),
+        None,
+    );
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "resourceName": resource_label,
+        "count": result_ids.len(),
+        "ids": result_ids,
+    }))
 }
 
 #[cfg(test)]
@@ -7923,5 +8367,173 @@ mod tests {
         )
         .await;
         assert_eq!(veh_upd.status(), actix_web::http::StatusCode::OK);
+    }
+
+    #[actix_web::test]
+    async fn test_write_batch_vehicles_bills_and_history_index() {
+        use crate::access::test_helpers::{create_mock_server_data_with_state, MockDbState};
+        use actix_web::{test as web_test, App};
+
+        let mut state = MockDbState::default();
+        let tenant = "lodbod-sthaniya";
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 9001,
+                    "VehicleNumber": "NA-1-KHA-9001",
+                    "SanghBranch": tenant
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::VehicleHistoryResource,
+            DatabaseResource {
+                id: Some(50),
+                resource_name: Some(ResourceName::VehicleHistoryResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "vehicleUid": "VHIST-9001",
+                    "currentDbId": 10,
+                    "currentVehicleId": "9001",
+                    "currentVehicleNumber": "NA-1-KHA-9001",
+                    "knownDbIds": [10],
+                    "knownVehicleIds": ["9001"],
+                    "knownVehicleNumbers": ["NA-1-KHA-9001"],
+                    "knownCanonicalVehicleNumbers": ["NA1KHA9001"]
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+
+        let (s_data, _db_state) = create_mock_server_data_with_state(state).await;
+        s_data.cache.write().await.load_from_db(&s_data.db).await;
+        {
+            let cache = s_data.cache.read().await;
+            let hist_hit = cache.find_vehicle_history_indexed(
+                Some(tenant),
+                Some(10),
+                Some("9001"),
+                Some("NA-1-KHA-9001"),
+            );
+            assert_eq!(hist_hit.and_then(|r| r.id), Some(50));
+        }
+
+        let admin_tok = crate::auth::create_jwt_with_tenant_context(
+            "admin@test.com",
+            &Roles::Admin,
+            Some(1),
+            None,
+            Some(tenant.to_string()),
+            Some(tenant.to_string()),
+        )
+        .unwrap();
+        let user_tok = crate::auth::create_jwt_with_tenant_context(
+            "user@test.com",
+            &Roles::User,
+            Some(2),
+            None,
+            Some(tenant.to_string()),
+            Some(tenant.to_string()),
+        )
+        .unwrap();
+
+        let app = web_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1")
+                    .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                        Roles::User,
+                        Roles::Admin,
+                    ]))
+                    .service(
+                        web::resource("/create-batch/{resource_name}")
+                            .route(web::post().to(write_batch)),
+                    ),
+            ),
+        )
+        .await;
+
+        // 1. Non-admin rejected with 403
+        let r_forbid = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/create-batch/VehicleResource")
+                .insert_header(("Authorization", format!("Bearer {user_tok}")))
+                .set_json(serde_json::json!({ "items": [] }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_forbid.status(), actix_web::http::StatusCode::FORBIDDEN);
+
+        // 2. Vehicle batch with 1 existing VehicleId (upsert -> id 10) + 1 new VehicleId
+        let r_veh = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/create-batch/VehicleResource")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(serde_json::json!({
+                    "skipVehicleHistory": true,
+                    "items": [
+                        {
+                            "resource_name": "VehicleResource",
+                            "sanghBranch": tenant,
+                            "inner_content": { "VehicleId": 9001, "VehicleNumber": "NA-1-KHA-9001", "SanghBranch": tenant }
+                        },
+                        {
+                            "resource_name": "VehicleResource",
+                            "sanghBranch": tenant,
+                            "inner_content": { "VehicleId": 9002, "VehicleNumber": "NA-1-KHA-9002", "SanghBranch": tenant }
+                        }
+                    ]
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_veh.status(), actix_web::http::StatusCode::OK);
+        let j_veh: serde_json::Value = web_test::read_body_json(r_veh).await;
+        assert_eq!(j_veh["count"], 2);
+        assert_eq!(j_veh["ids"][0], 10);
+        let new_veh_id = j_veh["ids"][1].as_i64().unwrap() as i32;
+        assert!(new_veh_id > 10);
+
+        // 3. BillResource batch with preserveReceiptNumber: true
+        let r_bill = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/create-batch/BillResource")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(serde_json::json!({
+                    "preserveReceiptNumber": true,
+                    "items": [
+                        {
+                            "resource_name": "BillResource",
+                            "sanghBranch": tenant,
+                            "inner_content": { "receiptNumber": "3.802", "total": 1000, "sanghBranch": tenant }
+                        },
+                        {
+                            "resource_name": "BillResource",
+                            "sanghBranch": tenant,
+                            "inner_content": { "receiptNumber": "3.803", "total": 2000, "sanghBranch": tenant }
+                        }
+                    ]
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_bill.status(), actix_web::http::StatusCode::OK);
+        let j_bill: serde_json::Value = web_test::read_body_json(r_bill).await;
+        assert_eq!(j_bill["count"], 2);
+        let b0_id = j_bill["ids"][0].as_i64().unwrap() as i32;
+        let cache = s_data.cache.read().await;
+        let b0 = cache.read_ref(ResourceName::BillResource, b0_id).unwrap();
+        assert_eq!(
+            b0.inner_content.as_ref().unwrap()["receiptNumber"],
+            "3.802"
+        );
     }
 }

@@ -3357,7 +3357,13 @@ async fn main() -> std::io::Result<()> {
                         roles::Roles::Operator,
                         roles::Roles::SuperAdmin,
                     ]))
-                    .route("/create/{resource_name}", web::post().to(actions::write))
+        .service(
+            web::resource("/create-batch/{resource_name}")
+                .app_data(web::JsonConfig::default().limit(16 * 1024 * 1024))
+                .app_data(web::PayloadConfig::new(16 * 1024 * 1024))
+                .route(web::post().to(actions::write_batch)),
+        )
+        .route("/create/{resource_name}", web::post().to(actions::write))
                     .route(
                         "/search/{resource_name}/{search_query}/{search_item}/{limit}",
                         web::get().to(actions::search),

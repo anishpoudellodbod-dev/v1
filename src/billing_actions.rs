@@ -385,7 +385,7 @@ fn get_reconciliation_store() -> &'static RwLock<HashMap<String, Vec<VehiclePaym
 }
 
 
-fn normalize_bill_counter_tenant_slug(res: &DatabaseResource) -> String {
+pub(crate) fn normalize_bill_counter_tenant_slug(res: &DatabaseResource) -> String {
     narayani_core::extract_sangh_branch_from_resource(res)
         .and_then(|sb| {
             narayani_core::primary_sangh_branch(&sb)
@@ -509,7 +509,7 @@ fn find_matching_branch_for_bill<'a>(
     best.map(|(_, _, r)| r)
 }
 
-fn resolve_bill_branch_code_from_cache(
+pub(crate) fn resolve_bill_branch_code_from_cache(
     cache: &crate::cache::Cache,
     tenant_slug: &str,
     inner: &Value,
@@ -527,7 +527,7 @@ fn resolve_bill_branch_code_from_cache(
     (resolved_code, matched.cloned())
 }
 
-fn resolve_bill_billing_entity_id_from_cache(
+pub(crate) fn resolve_bill_billing_entity_id_from_cache(
     cache: &crate::cache::Cache,
     tenant_slug: &str,
     inner: &Value,
@@ -657,7 +657,7 @@ fn resolve_bill_billing_entity_id_from_cache(
     "DEFAULT".to_string()
 }
 
-fn parse_receipt_seq_for_branch(receipt_num: &str, branch_code: &str) -> Option<i32> {
+pub(crate) fn parse_receipt_seq_for_branch(receipt_num: &str, branch_code: &str) -> Option<i32> {
     let (pfx, num_part) = receipt_num.trim().rsplit_once('.')?;
     if !pfx.trim().eq_ignore_ascii_case(branch_code.trim()) {
         return None;
@@ -692,46 +692,50 @@ pub(crate) async fn assign_server_bill_receipt_number(
         let branch_key_upper = branch_code_display.to_ascii_uppercase();
         let entity_key_upper = billing_entity_id.to_ascii_uppercase();
 
+        let seq_key = (
+            tenant_slug.clone(),
+            branch_key_upper.clone(),
+            entity_key_upper.clone(),
+        );
+        let had_cached_seq = cache.bill_receipt_sequences.contains_key(&seq_key);
         let mut floor_seq = cache
             .bill_receipt_sequences
-            .get(&(
-                tenant_slug.clone(),
-                branch_key_upper.clone(),
-                entity_key_upper.clone(),
-            ))
+            .get(&seq_key)
             .copied()
             .unwrap_or(0);
 
-        if let Some(bills_map) = cache.cache.get(&ResourceName::BillResource) {
-            for bill in bills_map.values() {
-                let Some(b_inner) = bill.inner_content.as_ref() else {
-                    continue;
-                };
-                if normalize_bill_counter_tenant_slug(bill) != tenant_slug {
-                    continue;
-                }
-                let (b_code, b_branch_match) =
-                    resolve_bill_branch_code_from_cache(&cache, &tenant_slug, b_inner);
-                if !b_code.eq_ignore_ascii_case(&branch_code_display) {
-                    continue;
-                }
-                let b_entity = resolve_bill_billing_entity_id_from_cache(
-                    &cache,
-                    &tenant_slug,
-                    b_inner,
-                    b_branch_match.as_ref(),
-                );
-                if !b_entity.eq_ignore_ascii_case(&billing_entity_id) {
-                    continue;
-                }
-                let raw_rcp = b_inner
-                    .get("receiptNumber")
-                    .or_else(|| b_inner.get("billNumber"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if let Some(seq) = parse_receipt_seq_for_branch(raw_rcp, &branch_code_display) {
-                    if seq > floor_seq {
-                        floor_seq = seq;
+        if !had_cached_seq {
+            if let Some(bills_map) = cache.cache.get(&ResourceName::BillResource) {
+                for bill in bills_map.values() {
+                    let Some(b_inner) = bill.inner_content.as_ref() else {
+                        continue;
+                    };
+                    if normalize_bill_counter_tenant_slug(bill) != tenant_slug {
+                        continue;
+                    }
+                    let (b_code, b_branch_match) =
+                        resolve_bill_branch_code_from_cache(&cache, &tenant_slug, b_inner);
+                    if !b_code.eq_ignore_ascii_case(&branch_code_display) {
+                        continue;
+                    }
+                    let b_entity = resolve_bill_billing_entity_id_from_cache(
+                        &cache,
+                        &tenant_slug,
+                        b_inner,
+                        b_branch_match.as_ref(),
+                    );
+                    if !b_entity.eq_ignore_ascii_case(&billing_entity_id) {
+                        continue;
+                    }
+                    let raw_rcp = b_inner
+                        .get("receiptNumber")
+                        .or_else(|| b_inner.get("billNumber"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(seq) = parse_receipt_seq_for_branch(raw_rcp, &branch_code_display) {
+                        if seq > floor_seq {
+                            floor_seq = seq;
+                        }
                     }
                 }
             }
