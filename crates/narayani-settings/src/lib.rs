@@ -1694,22 +1694,32 @@ where
     sorted.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
 
     for (_, _, inner) in sorted {
+        let is_legacy_fy_mgmt = inner
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("fiscal-year-management"));
+
         if let Some(fy_obj) = inner.get("fiscalYear").and_then(Value::as_object) {
             if let Some(active_fys) = fy_obj.get("activeFiscalYears").and_then(Value::as_array) {
+                let mut best: Option<(i32, String)> = None;
                 for item in active_fys {
-                    if let Some(s) = item.as_str() {
-                        if let Some(parsed) = try_parse(s) {
-                            return Some(parsed);
-                        }
+                    let parsed = if let Some(s) = item.as_str() {
+                        try_parse(s)
                     } else if let Some(obj) = item.as_object() {
-                        for k in ["fiscalYear", "code", "label", "name"] {
-                            if let Some(s) = obj.get(k).and_then(Value::as_str) {
-                                if let Some(parsed) = try_parse(s) {
-                                    return Some(parsed);
-                                }
-                            }
+                        ["fiscalYear", "code", "label", "name"]
+                            .iter()
+                            .find_map(|k| obj.get(*k).and_then(Value::as_str).and_then(try_parse))
+                    } else {
+                        None
+                    };
+                    if let Some((y, full)) = parsed {
+                        if best.as_ref().is_none_or(|(by, _)| y > *by) {
+                            best = Some((y, full));
                         }
                     }
+                }
+                if best.is_some() {
+                    return best;
                 }
             }
             for key in [
@@ -1725,43 +1735,93 @@ where
                 }
             }
             if let Some(years) = fy_obj.get("years").and_then(Value::as_array) {
+                let mut best_current: Option<(i32, String)> = None;
+                let mut best_active: Option<(i32, String)> = None;
                 for entry in years {
-                    let is_active = entry.get("isCurrent").and_then(Value::as_bool) == Some(true)
-                        || entry.get("isActive").and_then(Value::as_bool) == Some(true)
+                    let is_current = entry.get("isCurrent").and_then(Value::as_bool) == Some(true);
+                    let is_active = entry.get("isActive").and_then(Value::as_bool) == Some(true)
                         || entry
                             .get("status")
                             .and_then(Value::as_str)
                             .is_some_and(|st| st.trim().eq_ignore_ascii_case("ACTIVE"));
-                    if is_active {
-                        for k in ["fiscalYear", "code", "label", "name"] {
-                            if let Some(s) = entry.get(k).and_then(Value::as_str) {
-                                if let Some(parsed) = try_parse(s) {
-                                    return Some(parsed);
-                                }
-                            }
+                    if !is_current && !is_active {
+                        continue;
+                    }
+                    let parsed = ["fiscalYear", "code", "label", "name"]
+                        .iter()
+                        .find_map(|k| entry.get(*k).and_then(Value::as_str).and_then(try_parse));
+                    if let Some((y, full)) = parsed {
+                        if is_current && best_current.as_ref().is_none_or(|(by, _)| y > *by) {
+                            best_current = Some((y, full.clone()));
+                        }
+                        if is_active && best_active.as_ref().is_none_or(|(by, _)| y > *by) {
+                            best_active = Some((y, full));
                         }
                     }
+                }
+                if best_current.is_some() {
+                    return best_current;
+                }
+                if best_active.is_some() {
+                    return best_active;
+                }
+            }
+            if let Some(ba) = fy_obj.get("billingAccess").and_then(Value::as_object) {
+                let prev_y = ba
+                    .get("previousYear")
+                    .and_then(|v| v.get("fiscalYear"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| parse_fiscal_year_start(s.trim()));
+                let next_y = ba
+                    .get("nextYear")
+                    .and_then(|v| v.get("fiscalYear"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| parse_fiscal_year_start(s.trim()));
+                let inferred = match (prev_y, next_y) {
+                    (Some(py), Some(_ny)) => Some(py + 1),
+                    (Some(py), None) => Some(py + 1),
+                    (None, Some(ny)) => Some(ny - 1),
+                    (None, None) => None,
+                };
+                if let Some(y) = inferred {
+                    return Some((y, format_bs_fiscal_year_full(y)));
                 }
             }
         }
 
         if let Some(years) = inner.get("fiscalYears").and_then(Value::as_array) {
+            let mut best_current: Option<(i32, String)> = None;
+            let mut best_active: Option<(i32, String)> = None;
             for entry in years {
-                let is_active = entry.get("isCurrent").and_then(Value::as_bool) == Some(true)
-                    || entry.get("isActive").and_then(Value::as_bool) == Some(true)
+                let is_current = entry.get("isCurrent").and_then(Value::as_bool) == Some(true);
+                let is_active = entry.get("isActive").and_then(Value::as_bool) == Some(true)
                     || entry
                         .get("status")
                         .and_then(Value::as_str)
                         .is_some_and(|st| st.trim().eq_ignore_ascii_case("ACTIVE"));
-                if is_active {
-                    for k in ["name", "code", "fiscalYear", "label"] {
-                        if let Some(s) = entry.get(k).and_then(Value::as_str) {
-                            if let Some(parsed) = try_parse(s) {
-                                return Some(parsed);
-                            }
-                        }
+                if !is_current && !is_active {
+                    continue;
+                }
+                let parsed = ["name", "code", "fiscalYear", "label"]
+                    .iter()
+                    .find_map(|k| entry.get(*k).and_then(Value::as_str).and_then(try_parse));
+                if let Some((y, full)) = parsed {
+                    if is_current && best_current.as_ref().is_none_or(|(by, _)| y > *by) {
+                        best_current = Some((y, full.clone()));
+                    }
+                    if is_active
+                        && (!is_legacy_fy_mgmt || y >= DEFAULT_FISCAL_YEAR_START)
+                        && best_active.as_ref().is_none_or(|(by, _)| y > *by)
+                    {
+                        best_active = Some((y, full));
                     }
                 }
+            }
+            if best_current.is_some() {
+                return best_current;
+            }
+            if best_active.is_some() {
+                return best_active;
             }
         }
 
@@ -2054,6 +2114,62 @@ mod tests {
         let ops_per_sec = iters as f64 / elapsed.as_secs_f64().max(1e-9);
         println!(
             "[PERF][narayani-settings] vat_and_settings iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
+        );
+    }
+
+    #[test]
+    fn test_extract_active_fy_prefers_billing_access_over_legacy_2082_and_picks_max_active_fy() {
+        let structured_with_billing_access = DatabaseResource {
+            id: Some(1),
+            resource_name: Some(narayani_core::ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "schemaVersion": 1,
+                "sanghBranch": "Loadboard sthaniya",
+                "fiscalYear": {
+                    "billingAccess": {
+                        "previousYear": { "fiscalYear": "2082/83", "status": "OPEN" },
+                        "nextYear": { "fiscalYear": "2084/85", "status": "CLOSED" }
+                    }
+                }
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        };
+        let legacy_fy_mgmt = DatabaseResource {
+            id: Some(2),
+            resource_name: Some(narayani_core::ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "key": "fiscal-year-management",
+                "fiscalYears": [
+                    { "id": "fy-82", "code": "2082/83", "name": "2082/83", "status": "ACTIVE" }
+                ]
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        assert_eq!(
+            extract_active_fiscal_year_from_resources([&structured_with_billing_access, &legacy_fy_mgmt]),
+            Some((2083, "2083/2084".to_string()))
+        );
+        // Even if only legacy 2082/83 fiscal-year-management row exists without isCurrent, do not regress below 2083
+        assert_eq!(
+            extract_active_fiscal_year_from_resources([&legacy_fy_mgmt]),
+            None
+        );
+
+        let multi_active_fys = DatabaseResource {
+            id: Some(3),
+            resource_name: Some(narayani_core::ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "schemaVersion": 1,
+                "fiscalYear": { "activeFiscalYears": ["2082/2083", "2083/2084"] }
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        assert_eq!(
+            extract_active_fiscal_year_from_resources([&multi_active_fys]),
+            Some((2083, "2083/2084".to_string()))
         );
     }
 }

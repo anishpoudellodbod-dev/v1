@@ -1096,11 +1096,18 @@ async fn update_inner(
         .get::<crate::auth::Claims>()
         .map(|c| c.sub.clone());
 
-    let branch_id = db_resource
+    let mut branch_id = db_resource
         .inner_content
         .as_ref()
         .and_then(crate::permissions::extract_branch_id_from_value)
         .or_else(|| crate::permissions::extract_branch_id_from_req(req));
+    if branch_id.is_none() && resource_name == ResourceName::BillResource {
+        let cache = s_data.cache.read().await;
+        branch_id = cache
+            .read_ref(ResourceName::BillResource, id)
+            .and_then(|existing| existing.inner_content.as_ref())
+            .and_then(crate::permissions::extract_branch_id_from_value);
+    }
 
     let policy_outcome = crate::permissions::enforce_request_permission(
         req,
@@ -1456,6 +1463,124 @@ async fn update_inner(
     } else {
         None
     };
+
+    if resource_name == ResourceName::BillResource {
+        let cached_existing = {
+            let cache = s_data.cache.read().await;
+            cache.read(ResourceName::BillResource, id)
+        };
+        let existing_bill_opt = match cached_existing {
+            Some(r) => Some(r),
+            None => s_data
+                .db
+                .read_resource(ResourceName::BillResource, id)
+                .await
+                .ok()
+                .filter(|r| r.id.is_some()),
+        };
+
+        if let Some(existing_bill) = existing_bill_opt {
+            if !tenant_ctx.allows_resource(&existing_bill) {
+                let target_b = narayani_core::extract_sangh_branch_from_resource(&existing_bill);
+                let body = crate::permissions::build_tenant_denied_body(
+                    &format!(
+                        "Forbidden: cannot update BillResource (id {}) because it belongs to another sanghBranch tenant ({}).",
+                        id,
+                        target_b.as_deref().unwrap_or("unassigned")
+                    ),
+                    Some("BillResource"),
+                    Some(crate::permissions::action::UPDATE),
+                    target_b,
+                    Vec::new(),
+                    false,
+                );
+                return (
+                    crate::permissions::forbidden_response(body),
+                    Some("Cross-tenant bill update rejected".to_string()),
+                    None,
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+            if before_state.is_none() {
+                before_state = existing_bill.inner_content.clone();
+            }
+
+            let ownership_err = {
+                let cache = s_data.cache.read().await;
+                let branch_denied = if !is_super_admin(req) {
+                    crate::permissions::resolve_effective_bill_branch_filter(req, &cache).and_then(
+                        |bfilter| {
+                            if !bfilter.allows_bill_resource(&existing_bill) {
+                                let target_b = existing_bill
+                                    .inner_content
+                                    .as_ref()
+                                    .and_then(crate::permissions::extract_branch_id_from_value)
+                                    .map(|b| b.to_string());
+                                let body = crate::permissions::build_tenant_denied_body(
+                                    &format!(
+                                        "Forbidden: bill {} belongs to a branch outside your allowed branches [{}].",
+                                        id,
+                                        bfilter.allowed_ids.join(", ")
+                                    ),
+                                    Some("BillResource"),
+                                    Some(crate::permissions::action::UPDATE),
+                                    target_b,
+                                    bfilter.allowed_ids,
+                                    false,
+                                );
+                                Some((
+                                    body,
+                                    format!("Branch-scoped bill update denied for id {}", id),
+                                ))
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                } else {
+                    None
+                };
+
+                branch_denied.or_else(|| {
+                    let allowed_branches =
+                        crate::permissions::resolve_effective_policy_from_cache(req, &cache, None)
+                            .map(|e| e.branch_ids)
+                            .unwrap_or_default();
+                    crate::billing_actions::check_bill_creator_ownership(
+                        req,
+                        &cache,
+                        &existing_bill,
+                        crate::permissions::action::UPDATE,
+                        allowed_branches,
+                    )
+                    .err()
+                    .map(|body| {
+                        let msg = body.message.clone();
+                        (body, msg)
+                    })
+                })
+            };
+
+            if let Some((denied_body, msg)) = ownership_err {
+                return (
+                    crate::permissions::forbidden_response(denied_body),
+                    Some(msg),
+                    before_state,
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+
+            crate::billing_actions::preserve_bill_creator_on_update(
+                req,
+                existing_bill.inner_content.as_ref(),
+                db_resource.inner_content.as_mut(),
+            );
+        }
+    }
 
     if resource_name == ResourceName::UserResource {
         if is_legacy && !is_admin(req) {
@@ -2646,6 +2771,8 @@ async fn write_inner(
             }
         }
         if resource_name == ResourceName::BillResource {
+            crate::billing_actions::stamp_bill_creator_from_request(req, &s_data, &mut db_resource)
+                .await;
             let _ =
                 crate::billing_actions::assign_server_bill_receipt_number(&s_data, &mut db_resource)
                     .await;
@@ -7200,5 +7327,415 @@ mod tests {
         let (_bl_after_items, bl_after_total): (Vec<DatabaseResource>, usize) =
             parse_http_json(bl_lb_after).await;
         assert_eq!(bl_after_total, 2);
+    }
+
+    #[actix_web::test]
+    async fn test_update_bill_resource_enforces_creator_ownership_with_admin_override() {
+        let tenant = "Loadboard sthaniya";
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::PermissionResource,
+            crate::permissions::RolePermissionResource {
+                id: Some(1),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: crate::permissions::default_admin_policy("loadboard-sthaniya", Some(1)),
+                external_content: None,
+            }
+            .to_database_resource(),
+        );
+        state.seed(
+            ResourceName::PermissionResource,
+            crate::permissions::RolePermissionResource {
+                id: Some(2),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: crate::permissions::default_cashier_policy(
+                    "loadboard-sthaniya",
+                    vec![3],
+                    Some(1),
+                ),
+                external_content: None,
+            }
+            .to_database_resource(),
+        );
+        state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(301),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "creator@narayani.test",
+                    "name": "Creator Cashier",
+                    "role": "User",
+                    "roleName": "Cashier",
+                    "branchId": "3",
+                    "sanghBranch": tenant
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::PermissionResource,
+            DatabaseResource {
+                id: Some(3),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": "1.0",
+                    "scopeType": "USER_OVERRIDE",
+                    "tenantId": "loadboard-sthaniya",
+                    "userId": "301",
+                    "status": "ACTIVE",
+                    "branchScope": "OWN_BRANCH",
+                    "branchIds": [],
+                    "allow": {
+                        "BillResource": ["CREATE", "READ", "UPDATE"],
+                        "VehicleResource": ["READ", "UPDATE"]
+                    },
+                    "deny": {},
+                    "requireAudit": []
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(302),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "other.all@narayani.test",
+                    "name": "Other AllBranch Cashier",
+                    "role": "User",
+                    "roleName": "Cashier",
+                    "branchId": "3",
+                    "sanghBranch": tenant
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::PermissionResource,
+            DatabaseResource {
+                id: Some(4),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": "1.0",
+                    "scopeType": "USER_OVERRIDE",
+                    "tenantId": "loadboard-sthaniya",
+                    "userId": "302",
+                    "status": "ACTIVE",
+                    "branchScope": "ALL_BRANCHES",
+                    "branchIds": [],
+                    "allow": {
+                        "BillResource": ["CREATE", "READ", "UPDATE"],
+                        "VehicleResource": ["READ", "UPDATE"]
+                    },
+                    "deny": {},
+                    "requireAudit": []
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(710),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 36100,
+                    "VehicleNumber": "NA-6-KHA-7100",
+                    "VehicleType": "Truck",
+                    "SanghBranch": tenant
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(801),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "receiptNumber": "LB-01.801",
+                    "status": "PAID",
+                    "paymentMethod": "eSewa",
+                    "billingDate": "2026-12-13",
+                    "fiscalYear": "2083/84",
+                    "total": 900,
+                    "branch": { "id": "3", "name": "Chitwan" },
+                    "createdBy": { "name": "LODBOD" },
+                    "sanghBranch": tenant,
+                    "vehicle": { "id": "36100", "vehicleNumber": "NA-6-KHA-7100" }
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(802),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "receiptNumber": "LB-01.802",
+                    "status": "PAID",
+                    "paymentMethod": "CASH",
+                    "billingDate": "2026-12-13",
+                    "fiscalYear": "2083/84",
+                    "total": 950,
+                    "branch": { "id": "3", "name": "Chitwan" },
+                    "sanghBranch": tenant,
+                    "vehicle": { "id": "36100", "vehicleNumber": "NA-6-KHA-7100" }
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+
+        let (s_data, _db_state) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+        }
+        crate::permissions::hydrate_role_policies(&s_data).await;
+
+        let mk_req = |uid: i32, email: &str, role: Roles, role_name: &str| {
+            let req = actix_web::test::TestRequest::default().to_http_request();
+            req.extensions_mut().insert(crate::auth::Claims {
+                sub: email.to_string(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role,
+                user_id: Some(uid),
+                jti: None,
+                role_name: Some(role_name.to_string()),
+                tenant_id: Some("loadboard-sthaniya".to_string()),
+                sangh_branch: Some(tenant.to_string()),
+                allowed_routes: None,
+                branch_id: Some("3".to_string()),
+            });
+            req
+        };
+
+        let creator_req = || mk_req(301, "creator@narayani.test", Roles::User, "Cashier");
+        let other_all_req = || mk_req(302, "other.all@narayani.test", Roles::User, "Cashier");
+        let admin_req = || mk_req(303, "admin@narayani.test", Roles::Admin, "Admin");
+        let super_req = || mk_req(1, "root@platform.com", Roles::SuperAdmin, "SuperAdmin");
+
+        // 1. Creator creates bill via generic actions::write -> createdBy is stamped
+        let create_resp = write(
+            web::Path::from(ResourceName::BillResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "billingDate": "2026-12-14",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "CASH",
+                    "status": "PAID",
+                    "total": 1000,
+                    "branch": { "id": "3", "name": "Chitwan" },
+                    "vehicle": { "id": "36100", "vehicleNumber": "NA-6-KHA-7100" }
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            }),
+            creator_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(create_resp.status(), actix_web::http::StatusCode::OK);
+        let bill_id = {
+            let cache = s_data.cache.read().await;
+            cache
+                .read_all(ResourceName::BillResource)
+                .unwrap()
+                .into_iter()
+                .find(|b| b.id != Some(801) && b.id != Some(802))
+                .expect("created bill in cache")
+                .id
+                .unwrap()
+        };
+
+        // 2. Creator CAN update their own bill via generic actions::update, and spoofing createdBy preserves original
+        let own_upd_resp = update(
+            web::Path::from((ResourceName::BillResource, bill_id)),
+            web::Json(DatabaseResource {
+                id: Some(bill_id),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "billingDate": "2026-12-14",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "Esewa",
+                    "status": "PAID",
+                    "total": 1100,
+                    "branch": { "id": "3", "name": "Chitwan" },
+                    "createdBy": { "id": 999, "email": "spoof@narayani.test" },
+                    "vehicle": { "id": "36100", "vehicleNumber": "NA-6-KHA-7100" }
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            }),
+            creator_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(own_upd_resp.status(), actix_web::http::StatusCode::OK);
+        {
+            let cache = s_data.cache.read().await;
+            let stored = cache.read(ResourceName::BillResource, bill_id).unwrap();
+            let stored_inner = stored.inner_content.as_ref().unwrap();
+            assert_eq!(stored_inner["paymentMethod"], "Esewa");
+            assert_eq!(stored_inner["createdBy"]["id"], serde_json::json!(301));
+            assert_eq!(stored_inner["createdBy"]["email"], "creator@narayani.test");
+        }
+
+        // 3. Another non-admin user (even with ALL_BRANCHES + BillResource:UPDATE + spoofed body createdBy)
+        // is DENIED with 403 BILL_OWNERSHIP_DENIED
+        let other_upd_resp = update(
+            web::Path::from((ResourceName::BillResource, bill_id)),
+            web::Json(DatabaseResource {
+                id: Some(bill_id),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "billingDate": "2026-12-14",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "HACKED",
+                    "status": "PAID",
+                    "total": 1,
+                    "branch": { "id": "3", "name": "Chitwan" },
+                    "createdBy": { "id": 302, "email": "other.all@narayani.test" },
+                    "vehicle": { "id": "36100", "vehicleNumber": "NA-6-KHA-7100" }
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            }),
+            other_all_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(
+            other_upd_resp.status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+        let denied_body: serde_json::Value = parse_http_json(other_upd_resp).await;
+        assert_eq!(denied_body["code"], "BILL_OWNERSHIP_DENIED");
+        {
+            let cache = s_data.cache.read().await;
+            let unchanged = cache.read(ResourceName::BillResource, bill_id).unwrap();
+            assert_eq!(
+                unchanged.inner_content.as_ref().unwrap()["paymentMethod"],
+                "Esewa"
+            );
+        }
+
+        // 4. Non-admin is DENIED on Lodbod-created bill (801) and missing-creator bill (802)
+        for bid in [801, 802] {
+            let denied = update(
+                web::Path::from((ResourceName::BillResource, bid)),
+                web::Json(DatabaseResource {
+                    id: Some(bid),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(serde_json::json!({
+                        "paymentMethod": "CASH",
+                        "branch": { "id": "3", "name": "Chitwan" }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant.to_string()),
+                }),
+                other_all_req(),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(denied.status(), actix_web::http::StatusCode::FORBIDDEN);
+            let denied_json: serde_json::Value = parse_http_json(denied).await;
+            assert_eq!(denied_json["code"], "BILL_OWNERSHIP_DENIED");
+        }
+
+        // 5. Admin & SuperAdmin CAN override and update another user's bill (preserving createdBy if omitted)
+        let admin_upd = update(
+            web::Path::from((ResourceName::BillResource, bill_id)),
+            web::Json(DatabaseResource {
+                id: Some(bill_id),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "billingDate": "2026-12-14",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "Connect IPS",
+                    "status": "PAID",
+                    "total": 1200,
+                    "branch": { "id": "3", "name": "Chitwan" },
+                    "vehicle": { "id": "36100", "vehicleNumber": "NA-6-KHA-7100" }
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            }),
+            admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(admin_upd.status(), actix_web::http::StatusCode::OK);
+        {
+            let cache = s_data.cache.read().await;
+            let stored = cache.read(ResourceName::BillResource, bill_id).unwrap();
+            assert_eq!(
+                stored.inner_content.as_ref().unwrap()["paymentMethod"],
+                "Connect IPS"
+            );
+            assert_eq!(
+                stored.inner_content.as_ref().unwrap()["createdBy"]["id"],
+                serde_json::json!(301)
+            );
+        }
+
+        let super_upd = update(
+            web::Path::from((ResourceName::BillResource, 802)),
+            web::Json(DatabaseResource {
+                id: Some(802),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "receiptNumber": "LB-01.802",
+                    "status": "PAID",
+                    "paymentMethod": "Esewa",
+                    "billingDate": "2026-12-13",
+                    "fiscalYear": "2083/84",
+                    "total": 999,
+                    "branch": { "id": "3", "name": "Chitwan" },
+                    "vehicle": { "id": "36100", "vehicleNumber": "NA-6-KHA-7100" }
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            }),
+            super_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(super_upd.status(), actix_web::http::StatusCode::OK);
+
+        // 6. Non-BillResource updates as non-admin remain unaffected
+        let veh_upd = update(
+            web::Path::from((ResourceName::VehicleResource, 710)),
+            web::Json(DatabaseResource {
+                id: Some(710),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 36100,
+                    "VehicleNumber": "NA-6-KHA-7100",
+                    "VehicleType": "Tipper",
+                    "SanghBranch": tenant
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            }),
+            other_all_req(),
+            s_data,
+        )
+        .await;
+        assert_eq!(veh_upd.status(), actix_web::http::StatusCode::OK);
     }
 }

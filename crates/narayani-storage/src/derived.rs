@@ -1529,10 +1529,7 @@ impl DerivedReadIndexes {
             extract_active_fiscal_year_from_resources(unscoped_settings.iter().copied())
                 .map(|(y, _)| PrecomputedActiveFiscalYear::from_start_year(y));
 
-        let default_active_fy =
-            extract_active_fiscal_year_from_resources(sorted_settings.iter().copied())
-                .map(|(y, _)| PrecomputedActiveFiscalYear::from_start_year(y))
-                .unwrap_or_default();
+        let default_active_fy = unscoped_active_fy.clone().unwrap_or_default();
 
         let mut unscoped_cfg = FiscalYearConfig::from_settings(&unscoped_settings);
         unscoped_cfg.apply_billing_rules(&unscoped_rules);

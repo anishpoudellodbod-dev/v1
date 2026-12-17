@@ -1812,10 +1812,160 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
     }
 }
 
-fn resolve_esewa_branch_json(
+fn vehicle_has_explicit_not_blacklisted(inner: &Value) -> bool {
+    inner.get("isBlacklisted").and_then(Value::as_bool) == Some(false)
+        || inner
+            .pointer("/metadata/isBlacklisted")
+            .and_then(Value::as_bool)
+            == Some(false)
+}
+
+fn is_cached_vehicle_blacklisted_for_payment(
+    cache: &crate::cache::Cache,
+    matched_vehicle: Option<&DatabaseResource>,
+    q_id: &str,
+    q_num: &str,
+    q_norm: &str,
+    effective_branch: Option<&str>,
+) -> bool {
+    if matched_vehicle
+        .and_then(|v| v.inner_content.as_ref())
+        .is_some_and(is_vehicle_blacklisted)
+    {
+        return true;
+    }
+
+    let (mut hist_vids, mut hist_norms) = collect_vehicle_history_identities(cache, q_id, q_num);
+    let q_id_clean = narayani_core::normalize_ascii_digits(q_id.trim()).to_ascii_lowercase();
+    if !q_id_clean.is_empty() {
+        hist_vids.insert(q_id_clean);
+    }
+    let q_num_ascii = narayani_core::normalize_ascii_digits(q_num.trim());
+    let q_norm_ascii = normalize_vehicle_number(&q_num_ascii);
+    if !q_norm.is_empty() {
+        hist_norms.insert(q_norm.to_string());
+    }
+    if !q_norm_ascii.is_empty() {
+        hist_norms.insert(q_norm_ascii.clone());
+    }
+    if let Some(canon) = narayani_plate::canonical_normalized_key(&q_num_ascii) {
+        hist_norms.insert(canon);
+    }
+
+    let eff_branch_trimmed = effective_branch.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(vehicles_map) = cache.cache.get(&ResourceName::VehicleResource) {
+        for res in vehicles_map.values() {
+            let Some(inner) = res.inner_content.as_ref() else {
+                continue;
+            };
+            if !is_vehicle_blacklisted(inner) {
+                continue;
+            }
+
+            let vid_matches = ["VehicleId", "vehicleId", "id"]
+                .iter()
+                .find_map(|k| {
+                    inner
+                        .get(*k)
+                        .map(extract_value_str_or_int)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(|vid| narayani_core::normalize_ascii_digits(vid.trim()).to_ascii_lowercase())
+                .is_some_and(|vid| !vid.is_empty() && hist_vids.contains(&vid));
+
+            let num_matches = ["VehicleNumber", "vehicleNumber", "NormalizedVehicleNumber", "normalizedVehicleNumber"]
+                .iter()
+                .filter_map(|k| inner.get(*k).and_then(Value::as_str))
+                .any(|raw| {
+                    let ascii = narayani_core::normalize_ascii_digits(raw.trim());
+                    let norm = normalize_vehicle_number(&ascii);
+                    (!norm.is_empty() && hist_norms.contains(&norm))
+                        || narayani_plate::canonical_normalized_key(&ascii)
+                            .is_some_and(|c| hist_norms.contains(&c))
+                });
+
+            if !(vid_matches || num_matches) {
+                continue;
+            }
+
+            let in_scope = match eff_branch_trimmed {
+                None => true,
+                Some(req_b) => {
+                    let row_branches_empty = res
+                        .sangh_branch
+                        .as_deref()
+                        .is_none_or(|b| b.trim().is_empty())
+                        && extract_vehicle_sangh_branches(inner).is_empty();
+                    let row_branch_matches = res.sangh_branch.as_deref().is_some_and(|b| {
+                        narayani_core::sangh_branch_list_matches(b, req_b)
+                    }) || vehicle_has_sangh_branch(inner, req_b);
+                    let is_tqms_global = inner
+                        .pointer("/metadata/blacklistSource")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("tqms"))
+                        || inner
+                            .pointer("/Registration/Status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("BLACKLISTED"));
+                    row_branches_empty || row_branch_matches || is_tqms_global
+                }
+            };
+
+            if in_scope {
+                return true;
+            }
+        }
+    }
+
+    let explicitly_unblacklisted = matched_vehicle
+        .and_then(|v| v.inner_content.as_ref())
+        .is_some_and(vehicle_has_explicit_not_blacklisted);
+
+    if !explicitly_unblacklisted {
+        if let Some(hist_map) = cache.cache.get(&ResourceName::VehicleHistoryResource) {
+            let scoped_hist: Vec<&DatabaseResource> = hist_map
+                .values()
+                .filter(|res| {
+                    let Some(req_b) = eff_branch_trimmed else {
+                        return true;
+                    };
+                    let hb = narayani_core::extract_sangh_branch_from_resource(res);
+                    hb.as_deref()
+                        .is_none_or(|b| narayani_core::sangh_branch_list_matches(b, req_b))
+                })
+                .collect();
+            if !scoped_hist.is_empty() {
+                let tags_idx =
+                    narayani_vehicle_history::VehicleHistoryCurrentTagsIndex::build(scoped_hist);
+                let matched_db_id = matched_vehicle.and_then(|v| v.id);
+                let vid_opt = (!q_id.trim().is_empty()).then_some(q_id.trim());
+                let vnum_opt = (!q_num.trim().is_empty()).then_some(q_num.trim());
+                if tags_idx
+                    .resolve_history_current_tags(matched_db_id, vid_opt, vnum_opt)
+                    .is_some_and(|tags| {
+                        tags.iter()
+                            .any(|t| t.trim().eq_ignore_ascii_case("blacklisted"))
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn find_branch_by_name_in_cache(
     cache: &crate::cache::Cache,
     resolved_sangh_branch: Option<&str>,
-) -> Value {
+    target_name: &str,
+) -> Option<Value> {
+    let target_trimmed = target_name.trim();
+    if target_trimmed.is_empty() {
+        return None;
+    }
     let mut best: Option<(u8, u8, i32, &DatabaseResource)> = None;
 
     if let Some(branches) = cache.cache.get(&ResourceName::BranchResource) {
@@ -1826,7 +1976,7 @@ fn resolve_esewa_branch_json(
             let Some(name) = inner.get("name").and_then(Value::as_str).map(str::trim) else {
                 continue;
             };
-            if !name.eq_ignore_ascii_case("esewa") {
+            if !name.eq_ignore_ascii_case(target_trimmed) {
                 continue;
             }
 
@@ -1877,7 +2027,7 @@ fn resolve_esewa_branch_json(
         }
     }
 
-    if let Some((_, _, _, res)) = best {
+    best.map(|(_, _, _, res)| {
         let inner = res.inner_content.as_ref();
         let id = res.id.map(|id| id.to_string()).unwrap_or_else(|| "5".to_string());
         let name = inner
@@ -1885,7 +2035,7 @@ fn resolve_esewa_branch_json(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Esewa");
+            .unwrap_or(target_trimmed);
         let phone = inner
             .and_then(|c| c.get("phone"))
             .and_then(Value::as_str)
@@ -1942,6 +2092,15 @@ fn resolve_esewa_branch_json(
         {
             obj["sanghBranch"] = Value::String(sb.to_string());
         }
+        obj
+    })
+}
+
+fn resolve_esewa_branch_json(
+    cache: &crate::cache::Cache,
+    resolved_sangh_branch: Option<&str>,
+) -> Value {
+    if let Some(obj) = find_branch_by_name_in_cache(cache, resolved_sangh_branch, "esewa") {
         return obj;
     }
 
@@ -1958,6 +2117,20 @@ fn resolve_esewa_branch_json(
         fallback["sanghBranch"] = Value::String(sb.to_string());
     }
     fallback
+}
+
+fn resolve_lodbod_branch_json(
+    cache: &crate::cache::Cache,
+    resolved_sangh_branch: Option<&str>,
+    payment_method: &str,
+) -> Value {
+    let pm_trimmed = payment_method.trim();
+    if !pm_trimmed.is_empty() && !pm_trimmed.eq_ignore_ascii_case("esewa") {
+        if let Some(obj) = find_branch_by_name_in_cache(cache, resolved_sangh_branch, pm_trimmed) {
+            return obj;
+        }
+    }
+    resolve_esewa_branch_json(cache, resolved_sangh_branch)
 }
 
 /// API 2: Submit verified vehicle payment
@@ -2110,9 +2283,13 @@ pub async fn submit_vehicle_payment(
         }
     }
 
+    let resolved_payment_method = resolve_lodbod_payment_method(payload.payment_method.as_deref());
+    let requires_tx_id =
+        payload.payment_method.is_none() || resolved_payment_method.eq_ignore_ascii_case("esewa");
+
     // Required field validation
     if payload.lodbod_payment_reference_id.trim().is_empty()
-        || payload.esewa_transaction_id.trim().is_empty()
+        || (requires_tx_id && payload.esewa_transaction_id.trim().is_empty())
         || (payload.vehicle_id.trim().is_empty() && payload.vehicle_number.trim().is_empty())
         || payload.selected_fees.is_empty()
     {
@@ -2271,13 +2448,20 @@ pub async fn submit_vehicle_payment(
         operator_name: Option<String>,
     }
 
-    let needs_branch_load = {
+    let (needs_branch_load, needs_history_load) = {
         let cache = s_data.cache.read().await;
-        !cache.is_fully_loaded(ResourceName::BranchResource)
-            && cache
-                .cache
-                .get(&ResourceName::BranchResource)
-                .is_none_or(|m| m.is_empty())
+        (
+            !cache.is_fully_loaded(ResourceName::BranchResource)
+                && cache
+                    .cache
+                    .get(&ResourceName::BranchResource)
+                    .is_none_or(|m| m.is_empty()),
+            !cache.is_fully_loaded(ResourceName::VehicleHistoryResource)
+                && cache
+                    .cache
+                    .get(&ResourceName::VehicleHistoryResource)
+                    .is_none_or(|m| m.is_empty()),
+        )
     };
     if needs_branch_load {
         if let Ok(branches) = s_data.db.read_all_resource(ResourceName::BranchResource).await {
@@ -2290,11 +2474,27 @@ pub async fn submit_vehicle_payment(
             cache.mark_fully_loaded(ResourceName::BranchResource);
         }
     }
+    if needs_history_load {
+        if let Ok(histories) = s_data
+            .db
+            .read_all_resource(ResourceName::VehicleHistoryResource)
+            .await
+        {
+            let mut cache = s_data.cache.write().await;
+            for hist in histories {
+                if let Some(hid) = hist.id {
+                    cache.write(ResourceName::VehicleHistoryResource, hid, hist);
+                }
+            }
+            cache.mark_fully_loaded(ResourceName::VehicleHistoryResource);
+        }
+    }
 
     let forced = parse_forced_query_param(&req).unwrap_or(false);
 
     let (
         branch_unavailable,
+        vehicle_is_blacklisted,
         resolved_branch,
         resolved_vehicle_meta,
         duplicate_bill_id,
@@ -2306,6 +2506,7 @@ pub async fn submit_vehicle_payment(
         match resolve_and_validate_cached_vehicle_branch(&cache, q_id, &q_norm, req_branch) {
             Err(_) => (
                 true,
+                false,
                 None,
                 None,
                 None,
@@ -2318,6 +2519,14 @@ pub async fn submit_vehicle_payment(
                 let precomputed_fy_short = cache
                     .active_fiscal_year_for_branch(effective_branch_for_fy)
                     .short;
+                let vehicle_is_blacklisted = is_cached_vehicle_blacklisted_for_payment(
+                    &cache,
+                    matched_vehicle,
+                    q_id,
+                    q_num,
+                    &q_norm,
+                    effective_branch_for_fy,
+                );
                 let resolved_meta = matched_vehicle
                     .and_then(|v_res| v_res.inner_content.as_ref())
                     .map(|v_inner| {
@@ -2376,9 +2585,13 @@ pub async fn submit_vehicle_payment(
                     "paidAt": processed_at,
                     "total": total_amount,
                     "items": bill_items,
-                    "paymentMethod": "eSewa",
+                    "paymentMethod": resolved_payment_method,
                     "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
-                    "esewaTransactionId": payload.esewa_transaction_id,
+                    "esewaTransactionId": if payload.esewa_transaction_id.trim().is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(payload.esewa_transaction_id.clone())
+                    },
                     "vehicle": {
                         "id": payload.vehicle_id,
                         "vehicleNumber": payload.vehicle_number,
@@ -2388,13 +2601,17 @@ pub async fn submit_vehicle_payment(
                     probe_bill["sanghBranch"] = Value::String(b.clone());
                 }
 
-                let dup_id = cache
-                    .cache
-                    .get(&ResourceName::BillResource)
-                    .and_then(|bm| find_duplicate_bill(&probe_bill, bm.values()))
-                    .map(|b| b.id.unwrap_or(0));
+                let dup_id = if vehicle_is_blacklisted {
+                    None
+                } else {
+                    cache
+                        .cache
+                        .get(&ResourceName::BillResource)
+                        .and_then(|bm| find_duplicate_bill(&probe_bill, bm.values()))
+                        .map(|b| b.id.unwrap_or(0))
+                };
 
-                let seq_err = if !forced && dup_id.is_none() {
+                let seq_err = if !vehicle_is_blacklisted && !forced && dup_id.is_none() {
                     let (hist_vids, hist_norms) =
                         collect_vehicle_history_identities(&cache, q_id, q_num);
                     let existing_bills = cache
@@ -2419,13 +2636,15 @@ pub async fn submit_vehicle_payment(
                     None
                 };
 
-                let esewa_branch_json = resolve_esewa_branch_json(
+                let esewa_branch_json = resolve_lodbod_branch_json(
                     &cache,
                     resolved_branch.as_deref().or(req_branch),
+                    &resolved_payment_method,
                 );
 
                 (
                     false,
+                    vehicle_is_blacklisted,
                     resolved_branch,
                     resolved_meta,
                     dup_id,
@@ -2470,6 +2689,51 @@ pub async fn submit_vehicle_payment(
             })),
         });
         return branch_unavailable_response(req_id);
+    }
+
+    if vehicle_is_blacklisted {
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::Payment,
+            log_action: crate::log::ResourceActionKind::Create,
+            outcome_override: Some(crate::audit::AuditOutcome::Failure),
+            status_code: StatusCode::FORBIDDEN.as_u16(),
+            started_at,
+            resource_name: "BillResource",
+            resource_id: None,
+            summary: format!(
+                "Lodbod payment {} rejected (VEHICLE_BLACKLISTED) for vehicle {} ({})",
+                payload.lodbod_payment_reference_id, payload.vehicle_id, payload.vehicle_number
+            ),
+            before_state: None,
+            after_state: None,
+            branch_override: resolved_branch.clone().or_else(|| payload.sangh_branch.clone()),
+            request_id_override: Some(req_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": "VEHICLE_BLACKLISTED",
+                "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
+                "esewaTransactionId": payload.esewa_transaction_id,
+                "paymentMethod": resolved_payment_method,
+                "vehicleId": payload.vehicle_id,
+                "vehicleNumber": payload.vehicle_number,
+            })),
+        });
+        return HttpResponse::Forbidden().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "VEHICLE_BLACKLISTED".to_string(),
+                message: "Cannot create bill for a blacklisted vehicle".to_string(),
+                details: vec![format!(
+                    "Vehicle '{}' ({}) is blacklisted and ineligible for billing",
+                    payload.vehicle_id, payload.vehicle_number
+                )],
+            },
+            request_id: req_id,
+        });
     }
 
     if let Some(existing_id) = duplicate_bill_id {
@@ -2635,8 +2899,13 @@ pub async fn submit_vehicle_payment(
         vehicle_json["operatorName"] = Value::String(op.clone());
     }
 
+    let esewa_tx_json = if payload.esewa_transaction_id.trim().is_empty() {
+        Value::Null
+    } else {
+        Value::String(payload.esewa_transaction_id.clone())
+    };
     let mut new_bill_content = serde_json::json!({
-        "note": "Online payment via LODBOD eSewa",
+        "note": format!("Online payment via LODBOD {}", resolved_payment_method),
         "items": bill_items,
         "total": total_amount,
         "subtotal": total_amount,
@@ -2646,9 +2915,9 @@ pub async fn submit_vehicle_payment(
         "paymentVerifiedAt": payload.payment_verified_at,
         "paidAt": processed_at,
         "vehicle": vehicle_json,
-        "paymentMethod": "eSewa",
+        "paymentMethod": resolved_payment_method,
         "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
-        "esewaTransactionId": payload.esewa_transaction_id,
+        "esewaTransactionId": esewa_tx_json,
         "receiptNumber": receipt_number,
         "receiptStatus": "GENERATING_RECEIPT",
         "fiscalYear": fiscal_year_id,
@@ -2813,9 +3082,10 @@ pub async fn submit_vehicle_payment(
         previous_state: None,
         new_state: bill_after_state.clone(),
         details: Some(format!(
-            "Created bill {} via Lodbod payment {} (eSewa {}, receipt {})",
+            "Created bill {} via Lodbod payment {} ({} {}, receipt {})",
             created_id,
             payload.lodbod_payment_reference_id,
+            resolved_payment_method,
             payload.esewa_transaction_id,
             receipt_number
         )),
@@ -2848,6 +3118,7 @@ pub async fn submit_vehicle_payment(
             "integration": "lodbod",
             "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
             "esewaTransactionId": payload.esewa_transaction_id,
+            "paymentMethod": resolved_payment_method,
             "vehicleId": payload.vehicle_id,
             "vehicleNumber": payload.vehicle_number,
             "receiptNumber": generating_result.receipt_number,
@@ -3802,6 +4073,7 @@ pub async fn create_bill(
         }
     }
 
+    stamp_bill_creator_from_request(&req, &s_data, &mut resource).await;
     let _ = assign_server_bill_receipt_number(&s_data, &mut resource).await;
 
     let id = match s_data.db.create_resource(ResourceName::BillResource, &resource).await {
@@ -3870,9 +4142,368 @@ pub async fn create_bill(
     HttpResponse::Created().json(resource)
 }
 
+pub(crate) fn is_admin_or_super_admin_claims(claims: &crate::auth::Claims) -> bool {
+    claims.role.is_admin_or_above()
+        || claims.is_super_admin()
+        || claims
+            .role_name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|r| r.eq_ignore_ascii_case("admin"))
+}
+
+fn lookup_caller_user_in_cache(
+    claims: &crate::auth::Claims,
+    cache: &crate::cache::Cache,
+) -> Option<DatabaseResource> {
+    if let Some(arc) = cache
+        .derived()
+        .user_directory
+        .find_user(claims.user_id, &claims.sub)
+    {
+        return Some((**arc).clone());
+    }
+    let users = cache.read_all(ResourceName::UserResource).ok()?;
+    let sub_trimmed = claims.sub.trim();
+    users
+        .into_iter()
+        .find(|u| {
+            if let Some(uid) = claims.user_id {
+                if u.id == Some(uid) {
+                    return true;
+                }
+            }
+            if sub_trimmed.is_empty() {
+                return false;
+            }
+            u.inner_content.as_ref().is_some_and(|inner| {
+                ["email", "Email", "username", "Username"]
+                    .iter()
+                    .filter_map(|k| inner.get(*k).and_then(Value::as_str))
+                    .any(|s| s.trim().eq_ignore_ascii_case(sub_trimmed))
+            })
+        })
+        .cloned()
+}
+
+pub(crate) fn bill_created_by_caller(
+    claims: &crate::auth::Claims,
+    cache: &crate::cache::Cache,
+    bill: &DatabaseResource,
+) -> bool {
+    let Some(inner) = bill.inner_content.as_ref() else {
+        return false;
+    };
+
+    let caller_user = lookup_caller_user_in_cache(claims, cache);
+    let mut caller_ids: HashSet<String> = HashSet::new();
+    if let Some(uid) = claims.user_id {
+        caller_ids.insert(uid.to_string());
+    }
+    if let Some(uid) = caller_user.as_ref().and_then(|u| u.id) {
+        caller_ids.insert(uid.to_string());
+    }
+
+    let mut caller_identifiers_lower: HashSet<String> = HashSet::new();
+    let sub_lower = claims.sub.trim().to_ascii_lowercase();
+    if !sub_lower.is_empty() {
+        caller_identifiers_lower.insert(sub_lower);
+    }
+    let mut caller_names_lower: HashSet<String> = HashSet::new();
+    if let Some(user_inner) = caller_user.as_ref().and_then(|u| u.inner_content.as_ref()) {
+        for key in ["email", "Email", "username", "Username"] {
+            if let Some(v) = user_inner
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                caller_identifiers_lower.insert(v.to_ascii_lowercase());
+            }
+        }
+        for key in ["name", "Name", "fullName", "full_name"] {
+            if let Some(v) = user_inner
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                caller_names_lower.insert(v.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let created_by_val = inner.get("createdBy");
+    let mut creator_ids: Vec<String> = Vec::new();
+    if let Some(cb) = created_by_val {
+        if cb.is_object() {
+            for key in ["id", "userId", "user_id"] {
+                if let Some(s) = narayani_core::extract_string_or_int(cb.get(key)) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        creator_ids.push(t.to_string());
+                    }
+                }
+            }
+        } else if !cb.is_null() {
+            if let Some(s) = narayani_core::extract_string_or_int(Some(cb)) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    creator_ids.push(t.to_string());
+                }
+            }
+        }
+    }
+    for key in ["createdById", "createdByUserId", "userId"] {
+        if let Some(s) = narayani_core::extract_string_or_int(inner.get(key)) {
+            let t = s.trim();
+            if !t.is_empty() {
+                creator_ids.push(t.to_string());
+            }
+        }
+    }
+
+    let mut creator_identifiers_lower: Vec<String> = Vec::new();
+    if let Some(cb) = created_by_val {
+        if cb.is_object() {
+            for key in ["email", "Email", "username", "Username"] {
+                if let Some(s) = cb
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    creator_identifiers_lower.push(s.to_ascii_lowercase());
+                }
+            }
+        } else if let Some(s) = cb
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            creator_identifiers_lower.push(s.to_ascii_lowercase());
+        }
+    }
+    for key in ["createdByEmail", "createdByUsername"] {
+        if let Some(s) = inner
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            creator_identifiers_lower.push(s.to_ascii_lowercase());
+        }
+    }
+
+    if !creator_ids.is_empty() || !creator_identifiers_lower.is_empty() {
+        return creator_ids.iter().any(|id| caller_ids.contains(id))
+            || creator_identifiers_lower
+                .iter()
+                .any(|ident| caller_identifiers_lower.contains(ident));
+    }
+
+    let mut creator_names_lower: Vec<String> = Vec::new();
+    if let Some(cb) = created_by_val.filter(|v| v.is_object()) {
+        for key in ["name", "Name", "fullName", "full_name"] {
+            if let Some(s) = cb
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                creator_names_lower.push(s.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(s) = inner
+        .get("createdByName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        creator_names_lower.push(s.to_ascii_lowercase());
+    }
+
+    if !creator_names_lower.is_empty() {
+        return creator_names_lower
+            .iter()
+            .any(|n| caller_names_lower.contains(n) || caller_identifiers_lower.contains(n));
+    }
+
+    false
+}
+
+pub(crate) fn check_bill_creator_ownership(
+    req: &HttpRequest,
+    cache: &crate::cache::Cache,
+    bill: &DatabaseResource,
+    action_name: &str,
+    allowed_branches: Vec<String>,
+) -> Result<(), crate::permissions::AccessDeniedBody> {
+    let extensions = req.extensions();
+    let Some(claims) = extensions.get::<crate::auth::Claims>() else {
+        return Ok(());
+    };
+    if is_admin_or_super_admin_claims(claims) || bill_created_by_caller(claims, cache, bill) {
+        return Ok(());
+    }
+    let mut denied = crate::permissions::build_tenant_denied_body(
+        "Forbidden: only the user who created this bill can modify it (Admin or SuperAdmin can override).",
+        Some("BillResource"),
+        Some(action_name),
+        None,
+        allowed_branches,
+        false,
+    );
+    denied.code = "BILL_OWNERSHIP_DENIED".to_string();
+    denied.missing_access.access_type = "bill_ownership".to_string();
+    denied.missing_access.current_role = Some(claims.effective_role_name());
+    denied.missing_access.required_roles = vec!["Admin".to_string(), "SuperAdmin".to_string()];
+    Err(denied)
+}
+
+pub(crate) async fn stamp_bill_creator_from_request(
+    req: &HttpRequest,
+    s_data: &ServerData,
+    resource: &mut DatabaseResource,
+) {
+    let Some(claims) = req.extensions().get::<crate::auth::Claims>().cloned() else {
+        return;
+    };
+    let Some(inner) = resource.inner_content.as_mut() else {
+        return;
+    };
+    let Some(inner_map) = inner.as_object_mut() else {
+        return;
+    };
+
+    let caller_user = {
+        let cache = s_data.cache.read().await;
+        lookup_caller_user_in_cache(&claims, &cache)
+    };
+    let uid = claims
+        .user_id
+        .or_else(|| caller_user.as_ref().and_then(|u| u.id));
+    let user_inner = caller_user
+        .as_ref()
+        .and_then(|u| u.inner_content.as_ref());
+
+    let pick_user_str = |keys: &[&str]| -> Option<String> {
+        let ui = user_inner?;
+        keys.iter().find_map(|k| {
+            ui.get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+    };
+    let sub_fallback = (!claims.sub.trim().is_empty()).then(|| claims.sub.trim().to_string());
+    let email = pick_user_str(&["email", "Email"]).or_else(|| sub_fallback.clone());
+    let username = pick_user_str(&["username", "Username"]).or(sub_fallback);
+    let user_name = pick_user_str(&["name", "Name", "fullName", "full_name"]);
+
+    let build_creator_obj = |fallback_name: Option<String>| -> Value {
+        let mut obj = serde_json::Map::new();
+        if let Some(id) = uid {
+            obj.insert("id".to_string(), Value::Number(id.into()));
+        }
+        if let Some(ref e) = email {
+            obj.insert("email".to_string(), Value::String(e.clone()));
+        }
+        if let Some(ref u) = username {
+            obj.insert("username".to_string(), Value::String(u.clone()));
+        }
+        if let Some(n) = user_name.clone().or(fallback_name) {
+            obj.insert("name".to_string(), Value::String(n));
+        }
+        Value::Object(obj)
+    };
+
+    if !is_admin_or_super_admin_claims(&claims) {
+        let incoming_name = inner_map
+            .get("createdBy")
+            .and_then(|c| c.get("name").or_else(|| c.get("Name")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        inner_map.insert("createdBy".to_string(), build_creator_obj(incoming_name));
+        for flat_key in ["createdById", "createdByUserId", "createdByEmail", "createdByUsername"] {
+            inner_map.remove(flat_key);
+        }
+        return;
+    }
+
+    let has_flat_creator = ["createdById", "createdByUserId", "createdByEmail", "createdByUsername"]
+        .iter()
+        .any(|k| inner_map.get(*k).is_some_and(|v| !v.is_null()));
+
+    match inner_map.get("createdBy") {
+        None | Some(Value::Null) if !has_flat_creator => {
+            inner_map.insert("createdBy".to_string(), build_creator_obj(None));
+        }
+        Some(Value::Object(cb_obj)) => {
+            let has_strong_identity = ["id", "userId", "user_id", "email", "Email", "username", "Username"]
+                .iter()
+                .any(|k| cb_obj.get(*k).is_some_and(|v| !v.is_null()));
+            if !has_strong_identity && !has_flat_creator {
+                let incoming_name = cb_obj
+                    .get("name")
+                    .or_else(|| cb_obj.get("Name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                inner_map.insert("createdBy".to_string(), build_creator_obj(incoming_name));
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn preserve_bill_creator_on_update(
+    req: &HttpRequest,
+    existing_inner: Option<&Value>,
+    incoming_inner: Option<&mut Value>,
+) {
+    let Some(existing_obj) = existing_inner.and_then(Value::as_object) else {
+        return;
+    };
+    let Some(incoming_obj) = incoming_inner.and_then(Value::as_object_mut) else {
+        return;
+    };
+    let is_admin = req
+        .extensions()
+        .get::<crate::auth::Claims>()
+        .map(is_admin_or_super_admin_claims)
+        .unwrap_or(true);
+
+    if !is_admin {
+        for key in [
+            "createdBy",
+            "createdById",
+            "createdByUserId",
+            "createdByEmail",
+            "createdByUsername",
+            "createdByName",
+        ] {
+            if let Some(orig_val) = existing_obj.get(key) {
+                incoming_obj.insert(key.to_string(), orig_val.clone());
+            } else {
+                incoming_obj.remove(key);
+            }
+        }
+    } else if incoming_obj.get("createdBy").is_none_or(Value::is_null) {
+        if let Some(orig_cb) = existing_obj.get("createdBy").filter(|v| !v.is_null()) {
+            incoming_obj.insert("createdBy".to_string(), orig_cb.clone());
+        }
+    }
+}
+
 /// Enforces bill mutation permissions (`REPAIR_INVOICE`/`UPDATE`/`CANCEL`/`DELETE`/`VOID`),
 /// effective branch scope (`OWN_BRANCH`/`SPECIFIC_BRANCHES`/`ALL_BRANCHES`), and creator ownership
-/// for non-admin callers.
+/// for non-admin callers (Admin and SuperAdmin can override creator ownership).
 async fn enforce_bill_mutation_access(
     req: &HttpRequest,
     s_data: &ServerData,
@@ -3922,6 +4553,30 @@ async fn enforce_bill_mutation_access(
                     return Err(api_forbidden_from_body("PERMISSION_DENIED", denied, req));
                 }
             }
+            if let Some(bill) = original_bill {
+                let ownership_res = {
+                    let cache = s_data.cache.read().await;
+                    check_bill_creator_ownership(req, &cache, bill, primary_action, Vec::new())
+                };
+                if let Err(denied) = ownership_res {
+                    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+                        req: Some(req),
+                        category: crate::audit::AuditCategory::Billing,
+                        action: crate::audit::AuditAction::AccessDenied,
+                        status_code: StatusCode::FORBIDDEN.as_u16(),
+                        resource_name: Some("BillResource".to_string()),
+                        resource_id: bill.id.map(|id| id.to_string()),
+                        summary: denied.message.clone(),
+                        metadata: Some(serde_json::json!({ "code": "BILL_OWNERSHIP_DENIED" })),
+                        ..Default::default()
+                    });
+                    return Err(api_forbidden_from_body(
+                        "BILL_OWNERSHIP_DENIED",
+                        denied,
+                        req,
+                    ));
+                }
+            }
             Ok(true)
         }
         crate::permissions::PermissionCheckOutcome::Allowed {
@@ -3933,12 +4588,22 @@ async fn enforce_bill_mutation_access(
                 let Some(bill) = original_bill else {
                     return Ok(audit_required);
                 };
-                let (bfilter_opt, eff_opt) = {
+                let (bfilter_opt, ownership_res) = {
                     let cache = s_data.cache.read().await;
-                    (
-                        crate::permissions::resolve_effective_bill_branch_filter(req, &cache),
-                        crate::permissions::resolve_effective_policy_from_cache(req, &cache, None),
-                    )
+                    let bfilter_opt =
+                        crate::permissions::resolve_effective_bill_branch_filter(req, &cache);
+                    let allowed_branches =
+                        crate::permissions::resolve_effective_policy_from_cache(req, &cache, None)
+                            .map(|e| e.branch_ids)
+                            .unwrap_or_default();
+                    let ownership_res = check_bill_creator_ownership(
+                        req,
+                        &cache,
+                        bill,
+                        primary_action,
+                        allowed_branches,
+                    );
+                    (bfilter_opt, ownership_res)
                 };
                 if let Some(ref bfilter) = bfilter_opt {
                     if !bfilter.allows_bill_resource(bill) {
@@ -3957,63 +4622,23 @@ async fn enforce_bill_mutation_access(
                         return Err(api_forbidden_from_body("BRANCH_SCOPE_DENIED", denied, req));
                     }
                 }
-                if let (Some(claims), Some(eff)) =
-                    (req.extensions().get::<crate::auth::Claims>(), eff_opt.as_ref())
-                {
-                    let is_admin_caller =
-                        claims.role.is_admin_or_above() || eff.branch_scope == "ALL_BRANCHES";
-                    if !is_admin_caller {
-                        if let Some(inner) = bill.inner_content.as_ref() {
-                            let created_by_val = inner.get("createdBy");
-                            let creator_id = created_by_val
-                                .and_then(|c| c.get("id").or_else(|| (!c.is_object()).then_some(c)))
-                                .and_then(|v| narayani_core::extract_string_or_int(Some(v)))
-                                .or_else(|| {
-                                    narayani_core::extract_string_or_int(
-                                        inner.get("createdById").or_else(|| inner.get("createdByUserId")),
-                                    )
-                                })
-                                .or_else(|| narayani_core::extract_string_or_int(inner.get("userId")));
-                            let creator_email = created_by_val
-                                .and_then(|c| {
-                                    c.get("email")
-                                        .or_else(|| c.get("username"))
-                                        .and_then(Value::as_str)
-                                })
-                                .or_else(|| {
-                                    inner
-                                        .get("createdByEmail")
-                                        .or_else(|| inner.get("createdByUsername"))
-                                        .and_then(Value::as_str)
-                                })
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .filter(|s| !s.is_empty());
-
-                            if creator_id.is_some() || creator_email.is_some() {
-                                let id_matches = creator_id.as_deref().is_some_and(|cid| {
-                                    claims.user_id.is_some_and(|uid| uid.to_string() == cid.trim())
-                                });
-                                let email_matches = creator_email
-                                    .as_deref()
-                                    .is_some_and(|ce| ce == claims.sub.trim().to_ascii_lowercase());
-                                if !id_matches && !email_matches {
-                                    let denied = crate::permissions::build_tenant_denied_body(
-                                        "Forbidden: branch user can only modify bills they created unless granted broader cross-user access.",
-                                        Some("BillResource"),
-                                        Some(primary_action),
-                                        None,
-                                        eff.branch_ids.clone(),
-                                        false,
-                                    );
-                                    return Err(api_forbidden_from_body(
-                                        "BILL_OWNERSHIP_DENIED",
-                                        denied,
-                                        req,
-                                    ));
-                                }
-                            }
-                        }
-                    }
+                if let Err(denied) = ownership_res {
+                    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+                        req: Some(req),
+                        category: crate::audit::AuditCategory::Billing,
+                        action: crate::audit::AuditAction::AccessDenied,
+                        status_code: StatusCode::FORBIDDEN.as_u16(),
+                        resource_name: Some("BillResource".to_string()),
+                        resource_id: bill.id.map(|id| id.to_string()),
+                        summary: denied.message.clone(),
+                        metadata: Some(serde_json::json!({ "code": "BILL_OWNERSHIP_DENIED" })),
+                        ..Default::default()
+                    });
+                    return Err(api_forbidden_from_body(
+                        "BILL_OWNERSHIP_DENIED",
+                        denied,
+                        req,
+                    ));
                 }
             }
             Ok(audit_required)
@@ -4197,9 +4822,22 @@ pub async fn modify_bill(
         crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, old_id, false).await;
     }
 
-    // Link new bill to superseded bill
+    // Link new bill to superseded bill and preserve/stamp creator metadata
     if let Some(ref mut inner) = new_resource.inner_content {
         inner["supersedesBillId"] = Value::Number(old_id.into());
+    }
+    preserve_bill_creator_on_update(
+        &req,
+        orig_inner.as_ref(),
+        new_resource.inner_content.as_mut(),
+    );
+    if new_resource
+        .inner_content
+        .as_ref()
+        .and_then(|v| v.get("createdBy"))
+        .is_none_or(Value::is_null)
+    {
+        stamp_bill_creator_from_request(&req, &s_data, &mut new_resource).await;
     }
     let _ = assign_server_bill_receipt_number(&s_data, &mut new_resource).await;
 
@@ -6208,6 +6846,7 @@ mod tests {
             currency: "NPR".to_string(),
             selected_fees: vec![],
             sangh_branch: None,
+            payment_method: None,
         };
 
         let res1 = VehiclePaymentResult {
@@ -6907,6 +7546,7 @@ mod tests {
                 }],
             }],
             sangh_branch: None,
+            payment_method: None,
         };
 
         // 1. First payment submission succeeds with 201 Created
@@ -7664,6 +8304,7 @@ mod tests {
                 }],
             }],
             sangh_branch: None,
+            payment_method: None,
         };
 
         let http_req = actix_web::test::TestRequest::post()
@@ -7777,6 +8418,7 @@ mod tests {
             currency: "NPR".to_string(),
             selected_fees: vec![],
             sangh_branch: None,
+            payment_method: None,
         };
         let req1 = actix_web::test::TestRequest::post()
             .insert_header(("Authorization", "Bearer lodbod-service-secret"))
@@ -7809,6 +8451,7 @@ mod tests {
                 }],
             }],
             sangh_branch: None,
+            payment_method: None,
         };
         let req2 = actix_web::test::TestRequest::post()
             .insert_header(("Authorization", "Bearer lodbod-service-secret"))
@@ -7842,6 +8485,7 @@ mod tests {
                 }],
             }],
             sangh_branch: None,
+            payment_method: None,
         };
         let req3 = actix_web::test::TestRequest::post()
             .insert_header(("Authorization", "Bearer lodbod-service-secret"))
@@ -8150,6 +8794,7 @@ mod tests {
                 }],
             }],
             sangh_branch: Some("NonExistent Branch".to_string()),
+            payment_method: None,
         };
         let resp_pay_bad = submit_vehicle_payment(
             actix_web::test::TestRequest::post()
@@ -8194,6 +8839,7 @@ mod tests {
                 }],
             }],
             sangh_branch: Some("Hetauda Branch".to_string()),
+            payment_method: None,
         };
         let resp_pay_good = submit_vehicle_payment(
             actix_web::test::TestRequest::post()
@@ -9880,6 +10526,7 @@ mod tests {
                 }],
             }],
             sangh_branch: None, // auto-inherits "Butwal Branch" from cached vehicle
+            payment_method: None,
         };
 
         // 1. First call succeeds with 201 Created
@@ -9946,6 +10593,7 @@ mod tests {
             currency: "NPR".to_string(),
             selected_fees: req_payload.selected_fees,
             sangh_branch: Some("NonExistent Branch".to_string()),
+            payment_method: None,
         };
         let resp_unk_br = submit_vehicle_payment(
             actix_web::test::TestRequest::post()
@@ -10984,6 +11632,7 @@ mod tests {
                 }],
             }],
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            payment_method: None,
         };
         let resp_1 = submit_vehicle_payment(
             actix_web::test::TestRequest::post()
@@ -11171,6 +11820,7 @@ mod tests {
             paid_amount: "500.00".to_string(),
             currency: "NPR".to_string(),
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            payment_method: None,
             selected_fees: vec![SelectedFee {
                 fee_id: "FEE-01".to_string(),
                 fee_title: "Entry".to_string(),
@@ -11251,6 +11901,7 @@ mod tests {
             paid_amount: "500.00".to_string(),
             currency: "NPR".to_string(),
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            payment_method: None,
             selected_fees: vec![SelectedFee {
                 fee_id: "FEE-01".to_string(),
                 fee_title: "Entry".to_string(),
@@ -11386,6 +12037,7 @@ mod tests {
                     periods: vec![],
                 }],
                 sangh_branch: Some("Loadboard sthaniya".to_string()),
+                payment_method: None,
             }),
             s_data.clone(),
         )
@@ -11418,6 +12070,7 @@ mod tests {
                     periods: vec![],
                 }],
                 sangh_branch: None,
+                payment_method: None,
             }),
             s_data.clone(),
         )
@@ -11453,6 +12106,7 @@ mod tests {
                     }],
                 }],
                 sangh_branch: Some("Loadboard sthaniya".to_string()),
+                payment_method: None,
             }),
             s_data.clone(),
         )
@@ -12182,6 +12836,7 @@ mod tests {
                 }],
             }],
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            payment_method: None,
         };
         let p_resp_1 = submit_vehicle_payment(
             actix_web::test::TestRequest::post()
@@ -12229,6 +12884,7 @@ mod tests {
                 }],
             }],
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            payment_method: None,
         };
         let p_resp_2 = submit_vehicle_payment(
             actix_web::test::TestRequest::post()
@@ -12382,6 +13038,7 @@ mod tests {
                 ],
             }],
             sangh_branch: Some("Loadboard sthaniya".to_string()),
+            payment_method: None,
         };
         let resp_lb_skip = submit_vehicle_payment(
             actix_web::test::TestRequest::post()
@@ -12927,6 +13584,7 @@ mod tests {
                     }],
                 }],
                 sangh_branch: Some("Loadboard sthaniya".to_string()),
+                payment_method: None,
             }),
             s_data.clone(),
         )
@@ -14091,5 +14749,1044 @@ mod tests {
             tipper.fees[0].vehicle_details.as_ref().and_then(|v| v["vehicleCategory"].as_str()),
             Some("Tipper and Truck")
         );
+    }
+
+    #[actix_web::test]
+    async fn test_submit_vehicle_payment_blocks_blacklisted_vehicles() {
+        let s_data = create_mock_server_data().await;
+        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+
+        {
+            let mut cache = s_data.cache.write().await;
+            // 1. Metadata blacklisted
+            cache.write(
+                ResourceName::VehicleResource,
+                91001,
+                DatabaseResource {
+                    id: Some(91001),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 91001,
+                        "VehicleNumber": "BA-91-KHA-0001",
+                        "VehicleType": "Bus",
+                        "SanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Blacklisted Meta", "Phone": "9800000001" }],
+                        "metadata": { "isBlacklisted": true, "tags": ["blacklisted"] }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            // 2. Registration.Status = BLACKLISTED
+            cache.write(
+                ResourceName::VehicleResource,
+                91002,
+                DatabaseResource {
+                    id: Some(91002),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 91002,
+                        "VehicleNumber": "BA-91-KHA-0002",
+                        "VehicleType": "Truck",
+                        "SanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "BLACKLISTED" },
+                        "Owners": [{ "Name": "Blacklisted Reg", "Phone": "9800000002" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            // 3. Duplicate cached entries: primary active, duplicate blacklisted
+            cache.write(
+                ResourceName::VehicleResource,
+                91003,
+                DatabaseResource {
+                    id: Some(91003),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 91003,
+                        "VehicleNumber": "BA-91-KHA-0003",
+                        "VehicleType": "Bus",
+                        "SanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Dup Clean", "Phone": "9800000003" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                91004,
+                DatabaseResource {
+                    id: Some(91004),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 91003,
+                        "VehicleNumber": "BA-91-KHA-0003",
+                        "VehicleType": "Bus",
+                        "SanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Dup Blacklisted", "Phone": "9800000003" }],
+                        "metadata": { "tags": ["blacklisted"] }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            // 4. VehicleHistoryResource currentTags contains "blacklisted"
+            cache.write(
+                ResourceName::VehicleResource,
+                91005,
+                DatabaseResource {
+                    id: Some(91005),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 91005,
+                        "VehicleNumber": "BA-91-KHA-0005",
+                        "VehicleType": "Truck",
+                        "SanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "History Blacklisted", "Phone": "9800000005" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleHistoryResource,
+                91005,
+                DatabaseResource {
+                    id: Some(91005),
+                    resource_name: Some(ResourceName::VehicleHistoryResource),
+                    inner_content: Some(serde_json::json!({
+                        "vehicleId": "91005",
+                        "currentVehicleNumber": "BA-91-KHA-0005",
+                        "currentTags": ["blacklisted"],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            // 5. Explicitly unblacklisted clean vehicle -> ALLOWED
+            cache.write(
+                ResourceName::VehicleResource,
+                91006,
+                DatabaseResource {
+                    id: Some(91006),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 91006,
+                        "VehicleNumber": "BA-91-KHA-0006",
+                        "VehicleType": "Bus",
+                        "SanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "isBlacklisted": false,
+                        "metadata": { "isBlacklisted": false, "tags": [] },
+                        "Owners": [{ "Name": "Unblacklisted Clean", "Phone": "9800000006" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            for b in [
+                ResourceName::BranchResource,
+                ResourceName::VehicleHistoryResource,
+            ] {
+                cache.mark_fully_loaded(b);
+            }
+        }
+
+        let make_pay_req = |idx: &str, vid: &str, vnum: &str| SubmitVehiclePaymentRequest {
+            lodbod_payment_reference_id: format!("LB-BLK-{idx}-{uniq}"),
+            esewa_transaction_id: format!("ESW-BLK-{idx}-{uniq}"),
+            payment_verified_by: "LODBOD".to_string(),
+            payment_verified_at: "2026-10-28T11:30:00+05:45".to_string(),
+            vehicle_id: vid.to_string(),
+            vehicle_number: vnum.to_string(),
+            paid_amount: "2000.00".to_string(),
+            currency: "NPR".to_string(),
+            selected_fees: vec![SelectedFee {
+                fee_id: "FEE-01".to_string(),
+                fee_title: "Sadahitkosh Sulka".to_string(),
+                fiscal_year: "2083/84".to_string(),
+                billing_period_type: "MONTH".to_string(),
+                amount: None,
+                periods: vec![SelectedFeePeriod {
+                    period_id: "2083-04".to_string(),
+                    amount: "2000.00".to_string(),
+                }],
+            }],
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+            payment_method: Some("Esewa".to_string()),
+        };
+
+        for (label, vid, vnum, uri) in [
+            ("meta-normal", "91001", "BA-91-KHA-0001", "/api/integrations/lodbod/v1/payments/vehicle-receipts"),
+            ("meta-forced", "91001", "BA-91-KHA-0001", "/api/integrations/lodbod/v1/payments/vehicle-receipts?forced=true"),
+            ("reg-status", "91002", "BA-91-KHA-0002", "/api/integrations/lodbod/v1/payments/vehicle-receipts"),
+            ("dup-entry", "91003", "BA-91-KHA-0003", "/api/integrations/lodbod/v1/payments/vehicle-receipts"),
+            ("hist-tags", "91005", "BA-91-KHA-0005", "/api/integrations/lodbod/v1/payments/vehicle-receipts"),
+        ] {
+            let resp = submit_vehicle_payment(
+                actix_web::test::TestRequest::post()
+                    .uri(uri)
+                    .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                    .to_http_request(),
+                web::Json(make_pay_req(label, vid, vnum)),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 for {label}");
+            let err: ApiErrorResponse = serde_json::from_slice(
+                &actix_web::body::to_bytes(resp.into_body()).await.unwrap(),
+            )
+            .unwrap();
+            assert!(!err.success);
+            assert_eq!(err.error.code, "VEHICLE_BLACKLISTED", "case {label}");
+        }
+
+        // Confirm zero bills were created for any blacklisted vehicle
+        {
+            let cache = s_data.cache.read().await;
+            let count = cache
+                .cache
+                .get(&ResourceName::BillResource)
+                .map_or(0, |m| m.len());
+            assert_eq!(count, 0);
+        }
+
+        // Unblacklisted clean vehicle succeeds (201 Created)
+        let ok_resp = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(make_pay_req("clean", "91006", "BA-91-KHA-0006")),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(ok_resp.into_body()).await.unwrap();
+    }
+
+    #[actix_web::test]
+    async fn test_submit_vehicle_payment_supports_esewa_connect_ips_and_other_payment_methods() {
+        let s_data = create_mock_server_data().await;
+        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::BranchResource,
+                5,
+                DatabaseResource {
+                    id: Some(5),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(serde_json::json!({
+                        "code": "8",
+                        "name": "Esewa",
+                        "status": "ACTIVE",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BranchResource,
+                6,
+                DatabaseResource {
+                    id: Some(6),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(serde_json::json!({
+                        "code": "9",
+                        "name": "Connect IPS",
+                        "phone": "01-5550000",
+                        "address": "Kathmandu",
+                        "status": "ACTIVE",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                92001,
+                DatabaseResource {
+                    id: Some(92001),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 92001,
+                        "VehicleNumber": "BA-92-KHA-2001",
+                        "VehicleType": "Bus",
+                        "SanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Multi Gateway Owner", "Phone": "9800092001" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            for b in [
+                ResourceName::BranchResource,
+                ResourceName::VehicleHistoryResource,
+                ResourceName::BillResource,
+                ResourceName::SettingResource,
+                ResourceName::BillingRuleResource,
+                ResourceName::VehicleCategoryResource,
+            ] {
+                cache.mark_fully_loaded(b);
+            }
+        }
+
+        // 1. "Esewa" with esewaTransactionId
+        let req_esewa: SubmitVehiclePaymentRequest = serde_json::from_value(serde_json::json!({
+            "lodbodPaymentReferenceId": format!("LB-PM-ESW-{uniq}"),
+            "esewaTransactionId": "ESW-701",
+            "paymentMethod": "Esewa",
+            "paymentVerifiedBy": "LODBOD",
+            "paymentVerifiedAt": "2026-10-28T11:30:00+05:45",
+            "vehicleId": "92001",
+            "vehicleNumber": "BA-92-KHA-2001",
+            "sthaniyaBranch": "Loadboard sthaniya",
+            "paidAmount": "2000.00",
+            "currency": "NPR",
+            "selectedFees": [{
+                "feeId": "FEE-01",
+                "feeTitle": "Sadahitkosh Sulka",
+                "fiscalYear": "2083/84",
+                "billingPeriodType": "MONTH",
+                "periods": [{ "periodId": "2083-04", "amount": "2000.00" }]
+            }]
+        }))
+        .unwrap();
+        let r1 = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(req_esewa),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(r1.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(r1.into_body()).await.unwrap();
+
+        // 2. "Connect IPS" using transactionId alias + Connect IPS BranchResource match
+        let req_cips: SubmitVehiclePaymentRequest = serde_json::from_value(serde_json::json!({
+            "lodbodPaymentReferenceId": format!("LB-PM-CIPS-{uniq}"),
+            "transactionId": "CIPS-702",
+            "paymentMethod": "Connect IPS",
+            "paymentVerifiedBy": "LODBOD",
+            "paymentVerifiedAt": "2026-10-28T11:35:00+05:45",
+            "vehicleId": "92001",
+            "vehicleNumber": "BA-92-KHA-2001",
+            "sthaniyaBranch": "Loadboard sthaniya",
+            "paidAmount": "2000.00",
+            "currency": "NPR",
+            "selectedFees": [{
+                "feeId": "FEE-01",
+                "feeTitle": "Sadahitkosh Sulka",
+                "fiscalYear": "2083/84",
+                "billingPeriodType": "MONTH",
+                "periods": [{ "periodId": "2083-05", "amount": "2000.00" }]
+            }]
+        }))
+        .unwrap();
+        let r2 = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(req_cips),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(r2.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(r2.into_body()).await.unwrap();
+
+        // 3. "Khalti" with esewaTransactionId: null -> falls back to Esewa branch, preserves Khalti paymentMethod & null tx ID
+        let req_khalti: SubmitVehiclePaymentRequest = serde_json::from_value(serde_json::json!({
+            "lodbodPaymentReferenceId": format!("LB-PM-KHL-{uniq}"),
+            "esewaTransactionId": null,
+            "paymentMethod": "Khalti",
+            "paymentVerifiedBy": "LODBOD",
+            "paymentVerifiedAt": "2026-10-28T11:40:00+05:45",
+            "vehicleId": "92001",
+            "vehicleNumber": "BA-92-KHA-2001",
+            "sthaniyaBranch": "Loadboard sthaniya",
+            "paidAmount": "2000.00",
+            "currency": "NPR",
+            "selectedFees": [{
+                "feeId": "FEE-01",
+                "feeTitle": "Sadahitkosh Sulka",
+                "fiscalYear": "2083/84",
+                "billingPeriodType": "MONTH",
+                "periods": [{ "periodId": "2083-06", "amount": "2000.00" }]
+            }]
+        }))
+        .unwrap();
+        let r3 = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(req_khalti),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(r3.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(r3.into_body()).await.unwrap();
+
+        // 4. Omitted paymentMethod defaults to "eSewa"
+        let req_default: SubmitVehiclePaymentRequest = serde_json::from_value(serde_json::json!({
+            "lodbodPaymentReferenceId": format!("LB-PM-DEF-{uniq}"),
+            "esewaTransactionId": "ESW-704",
+            "paymentVerifiedBy": "LODBOD",
+            "paymentVerifiedAt": "2026-10-28T11:45:00+05:45",
+            "vehicleId": "92001",
+            "vehicleNumber": "BA-92-KHA-2001",
+            "sthaniyaBranch": "Loadboard sthaniya",
+            "paidAmount": "2000.00",
+            "currency": "NPR",
+            "selectedFees": [{
+                "feeId": "FEE-01",
+                "feeTitle": "Sadahitkosh Sulka",
+                "fiscalYear": "2083/84",
+                "billingPeriodType": "MONTH",
+                "periods": [{ "periodId": "2083-07", "amount": "2000.00" }]
+            }]
+        }))
+        .unwrap();
+        let r4 = submit_vehicle_payment(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(req_default),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(r4.status(), StatusCode::CREATED);
+        let _ = actix_web::body::to_bytes(r4.into_body()).await.unwrap();
+
+        {
+            let cache = s_data.cache.read().await;
+            let bills = cache.cache.get(&ResourceName::BillResource).unwrap();
+            let find_by_ref = |ref_prefix: &str| {
+                bills
+                    .values()
+                    .find(|b| {
+                        b.inner_content
+                            .as_ref()
+                            .and_then(|c| c.get("lodbodPaymentReferenceId"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.starts_with(ref_prefix))
+                    })
+                    .unwrap()
+                    .inner_content
+                    .as_ref()
+                    .unwrap()
+            };
+
+            let b_esewa = find_by_ref("LB-PM-ESW-");
+            assert_eq!(b_esewa["paymentMethod"], "Esewa");
+            assert_eq!(b_esewa["note"], "Online payment via LODBOD Esewa");
+
+            let b_cips = find_by_ref("LB-PM-CIPS-");
+            assert_eq!(b_cips["paymentMethod"], "Connect IPS");
+            assert_eq!(b_cips["note"], "Online payment via LODBOD Connect IPS");
+            assert_eq!(b_cips["esewaTransactionId"], "CIPS-702");
+            assert_eq!(b_cips["branch"]["name"], "Connect IPS");
+
+            let b_khalti = find_by_ref("LB-PM-KHL-");
+            assert_eq!(b_khalti["paymentMethod"], "Khalti");
+            assert_eq!(b_khalti["note"], "Online payment via LODBOD Khalti");
+            assert!(b_khalti["esewaTransactionId"].is_null());
+            assert_eq!(b_khalti["branch"]["name"], "Esewa");
+
+            let b_def = find_by_ref("LB-PM-DEF-");
+            assert_eq!(b_def["paymentMethod"], "eSewa");
+            assert_eq!(b_def["note"], "Online payment via LODBOD eSewa");
+        }
+
+        // Verify billing-details paymentHistory preserves each paymentMethod
+        let bd_resp = get_vehicle_billing_details(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(GetVehicleBillingDetailsRequest {
+                vehicles: vec![LodbodVehicleQuery {
+                    vehicle_id: "92001".to_string(),
+                    sthaniya_branch: "Loadboard sthaniya".to_string(),
+                    vehicle_number: "BA-92-KHA-2001".to_string(),
+                }],
+            }),
+            s_data,
+        )
+        .await;
+        assert_eq!(bd_resp.status(), StatusCode::OK);
+        let bd: ApiResponse<Vec<VehicleBillingDetails>> = serde_json::from_slice(
+            &actix_web::body::to_bytes(bd_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        let methods: Vec<&str> = bd.data[0]
+            .payment_history
+            .iter()
+            .map(|h| h.payment_method.as_str())
+            .collect();
+        assert!(methods.contains(&"Esewa"));
+        assert!(methods.contains(&"Connect IPS"));
+        assert!(methods.contains(&"Khalti"));
+        assert!(methods.contains(&"eSewa"));
+    }
+
+    #[actix_web::test]
+    async fn test_bill_creator_ownership_enforced_with_admin_and_superadmin_override() {
+        use crate::access::test_helpers::{create_mock_server_data_with_state, MockDbState};
+        use crate::permissions::{
+            default_admin_policy, default_cashier_policy, default_operator_policy,
+            RolePermissionResource,
+        };
+        use crate::roles::Roles;
+        use serde_json::json;
+
+        let tenant_a = "Loadboard sthaniya";
+        let mk_claims_req = |uid: i32,
+                             email: &str,
+                             role: Roles,
+                             role_name: Option<&str>,
+                             branch_id: Option<&str>,
+                             sangh_branch: Option<&str>| {
+            let req = actix_web::test::TestRequest::default().to_http_request();
+            req.extensions_mut().insert(crate::auth::Claims {
+                sub: email.to_string(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role,
+                user_id: Some(uid),
+                jti: None,
+                role_name: role_name.map(String::from),
+                tenant_id: Some("loadboard-sthaniya".to_string()),
+                sangh_branch: sangh_branch.map(String::from),
+                allowed_routes: None,
+                branch_id: branch_id.map(String::from),
+            });
+            req
+        };
+
+        // ---------------------------------------------------------------------
+        // Part A: Legacy mode (no PermissionResource policies)
+        // ---------------------------------------------------------------------
+        let mut legacy_db = MockDbState::default();
+        legacy_db.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": 36071,
+                    "VehicleNumber": "NA-6-KHA-5702",
+                    "SanghBranch": tenant_a
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_a.to_string()),
+            },
+        );
+        legacy_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(901),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "LB-01.901",
+                    "status": "PAID",
+                    "paymentMethod": "eSewa",
+                    "billingDate": "2026-12-13",
+                    "periodStart": "2026-12-13",
+                    "periodEnd": "2027-01-13",
+                    "fiscalYear": "2083/84",
+                    "sanghBranch": tenant_a,
+                    "total": 1000,
+                    "createdBy": { "name": "LODBOD" },
+                    "vehicle": { "id": "36071", "vehicleNumber": "NA-6-KHA-5702" },
+                    "items": [{ "title": "Fee", "amount": 1000, "feeHeadId": "148", "billingEntityId": "10" }]
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_a.to_string()),
+            },
+        );
+        legacy_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(902),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "LB-01.902",
+                    "status": "PAID",
+                    "paymentMethod": "CASH",
+                    "billingDate": "2026-12-13",
+                    "periodStart": "2026-12-13",
+                    "periodEnd": "2027-01-13",
+                    "fiscalYear": "2083/84",
+                    "sanghBranch": tenant_a,
+                    "total": 1200,
+                    "vehicle": { "id": "36071", "vehicleNumber": "NA-6-KHA-5702" },
+                    "items": [{ "title": "Fee", "amount": 1200, "feeHeadId": "148", "billingEntityId": "10" }]
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_a.to_string()),
+            },
+        );
+
+        let (s_legacy, _) = create_mock_server_data_with_state(legacy_db).await;
+        {
+            let mut cache = s_legacy.cache.write().await;
+            cache.load_from_db(&s_legacy.db).await;
+        }
+
+        let op1_req = || {
+            mk_claims_req(
+                101,
+                "op1@narayani.test",
+                Roles::Operator,
+                Some("Operator"),
+                Some("3"),
+                Some(tenant_a),
+            )
+        };
+        let op2_req = || {
+            mk_claims_req(
+                102,
+                "op2@narayani.test",
+                Roles::Operator,
+                Some("Operator"),
+                Some("3"),
+                Some(tenant_a),
+            )
+        };
+        let admin_req = || {
+            mk_claims_req(
+                103,
+                "admin@narayani.test",
+                Roles::Admin,
+                Some("Admin"),
+                Some("3"),
+                Some(tenant_a),
+            )
+        };
+        let super_req = || {
+            mk_claims_req(
+                1,
+                "super@narayani.test",
+                Roles::SuperAdmin,
+                Some("SuperAdmin"),
+                None,
+                None,
+            )
+        };
+
+        // Operator 1 creates bill without explicit createdBy -> stamped with op1
+        let create_resp = create_bill(
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "billingDate": "2026-12-14",
+                    "periodStart": "2026-12-14",
+                    "periodEnd": "2027-01-14",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "CASH",
+                    "total": 500,
+                    "branch": { "id": "3", "name": "Chitwan" },
+                    "vehicle": { "id": "36071", "vehicleNumber": "NA-6-KHA-5702" },
+                    "items": [{ "title": "Fee", "amount": 500, "feeHeadId": "148", "billingEntityId": "10" }]
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_a.to_string()),
+            }),
+            op1_req(),
+            s_legacy.clone(),
+        )
+        .await;
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_bill: DatabaseResource = serde_json::from_slice(
+            &actix_web::body::to_bytes(create_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        let op1_bill_id = created_bill.id.unwrap();
+        assert_eq!(
+            created_bill.inner_content.as_ref().unwrap()["createdBy"]["id"],
+            json!(101)
+        );
+        assert_eq!(
+            created_bill.inner_content.as_ref().unwrap()["createdBy"]["email"],
+            json!("op1@narayani.test")
+        );
+
+        // Operator 1 CAN repair their own bill
+        let op1_repair_ok = repair_bill(
+            web::Path::from(op1_bill_id),
+            web::Json(json!({ "paymentMethod": "Connect IPS" })),
+            op1_req(),
+            s_legacy.clone(),
+        )
+        .await;
+        assert_eq!(op1_repair_ok.status(), StatusCode::OK);
+
+        // Operator 2 is DENIED on Operator 1's bill (both repair_bill & modify_bill),
+        // even if attempting to spoof createdBy in modify_bill payload
+        let op2_repair_denied = repair_bill(
+            web::Path::from(op1_bill_id),
+            web::Json(json!({ "paymentMethod": "Esewa" })),
+            op2_req(),
+            s_legacy.clone(),
+        )
+        .await;
+        assert_eq!(op2_repair_denied.status(), StatusCode::FORBIDDEN);
+        let op2_rep_json: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(op2_repair_denied.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(op2_rep_json["error"]["code"], "BILL_OWNERSHIP_DENIED");
+
+        let op2_modify_denied = modify_bill(
+            web::Path::from(op1_bill_id),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "billingDate": "2026-12-15",
+                    "periodStart": "2026-12-15",
+                    "periodEnd": "2027-01-15",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "CARD",
+                    "total": 600,
+                    "createdBy": { "id": 102, "email": "op2@narayani.test" },
+                    "vehicle": { "id": "36071", "vehicleNumber": "NA-6-KHA-5702" },
+                    "items": [{ "title": "Fee", "amount": 600, "feeHeadId": "148", "billingEntityId": "10" }]
+                })),
+                external_content: None,
+                sangh_branch: None,
+            }),
+            op2_req(),
+            s_legacy.clone(),
+        )
+        .await;
+        assert_eq!(op2_modify_denied.status(), StatusCode::FORBIDDEN);
+
+        // Operator 2 is DENIED on Lodbod-created bill (901) & bill without createdBy (902)
+        for blocked_id in [901, 902] {
+            let resp = repair_bill(
+                web::Path::from(blocked_id),
+                web::Json(json!({ "paymentMethod": "CASH" })),
+                op2_req(),
+                s_legacy.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Admin overrides and repairs Lodbod bill (901) and Op1's bill
+        let admin_repair_901 = repair_bill(
+            web::Path::from(901),
+            web::Json(json!({ "paymentMethod": "Esewa" })),
+            admin_req(),
+            s_legacy.clone(),
+        )
+        .await;
+        assert_eq!(admin_repair_901.status(), StatusCode::OK);
+
+        // SuperAdmin overrides and repairs missing-creator bill (902)
+        let super_repair_902 = repair_bill(
+            web::Path::from(902),
+            web::Json(json!({ "paymentMethod": "Connect IPS" })),
+            super_req(),
+            s_legacy.clone(),
+        )
+        .await;
+        assert_eq!(super_repair_902.status(), StatusCode::OK);
+
+        // Operator 1 CAN modify their own bill; Admin/SuperAdmin CAN override & modify Op1's new bill
+        let op1_mod_ok = modify_bill(
+            web::Path::from(op1_bill_id),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "billingDate": "2026-12-16",
+                    "periodStart": "2026-12-16",
+                    "periodEnd": "2027-01-16",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "CARD",
+                    "total": 550,
+                    "vehicle": { "id": "36071", "vehicleNumber": "NA-6-KHA-5702" },
+                    "items": [{ "title": "Fee", "amount": 550, "feeHeadId": "148", "billingEntityId": "10" }]
+                })),
+                external_content: None,
+                sangh_branch: None,
+            }),
+            op1_req(),
+            s_legacy.clone(),
+        )
+        .await;
+        assert_eq!(op1_mod_ok.status(), StatusCode::OK);
+        let op1_mod_bill: DatabaseResource = serde_json::from_slice(
+            &actix_web::body::to_bytes(op1_mod_ok.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        let mod_bill_id_1 = op1_mod_bill.id.unwrap();
+        assert_eq!(
+            op1_mod_bill.inner_content.as_ref().unwrap()["createdBy"]["id"],
+            json!(101)
+        );
+
+        let admin_mod_ok = modify_bill(
+            web::Path::from(mod_bill_id_1),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "billingDate": "2026-12-17",
+                    "periodStart": "2026-12-17",
+                    "periodEnd": "2027-01-17",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "CASH",
+                    "total": 575,
+                    "vehicle": { "id": "36071", "vehicleNumber": "NA-6-KHA-5702" },
+                    "items": [{ "title": "Fee", "amount": 575, "feeHeadId": "148", "billingEntityId": "10" }]
+                })),
+                external_content: None,
+                sangh_branch: None,
+            }),
+            admin_req(),
+            s_legacy.clone(),
+        )
+        .await;
+        assert_eq!(admin_mod_ok.status(), StatusCode::OK);
+        let admin_mod_bill: DatabaseResource = serde_json::from_slice(
+            &actix_web::body::to_bytes(admin_mod_ok.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        let mod_bill_id_2 = admin_mod_bill.id.unwrap();
+
+        let super_mod_ok = modify_bill(
+            web::Path::from(mod_bill_id_2),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "billingDate": "2026-12-18",
+                    "periodStart": "2026-12-18",
+                    "periodEnd": "2027-01-18",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "Esewa",
+                    "total": 590,
+                    "vehicle": { "id": "36071", "vehicleNumber": "NA-6-KHA-5702" },
+                    "items": [{ "title": "Fee", "amount": 590, "feeHeadId": "148", "billingEntityId": "10" }]
+                })),
+                external_content: None,
+                sangh_branch: None,
+            }),
+            super_req(),
+            s_legacy.clone(),
+        )
+        .await;
+        assert_eq!(super_mod_ok.status(), StatusCode::OK);
+
+        // ---------------------------------------------------------------------
+        // Part B: RBAC policy mode with ALL_BRANCHES non-admin override
+        // ---------------------------------------------------------------------
+        let mut rbac_db = MockDbState::default();
+        rbac_db.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(11),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": 36072,
+                    "VehicleNumber": "NA-6-KHA-5703",
+                    "SanghBranch": tenant_a
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_a.to_string()),
+            },
+        );
+        rbac_db.seed(
+            ResourceName::PermissionResource,
+            RolePermissionResource {
+                id: Some(1),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: default_admin_policy("loadboard-sthaniya", Some(1)),
+                external_content: None,
+            }
+            .to_database_resource(),
+        );
+        rbac_db.seed(
+            ResourceName::PermissionResource,
+            RolePermissionResource {
+                id: Some(2),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: default_operator_policy("loadboard-sthaniya", Some(1)),
+                external_content: None,
+            }
+            .to_database_resource(),
+        );
+        rbac_db.seed(
+            ResourceName::PermissionResource,
+            RolePermissionResource {
+                id: Some(3),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: default_cashier_policy("loadboard-sthaniya", vec![3], Some(1)),
+                external_content: None,
+            }
+            .to_database_resource(),
+        );
+        // Non-admin user 202 with ALL_BRANCHES + full BillResource mutation permissions
+        rbac_db.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(202),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "email": "allbranch.user@narayani.test",
+                    "name": "All Branch Cashier",
+                    "role": "User",
+                    "roleName": "Cashier",
+                    "branchId": "3",
+                    "sanghBranch": tenant_a
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_a.to_string()),
+            },
+        );
+        rbac_db.seed(
+            ResourceName::PermissionResource,
+            DatabaseResource {
+                id: Some(4),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(json!({
+                    "schemaVersion": "1.0",
+                    "scopeType": "USER_OVERRIDE",
+                    "tenantId": "loadboard-sthaniya",
+                    "userId": "202",
+                    "status": "ACTIVE",
+                    "branchScope": "ALL_BRANCHES",
+                    "branchIds": [],
+                    "allow": { "BillResource": ["READ", "CREATE", "UPDATE", "REPAIR_INVOICE", "CORRECT"] },
+                    "deny": {},
+                    "requireAudit": []
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_a.to_string()),
+            },
+        );
+        rbac_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(950),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "LB-01.950",
+                    "status": "PAID",
+                    "paymentMethod": "CASH",
+                    "billingDate": "2026-12-13",
+                    "periodStart": "2026-12-13",
+                    "periodEnd": "2027-01-13",
+                    "fiscalYear": "2083/84",
+                    "sanghBranch": tenant_a,
+                    "branch": { "id": "3", "name": "Chitwan" },
+                    "createdBy": { "id": 201, "email": "other.cashier@narayani.test" },
+                    "vehicle": { "id": "36072", "vehicleNumber": "NA-6-KHA-5703" },
+                    "items": [{ "title": "Fee", "amount": 500, "feeHeadId": "148", "billingEntityId": "10" }]
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_a.to_string()),
+            },
+        );
+        rbac_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(951),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "LB-01.951",
+                    "status": "PAID",
+                    "paymentMethod": "CASH",
+                    "billingDate": "2026-12-13",
+                    "periodStart": "2026-12-13",
+                    "periodEnd": "2027-01-13",
+                    "fiscalYear": "2083/84",
+                    "sanghBranch": tenant_a,
+                    "branch": { "id": "3", "name": "Chitwan" },
+                    "createdBy": { "id": 202, "email": "allbranch.user@narayani.test" },
+                    "vehicle": { "id": "36072", "vehicleNumber": "NA-6-KHA-5703" },
+                    "items": [{ "title": "Fee", "amount": 500, "feeHeadId": "148", "billingEntityId": "10" }]
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant_a.to_string()),
+            },
+        );
+
+        let (s_rbac, _) = create_mock_server_data_with_state(rbac_db).await;
+        {
+            let mut cache = s_rbac.cache.write().await;
+            cache.load_from_db(&s_rbac.db).await;
+        }
+        crate::permissions::hydrate_role_policies(&s_rbac).await;
+
+        let allbranch_nonadmin_req = || {
+            mk_claims_req(
+                202,
+                "allbranch.user@narayani.test",
+                Roles::User,
+                Some("Cashier"),
+                Some("3"),
+                Some(tenant_a),
+            )
+        };
+
+        // Non-admin with ALL_BRANCHES CAN repair their own bill 951
+        let own_rbac_ok = repair_bill(
+            web::Path::from(951),
+            web::Json(json!({ "paymentMethod": "Esewa" })),
+            allbranch_nonadmin_req(),
+            s_rbac.clone(),
+        )
+        .await;
+        assert_eq!(own_rbac_ok.status(), StatusCode::OK);
+
+        // Non-admin with ALL_BRANCHES is STILL DENIED on bill 950 created by user 201
+        let other_rbac_denied = repair_bill(
+            web::Path::from(950),
+            web::Json(json!({ "paymentMethod": "Esewa" })),
+            allbranch_nonadmin_req(),
+            s_rbac.clone(),
+        )
+        .await;
+        assert_eq!(other_rbac_denied.status(), StatusCode::FORBIDDEN);
+        let denied_json: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(other_rbac_denied.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(denied_json["error"]["code"], "BILL_OWNERSHIP_DENIED");
+
+        // Admin & SuperAdmin CAN override and repair bill 950
+        let admin_rbac_ok = repair_bill(
+            web::Path::from(950),
+            web::Json(json!({ "paymentMethod": "Esewa" })),
+            admin_req(),
+            s_rbac.clone(),
+        )
+        .await;
+        assert_eq!(admin_rbac_ok.status(), StatusCode::OK);
+
+        let super_rbac_ok = repair_bill(
+            web::Path::from(950),
+            web::Json(json!({ "paymentMethod": "Connect IPS" })),
+            super_req(),
+            s_rbac,
+        )
+        .await;
+        assert_eq!(super_rbac_ok.status(), StatusCode::OK);
     }
 }

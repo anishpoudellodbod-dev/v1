@@ -811,17 +811,23 @@ impl FiscalYearConfig {
                     if let Some(active_fys) =
                         fy_obj.get("activeFiscalYears").and_then(Value::as_array)
                     {
+                        let mut best_active: Option<(i32, String)> = None;
                         for item in active_fys {
                             if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
                             {
-                                if parse_fiscal_year_start(s).is_some() {
+                                if let Some(y) = parse_fiscal_year_start(s) {
                                     self.register_group(s, &[s]);
-                                    if self.default_fiscal_year.is_none() {
-                                        self.default_fiscal_year = Some(s.to_string());
+                                    if best_active.as_ref().is_none_or(|(by, _)| y > *by) {
+                                        best_active = Some((y, s.to_string()));
                                     }
                                 }
                             } else if item.is_object() {
                                 self.collect_from_value(item);
+                            }
+                        }
+                        if self.default_fiscal_year.is_none() {
+                            if let Some((_, s)) = best_active {
+                                self.default_fiscal_year = Some(s);
                             }
                         }
                     }
@@ -840,6 +846,30 @@ impl FiscalYearConfig {
                                 if self.default_fiscal_year.is_none() {
                                     self.default_fiscal_year = Some(val.to_string());
                                 }
+                            }
+                        }
+                    }
+                    if self.default_fiscal_year.is_none() {
+                        if let Some(ba) = fy_obj.get("billingAccess").and_then(Value::as_object) {
+                            let prev_y = ba
+                                .get("previousYear")
+                                .and_then(|v| v.get("fiscalYear"))
+                                .and_then(Value::as_str)
+                                .and_then(|s| parse_fiscal_year_start(s.trim()));
+                            let next_y = ba
+                                .get("nextYear")
+                                .and_then(|v| v.get("fiscalYear"))
+                                .and_then(Value::as_str)
+                                .and_then(|s| parse_fiscal_year_start(s.trim()));
+                            let inferred = match (prev_y, next_y) {
+                                (Some(py), _) => Some(py + 1),
+                                (None, Some(ny)) => Some(ny - 1),
+                                (None, None) => None,
+                            };
+                            if let Some(y) = inferred {
+                                let full = format_bs_fiscal_year_full(y);
+                                self.register_group(&full, &[&full]);
+                                self.default_fiscal_year = Some(full);
                             }
                         }
                     }
@@ -925,17 +955,20 @@ impl FiscalYearConfig {
                         tokens.push(label.as_str());
                     }
                     if let Some(display_val) = label_str.as_deref().or(id_str.as_deref()) {
-                        let is_current = map
-                            .get("isCurrent")
-                            .or_else(|| map.get("isActive"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                            || map
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| s.trim().eq_ignore_ascii_case("ACTIVE"));
+                        let explicit_is_current =
+                            map.get("isCurrent").and_then(Value::as_bool) == Some(true);
+                        let is_active_or_status =
+                            map.get("isActive").and_then(Value::as_bool) == Some(true)
+                                || map
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("ACTIVE"));
+                        let allow_as_default = explicit_is_current
+                            || (is_active_or_status
+                                && parse_fiscal_year_start(display_val)
+                                    .is_none_or(|y| y >= DEFAULT_FISCAL_YEAR_START));
 
-                        if is_current && self.default_fiscal_year.is_none() {
+                        if allow_as_default && self.default_fiscal_year.is_none() {
                             self.default_fiscal_year = Some(display_val.to_string());
                         }
 
@@ -1577,5 +1610,38 @@ mod tests {
         let cfg_active = FiscalYearConfig::from_settings(&[&setting_active]);
         assert_eq!(cfg_active.default_fiscal_year(), Some("2082/2083"));
         assert_eq!(cfg_active.default_or_fallback(), "2082/2083");
+
+        // Structured billingAccess + legacy 2082/83 fiscal-year-management row preserves UUID group resolution
+        // while keeping default_or_fallback at 2083/2084.
+        let structured_ba = narayani_core::DatabaseResource {
+            id: Some(1),
+            resource_name: Some(narayani_core::ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "schemaVersion": 1,
+                "fiscalYear": {
+                    "billingAccess": {
+                        "previousYear": { "fiscalYear": "2082/83", "status": "OPEN" },
+                        "nextYear": { "fiscalYear": "2084/85", "status": "CLOSED" }
+                    }
+                }
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        };
+        let legacy_mgmt = narayani_core::DatabaseResource {
+            id: Some(2),
+            resource_name: Some(narayani_core::ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "key": "fiscal-year-management",
+                "fiscalYears": [
+                    { "id": "15f21721-50e8-41af-9596-9d8cdb8d6a16", "code": "2082/83", "name": "2082/83", "status": "ACTIVE" }
+                ]
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        let cfg_combo = FiscalYearConfig::from_settings(&[&legacy_mgmt, &structured_ba]);
+        assert_eq!(cfg_combo.default_or_fallback(), "2083/2084");
+        assert_eq!(cfg_combo.display_for("15f21721-50e8-41af-9596-9d8cdb8d6a16"), "2082/83");
     }
 }

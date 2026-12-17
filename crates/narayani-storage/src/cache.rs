@@ -2577,7 +2577,11 @@ impl Cache {
             .flat_map(|m| m.values())
             .collect();
         let Some(branch_str) = branch.map(str::trim).filter(|s| !s.is_empty()) else {
-            return extract_active_fiscal_year_from_resources(settings_vec)
+            let unscoped_rows: Vec<&DatabaseResource> = settings_vec
+                .into_iter()
+                .filter(|res| extract_sangh_branch_from_resource(res).is_none())
+                .collect();
+            return extract_active_fiscal_year_from_resources(unscoped_rows)
                 .map(|(y, _)| PrecomputedActiveFiscalYear::from_start_year(y))
                 .unwrap_or_default();
         };
@@ -3823,5 +3827,65 @@ mod tests {
         assert_eq!(cache.active_fiscal_year_for_tenant(&alpha_ctx).full, "2085/2086");
         assert_eq!(cache.active_fiscal_year_for_tenant(&beta_ctx).full, "2082/2083");
         assert_eq!(cache.active_fiscal_year_for_tenant(&gamma_ctx).full, "2083/2084");
+    }
+
+    #[test]
+    fn test_live_setting_with_billing_access_and_legacy_fy_mgmt_yields_2083_2084() {
+        let mut cache = Cache::new();
+        // Simulates production DB: 1 tenant-scoped structured SettingResource (using billingAccess without activeFiscalYears)
+        // + 1 unscoped legacy fiscal-year-management row referencing 2082/83.
+        cache.write(
+            ResourceName::SettingResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghBranch": "Loadboard sthaniya",
+                    "fiscalYear": {
+                        "billingAccess": {
+                            "previousYear": { "fiscalYear": "2082/83", "status": "OPEN" },
+                            "nextYear": { "fiscalYear": "2084/85", "status": "CLOSED" }
+                        }
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        cache.write(
+            ResourceName::SettingResource,
+            2,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "key": "fiscal-year-management",
+                    "fiscalYears": [
+                        { "id": "fy-82", "code": "2082/83", "name": "2082/83", "status": "ACTIVE" }
+                    ]
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+
+        let (dirty_default, dirty_tenants) = cache.precomputed_tenant_active_fiscal_years();
+        assert_eq!(dirty_default, "2083/2084");
+        assert_eq!(dirty_tenants.len(), 1);
+        assert_eq!(
+            dirty_tenants.get("loadboard-sthaniya").map(String::as_str),
+            Some("2083/2084")
+        );
+
+        cache.rebuild_derived_indexes();
+        let (clean_default, clean_tenants) = cache.precomputed_tenant_active_fiscal_years();
+        assert_eq!(clean_default, "2083/2084");
+        assert_eq!(clean_tenants.len(), 1);
+        assert_eq!(
+            clean_tenants.get("loadboard-sthaniya").map(String::as_str),
+            Some("2083/2084")
+        );
     }
 }

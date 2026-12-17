@@ -289,11 +289,67 @@ pub struct SelectedFee {
     pub periods: Vec<SelectedFeePeriod>,
 }
 
+pub fn deserialize_string_or_null_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.trim().to_string()),
+        Some(Value::Number(n)) => Ok(n.to_string()),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected string, number, or null, got {}",
+            other
+        ))),
+    }
+}
+
+pub fn deserialize_opt_trimmed_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected string or null for paymentMethod, got {}",
+            other
+        ))),
+    }
+}
+
+pub fn resolve_lodbod_payment_method(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| "eSewa".to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SubmitVehiclePaymentRequest {
     #[serde(rename = "lodbodPaymentReferenceId")]
     pub lodbod_payment_reference_id: String,
-    #[serde(rename = "esewaTransactionId")]
+    #[serde(
+        rename = "esewaTransactionId",
+        alias = "transactionId",
+        alias = "paymentTransactionId",
+        alias = "gatewayTransactionId",
+        alias = "connectIpsTransactionId",
+        default,
+        deserialize_with = "deserialize_string_or_null_default"
+    )]
     pub esewa_transaction_id: String,
     #[serde(rename = "paymentVerifiedBy")]
     pub payment_verified_by: String,
@@ -317,6 +373,18 @@ pub struct SubmitVehiclePaymentRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub sangh_branch: Option<String>,
+    #[serde(
+        rename = "paymentMethod",
+        alias = "payment_method",
+        alias = "paymentMode",
+        alias = "payment_mode",
+        alias = "paymentGateway",
+        alias = "payment_gateway",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_trimmed_string"
+    )]
+    pub payment_method: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
