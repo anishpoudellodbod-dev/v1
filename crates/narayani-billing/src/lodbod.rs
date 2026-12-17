@@ -6,7 +6,7 @@ pub use narayani_integrations::lodbod::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static LODBOD_WEBHOOK_EVENT_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -910,6 +910,897 @@ pub fn generate_applicable_fees(
     vec![fee1, fee2]
 }
 
+#[derive(Debug, Clone)]
+struct PaidItemRecord {
+    rule_id_norm: String,
+    fee_head_id_norm: String,
+    title_norm: String,
+    raw_title: String,
+    is_legacy_monthly: bool,
+    is_legacy_yearly: bool,
+    coverage: BillDurationCoverage,
+    bill_fy_pair: Option<(i32, i32)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct VehicleFeeMatchContext {
+    norm_vehicle_type: Option<String>,
+    category_ids: HashSet<String>,
+    vehicle_type_ids: HashSet<String>,
+    category_names_norm: HashSet<String>,
+    primary_category_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct FeeHeadEntry {
+    name: String,
+    display_order: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedApplicableRule {
+    sort_order: (i64, i32),
+    fee_id: String,
+    fee_title: String,
+    amount: f64,
+    billing_period_type: String,
+    fiscal_year_pair: Option<(i32, i32)>,
+    rule_id_norms: HashSet<String>,
+    fee_head_id_norms: HashSet<String>,
+    title_norm: String,
+    is_sadahitkosh_monthly: bool,
+    is_membership_yearly: bool,
+}
+
+fn parse_fiscal_year_opt(fy_str: &str) -> Option<(i32, i32)> {
+    let ascii = narayani_core::normalize_ascii_digits(fy_str.trim());
+    let mut parts = ascii.split(['/', '-']);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(p1), Some(p2), None) => {
+            let y1 = p1.trim().parse::<i32>().ok()?;
+            if let Ok(y2) = p2.trim().parse::<i32>() {
+                if y2 < 100 {
+                    let y1_mod = y1 % 100;
+                    let century = if y2 < y1_mod {
+                        ((y1 / 100) + 1) * 100
+                    } else {
+                        (y1 / 100) * 100
+                    };
+                    return Some((y1, century + y2));
+                }
+                return Some((y1, y2));
+            }
+            Some((y1, y1 + 1))
+        }
+        (Some(p1), None, None) => {
+            let y1 = p1.trim().parse::<i32>().ok()?;
+            Some((y1, y1 + 1))
+        }
+        _ => None,
+    }
+}
+
+fn extract_resource_branches(res: &DatabaseResource, inner: &Value) -> Vec<String> {
+    let mut branches = Vec::new();
+    if let Some(sb) = res.sangh_branch.as_deref() {
+        for part in sb.split(',') {
+            push_unique_branch(&mut branches, part);
+        }
+    }
+    for key in ["sthaniyaBranch", "SanghBranch", "sanghBranch", "sanghBranches"] {
+        collect_branch_values(inner.get(key), &mut branches);
+    }
+    branches
+}
+
+fn resource_is_inactive(inner: &Value) -> bool {
+    inner.get("status").and_then(Value::as_str).is_some_and(|status| {
+        let st = status.trim();
+        st.eq_ignore_ascii_case("INACTIVE")
+            || st.eq_ignore_ascii_case("DELETED")
+            || st.eq_ignore_ascii_case("DISABLED")
+            || st.eq_ignore_ascii_case("ARCHIVED")
+    })
+}
+
+fn push_norm_id_if_present(val: Option<&Value>, out: &mut HashSet<String>) {
+    let Some(v) = val else {
+        return;
+    };
+    let s = extract_value_str_or_int(v);
+    if !s.is_empty() {
+        let norm = normalize_rule_id(&s);
+        if !norm.is_empty() {
+            out.insert(norm);
+        }
+    }
+}
+
+fn push_norm_key_if_present(raw: Option<&str>, out: &mut HashSet<String>) {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let norm = narayani_core::normalize_key(s);
+    if !norm.is_empty() {
+        out.insert(norm);
+    }
+}
+
+fn collect_vehicle_type_tokens_from_value(val: Option<&Value>, out: &mut HashSet<String>) {
+    let Some(v) = val else {
+        return;
+    };
+    match v {
+        Value::String(s) => push_norm_key_if_present(Some(s), out),
+        Value::Object(map) => {
+            for key in ["name", "title", "vehicleType", "vehicle_type", "category_name", "category"]
+            {
+                push_norm_key_if_present(map.get(key).and_then(Value::as_str), out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_vehicle_type_tokens_from_value(Some(item), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl VehicleFeeMatchContext {
+    fn from_vehicle(
+        vehicle_inner: Option<&Value>,
+        vehicle_details: Option<&Value>,
+        vehicle_categories: &[&DatabaseResource],
+        rule_branch: Option<&str>,
+    ) -> Self {
+        let mut ctx = Self::default();
+
+        let raw_vt = vehicle_inner
+            .and_then(|v| {
+                ["VehicleType", "vehicleType", "vehicle_type"]
+                    .iter()
+                    .find_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
+            .or_else(|| {
+                vehicle_details.and_then(|vd| {
+                    ["vehicleType", "vehicleCategory"]
+                        .iter()
+                        .find_map(|k| vd.get(*k).and_then(Value::as_str).map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+            });
+
+        if let Some(ref vt) = raw_vt {
+            let norm = narayani_core::normalize_key(vt);
+            if !norm.is_empty() {
+                ctx.norm_vehicle_type = Some(norm);
+            }
+        }
+
+        if let Some(vi) = vehicle_inner {
+            for key in ["vehicleCategoryId", "VehicleCategoryId", "vehicle_category_id"] {
+                push_norm_id_if_present(vi.get(key), &mut ctx.category_ids);
+            }
+            for key in ["VehicleTypeId", "vehicleTypeId", "vehicle_type_id"] {
+                push_norm_id_if_present(vi.get(key), &mut ctx.vehicle_type_ids);
+            }
+            for key in ["vehicleCategory", "vehicleCategoryName", "billingCategory"] {
+                push_norm_key_if_present(vi.get(key).and_then(Value::as_str), &mut ctx.category_names_norm);
+            }
+        }
+        if let Some(vd) = vehicle_details {
+            for key in ["vehicleCategoryId", "VehicleCategoryId", "vehicle_category_id"] {
+                push_norm_id_if_present(vd.get(key), &mut ctx.category_ids);
+            }
+            for key in ["vehicleCategory", "vehicleCategoryName"] {
+                push_norm_key_if_present(vd.get(key).and_then(Value::as_str), &mut ctx.category_names_norm);
+            }
+        }
+
+        let rule_branch_trimmed = rule_branch.map(str::trim).filter(|s| !s.is_empty());
+        let mut sorted_cats: Vec<&DatabaseResource> = vehicle_categories.to_vec();
+        sorted_cats.sort_by_key(|r| r.id.unwrap_or(i32::MAX));
+
+        for cat_res in sorted_cats {
+            let Some(inner) = cat_res.inner_content.as_ref() else {
+                continue;
+            };
+            if resource_is_inactive(inner) {
+                continue;
+            }
+            if let Some(rb) = rule_branch_trimmed {
+                let branches = extract_resource_branches(cat_res, inner);
+                if !branches.is_empty() && !branches.iter().any(|b| branch_matches(b, rb)) {
+                    continue;
+                }
+            }
+
+            let cat_name = [
+                "category_name",
+                "category",
+                "name",
+                "categoryName",
+                "title",
+            ]
+            .iter()
+            .find_map(|k| {
+                inner
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+            let code = inner
+                .get("code")
+                .or_else(|| inner.get("Code"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            let mut row_ids = HashSet::new();
+            if let Some(id) = cat_res.id {
+                let norm = normalize_rule_id(&id.to_string());
+                if !norm.is_empty() {
+                    row_ids.insert(norm);
+                }
+            }
+            for key in ["id", "categoryId", "vehicleCategoryId"] {
+                push_norm_id_if_present(inner.get(key), &mut row_ids);
+            }
+
+            let mut row_tokens = HashSet::new();
+            push_norm_key_if_present(cat_name.as_deref(), &mut row_tokens);
+            push_norm_key_if_present(code.as_deref(), &mut row_tokens);
+            for key in [
+                "vehicleType",
+                "vehicle_type",
+                "vehicleTypes",
+                "vehicle_types",
+                "applicableVehicleTypes",
+            ] {
+                collect_vehicle_type_tokens_from_value(inner.get(key), &mut row_tokens);
+            }
+
+            let matched_by_id = row_ids.iter().any(|id| ctx.category_ids.contains(id));
+            let matched_by_vtype = ctx
+                .norm_vehicle_type
+                .as_ref()
+                .is_some_and(|vt| row_tokens.contains(vt));
+            let matched_by_cat_name = cat_name
+                .as_deref()
+                .map(narayani_core::normalize_key)
+                .filter(|k| !k.is_empty())
+                .is_some_and(|k| ctx.category_names_norm.contains(&k))
+                || code
+                    .as_deref()
+                    .map(narayani_core::normalize_key)
+                    .filter(|k| !k.is_empty())
+                    .is_some_and(|k| ctx.category_names_norm.contains(&k));
+
+            if matched_by_id || matched_by_vtype || matched_by_cat_name {
+                ctx.category_ids.extend(row_ids);
+                push_norm_key_if_present(cat_name.as_deref(), &mut ctx.category_names_norm);
+                push_norm_key_if_present(code.as_deref(), &mut ctx.category_names_norm);
+                if ctx.primary_category_name.is_none() {
+                    ctx.primary_category_name = cat_name.clone().or(code);
+                }
+            }
+        }
+
+        ctx
+    }
+}
+
+fn parse_display_order(inner: &Value) -> Option<i64> {
+    inner.get("displayOrder").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })
+}
+
+fn build_fee_head_lookup(
+    billing_rules: &[&DatabaseResource],
+    rule_branch: Option<&str>,
+) -> HashMap<String, FeeHeadEntry> {
+    let mut map: HashMap<String, (u8, FeeHeadEntry)> = HashMap::new();
+    let rb_trimmed = rule_branch.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut sorted: Vec<&DatabaseResource> = billing_rules.to_vec();
+    sorted.sort_by_key(|r| r.id.unwrap_or(i32::MAX));
+
+    for res in sorted {
+        let Some(inner) = res.inner_content.as_ref() else {
+            continue;
+        };
+        let is_fee_head = inner
+            .get("resourceType")
+            .and_then(Value::as_str)
+            .is_some_and(|rt| rt.trim().eq_ignore_ascii_case("FEE_HEAD"));
+        if !is_fee_head || resource_is_inactive(inner) {
+            continue;
+        }
+        let branches = extract_resource_branches(res, inner);
+        let branch_rank: u8 = match rb_trimmed {
+            Some(rb) => {
+                if branches.iter().any(|b| branch_matches(b, rb)) {
+                    0
+                } else if branches.is_empty() {
+                    1
+                } else {
+                    continue;
+                }
+            }
+            None => 0,
+        };
+        let Some(name) = ["name", "title", "feeHead", "feeTitle"]
+            .iter()
+            .find_map(|k| {
+                inner
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
+        else {
+            continue;
+        };
+        let entry = FeeHeadEntry {
+            name,
+            display_order: parse_display_order(inner),
+        };
+
+        let mut ids = HashSet::new();
+        if let Some(id) = res.id {
+            let n = normalize_rule_id(&id.to_string());
+            if !n.is_empty() {
+                ids.insert(n);
+            }
+        }
+        for key in ["id", "feeHeadId", "fee_head_id"] {
+            push_norm_id_if_present(inner.get(key), &mut ids);
+        }
+
+        for id_key in ids {
+            let replace = match map.get(&id_key) {
+                None => true,
+                Some((prev_rank, _)) => branch_rank < *prev_rank,
+            };
+            if replace {
+                map.insert(id_key, (branch_rank, entry.clone()));
+            }
+        }
+    }
+
+    map.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
+fn resolve_rule_billing_period_type(inner: &Value, fee_title: &str) -> String {
+    for key in ["billingPeriodType", "period", "periodType", "interval"] {
+        if let Some(s) = inner.get(key).and_then(Value::as_str) {
+            let up = s.trim().to_ascii_uppercase();
+            if up == "MONTH" || up == "MONTHLY" {
+                return "MONTH".to_string();
+            }
+            if up == "YEAR"
+                || up == "YEARLY"
+                || up == "ANNUAL"
+                || up == "ANNUALLY"
+                || up == "FISCAL_YEAR"
+            {
+                return "YEAR".to_string();
+            }
+            if up == "QUARTER" || up == "QUARTERLY" {
+                return "QUARTER".to_string();
+            }
+            if up == "ONE_TIME"
+                || up == "ONETIME"
+                || up == "ONCE"
+                || up == "SINGLE"
+                || up == "SAME_DAY"
+            {
+                return "ONE_TIME".to_string();
+            }
+        }
+    }
+    if let Some(freq) = inner.get("frequency").and_then(Value::as_str) {
+        let up = freq.trim().to_ascii_uppercase();
+        if up == "ONE_TIME" || up == "ONETIME" || up == "ONCE" {
+            return "ONE_TIME".to_string();
+        }
+        if up == "MONTH" || up == "MONTHLY" {
+            return "MONTH".to_string();
+        }
+        if up == "YEAR" || up == "YEARLY" || up == "ANNUAL" {
+            return "YEAR".to_string();
+        }
+        if up == "QUARTER" || up == "QUARTERLY" {
+            return "QUARTER".to_string();
+        }
+    }
+    if let Some(validity) = inner.get("validity").and_then(Value::as_str) {
+        let up = validity.trim().to_ascii_uppercase();
+        if up == "SAME_DAY" || up == "ONE_TIME" {
+            return "ONE_TIME".to_string();
+        }
+        if up == "FISCAL_YEAR" {
+            return if is_monthly_sadahitkosh_title(fee_title) {
+                "MONTH".to_string()
+            } else {
+                "YEAR".to_string()
+            };
+        }
+    }
+    if is_monthly_sadahitkosh_title(fee_title) {
+        "MONTH".to_string()
+    } else if is_yearly_membership_title(fee_title) {
+        "YEAR".to_string()
+    } else {
+        "ONE_TIME".to_string()
+    }
+}
+
+fn collect_applicable_billing_rules(
+    billing_rules: &[&DatabaseResource],
+    rule_branch: Option<&str>,
+    vehicle_ctx: &VehicleFeeMatchContext,
+    selected_fy_pair: (i32, i32),
+    fee_cfg: &LodbodFeeMatchConfig,
+) -> Vec<ResolvedApplicableRule> {
+    let rb_trimmed = rule_branch.map(str::trim).filter(|s| !s.is_empty());
+    let fee_head_lookup = build_fee_head_lookup(billing_rules, rb_trimmed);
+
+    let mut matched: Vec<ResolvedApplicableRule> = Vec::new();
+    let mut seen_db_ids: HashSet<i32> = HashSet::new();
+
+    for rule in billing_rules {
+        let Some(inner) = rule.inner_content.as_ref() else {
+            continue;
+        };
+        let is_billing_rule = inner
+            .get("resourceType")
+            .and_then(Value::as_str)
+            .is_some_and(|rt| rt.trim().eq_ignore_ascii_case("BILLING_RULE"));
+        if !is_billing_rule || resource_is_inactive(inner) {
+            continue;
+        }
+        if let Some(rb) = rb_trimmed {
+            let branches = extract_resource_branches(rule, inner);
+            if !branches.is_empty() && !branches.iter().any(|b| branch_matches(b, rb)) {
+                continue;
+            }
+        }
+        if let Some(db_id) = rule.id {
+            if !seen_db_ids.insert(db_id) {
+                continue;
+            }
+        }
+
+        let Some(amount) = inner.get("amount").and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        }).filter(|a| a.is_finite() && *a >= 0.0) else {
+            continue;
+        };
+
+        let mut fee_head_id_norms = HashSet::new();
+        for key in ["feeHeadId", "fee_head_id"] {
+            push_norm_id_if_present(inner.get(key), &mut fee_head_id_norms);
+        }
+        push_norm_id_if_present(
+            inner.get("feeHead").and_then(|fh| fh.get("id")),
+            &mut fee_head_id_norms,
+        );
+
+        let direct_title = inner
+            .get("feeHead")
+            .and_then(|fh| fh.get("name").or_else(|| fh.get("title")))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                ["feeTitle", "name", "title", "feeHeadName"]
+                    .iter()
+                    .find_map(|k| inner.get(*k).and_then(Value::as_str))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let lookup_entry = fee_head_id_norms
+            .iter()
+            .find_map(|fh_id| fee_head_lookup.get(fh_id));
+
+        let Some(fee_title) = direct_title.or_else(|| lookup_entry.map(|e| e.name.clone())) else {
+            continue;
+        };
+
+        // Match rule scope / vehicle type / vehicle category
+        let scope_upper = inner
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+
+        let mut rule_cat_ids = HashSet::new();
+        for key in ["vehicleCategoryId", "vehicle_category_id", "vehicleTypeId", "vehicle_type_id"] {
+            push_norm_id_if_present(inner.get(key), &mut rule_cat_ids);
+        }
+        for key in ["vehicleCategoryIds", "vehicle_category_ids"] {
+            if let Some(arr) = inner.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    push_norm_id_if_present(Some(item), &mut rule_cat_ids);
+                }
+            }
+        }
+        if let Some(vc_obj) = inner.get("vehicleCategory") {
+            if vc_obj.is_object() {
+                push_norm_id_if_present(vc_obj.get("id"), &mut rule_cat_ids);
+            }
+        }
+
+        let mut rule_cat_names_and_types = HashSet::new();
+        if let Some(vc) = inner.get("vehicleCategory") {
+            collect_vehicle_type_tokens_from_value(Some(vc), &mut rule_cat_names_and_types);
+        }
+        for key in [
+            "vehicleCategoryName",
+            "vehicle_category_name",
+            "vehicleType",
+            "vehicle_type",
+            "vehicleTypes",
+            "vehicle_types",
+            "applicableVehicleTypes",
+        ] {
+            collect_vehicle_type_tokens_from_value(inner.get(key), &mut rule_cat_names_and_types);
+        }
+
+        let scope_is_common = scope_upper.as_deref().is_none_or(|s| {
+            matches!(s, "COMMON" | "ALL" | "GLOBAL" | "DEFAULT" | "GENERAL")
+        });
+
+        let matches_vehicle = if scope_is_common
+            && rule_cat_ids.is_empty()
+            && rule_cat_names_and_types.is_empty()
+        {
+            true
+        } else {
+            let id_match = rule_cat_ids.iter().any(|id| {
+                vehicle_ctx.category_ids.contains(id) || vehicle_ctx.vehicle_type_ids.contains(id)
+            });
+            let name_or_type_match = rule_cat_names_and_types.iter().any(|tok| {
+                vehicle_ctx.category_names_norm.contains(tok)
+                    || vehicle_ctx.norm_vehicle_type.as_ref().is_some_and(|vt| vt == tok)
+            });
+            id_match || name_or_type_match
+        };
+
+        if !matches_vehicle {
+            continue;
+        }
+
+        let fiscal_year_pair = inner
+            .get("fiscalYear")
+            .or_else(|| inner.get("fiscalYearId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(parse_fiscal_year_opt);
+
+        let raw_explicit_fee_id = inner
+            .get("feeId")
+            .map(extract_value_str_or_int)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                inner
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.to_ascii_uppercase().starts_with("FEE-"))
+                    .map(String::from)
+            });
+
+        let fee_id = raw_explicit_fee_id
+            .map(|s| format_webhook_fee_id(&s))
+            .or_else(|| rule.id.map(|id| format_webhook_fee_id(&id.to_string())))
+            .or_else(|| {
+                let s = inner.get("id").map(extract_value_str_or_int).unwrap_or_default();
+                (!s.is_empty()).then(|| format_webhook_fee_id(&s))
+            })
+            .or_else(|| {
+                fee_head_id_norms
+                    .iter()
+                    .next()
+                    .map(|fh| format_webhook_fee_id(fh))
+            })
+            .unwrap_or_else(|| format!("FEE-{:02}", matched.len() + 1));
+
+        let mut rule_id_norms = HashSet::new();
+        if let Some(id) = rule.id {
+            let n = normalize_rule_id(&id.to_string());
+            if !n.is_empty() {
+                rule_id_norms.insert(n);
+            }
+        }
+        for key in ["id", "ruleId", "billingRuleId", "feeId"] {
+            push_norm_id_if_present(inner.get(key), &mut rule_id_norms);
+        }
+        let fee_id_norm = normalize_rule_id(&fee_id);
+        if !fee_id_norm.is_empty() {
+            rule_id_norms.insert(fee_id_norm);
+        }
+
+        let billing_period_type = resolve_rule_billing_period_type(inner, &fee_title);
+        let title_norm = narayani_core::normalize_key(&fee_title);
+        let display_order = parse_display_order(inner)
+            .or_else(|| lookup_entry.and_then(|e| e.display_order))
+            .unwrap_or(i64::MAX);
+
+        let is_sadahitkosh_monthly = billing_period_type == "MONTH"
+            && (is_monthly_sadahitkosh_title(&fee_title)
+                || rule_id_norms
+                    .iter()
+                    .any(|r| fee_cfg.monthly_rule_ids.contains(r))
+                || fee_head_id_norms
+                    .iter()
+                    .any(|fh| fee_cfg.monthly_fee_head_ids.contains(fh)));
+
+        let is_membership_yearly = billing_period_type == "YEAR"
+            && (is_yearly_membership_title(&fee_title)
+                || rule_id_norms
+                    .iter()
+                    .any(|r| fee_cfg.yearly_membership_rule_ids.contains(r))
+                || fee_head_id_norms
+                    .iter()
+                    .any(|fh| fee_cfg.yearly_membership_fee_head_ids.contains(fh)));
+
+        matched.push(ResolvedApplicableRule {
+            sort_order: (display_order, rule.id.unwrap_or(i32::MAX)),
+            fee_id,
+            fee_title,
+            amount,
+            billing_period_type,
+            fiscal_year_pair,
+            rule_id_norms,
+            fee_head_id_norms,
+            title_norm,
+            is_sadahitkosh_monthly,
+            is_membership_yearly,
+        });
+    }
+
+    if matched.is_empty() {
+        return matched;
+    }
+
+    let mut fy_filtered: Vec<ResolvedApplicableRule> = matched
+        .iter()
+        .filter(|r| r.fiscal_year_pair.is_none() || r.fiscal_year_pair == Some(selected_fy_pair))
+        .cloned()
+        .collect();
+
+    if fy_filtered.is_empty() {
+        if let Some(latest_fy) = matched.iter().filter_map(|r| r.fiscal_year_pair).max() {
+            fy_filtered = matched
+                .into_iter()
+                .filter(|r| r.fiscal_year_pair.is_none() || r.fiscal_year_pair == Some(latest_fy))
+                .collect();
+        }
+    }
+
+    fy_filtered.sort_by_key(|r| r.sort_order);
+    fy_filtered
+}
+
+fn paid_record_matches_rule(
+    rec: &PaidItemRecord,
+    rule: &ResolvedApplicableRule,
+    all_applicable_rules: &[ResolvedApplicableRule],
+    setting_cfg: &LodbodFeeMatchConfig,
+) -> bool {
+    if !rec.raw_title.is_empty()
+        && is_unrelated_non_lodbod_fee_title(&rec.raw_title)
+        && (rule.is_sadahitkosh_monthly || rule.is_membership_yearly)
+        && rec.title_norm != rule.title_norm
+    {
+        return false;
+    }
+    let matches_this_by_id = (!rec.rule_id_norm.is_empty()
+        && rule.rule_id_norms.contains(&rec.rule_id_norm))
+        || (!rec.fee_head_id_norm.is_empty()
+            && rule.fee_head_id_norms.contains(&rec.fee_head_id_norm));
+    if matches_this_by_id {
+        return true;
+    }
+    if rec.rule_id_norm.is_empty()
+        && rec.fee_head_id_norm.is_empty()
+        && !rec.title_norm.is_empty()
+        && rec.title_norm == rule.title_norm
+    {
+        return true;
+    }
+
+    // Do not fall back to generic Sadahitkosh/Membership matching if this paid item explicitly
+    // identifies another applicable rule in the vehicle's schedule.
+    let matches_another_rule_by_id = all_applicable_rules.iter().any(|other| {
+        (!rec.rule_id_norm.is_empty() && other.rule_id_norms.contains(&rec.rule_id_norm))
+            || (!rec.fee_head_id_norm.is_empty()
+                && other.fee_head_id_norms.contains(&rec.fee_head_id_norm))
+    });
+    if matches_another_rule_by_id {
+        return false;
+    }
+
+    if rule.is_sadahitkosh_monthly && rec.is_legacy_monthly {
+        let is_unattributed = rec.rule_id_norm.is_empty() && rec.fee_head_id_norm.is_empty();
+        let is_setting_monthly = (!rec.rule_id_norm.is_empty()
+            && setting_cfg.monthly_rule_ids.contains(&rec.rule_id_norm))
+            || (!rec.fee_head_id_norm.is_empty()
+                && setting_cfg.monthly_fee_head_ids.contains(&rec.fee_head_id_norm));
+        if is_unattributed
+            || rec.rule_id_norm == "1"
+            || is_monthly_sadahitkosh_title(&rec.raw_title)
+            || is_setting_monthly
+        {
+            return true;
+        }
+    }
+    if rule.is_membership_yearly && rec.is_legacy_yearly {
+        let is_unattributed = rec.rule_id_norm.is_empty() && rec.fee_head_id_norm.is_empty();
+        let is_setting_yearly = !rec.rule_id_norm.is_empty()
+            && setting_cfg
+                .yearly_membership_rule_ids
+                .contains(&rec.rule_id_norm);
+        if is_unattributed
+            || rec.rule_id_norm == "2"
+            || is_yearly_membership_title(&rec.raw_title)
+            || is_setting_yearly
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_periods_for_rule(
+    rule: &ResolvedApplicableRule,
+    all_applicable_rules: &[ResolvedApplicableRule],
+    setting_cfg: &LodbodFeeMatchConfig,
+    paid_records: &[PaidItemRecord],
+    current_fiscal_year: &str,
+    bs_start_year: i32,
+    bs_end_year: i32,
+    month_periods: &[(String, String, String)],
+) -> Vec<PeriodItem> {
+    let matching_records: Vec<&PaidItemRecord> = paid_records
+        .iter()
+        .filter(|rec| paid_record_matches_rule(rec, rule, all_applicable_rules, setting_cfg))
+        .collect();
+
+    match rule.billing_period_type.as_str() {
+        "MONTH" => {
+            let mut periods = Vec::with_capacity(month_periods.len());
+            for (pid, plabel, due) in month_periods {
+                let is_paid = parse_bs_month_period_id(pid).is_some_and(|m| {
+                    matching_records
+                        .iter()
+                        .any(|rec| rec.coverage.covers_month(m))
+                });
+                if !is_paid {
+                    periods.push(PeriodItem {
+                        period_id: pid.clone(),
+                        period_label: plabel.clone(),
+                        status: "UNPAID".to_string(),
+                        due_date: Some(due.clone()),
+                        payable: true,
+                        receipt_number: None,
+                        payment_date: None,
+                        payment_method: None,
+                    });
+                }
+            }
+            periods
+        }
+        "YEAR" => {
+            let is_paid = matching_records.iter().any(|rec| {
+                rec.coverage
+                    .covers_fiscal_year((bs_start_year, bs_end_year), rec.bill_fy_pair)
+            });
+            if is_paid {
+                Vec::new()
+            } else {
+                let ad_start_year = bs_start_year - 57;
+                vec![PeriodItem {
+                    period_id: current_fiscal_year.to_string(),
+                    period_label: format!("FY {}", current_fiscal_year),
+                    status: "UNPAID".to_string(),
+                    due_date: Some(format!("{}-10-31", ad_start_year)),
+                    payable: true,
+                    receipt_number: None,
+                    payment_date: None,
+                    payment_method: None,
+                }]
+            }
+        }
+        "QUARTER" => {
+            let quarter_defs: [(String, &str, usize, [BsMonth; 3]); 4] = [
+                (
+                    format!("{:04}-Q1", bs_start_year),
+                    "Q1 (Shrawan-Ashwin)",
+                    2,
+                    [
+                        BsMonth { year: bs_start_year, month: 4 },
+                        BsMonth { year: bs_start_year, month: 5 },
+                        BsMonth { year: bs_start_year, month: 6 },
+                    ],
+                ),
+                (
+                    format!("{:04}-Q2", bs_start_year),
+                    "Q2 (Kartik-Poush)",
+                    5,
+                    [
+                        BsMonth { year: bs_start_year, month: 7 },
+                        BsMonth { year: bs_start_year, month: 8 },
+                        BsMonth { year: bs_start_year, month: 9 },
+                    ],
+                ),
+                (
+                    format!("{:04}-Q3", bs_start_year),
+                    "Q3 (Magh-Chaitra)",
+                    8,
+                    [
+                        BsMonth { year: bs_start_year, month: 10 },
+                        BsMonth { year: bs_start_year, month: 11 },
+                        BsMonth { year: bs_start_year, month: 12 },
+                    ],
+                ),
+                (
+                    format!("{:04}-Q4", bs_end_year),
+                    "Q4 (Baisakh-Asar)",
+                    11,
+                    [
+                        BsMonth { year: bs_end_year, month: 1 },
+                        BsMonth { year: bs_end_year, month: 2 },
+                        BsMonth { year: bs_end_year, month: 3 },
+                    ],
+                ),
+            ];
+            let mut periods = Vec::with_capacity(4);
+            for (qid, qlabel, end_idx, months) in quarter_defs {
+                let fy_covered = matching_records.iter().any(|rec| {
+                    rec.coverage
+                        .covers_fiscal_year((bs_start_year, bs_end_year), rec.bill_fy_pair)
+                });
+                let months_covered = months.iter().all(|m| {
+                    matching_records
+                        .iter()
+                        .any(|rec| rec.coverage.covers_month(*m))
+                });
+                if !fy_covered && !months_covered {
+                    let due = month_periods.get(end_idx).map(|(_, _, d)| d.clone());
+                    periods.push(PeriodItem {
+                        period_id: qid,
+                        period_label: qlabel.to_string(),
+                        status: "UNPAID".to_string(),
+                        due_date: due,
+                        payable: true,
+                        receipt_number: None,
+                        payment_date: None,
+                        payment_method: None,
+                    });
+                }
+            }
+            periods
+        }
+        _ => Vec::new(),
+    }
+}
+
 pub fn build_payment_history_and_applicable_fees<'a, I>(
     vehicle_id: &str,
     vehicle_number: &str,
@@ -926,9 +1817,47 @@ pub fn build_payment_history_and_applicable_fees<'a, I>(
 where
     I: IntoIterator<Item = &'a DatabaseResource>,
 {
+    build_payment_history_and_applicable_fees_for_vehicle(
+        vehicle_id,
+        vehicle_number,
+        target_branch,
+        target_branch,
+        history_vehicle_ids,
+        history_norm_plates,
+        bills,
+        settings,
+        billing_rules,
+        &[],
+        None,
+        vehicle_details,
+        fiscal_year,
+        include_fees,
+    )
+}
+
+pub fn build_payment_history_and_applicable_fees_for_vehicle<'a, I>(
+    vehicle_id: &str,
+    vehicle_number: &str,
+    target_branch: Option<&str>,
+    rule_branch: Option<&str>,
+    history_vehicle_ids: &HashSet<String>,
+    history_norm_plates: &HashSet<String>,
+    bills: I,
+    settings: &[&DatabaseResource],
+    billing_rules: &[&DatabaseResource],
+    vehicle_categories: &[&DatabaseResource],
+    vehicle_inner: Option<&Value>,
+    vehicle_details: Option<Value>,
+    fiscal_year: Option<String>,
+    include_fees: bool,
+) -> (Vec<PaymentHistoryItem>, Vec<FeeItem>)
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
     let mut history = Vec::new();
     let mut monthly_coverages: Vec<BillDurationCoverage> = Vec::new();
     let mut yearly_coverages: Vec<(BillDurationCoverage, Option<(i32, i32)>)> = Vec::new();
+    let mut paid_records: Vec<PaidItemRecord> = Vec::new();
 
     let norm_req_num = normalize_vehicle_number(&narayani_core::normalize_ascii_digits(vehicle_number));
     let target_branch_trimmed = target_branch.map(str::trim).filter(|s| !s.is_empty());
@@ -1070,6 +1999,35 @@ where
                         })
                         .unwrap_or(0.0);
                     let amount_str = format!("{:.2}", amount_num);
+
+                    let raw_rule_id = ["ruleId", "billingRuleId", "feeId"]
+                        .iter()
+                        .find_map(|k| {
+                            item.get(*k)
+                                .map(extract_value_str_or_int)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_default();
+                    let raw_fh_id = ["feeHeadId", "fee_head_id"]
+                        .iter()
+                        .find_map(|k| {
+                            item.get(*k)
+                                .map(extract_value_str_or_int)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            item.get("feeHead")
+                                .and_then(|fh| fh.get("id"))
+                                .map(extract_value_str_or_int)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            (!raw_rule_id.is_empty())
+                                .then(|| resolve_rule_fee_head_id(&raw_rule_id, billing_rules))
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+
                     let fee_id = ["ruleId", "billingRuleId", "feeId", "feeHeadId", "fee_head_id"]
                         .iter()
                         .find_map(|k| {
@@ -1096,6 +2054,25 @@ where
                     if is_yearly {
                         yearly_coverages.push((coverage.clone(), bill_fy_pair));
                     }
+
+                    paid_records.push(PaidItemRecord {
+                        rule_id_norm: if raw_rule_id.is_empty() {
+                            String::new()
+                        } else {
+                            normalize_rule_id(&raw_rule_id)
+                        },
+                        fee_head_id_norm: if raw_fh_id.is_empty() {
+                            String::new()
+                        } else {
+                            normalize_rule_id(&raw_fh_id)
+                        },
+                        title_norm: narayani_core::normalize_key(&fee_title),
+                        raw_title: fee_title.clone(),
+                        is_legacy_monthly: is_monthly,
+                        is_legacy_yearly: is_yearly,
+                        coverage: coverage.clone(),
+                        bill_fy_pair,
+                    });
 
                     let item_expanded_fy = if narayani_date::parse_fiscal_year_start(&fiscal_year_display).is_some() {
                         format_expanded_fiscal_year(&fiscal_year_display)
@@ -1145,14 +2122,27 @@ where
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or_default();
-        if coverage.has_explicit_billing_months
+        let is_itemless_monthly = coverage.has_explicit_billing_months
             || btype.eq_ignore_ascii_case("MONTHLY")
-            || (coverage.date_range_ad.is_some() && !btype.eq_ignore_ascii_case("MEMBERSHIP"))
-        {
+            || (coverage.date_range_ad.is_some() && !btype.eq_ignore_ascii_case("MEMBERSHIP"));
+        let is_itemless_yearly = btype.eq_ignore_ascii_case("MEMBERSHIP");
+        if is_itemless_monthly {
             monthly_coverages.push(coverage.clone());
         }
-        if btype.eq_ignore_ascii_case("MEMBERSHIP") {
-            yearly_coverages.push((coverage, bill_fy_pair));
+        if is_itemless_yearly {
+            yearly_coverages.push((coverage.clone(), bill_fy_pair));
+        }
+        if is_itemless_monthly || is_itemless_yearly {
+            paid_records.push(PaidItemRecord {
+                rule_id_norm: String::new(),
+                fee_head_id_norm: String::new(),
+                title_norm: String::new(),
+                raw_title: String::new(),
+                is_legacy_monthly: is_itemless_monthly,
+                is_legacy_yearly: is_itemless_yearly,
+                coverage,
+                bill_fy_pair,
+            });
         }
     }
 
@@ -1164,6 +2154,76 @@ where
     let (bs_start_year, bs_end_year) = parse_fiscal_year(&current_fiscal_year);
     let ad_start_year = bs_start_year - 57;
     let month_periods = generate_month_periods_for_years(bs_start_year, bs_end_year);
+
+    let effective_rule_branch = rule_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(target_branch_trimmed);
+
+    let vehicle_ctx = VehicleFeeMatchContext::from_vehicle(
+        vehicle_inner,
+        vehicle_details.as_ref(),
+        vehicle_categories,
+        effective_rule_branch,
+    );
+
+    let effective_vehicle_details = match (vehicle_details, &vehicle_ctx.primary_category_name) {
+        (Some(Value::Object(mut map)), Some(cat_name)) => {
+            map.insert(
+                "vehicleCategory".to_string(),
+                Value::String(cat_name.clone()),
+            );
+            Some(Value::Object(map))
+        }
+        (vd, _) => vd,
+    };
+
+    let rule_fee_cfg = if effective_rule_branch == target_branch_trimmed {
+        fee_cfg
+    } else {
+        LodbodFeeMatchConfig::from_resources(settings, billing_rules, effective_rule_branch)
+    };
+
+    let setting_only_cfg =
+        LodbodFeeMatchConfig::from_resources(settings, &[], effective_rule_branch);
+
+    let applicable_rules = collect_applicable_billing_rules(
+        billing_rules,
+        effective_rule_branch,
+        &vehicle_ctx,
+        (bs_start_year, bs_end_year),
+        &rule_fee_cfg,
+    );
+
+    if !applicable_rules.is_empty() {
+        let fees = applicable_rules
+            .iter()
+            .map(|rule| {
+                let periods = build_periods_for_rule(
+                    rule,
+                    &applicable_rules,
+                    &setting_only_cfg,
+                    &paid_records,
+                    &current_fiscal_year,
+                    bs_start_year,
+                    bs_end_year,
+                    &month_periods,
+                );
+                FeeItem {
+                    fee_id: rule.fee_id.clone(),
+                    fee_title: rule.fee_title.clone(),
+                    amount: format!("{:.2}", rule.amount),
+                    currency: "NPR".to_string(),
+                    fiscal_year: current_fiscal_year.clone(),
+                    fiscal_year_eligibility: "CURRENT_YEAR_ONLY".to_string(),
+                    billing_period_type: rule.billing_period_type.clone(),
+                    vehicle_details: effective_vehicle_details.clone(),
+                    periods,
+                }
+            })
+            .collect();
+        return (history, fees);
+    }
 
     let mut sadahitkosh_periods = Vec::with_capacity(month_periods.len());
     for (pid, plabel, due) in month_periods {
@@ -1191,7 +2251,7 @@ where
         fiscal_year: current_fiscal_year.clone(),
         fiscal_year_eligibility: "CURRENT_YEAR_ONLY".to_string(),
         billing_period_type: "MONTH".to_string(),
-        vehicle_details: vehicle_details.clone(),
+        vehicle_details: effective_vehicle_details.clone(),
         periods: sadahitkosh_periods,
     };
 
@@ -1225,7 +2285,7 @@ where
         fiscal_year: current_fiscal_year,
         fiscal_year_eligibility: "CURRENT_YEAR_ONLY".to_string(),
         billing_period_type: "YEAR".to_string(),
-        vehicle_details,
+        vehicle_details: effective_vehicle_details,
         periods: fee2_periods,
     };
 
@@ -1646,10 +2706,7 @@ pub fn has_billing_rule_for_sangh(
             return false;
         }
 
-        let mut branches = Vec::new();
-        collect_branch_values(inner.get("sthaniyaBranch"), &mut branches);
-        collect_branch_values(inner.get("SanghBranch"), &mut branches);
-        collect_branch_values(inner.get("sanghBranch"), &mut branches);
+        let branches = extract_resource_branches(rule, inner);
         branches.iter().any(|b| branch_matches(b, sangh_branch))
     })
 }
@@ -4271,6 +5328,493 @@ mod tests {
         );
         assert!(hist_far[0].billing_period.contains(".."));
         assert!(fees_far[0].periods.is_empty());
+    }
+
+    #[test]
+    fn test_applicable_fees_include_all_vehicle_type_category_and_common_rules() {
+        let make_res = |id: i32, rname: ResourceName, inner: Value, branch: Option<&str>| {
+            DatabaseResource {
+                id: Some(id),
+                resource_name: Some(rname),
+                inner_content: Some(inner),
+                external_content: None,
+                sangh_branch: branch.map(String::from),
+            }
+        };
+
+        let setting_arrears = make_res(
+            1,
+            ResourceName::SettingResource,
+            serde_json::json!({
+                "fiscalYear": { "activeFiscalYears": ["2083/2084"] },
+                "billing": {
+                    "arrears": {
+                        "monthlyPaid": {
+                            "enabled": true,
+                            "fiscalYear": "2083/84",
+                            "billingRuleId": "101",
+                            "feeHeadId": "1001"
+                        },
+                        "paidExpired": {
+                            "enabled": true,
+                            "billingRuleId": "102"
+                        }
+                    }
+                }
+            }),
+            Some("Loadboard sthaniya"),
+        );
+
+        let cat_bus_7 = make_res(
+            7,
+            ResourceName::VehicleCategoryResource,
+            serde_json::json!({
+                "category_name": "Bus",
+                "vehicle_types": ["Bus 27 seater", "Bus 34 seater"],
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        let cat_bus_16 = make_res(
+            16,
+            ResourceName::VehicleCategoryResource,
+            serde_json::json!({
+                "category_name": "Bus",
+                "vehicle_types": ["Bus 27 seater", "Bus 40 seater"],
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        let cat_tipper_3 = make_res(
+            3,
+            ResourceName::VehicleCategoryResource,
+            serde_json::json!({
+                "category_name": "Tipper",
+                "vehicle_types": ["Tipper 10 wheeler 25 ton"],
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+
+        // FEE_HEAD row for title lookup fallback
+        let fh_bus_permit = make_res(
+            1004,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "FEE_HEAD",
+                "name": "Bus Route Permit Fee",
+                "status": "ACTIVE",
+                "displayOrder": 4,
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+
+        // 1. COMMON monthly rule
+        let r_common_month = make_res(
+            101,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "BILLING_RULE",
+                "scope": "COMMON",
+                "code": "FEE-01",
+                "amount": 2000,
+                "period": "MONTH",
+                "billingPeriodType": "MONTH",
+                "fiscalYear": "2083/84",
+                "displayOrder": 1,
+                "status": "ACTIVE",
+                "feeHeadId": "1001",
+                "feeHead": { "id": 1001, "name": "Sadahitkosh Sulka" },
+                "sanghBranch": "Loadboard sthaniya",
+                "vehicleCategoryId": null
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        // 2. COMMON yearly rule
+        let r_common_year = make_res(
+            102,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "BILLING_RULE",
+                "scope": "COMMON",
+                "code": "FEE-02",
+                "amount": 500,
+                "period": "YEAR",
+                "billingPeriodType": "YEAR",
+                "fiscalYear": "2083/84",
+                "displayOrder": 2,
+                "status": "ACTIVE",
+                "feeHead": { "id": 1002, "name": "सदस्यता नविकरण शूल्क" },
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        // 3. COMMON one-time rule
+        let r_common_onetime = make_res(
+            176,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "BILLING_RULE",
+                "scope": "COMMON",
+                "amount": 100,
+                "period": null,
+                "validity": "SAME_DAY",
+                "frequency": "ONE_TIME",
+                "fiscalYear": "2083/84",
+                "displayOrder": 3,
+                "status": "ACTIVE",
+                "feeHead": { "id": 1003, "name": "Bilamba Bapat" },
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        // 4. VehicleCategory 7 monthly rule (title resolved via FEE_HEAD 1004)
+        let r_bus_permit_month = make_res(
+            104,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "BILLING_RULE",
+                "scope": "VEHICLE_CATEGORY",
+                "amount": 1500,
+                "billingPeriodType": "MONTH",
+                "fiscalYear": "2083/84",
+                "status": "ACTIVE",
+                "feeHeadId": "1004",
+                "vehicleCategoryId": 7,
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        // 5. VehicleCategory 16 yearly rule (tests multiple category IDs matching same VehicleType)
+        let r_bus_welfare_year = make_res(
+            105,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "BILLING_RULE",
+                "scope": "CATEGORY",
+                "amount": 800,
+                "billingPeriodType": "YEAR",
+                "fiscalYear": "2083/84",
+                "displayOrder": 5,
+                "status": "ACTIVE",
+                "name": "Bus Welfare Fee",
+                "feeHeadId": 1005,
+                "vehicleCategoryId": "16",
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        // 6. Direct vehicleType rule
+        let r_bus_ac_direct = make_res(
+            106,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "BILLING_RULE",
+                "scope": "VEHICLE_TYPE",
+                "amount": 300,
+                "frequency": "ONE_TIME",
+                "fiscalYear": "2083/84",
+                "displayOrder": 6,
+                "status": "ACTIVE",
+                "name": "Bus AC Levy",
+                "feeHeadId": 1006,
+                "vehicleType": "Bus 27 seater",
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        // 7. Tipper-only rule (must NOT appear for Bus)
+        let r_tipper_road = make_res(
+            107,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "BILLING_RULE",
+                "scope": "VEHICLE_CATEGORY",
+                "amount": 2500,
+                "billingPeriodType": "MONTH",
+                "fiscalYear": "2083/84",
+                "displayOrder": 4,
+                "status": "ACTIVE",
+                "name": "Tipper Road Fee",
+                "feeHeadId": 1007,
+                "vehicleCategoryId": 3,
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        // 8. Inactive common rule (must NOT appear)
+        let r_inactive = make_res(
+            108,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "BILLING_RULE",
+                "scope": "COMMON",
+                "amount": 999,
+                "billingPeriodType": "ONE_TIME",
+                "fiscalYear": "2083/84",
+                "status": "INACTIVE",
+                "name": "Deprecated Levy",
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        // 9. Other branch common rule (must NOT appear)
+        let r_other_branch = make_res(
+            109,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "BILLING_RULE",
+                "scope": "COMMON",
+                "amount": 777,
+                "billingPeriodType": "ONE_TIME",
+                "fiscalYear": "2083/84",
+                "status": "ACTIVE",
+                "name": "Pokhara Only Fee",
+                "sanghBranch": "Pokhara Sangh"
+            }),
+            Some("Pokhara Sangh"),
+        );
+        // 10. Prior FY rule when 2083/84 rules exist (must NOT duplicate)
+        let r_prior_fy = make_res(
+            110,
+            ResourceName::BillingRuleResource,
+            serde_json::json!({
+                "resourceType": "BILLING_RULE",
+                "scope": "COMMON",
+                "amount": 1800,
+                "billingPeriodType": "MONTH",
+                "fiscalYear": "2082/83",
+                "status": "ACTIVE",
+                "name": "Sadahitkosh Sulka Old FY",
+                "sanghBranch": "Loadboard sthaniya"
+            }),
+            Some("Loadboard sthaniya"),
+        );
+
+        let settings = [&setting_arrears];
+        let categories = [&cat_bus_7, &cat_bus_16, &cat_tipper_3];
+        let rules = [
+            &r_prior_fy,
+            &r_other_branch,
+            &r_inactive,
+            &r_tipper_road,
+            &r_bus_ac_direct,
+            &r_bus_welfare_year,
+            &r_bus_permit_month,
+            &r_common_onetime,
+            &r_common_year,
+            &r_common_month,
+            &fh_bus_permit,
+        ];
+
+        let empty_vids = HashSet::new();
+        let empty_plates = HashSet::new();
+
+        // Trailing whitespace in VehicleType ("Bus 27 seater ") still matches Bus categories 7 & 16 + direct type
+        let bus_inner = serde_json::json!({
+            "VehicleId": 36064,
+            "VehicleNumber": "Ga Pra-12-12-GHA-1223",
+            "VehicleType": "Bus 27 seater ",
+            "SanghBranch": "Loadboard sthaniya"
+        });
+        let bus_details = serde_json::json!({
+            "vehicleCategory": "Bus 27 seater ",
+            "vehicleType": "Bus 27 seater "
+        });
+
+        let (_hist_bus, fees_bus) = build_payment_history_and_applicable_fees_for_vehicle(
+            "36064",
+            "Ga Pra-12-12-GHA-1223",
+            Some("Loadboard sthaniya"),
+            Some("Loadboard sthaniya"),
+            &empty_vids,
+            &empty_plates,
+            std::iter::empty::<&DatabaseResource>(),
+            &settings,
+            &rules,
+            &categories,
+            Some(&bus_inner),
+            Some(bus_details.clone()),
+            Some("2083/2084".to_string()),
+            true,
+        );
+
+        let titles_bus: Vec<&str> = fees_bus.iter().map(|f| f.fee_title.as_str()).collect();
+        assert_eq!(
+            titles_bus,
+            vec![
+                "Sadahitkosh Sulka",
+                "सदस्यता नविकरण शूल्क",
+                "Bilamba Bapat",
+                "Bus Route Permit Fee",
+                "Bus Welfare Fee",
+                "Bus AC Levy",
+            ]
+        );
+        assert_eq!(fees_bus[0].amount, "2000.00");
+        assert_eq!(fees_bus[2].billing_period_type, "ONE_TIME");
+        assert!(fees_bus[2].periods.is_empty());
+        assert_eq!(fees_bus[3].fee_id, "FEE-104");
+        assert_eq!(fees_bus[3].amount, "1500.00");
+        assert_eq!(fees_bus[3].periods.len(), 12);
+        assert_eq!(
+            fees_bus[0].vehicle_details.as_ref().and_then(|v| v["vehicleCategory"].as_str()),
+            Some("Bus")
+        );
+
+        // Tipper vehicle receives 3 common fees + Tipper Road Fee (4 total), zero Bus fees
+        let tipper_inner = serde_json::json!({
+            "VehicleId": 36099,
+            "VehicleNumber": "Province-4-23-45-GA-3321",
+            "VehicleType": "Tipper 10 wheeler 25 ton",
+            "SanghBranch": "Loadboard sthaniya"
+        });
+        let tipper_details = serde_json::json!({
+            "vehicleCategory": "Tipper 10 wheeler 25 ton",
+            "vehicleType": "Tipper 10 wheeler 25 ton"
+        });
+        let (_hist_t, fees_tipper) = build_payment_history_and_applicable_fees_for_vehicle(
+            "36099",
+            "Province-4-23-45-GA-3321",
+            Some("Loadboard sthaniya"),
+            Some("Loadboard sthaniya"),
+            &empty_vids,
+            &empty_plates,
+            std::iter::empty::<&DatabaseResource>(),
+            &settings,
+            &rules,
+            &categories,
+            Some(&tipper_inner),
+            Some(tipper_details),
+            Some("2083/2084".to_string()),
+            true,
+        );
+        let titles_tipper: Vec<&str> = fees_tipper.iter().map(|f| f.fee_title.as_str()).collect();
+        assert_eq!(
+            titles_tipper,
+            vec![
+                "Sadahitkosh Sulka",
+                "सदस्यता नविकरण शूल्क",
+                "Bilamba Bapat",
+                "Tipper Road Fee",
+            ]
+        );
+        assert_eq!(
+            fees_tipper[0].vehicle_details.as_ref().and_then(|v| v["vehicleCategory"].as_str()),
+            Some("Tipper")
+        );
+
+        // Unmapped vehicle type receives ONLY the 3 common fees, falling back to raw vehicleCategory
+        let unknown_inner = serde_json::json!({
+            "VehicleId": 39999,
+            "VehicleNumber": "BA-99-PA-9999",
+            "VehicleType": "Electric Dumper",
+            "SanghBranch": "Loadboard sthaniya"
+        });
+        let unknown_details = serde_json::json!({
+            "vehicleCategory": "Electric Dumper",
+            "vehicleType": "Electric Dumper"
+        });
+        let (_hist_u, fees_unknown) = build_payment_history_and_applicable_fees_for_vehicle(
+            "39999",
+            "BA-99-PA-9999",
+            Some("Loadboard sthaniya"),
+            Some("Loadboard sthaniya"),
+            &empty_vids,
+            &empty_plates,
+            std::iter::empty::<&DatabaseResource>(),
+            &settings,
+            &rules,
+            &categories,
+            Some(&unknown_inner),
+            Some(unknown_details),
+            Some("2083/2084".to_string()),
+            true,
+        );
+        assert_eq!(fees_unknown.len(), 3);
+        assert_eq!(
+            fees_unknown[0].vehicle_details.as_ref().and_then(|v| v["vehicleCategory"].as_str()),
+            Some("Electric Dumper")
+        );
+
+        // Per-fee paid period subtraction isolation:
+        // 1) Paying 2083-04 on Bus Permit Fee (ruleId 104) leaves all 12 months unpaid on Sadahitkosh
+        let bill_bus_permit_only = make_bill(
+            Some(501),
+            serde_json::json!({
+                "status": "PAID",
+                "sanghBranch": "Loadboard sthaniya",
+                "billingDate": "2026-07-20",
+                "fiscalYear": "2083/84",
+                "vehicle": { "id": "36064", "vehicleNumber": "Ga Pra-12-12-GHA-1223" },
+                "items": [{
+                    "title": "Bus Route Permit Fee",
+                    "amount": 1500.0,
+                    "ruleId": "104",
+                    "periodId": "2083-04"
+                }]
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        let (_h_p1, f_p1) = build_payment_history_and_applicable_fees_for_vehicle(
+            "36064",
+            "Ga Pra-12-12-GHA-1223",
+            Some("Loadboard sthaniya"),
+            Some("Loadboard sthaniya"),
+            &empty_vids,
+            &empty_plates,
+            [&bill_bus_permit_only],
+            &settings,
+            &rules,
+            &categories,
+            Some(&bus_inner),
+            Some(bus_details.clone()),
+            Some("2083/2084".to_string()),
+            true,
+        );
+        assert_eq!(f_p1[0].periods.len(), 12);
+        assert_eq!(f_p1[3].periods.len(), 11);
+        assert!(!f_p1[3].periods.iter().any(|p| p.period_id == "2083-04"));
+
+        // 2) Paying Sadahitkosh via FEE-01 for 2083-04 AND Bus Welfare Fee (feeHeadId 1005)
+        // removes 2083-04 ONLY from Sadahitkosh, and clears Bus Welfare Fee while keeping Membership Renewal unpaid
+        let bill_sadahit_and_welfare = make_bill(
+            Some(502),
+            serde_json::json!({
+                "status": "PAID",
+                "sanghBranch": "Loadboard sthaniya",
+                "billingDate": "2026-07-21",
+                "fiscalYear": "2083/84",
+                "vehicle": { "id": "36064", "vehicleNumber": "Ga Pra-12-12-GHA-1223" },
+                "items": [
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "FEE-01", "periodId": "2083-04" },
+                    { "title": "Bus Welfare Fee", "amount": 800.0, "feeHeadId": "1005" }
+                ]
+            }),
+            Some("Loadboard sthaniya"),
+        );
+        let (_h_p2, f_p2) = build_payment_history_and_applicable_fees_for_vehicle(
+            "36064",
+            "Ga Pra-12-12-GHA-1223",
+            Some("Loadboard sthaniya"),
+            Some("Loadboard sthaniya"),
+            &empty_vids,
+            &empty_plates,
+            [&bill_sadahit_and_welfare],
+            &settings,
+            &rules,
+            &categories,
+            Some(&bus_inner),
+            Some(bus_details),
+            Some("2083/2084".to_string()),
+            true,
+        );
+        assert_eq!(f_p2[0].periods.len(), 11);
+        assert!(!f_p2[0].periods.iter().any(|p| p.period_id == "2083-04"));
+        assert_eq!(f_p2[1].periods.len(), 1); // Membership Renewal still unpaid
+        assert_eq!(f_p2[3].periods.len(), 12); // Bus Permit Fee still 12 months unpaid
+        assert!(f_p2[4].periods.is_empty()); // Bus Welfare Fee paid
     }
 }
 

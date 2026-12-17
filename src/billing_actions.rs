@@ -1240,6 +1240,14 @@ async fn resolve_single_vehicle_billing_details(
             let billing_rules = cache
                 .read_all(ResourceName::BillingRuleResource)
                 .unwrap_or_default();
+            let vehicle_categories = cache
+                .read_all(ResourceName::VehicleCategoryResource)
+                .unwrap_or_default();
+            let effective_rule_branch = if has_sangh_rules {
+                Some(requested_branch)
+            } else {
+                Some(default_sangh.as_str())
+            };
             let (mut hist_vids, mut hist_plates) =
                 collect_vehicle_history_identities(&cache, &actual_id, &actual_num);
             let (q_hist_vids, q_hist_plates) =
@@ -1272,15 +1280,18 @@ async fn resolve_single_vehicle_billing_details(
                 .into_iter()
                 .flat_map(|bm| bm.values());
 
-            let (paid_history, fees) = build_payment_history_and_applicable_fees(
+            let (paid_history, fees) = build_payment_history_and_applicable_fees_for_vehicle(
                 &actual_id,
                 &actual_num,
                 Some(requested_branch),
+                effective_rule_branch,
                 &hist_vids,
                 &hist_plates,
                 bills_iter,
                 &settings,
                 &billing_rules,
+                &vehicle_categories,
+                Some(&inner),
                 v_details,
                 Some(selected_fy.clone()),
                 is_eligible,
@@ -1518,6 +1529,7 @@ pub async fn get_vehicle_billing_details(
         ResourceName::BillResource,
         ResourceName::SettingResource,
         ResourceName::BillingRuleResource,
+        ResourceName::VehicleCategoryResource,
         ResourceName::VehicleHistoryResource,
     ];
     for bucket in required_buckets {
@@ -13748,6 +13760,336 @@ mod tests {
                 "10".to_string()
             )),
             Some(&1)
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_get_vehicle_billing_details_shows_all_vehicle_type_and_common_fees() {
+        let s_data = create_mock_server_data().await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::SettingResource,
+                1,
+                DatabaseResource {
+                    id: Some(1),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "schemaVersion": 1,
+                        "fiscalYear": { "activeFiscalYears": ["2083/2084"] },
+                        "billing": {
+                            "arrears": {
+                                "monthlyPaid": {
+                                    "enabled": true,
+                                    "fiscalYear": "2083/84",
+                                    "billingRuleId": "201",
+                                    "feeHeadId": "2001"
+                                },
+                                "paidExpired": {
+                                    "enabled": true,
+                                    "billingRuleId": "202"
+                                }
+                            }
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+
+            // Seed VehicleCategoryResource mappings for Bus and Tipper
+            cache.write(
+                ResourceName::VehicleCategoryResource,
+                7,
+                DatabaseResource {
+                    id: Some(7),
+                    resource_name: Some(ResourceName::VehicleCategoryResource),
+                    inner_content: Some(serde_json::json!({
+                        "category_name": "Bus",
+                        "vehicle_types": ["Bus 27 seater"],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleCategoryResource,
+                6,
+                DatabaseResource {
+                    id: Some(6),
+                    resource_name: Some(ResourceName::VehicleCategoryResource),
+                    inner_content: Some(serde_json::json!({
+                        "category_name": "Tipper and Truck",
+                        "vehicle_types": ["Tipper 10 wheeler 25 ton"],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+
+            // Seed COMMON rules + category-specific rules + direct vehicleType rule
+            cache.write(
+                ResourceName::BillingRuleResource,
+                201,
+                DatabaseResource {
+                    id: Some(201),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "scope": "COMMON",
+                        "code": "FEE-01",
+                        "amount": 2000,
+                        "period": "MONTH",
+                        "billingPeriodType": "MONTH",
+                        "fiscalYear": "2083/84",
+                        "displayOrder": 1,
+                        "status": "ACTIVE",
+                        "feeHeadId": "2001",
+                        "feeHead": { "id": 2001, "name": "Sadahitkosh Sulka" },
+                        "resourceType": "BILLING_RULE",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "vehicleCategoryId": null
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                202,
+                DatabaseResource {
+                    id: Some(202),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "scope": "COMMON",
+                        "code": "FEE-02",
+                        "amount": 500,
+                        "period": "YEAR",
+                        "billingPeriodType": "YEAR",
+                        "fiscalYear": "2083/84",
+                        "displayOrder": 2,
+                        "status": "ACTIVE",
+                        "feeHead": { "id": 2002, "name": "सदस्यता नविकरण शूल्क" },
+                        "resourceType": "BILLING_RULE",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                203,
+                DatabaseResource {
+                    id: Some(203),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "scope": "COMMON",
+                        "amount": 100,
+                        "period": null,
+                        "validity": "SAME_DAY",
+                        "frequency": "ONE_TIME",
+                        "fiscalYear": "2083/84",
+                        "displayOrder": 3,
+                        "status": "ACTIVE",
+                        "feeHead": { "id": 2003, "name": "Bilamba Bapat" },
+                        "resourceType": "BILLING_RULE",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                204,
+                DatabaseResource {
+                    id: Some(204),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "scope": "VEHICLE_CATEGORY",
+                        "amount": 1500,
+                        "period": "MONTH",
+                        "billingPeriodType": "MONTH",
+                        "fiscalYear": "2083/84",
+                        "displayOrder": 4,
+                        "status": "ACTIVE",
+                        "feeHead": { "id": 2004, "name": "Bus Route Levy" },
+                        "feeHeadId": "2004",
+                        "resourceType": "BILLING_RULE",
+                        "vehicleCategoryId": 7,
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                205,
+                DatabaseResource {
+                    id: Some(205),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "scope": "VEHICLE_CATEGORY",
+                        "amount": 2500,
+                        "period": "YEAR",
+                        "billingPeriodType": "YEAR",
+                        "fiscalYear": "2083/84",
+                        "displayOrder": 4,
+                        "status": "ACTIVE",
+                        "feeHead": { "id": 2005, "name": "Tipper Heavy Axle Fee" },
+                        "feeHeadId": "2005",
+                        "resourceType": "BILLING_RULE",
+                        "vehicleCategoryId": 6,
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+
+            // Seed two eligible vehicles (Bus & Tipper) + one paid bill for Bus's 2083-04 Bus Route Levy
+            cache.write(
+                ResourceName::VehicleResource,
+                36064,
+                DatabaseResource {
+                    id: Some(36064),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 36064,
+                        "VehicleNumber": "Ga Pra-12-12-GHA-1223",
+                        "VehicleType": "Bus 27 seater ",
+                        "SanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Bus Owner", "Phone": "9856300000" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                35997,
+                DatabaseResource {
+                    id: Some(35997),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 35997,
+                        "VehicleNumber": "Province-4-23-45-GA-3321",
+                        "VehicleType": "Tipper 10 wheeler 25 ton ",
+                        "SanghBranch": "Loadboard sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Tipper Owner", "Phone": "9806911612" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                881,
+                DatabaseResource {
+                    id: Some(881),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(serde_json::json!({
+                        "status": "PAID",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "billingDate": "2026-07-22",
+                        "fiscalYear": "2083/84",
+                        "receiptNumber": "MAIN.881",
+                        "paymentMethod": "CASH",
+                        "vehicle": { "id": "36064", "vehicleNumber": "Ga Pra-12-12-GHA-1223" },
+                        "items": [{
+                            "title": "Bus Route Levy",
+                            "amount": 1500.0,
+                            "ruleId": "204",
+                            "feeHeadId": "2004",
+                            "periodId": "2083-04"
+                        }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            for b in [
+                ResourceName::BillResource,
+                ResourceName::SettingResource,
+                ResourceName::BillingRuleResource,
+                ResourceName::VehicleCategoryResource,
+                ResourceName::VehicleHistoryResource,
+            ] {
+                cache.mark_fully_loaded(b);
+            }
+        }
+
+        let resp = get_vehicle_billing_details(
+            actix_web::test::TestRequest::post()
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_http_request(),
+            web::Json(GetVehicleBillingDetailsRequest {
+                vehicles: vec![
+                    LodbodVehicleQuery {
+                        vehicle_id: "36064".to_string(),
+                        sthaniya_branch: "Loadboard sthaniya".to_string(),
+                        vehicle_number: "Ga Pra-12-12-GHA-1223".to_string(),
+                    },
+                    LodbodVehicleQuery {
+                        vehicle_id: "35997".to_string(),
+                        sthaniya_branch: "Loadboard sthaniya".to_string(),
+                        vehicle_number: "Province-4-23-45-GA-3321".to_string(),
+                    },
+                ],
+            }),
+            s_data,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let parsed: ApiResponse<Vec<VehicleBillingDetails>> = serde_json::from_slice(
+            &actix_web::body::to_bytes(resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed.data.len(), 2);
+
+        // Bus gets 3 COMMON + Bus Route Levy (4 fees), NOT Tipper Heavy Axle Fee
+        let bus = &parsed.data[0];
+        let bus_titles: Vec<&str> = bus.fees.iter().map(|f| f.fee_title.as_str()).collect();
+        assert_eq!(
+            bus_titles,
+            vec![
+                "Sadahitkosh Sulka",
+                "सदस्यता नविकरण शूल्क",
+                "Bilamba Bapat",
+                "Bus Route Levy",
+            ]
+        );
+        assert_eq!(bus.fees[0].periods.len(), 12); // Sadahitkosh still all 12 unpaid
+        assert_eq!(bus.fees[3].periods.len(), 11); // Bus Route Levy 2083-04 removed
+        assert!(!bus.fees[3].periods.iter().any(|p| p.period_id == "2083-04"));
+        assert_eq!(
+            bus.fees[0].vehicle_details.as_ref().and_then(|v| v["vehicleCategory"].as_str()),
+            Some("Bus")
+        );
+
+        // Tipper gets 3 COMMON + Tipper Heavy Axle Fee (4 fees), NOT Bus Route Levy
+        let tipper = &parsed.data[1];
+        let tipper_titles: Vec<&str> = tipper.fees.iter().map(|f| f.fee_title.as_str()).collect();
+        assert_eq!(
+            tipper_titles,
+            vec![
+                "Sadahitkosh Sulka",
+                "सदस्यता नविकरण शूल्क",
+                "Bilamba Bapat",
+                "Tipper Heavy Axle Fee",
+            ]
+        );
+        assert_eq!(tipper.fees[3].amount, "2500.00");
+        assert_eq!(tipper.fees[3].billing_period_type, "YEAR");
+        assert_eq!(tipper.fees[3].periods.len(), 1);
+        assert_eq!(
+            tipper.fees[0].vehicle_details.as_ref().and_then(|v| v["vehicleCategory"].as_str()),
+            Some("Tipper and Truck")
         );
     }
 }
