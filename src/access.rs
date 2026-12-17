@@ -1942,6 +1942,9 @@ pub(crate) mod test_helpers {
         pub member_number_sequences: BTreeMap<(String, String), i32>,
         pub member_number_assignments: BTreeMap<(String, String), (String, String, i32, String)>,
         pub bill_receipt_sequences: BTreeMap<(String, String, String), i32>,
+        pub vehicle_distinct_links:
+            BTreeMap<(String, String), (String, Option<String>, Option<String>, Option<String>, Option<String>)>,
+        pub idempotency_keys: BTreeMap<(String, String, String), (String, i32, Value)>,
     }
 
     impl MockDbState {
@@ -2081,6 +2084,11 @@ pub(crate) mod test_helpers {
         UpsertMemberSeqNext,
         UpsertBillReceiptSeqNext,
         InsertMemberAssignment,
+        SelectAllVehicleDistinctLinks,
+        UpsertVehicleDistinctLink,
+        SelectIdempotencyKey,
+        InsertIdempotencyKey,
+        UpdateVehicleOptimistic,
     }
 
     fn classify_query(sql: &str) -> QueryKind {
@@ -2103,6 +2111,18 @@ pub(crate) mod test_helpers {
             QueryKind::UpsertBillReceiptSeqNext
         } else if lower.starts_with("insert into member_number_assignments") {
             QueryKind::InsertMemberAssignment
+        } else if lower.contains("from vehicle_distinct_links") {
+            QueryKind::SelectAllVehicleDistinctLinks
+        } else if lower.starts_with("insert into vehicle_distinct_links") {
+            QueryKind::UpsertVehicleDistinctLink
+        } else if lower.contains("from idempotency_keys") {
+            QueryKind::SelectIdempotencyKey
+        } else if lower.starts_with("insert into idempotency_keys") {
+            QueryKind::InsertIdempotencyKey
+        } else if lower.starts_with("update vehicleresource")
+            && lower.contains("inner_content->>'version'")
+        {
+            QueryKind::UpdateVehicleOptimistic
         } else if lower.contains("from audittrailresource") && lower.contains("max(inner_content->>'timestamp')") && !lower.contains("group by") {
             QueryKind::AuditCountAndLatest
         } else if lower.contains("from audittrailresource") && lower.contains("group by 1, 2, 3, 4") {
@@ -2606,6 +2626,62 @@ pub(crate) mod test_helpers {
                                             &mut resp_buf,
                                             b't',
                                             &build_param_desc(&[25, 25, 25, 25, 23, 25]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'n', &[]);
+                                    }
+                                    QueryKind::SelectAllVehicleDistinctLinks => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("tenant_slug", 25, -1),
+                                                ("pair_hash", 25, -1),
+                                                ("source_vehicle_uid", 25, -1),
+                                                ("target_tqms_vehicle_id", 25, -1),
+                                                ("target_canonical_plate", 25, -1),
+                                                ("marked_by", 25, -1),
+                                                ("reason", 25, -1),
+                                            ]),
+                                        );
+                                    }
+                                    QueryKind::UpsertVehicleDistinctLink => {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b't',
+                                            &build_param_desc(&[25, 25, 25, 25, 25, 25, 25]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'n', &[]);
+                                    }
+                                    QueryKind::SelectIdempotencyKey => {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b't',
+                                            &build_param_desc(&[25, 25, 25]),
+                                        );
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("request_hash", 25, -1),
+                                                ("status_code", 23, 4),
+                                                ("response_json", 3802, -1),
+                                            ]),
+                                        );
+                                    }
+                                    QueryKind::InsertIdempotencyKey => {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b't',
+                                            &build_param_desc(&[25, 25, 25, 25, 23, 3802]),
+                                        );
+                                        push_pg_msg(&mut resp_buf, b'n', &[]);
+                                    }
+                                    QueryKind::UpdateVehicleOptimistic => {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b't',
+                                            &build_param_desc(&[3802, 3802, 25, 23, 20]),
                                         );
                                         push_pg_msg(&mut resp_buf, b'n', &[]);
                                     }
@@ -3556,6 +3632,182 @@ pub(crate) mod test_helpers {
                                         .entry((t_slug, v_key))
                                         .or_insert((s_code, b_code, seq, m_num));
                                     push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
+                                }
+                                QueryKind::SelectAllVehicleDistinctLinks => {
+                                    let count = st.vehicle_distinct_links.len();
+                                    for ((t_slug, p_hash), (src_uid, tgt_vid, tgt_plate, by, reason)) in
+                                        &st.vehicle_distinct_links
+                                    {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(t_slug.as_bytes().to_vec()),
+                                                Some(p_hash.as_bytes().to_vec()),
+                                                Some(src_uid.as_bytes().to_vec()),
+                                                tgt_vid.as_ref().map(|s| s.as_bytes().to_vec()),
+                                                tgt_plate.as_ref().map(|s| s.as_bytes().to_vec()),
+                                                by.as_ref().map(|s| s.as_bytes().to_vec()),
+                                                reason.as_ref().map(|s| s.as_bytes().to_vec()),
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::UpsertVehicleDistinctLink => {
+                                    let p_str = |idx: usize| -> Option<String> {
+                                        params
+                                            .get(idx)
+                                            .and_then(|p| p.as_ref())
+                                            .map(|b| String::from_utf8_lossy(b).to_string())
+                                    };
+                                    let t_slug = p_str(0).unwrap_or_default();
+                                    let p_hash = p_str(1).unwrap_or_default();
+                                    let src_uid = p_str(2).unwrap_or_default();
+                                    let tgt_vid = p_str(3);
+                                    let tgt_plate = p_str(4);
+                                    let by = p_str(5);
+                                    let reason = p_str(6);
+                                    st.vehicle_distinct_links.insert(
+                                        (t_slug, p_hash),
+                                        (src_uid, tgt_vid, tgt_plate, by, reason),
+                                    );
+                                    push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
+                                }
+                                QueryKind::SelectIdempotencyKey => {
+                                    let t_slug = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let ep = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let key = params
+                                        .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let count = if let Some((req_hash, code, resp_json)) =
+                                        st.idempotency_keys.get(&(t_slug, ep, key)).cloned()
+                                    {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(req_hash.into_bytes()),
+                                                Some(code.to_be_bytes().to_vec()),
+                                                encode_jsonb_opt(&Some(resp_json)),
+                                            ]),
+                                        );
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::InsertIdempotencyKey => {
+                                    let t_slug = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let ep = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let key = params
+                                        .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let req_hash = params
+                                        .get(3)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let code = params
+                                        .get(4)
+                                        .and_then(|p| p.as_ref())
+                                        .filter(|b| b.len() >= 4)
+                                        .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                                        .unwrap_or(200);
+                                    let resp_json = decode_jsonb_opt(params.get(5).unwrap_or(&None))
+                                        .unwrap_or(Value::Null);
+                                    st.idempotency_keys
+                                        .entry((t_slug, ep, key))
+                                        .or_insert((req_hash, code, resp_json));
+                                    push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
+                                }
+                                QueryKind::UpdateVehicleOptimistic => {
+                                    let inner = decode_jsonb_opt(params.first().unwrap_or(&None));
+                                    let ext = decode_jsonb_opt(params.get(1).unwrap_or(&None));
+                                    let sangh_branch = params
+                                        .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .filter(|s| !s.trim().is_empty());
+                                    let target_id = params
+                                        .get(3)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                                        .unwrap_or(-1);
+                                    let expected_ver = params
+                                        .get(4)
+                                        .and_then(|p| p.as_ref())
+                                        .filter(|b| b.len() >= 8)
+                                        .map(|b| {
+                                            i64::from_be_bytes([
+                                                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                            ])
+                                        })
+                                        .unwrap_or(1);
+                                    let mut updated = 0;
+                                    let rls_active = st.rls_filter_active;
+                                    let is_sa =
+                                        st.current_rls_is_super_admin.as_deref() == Some("true");
+                                    let allowed_branch = st
+                                        .current_rls_sangh_branch
+                                        .clone()
+                                        .unwrap_or_default();
+                                    if let Some(rows) = st.tables.get_mut("vehicleresource") {
+                                        if let Some(row) = rows.iter_mut().find(|r| r.id == Some(target_id))
+                                        {
+                                            let visible = if !rls_active || is_sa {
+                                                true
+                                            } else {
+                                                narayani_core::extract_sangh_branch_from_resource(row)
+                                                    .as_deref()
+                                                    .is_some_and(|b| {
+                                                        narayani_core::sangh_branch_list_matches(
+                                                            &allowed_branch,
+                                                            b,
+                                                        )
+                                                    })
+                                            };
+                                            let cur_ver = row
+                                                .inner_content
+                                                .as_ref()
+                                                .and_then(|v| v.get("version"))
+                                                .and_then(Value::as_i64)
+                                                .unwrap_or(1);
+                                            if visible && cur_ver == expected_ver {
+                                                row.inner_content = inner;
+                                                row.external_content = ext;
+                                                if sangh_branch.is_some() {
+                                                    row.sangh_branch = sangh_branch;
+                                                }
+                                                updated = 1;
+                                            }
+                                        }
+                                    }
+                                    let tag_str = format!("UPDATE {updated}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
                                 }
                                 QueryKind::AuditCountAndLatest => {
                                     let rows = st.tables.get("audittrailresource").map(|v| v.as_slice()).unwrap_or(&[]);

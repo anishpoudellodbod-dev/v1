@@ -3790,6 +3790,18 @@ pub async fn create_bill(
             FiscalYearDenied(crate::settings::FiscalYearBillingAccessResult),
             LinkedFeeDuplicate(Vec<String>),
             LinkedFeeMissing(Vec<crate::settings::MissingLinkedFee>),
+            VehicleBlacklisted {
+                reason: Option<String>,
+                matched_via: String,
+            },
+            VehicleVersionConflict {
+                current_version: i64,
+                expected_version: i64,
+            },
+            ReconciliationRequired {
+                vehicle_uid: String,
+                diff_count: usize,
+            },
         }
         let forced = parse_forced_query_param(&req).unwrap_or(false);
 
@@ -3809,8 +3821,38 @@ pub async fn create_bill(
                         }
                     }
 
-                    let mut rule_err: Option<CreateBillRuleError> = None;
+                    let mut rule_err: Option<CreateBillRuleError> =
+                        match crate::vehicle_reconciliation::check_vehicle_gate_for_bill(
+                            &cache,
+                            &tenant_ctx,
+                            candidate_inner,
+                        ) {
+                            Ok(()) => None,
+                            Err(crate::vehicle_reconciliation::CreateBillVehicleGateError::Blacklisted {
+                                reason,
+                                matched_via,
+                            }) => Some(CreateBillRuleError::VehicleBlacklisted { reason, matched_via }),
+                            Err(
+                                crate::vehicle_reconciliation::CreateBillVehicleGateError::VersionConflict {
+                                    current_version,
+                                    expected_version,
+                                },
+                            ) => Some(CreateBillRuleError::VehicleVersionConflict {
+                                current_version,
+                                expected_version,
+                            }),
+                            Err(
+                                crate::vehicle_reconciliation::CreateBillVehicleGateError::ReconciliationRequired {
+                                    vehicle_uid,
+                                    diff_count,
+                                },
+                            ) => Some(CreateBillRuleError::ReconciliationRequired {
+                                vehicle_uid,
+                                diff_count,
+                            }),
+                        };
 
+                    if rule_err.is_none() {
                     if let Some(app_settings) = crate::settings::load_settings_from_cache(&cache) {
                         let bill_fy_str = candidate_inner
                             .get("fiscalYear")
@@ -3934,6 +3976,7 @@ pub async fn create_bill(
                             }
                         }
                     }
+                    }
 
                     if rule_err.is_none() {
                         if let Some(dup_id) = cache
@@ -4051,6 +4094,50 @@ pub async fn create_bill(
                         request_id: req_id.clone(),
                     })
                 }
+                CreateBillRuleError::VehicleBlacklisted {
+                    reason,
+                    matched_via,
+                } => HttpResponse::Conflict().json(ApiErrorResponse {
+                    success: false,
+                    error: ApiErrorDetails {
+                        code: "VEHICLE_BLACKLISTED".to_string(),
+                        message: "Cannot create bill for a blacklisted vehicle".to_string(),
+                        details: vec![format!(
+                            "Matched via {}{}",
+                            matched_via,
+                            reason
+                                .map(|r| format!(": {r}"))
+                                .unwrap_or_default()
+                        )],
+                    },
+                    request_id: req_id.clone(),
+                }),
+                CreateBillRuleError::VehicleVersionConflict {
+                    current_version,
+                    expected_version,
+                } => HttpResponse::Conflict().json(ApiErrorResponse {
+                    success: false,
+                    error: ApiErrorDetails {
+                        code: "VERSION_CONFLICT".to_string(),
+                        message: "VehicleResource version changed before billing commit".to_string(),
+                        details: vec![format!(
+                            "expectedVehicleResourceVersion={expected_version}, currentVersion={current_version}"
+                        )],
+                    },
+                    request_id: req_id.clone(),
+                }),
+                CreateBillRuleError::ReconciliationRequired {
+                    vehicle_uid,
+                    diff_count,
+                } => HttpResponse::build(StatusCode::PRECONDITION_REQUIRED).json(ApiErrorResponse {
+                    success: false,
+                    error: ApiErrorDetails {
+                        code: "RECONCILIATION_REQUIRED".to_string(),
+                        message: "Vehicle has unresolved TQMS diffs and strict reconciliation billing gate is active".to_string(),
+                        details: vec![format!("vehicleUid={vehicle_uid}, diffs={diff_count}")],
+                    },
+                    request_id: req_id.clone(),
+                }),
             };
             let status_code = resp.status().as_u16();
             crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
@@ -4074,6 +4161,12 @@ pub async fn create_bill(
     }
 
     stamp_bill_creator_from_request(&req, &s_data, &mut resource).await;
+    crate::vehicle_reconciliation::ensure_confirmed_vehicle_and_stamp_bill(
+        &s_data,
+        &tenant_ctx,
+        &mut resource,
+    )
+    .await;
     let _ = assign_server_bill_receipt_number(&s_data, &mut resource).await;
 
     let id = match s_data.db.create_resource(ResourceName::BillResource, &resource).await {

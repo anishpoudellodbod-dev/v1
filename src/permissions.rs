@@ -1460,6 +1460,25 @@ pub fn enforce_request_permission_from_cache(
     check_request_permission_from_cache_internal(req, cache, resource, action_name, branch, true)
 }
 
+/// Read-only synchronous capability check across multiple actions without emitting `ACCESS_DENIED` audits.
+pub fn check_any_request_permission_from_cache(
+    req: &HttpRequest,
+    cache: &Cache,
+    resource: &str,
+    actions: &[&str],
+    branch: Option<i64>,
+) -> PermissionCheckOutcome {
+    for act in actions {
+        let outcome =
+            check_request_permission_from_cache_internal(req, cache, resource, act, branch, false);
+        if !matches!(outcome, PermissionCheckOutcome::Denied { .. }) {
+            return outcome;
+        }
+    }
+    let primary = actions.first().copied().unwrap_or(action::READ);
+    check_request_permission_from_cache_internal(req, cache, resource, primary, branch, false)
+}
+
 /// Evaluates whether the caller has ANY of `actions` on `(resource, branch)`, emitting an
 /// `ACCESS_DENIED` audit entry on the primary action only if all candidate actions fail.
 pub async fn enforce_any_request_permission(

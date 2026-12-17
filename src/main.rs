@@ -34,6 +34,7 @@ pub mod file_upload;
 pub mod http_cache;
 pub mod tenant_setup;
 pub mod user_login_index;
+pub mod vehicle_reconciliation;
 pub mod views;
 #[cfg(test)]
 mod contract_tests;
@@ -1070,6 +1071,78 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
     );
     push_route(
         &mut routes,
+        "POST",
+        "/api/v1/vehicles/reconcile/evaluate",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "tqmsVehicle": {}, "vehicleUid": "" }),
+        serde_json::json!({ "status": "MATCHED", "diffs": [] }),
+    );
+    push_route(
+        &mut routes,
+        "POST",
+        "/api/v1/vehicles/reconcile/commit",
+        "Bearer JWT + Idempotency-Key",
+        serde_json::json!({ "decision": "UPDATE_TQMS", "expectedVersion": 1, "tqmsVehicle": {} }),
+        serde_json::json!({ "success": true }),
+    );
+    push_route(
+        &mut routes,
+        "POST",
+        "/api/v1/vehicles/identity/link",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "existingVehicleResourceId": "1", "tqmsVehicle": {} }),
+        serde_json::json!({ "success": true }),
+    );
+    push_route(
+        &mut routes,
+        "POST",
+        "/api/v1/vehicles/identity/mark-distinct",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "sourceVehicleResourceId": "1", "targetPlate": "" }),
+        serde_json::json!({ "success": true }),
+    );
+    push_route(
+        &mut routes,
+        "PATCH",
+        "/api/v1/vehicles/{id}/sms-phone",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "smsPhone": "9800000000", "expectedVersion": 1 }),
+        serde_json::json!({ "success": true }),
+    );
+    push_route(
+        &mut routes,
+        "PATCH",
+        "/api/v1/vehicles/{id}/tags",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "tags": ["swoyam"], "expectedVersion": 1 }),
+        serde_json::json!({ "success": true }),
+    );
+    push_route(
+        &mut routes,
+        "PATCH",
+        "/api/v1/vehicles/{id}/displacement",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "isDisplaced": true, "reason": "Transferred out", "expectedVersion": 1 }),
+        serde_json::json!({ "success": true }),
+    );
+    push_route(
+        &mut routes,
+        "PATCH",
+        "/api/v1/vehicles/{id}/blacklist",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "isBlacklisted": true, "reason": "Default", "expectedVersion": 1 }),
+        serde_json::json!({ "success": true }),
+    );
+    push_route(
+        &mut routes,
+        "PATCH",
+        "/api/v1/vehicles/{id}/attachments",
+        "Bearer JWT (User|Admin|Operator|SuperAdmin)",
+        serde_json::json!({ "kind": "bluebook", "files": [], "expectedVersion": 1 }),
+        serde_json::json!({ "success": true }),
+    );
+    push_route(
+        &mut routes,
         "GET",
         "/api/v1/platform/overview",
         "Bearer JWT (SuperAdmin)",
@@ -1724,6 +1797,7 @@ pub struct MigrationExecutionReport {
     pub fy_stats: FiscalYearMigrationStats,
     pub sangh_branch_stats: ResourceMigrationStats,
     pub sangh_branch_by_resource: serde_json::Map<String, serde_json::Value>,
+    pub vehicle_reconciliation_stats: vehicle_reconciliation::VehicleReconciliationMigrationStats,
     pub duration_ms: u128,
     pub logs: Vec<MigrationLogEntry>,
 }
@@ -2424,11 +2498,15 @@ pub async fn execute_all_migrations(db: &Database) -> MigrationExecutionReport {
     let fy_stats = run_fiscal_year_migration_with_logs(db, &mut logs).await;
     let (sangh_branch_stats, sangh_branch_by_resource) =
         backfill_sangh_branch_for_all_resources_with_logs(db, &mut logs).await;
+    let vehicle_reconciliation_stats =
+        vehicle_reconciliation::run_vehicle_reconciliation_backfill_and_dedup(db).await;
 
     let total_updated = sthaniya_stats.updated
         + fy_stats.billing_rules.updated
         + fy_stats.bills.updated
-        + sangh_branch_stats.updated;
+        + sangh_branch_stats.updated
+        + vehicle_reconciliation_stats.backfilled
+        + vehicle_reconciliation_stats.merged_duplicates;
     let total_created = sangh_branch_stats.created;
     let total_skipped = sthaniya_stats.skipped
         + fy_stats.billing_rules.skipped
@@ -2437,7 +2515,8 @@ pub async fn execute_all_migrations(db: &Database) -> MigrationExecutionReport {
     let total_failed = sthaniya_stats.failed
         + fy_stats.billing_rules.failed
         + fy_stats.bills.failed
-        + sangh_branch_stats.failed;
+        + sangh_branch_stats.failed
+        + vehicle_reconciliation_stats.failed;
     let duration_ms = run_start.elapsed().as_millis();
 
     push_and_emit_migration_log(
@@ -2462,6 +2541,7 @@ pub async fn execute_all_migrations(db: &Database) -> MigrationExecutionReport {
         fy_stats,
         sangh_branch_stats,
         sangh_branch_by_resource,
+        vehicle_reconciliation_stats,
         duration_ms,
         logs,
     }
@@ -2475,9 +2555,11 @@ pub async fn run_migrations_handler(s_data: web::Data<Arc<ServerData>>) -> HttpR
     let bills_changed = report.fy_stats.bills.updated > 0;
     let sangh_changed =
         report.sangh_branch_stats.updated > 0 || report.sangh_branch_stats.created > 0;
+    let reconcile_changed = report.vehicle_reconciliation_stats.backfilled > 0
+        || report.vehicle_reconciliation_stats.merged_duplicates > 0;
     let mut cache_refreshed = false;
 
-    if sangh_changed {
+    if sangh_changed || reconcile_changed {
         let resources_to_reload: Vec<resource::ResourceName> = s_data
             .db
             .resource_name
@@ -2569,6 +2651,7 @@ pub async fn run_migrations_handler(s_data: web::Data<Arc<ServerData>>) -> HttpR
                 "failed": report.sangh_branch_stats.failed,
                 "byResource": report.sangh_branch_by_resource,
             },
+            "vehicleReconciliation": report.vehicle_reconciliation_stats,
         },
         "cacheRefreshed": cache_refreshed,
         "logs": report.logs,
@@ -3153,6 +3236,42 @@ async fn main() -> std::io::Result<()> {
                     .route(
                         "/compliance/arrears",
                         web::get().to(views::vehicles_compliance_arrears_handler),
+                    )
+                    .route(
+                        "/reconcile/evaluate",
+                        web::post().to(vehicle_reconciliation::evaluate_vehicle_reconciliation),
+                    )
+                    .route(
+                        "/reconcile/commit",
+                        web::post().to(vehicle_reconciliation::commit_vehicle_reconciliation),
+                    )
+                    .route(
+                        "/identity/link",
+                        web::post().to(vehicle_reconciliation::link_vehicle_identity),
+                    )
+                    .route(
+                        "/identity/mark-distinct",
+                        web::post().to(vehicle_reconciliation::mark_vehicles_distinct),
+                    )
+                    .route(
+                        "/{id}/sms-phone",
+                        web::patch().to(vehicle_reconciliation::patch_vehicle_sms_phone),
+                    )
+                    .route(
+                        "/{id}/tags",
+                        web::patch().to(vehicle_reconciliation::patch_vehicle_tags),
+                    )
+                    .route(
+                        "/{id}/displacement",
+                        web::patch().to(vehicle_reconciliation::patch_vehicle_displacement),
+                    )
+                    .route(
+                        "/{id}/blacklist",
+                        web::patch().to(vehicle_reconciliation::patch_vehicle_blacklist),
+                    )
+                    .route(
+                        "/{id}/attachments",
+                        web::patch().to(vehicle_reconciliation::patch_vehicle_attachments),
                     ),
             )
             .service(
@@ -3226,7 +3345,7 @@ async fn main() -> std::io::Result<()> {
                 web::scope("/api/v1")
                     .route(
                         "/update/{resource_name}/{id}",
-                        web::put().to(actions::update),
+                        web::put().to(actions::update_http),
                     )
                     .route(
                         "/delete/{resource_name}/{id}",

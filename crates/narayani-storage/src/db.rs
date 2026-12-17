@@ -432,6 +432,58 @@ pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String
             .to_string(),
     );
     statements.push(
+        "CREATE INDEX IF NOT EXISTS idx_vehicleresource_vehicle_uid \
+             ON vehicleresource ((lower(btrim(COALESCE(sangh_branch, '')))), (inner_content->>'vehicleUid')) \
+             WHERE inner_content IS NOT NULL AND btrim(COALESCE(inner_content->>'vehicleUid', '')) <> '';\
+         CREATE INDEX IF NOT EXISTS idx_vehicleresource_canonical_plate \
+             ON vehicleresource ((lower(btrim(COALESCE(sangh_branch, '')))), (inner_content->>'canonicalVehicleNumber')) \
+             WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_vehicleresource_trailing4 \
+             ON vehicleresource ((lower(btrim(COALESCE(sangh_branch, '')))), right(regexp_replace(COALESCE(inner_content->>'canonicalVehicleNumber', ''), '[^0-9]', '', 'g'), 4)) \
+             WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_billresource_vehicle_uid \
+             ON billresource ((lower(btrim(COALESCE(sangh_branch, '')))), COALESCE(inner_content->>'vehicleUid', inner_content->'vehicle'->>'vehicleUid')) \
+             WHERE inner_content IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS idx_vehiclehistoryresource_vehicle_uid \
+             ON vehiclehistoryresource ((lower(btrim(COALESCE(sangh_branch, '')))), (inner_content->>'vehicleUid')) \
+             WHERE inner_content IS NOT NULL;\
+         DO $$ BEGIN \
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_vehicleresource_tenant_tqms_vid_unique \
+             ON vehicleresource (\
+                 (lower(btrim(COALESCE(sangh_branch, '')))), \
+                 COALESCE(inner_content->>'tqmsVehicleId', inner_content->>'VehicleId', inner_content->>'vehicleId')\
+             ) \
+             WHERE inner_content IS NOT NULL \
+               AND upper(COALESCE(inner_content->>'status', 'ACTIVE')) <> 'MERGED' \
+               AND btrim(COALESCE(inner_content->>'tqmsVehicleId', inner_content->>'VehicleId', inner_content->>'vehicleId', '')) <> ''; \
+         EXCEPTION WHEN unique_violation THEN NULL; \
+         END $$;".to_string(),
+    );
+    statements.push(
+        "CREATE TABLE IF NOT EXISTS vehicle_distinct_links (\
+             tenant_slug TEXT NOT NULL,\
+             pair_hash TEXT NOT NULL,\
+             source_vehicle_uid TEXT NOT NULL,\
+             target_tqms_vehicle_id TEXT,\
+             target_canonical_plate TEXT,\
+             marked_by TEXT,\
+             reason TEXT,\
+             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\
+             PRIMARY KEY (tenant_slug, pair_hash)\
+         );\
+         CREATE TABLE IF NOT EXISTS idempotency_keys (\
+             tenant_slug TEXT NOT NULL,\
+             endpoint TEXT NOT NULL,\
+             idempotency_key TEXT NOT NULL,\
+             request_hash TEXT NOT NULL,\
+             status_code INTEGER NOT NULL,\
+             response_json JSONB NOT NULL,\
+             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\
+             PRIMARY KEY (tenant_slug, endpoint, idempotency_key)\
+         );"
+            .to_string(),
+    );
+    statements.push(
         "DO $$ BEGIN \
          CREATE UNIQUE INDEX IF NOT EXISTS idx_userresource_tenant_email_unique \
              ON userresource ((lower(btrim(COALESCE(sangh_branch, '')))), (lower(btrim(COALESCE(inner_content->>'email', inner_content->>'Email'))))) \
@@ -2309,6 +2361,217 @@ impl Database {
         .await;
         conn.finish(out_res).await
     }
+
+    pub async fn load_all_vehicle_distinct_links(
+        &self,
+    ) -> Result<Vec<VehicleDistinctLinkRow>, DbError> {
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let rows_res = conn
+            .client()
+            .query(
+                "SELECT tenant_slug, pair_hash, source_vehicle_uid, target_tqms_vehicle_id, \
+                 target_canonical_plate, marked_by, reason \
+                 FROM vehicle_distinct_links;",
+                &[],
+            )
+            .await;
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| VehicleDistinctLinkRow {
+                tenant_slug: r.get(0),
+                pair_hash: r.get(1),
+                source_vehicle_uid: r.get(2),
+                target_tqms_vehicle_id: r.get(3),
+                target_canonical_plate: r.get(4),
+                marked_by: r.get(5),
+                reason: r.get(6),
+            })
+            .collect())
+    }
+
+    pub async fn upsert_vehicle_distinct_link(
+        &self,
+        row: &VehicleDistinctLinkRow,
+    ) -> Result<(), DbError> {
+        let t_slug = row.tenant_slug.trim().to_ascii_lowercase();
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let res = conn
+            .client()
+            .execute(
+                "INSERT INTO vehicle_distinct_links \
+                 (tenant_slug, pair_hash, source_vehicle_uid, target_tqms_vehicle_id, target_canonical_plate, marked_by, reason) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 ON CONFLICT (tenant_slug, pair_hash) DO UPDATE SET \
+                 source_vehicle_uid = EXCLUDED.source_vehicle_uid, \
+                 target_tqms_vehicle_id = COALESCE(EXCLUDED.target_tqms_vehicle_id, vehicle_distinct_links.target_tqms_vehicle_id), \
+                 target_canonical_plate = COALESCE(EXCLUDED.target_canonical_plate, vehicle_distinct_links.target_canonical_plate), \
+                 marked_by = COALESCE(EXCLUDED.marked_by, vehicle_distinct_links.marked_by), \
+                 reason = COALESCE(EXCLUDED.reason, vehicle_distinct_links.reason);",
+                &[
+                    &t_slug,
+                    &row.pair_hash,
+                    &row.source_vehicle_uid,
+                    &row.target_tqms_vehicle_id,
+                    &row.target_canonical_plate,
+                    &row.marked_by,
+                    &row.reason,
+                ],
+            )
+            .await
+            .map(|_| ());
+        conn.finish(res).await
+    }
+
+    pub async fn get_idempotency_key(
+        &self,
+        tenant_slug: &str,
+        endpoint: &str,
+        key: &str,
+    ) -> Result<Option<IdempotencyKeyRecord>, DbError> {
+        let t_slug = tenant_slug.trim().to_ascii_lowercase();
+        let ep = endpoint.trim();
+        let k = key.trim();
+        if t_slug.is_empty() || ep.is_empty() || k.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let rows_res = conn
+            .client()
+            .query(
+                "SELECT request_hash, status_code, response_json \
+                 FROM idempotency_keys \
+                 WHERE tenant_slug = $1 AND endpoint = $2 AND idempotency_key = $3 \
+                   AND created_at >= NOW() - INTERVAL '24 hours' \
+                 LIMIT 1;",
+                &[&t_slug, &ep, &k],
+            )
+            .await;
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows.first().map(|r| IdempotencyKeyRecord {
+            tenant_slug: t_slug,
+            endpoint: ep.to_string(),
+            idempotency_key: k.to_string(),
+            request_hash: r.get(0),
+            status_code: r.get(1),
+            response_json: r.get(2),
+        }))
+    }
+
+    pub async fn store_idempotency_key(
+        &self,
+        rec: &IdempotencyKeyRecord,
+    ) -> Result<(), DbError> {
+        let t_slug = rec.tenant_slug.trim().to_ascii_lowercase();
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let res = conn
+            .client()
+            .execute(
+                "INSERT INTO idempotency_keys \
+                 (tenant_slug, endpoint, idempotency_key, request_hash, status_code, response_json) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (tenant_slug, endpoint, idempotency_key) DO NOTHING;",
+                &[
+                    &t_slug,
+                    &rec.endpoint,
+                    &rec.idempotency_key,
+                    &rec.request_hash,
+                    &rec.status_code,
+                    &rec.response_json,
+                ],
+            )
+            .await
+            .map(|_| ());
+        conn.finish(res).await
+    }
+
+    pub async fn update_vehicle_resource_optimistic(
+        &self,
+        id: i32,
+        expected_version: i64,
+        resource: &DatabaseResource,
+        ctx: &TenantContext,
+    ) -> Result<bool, DbError> {
+        Self::validate_write_payload(ResourceName::VehicleResource, resource)?;
+        let table = ResourceName::VehicleResource.table_name();
+        let slugs_expr = Self::sangh_branch_slugs_case_expr("$3");
+        let query = format!(
+            "UPDATE {table} SET inner_content = $1::jsonb, external_content = $2::jsonb, sangh_branch = $3::text, \
+             sangh_branch_slugs = {slugs_expr} \
+             WHERE id = $4::int4 AND COALESCE((inner_content->>'version')::bigint, 1) = $5::bigint;"
+        );
+        let sangh_branch = extract_sangh_branch_from_resource(resource);
+        let conn = self.acquire_for_ctx(ctx).await?;
+        let exec_res = conn
+            .client()
+            .execute(
+                &query[..],
+                &[
+                    &resource.inner_content,
+                    &resource.external_content,
+                    &sangh_branch,
+                    &id,
+                    &expected_version,
+                ],
+            )
+            .await;
+        let err = match conn.finish(exec_res).await {
+            Ok(affected) => return Ok(affected > 0),
+            Err(err) => err,
+        };
+        if err.is_undefined_sangh_branch_slugs_column() {
+            let legacy_q = format!(
+                "UPDATE {table} SET inner_content = $1::jsonb, external_content = $2::jsonb, sangh_branch = $3::text \
+                 WHERE id = $4::int4 AND COALESCE((inner_content->>'version')::bigint, 1) = $5::bigint;"
+            );
+            let fallback_conn = self.acquire_for_ctx(ctx).await?;
+            let fallback_res = fallback_conn
+                .client()
+                .execute(
+                    &legacy_q[..],
+                    &[
+                        &resource.inner_content,
+                        &resource.external_content,
+                        &sangh_branch,
+                        &id,
+                        &expected_version,
+                    ],
+                )
+                .await;
+            return fallback_conn
+                .finish(fallback_res)
+                .await
+                .map(|affected| affected > 0);
+        }
+        Err(if err.is_conflict() {
+            DbError::Conflict(format!("VehicleResource conflict: {err}"))
+        } else {
+            err
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VehicleDistinctLinkRow {
+    pub tenant_slug: String,
+    pub pair_hash: String,
+    pub source_vehicle_uid: String,
+    pub target_tqms_vehicle_id: Option<String>,
+    pub target_canonical_plate: Option<String>,
+    pub marked_by: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdempotencyKeyRecord {
+    pub tenant_slug: String,
+    pub endpoint: String,
+    pub idempotency_key: String,
+    pub request_hash: String,
+    pub status_code: i32,
+    pub response_json: serde_json::Value,
 }
 
 #[cfg(test)]

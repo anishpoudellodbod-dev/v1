@@ -1003,12 +1003,88 @@ pub async fn update(
     req: actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
+    update_with_resource(path, db_resource.into_inner(), req, s_data).await
+}
+
+pub async fn update_http(
+    path: web::Path<(ResourceName, i32)>,
+    payload: web::Json<serde_json::Value>,
+    req: actix_web::HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let (_, id) = path.as_ref();
+    let raw = payload.into_inner();
+    let db_resource = parse_update_payload_value(raw, *id);
+    update_with_resource(path, db_resource, req, s_data).await
+}
+
+fn parse_update_payload_value(raw: serde_json::Value, id: i32) -> DatabaseResource {
+    if let serde_json::Value::Object(mut obj) = raw {
+        let is_wrapped = obj.contains_key("inner_content")
+            || obj.contains_key("innerContent")
+            || obj.contains_key("external_content")
+            || obj.contains_key("externalContent");
+        if is_wrapped {
+            let mut inner_content = obj
+                .remove("inner_content")
+                .or_else(|| obj.remove("innerContent"));
+            if let (Some(expected_ver), Some(serde_json::Value::Object(ref mut inner_map))) =
+                (obj.remove("expectedVersion"), inner_content.as_mut())
+            {
+                inner_map
+                    .entry("expectedVersion".to_string())
+                    .or_insert(expected_ver);
+            }
+            let external_content = obj
+                .remove("external_content")
+                .or_else(|| obj.remove("externalContent"));
+            let sangh_branch = obj
+                .remove("sangh_branch")
+                .or_else(|| obj.remove("sanghBranch"))
+                .and_then(|v| v.as_str().map(str::to_string));
+            return DatabaseResource {
+                id: Some(id),
+                resource_name: None,
+                inner_content,
+                external_content,
+                sangh_branch,
+            };
+        }
+        let sangh_branch = obj
+            .get("sanghBranch")
+            .or_else(|| obj.get("sangh_branch"))
+            .or_else(|| obj.get("SanghBranch"))
+            .and_then(|v| v.as_str().map(str::to_string));
+        return DatabaseResource {
+            id: Some(id),
+            resource_name: None,
+            inner_content: Some(serde_json::Value::Object(obj)),
+            external_content: None,
+            sangh_branch,
+        };
+    }
+
+    DatabaseResource {
+        id: Some(id),
+        resource_name: None,
+        inner_content: Some(raw),
+        external_content: None,
+        sangh_branch: None,
+    }
+}
+
+async fn update_with_resource(
+    path: web::Path<(ResourceName, i32)>,
+    db_resource: DatabaseResource,
+    req: actix_web::HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
     let started_at = std::time::Instant::now();
     let (resource_name, id) = path.into_inner();
     let resource_label = resource_name.to_string();
     let resource_id = Some(id.to_string());
     let (response, details, before_state, after_state, policy_denied, audit_required) =
-        update_inner(resource_name, id, db_resource.into_inner(), &req, s_data).await;
+        update_inner(resource_name, id, db_resource, &req, s_data).await;
 
     let status_code = response.status().as_u16();
     crate::log::record_http_action_async(
@@ -1845,11 +1921,121 @@ async fn update_inner(
         }
     }
 
-    match s_data
-        .db
-        .update_resource_scoped_db_checked(resource_name, id, &db_resource, &tenant_ctx)
-        .await
+    let mut vehicle_expected_version: Option<i64> = None;
+    if resource_name == ResourceName::VehicleResource {
+        let existing_vehicle = {
+            let cache = s_data.cache.read().await;
+            cache.read(ResourceName::VehicleResource, id)
+        };
+        let existing_vehicle = match existing_vehicle {
+            Some(r) => Some(r),
+            None => s_data
+                .db
+                .read_resource(ResourceName::VehicleResource, id)
+                .await
+                .ok()
+                .filter(|r| r.id.is_some()),
+        };
+        if let Some(ref ex) = existing_vehicle {
+            if !tenant_ctx.allows_resource(ex) {
+                let target_b = narayani_core::extract_sangh_branch_from_resource(ex);
+                let body = crate::permissions::build_tenant_denied_body(
+                    &format!(
+                        "Forbidden: cannot update VehicleResource (id {}) because it belongs to another sanghBranch tenant ({}).",
+                        id,
+                        target_b.as_deref().unwrap_or("unassigned")
+                    ),
+                    Some("VehicleResource"),
+                    Some(crate::permissions::action::UPDATE),
+                    target_b,
+                    Vec::new(),
+                    false,
+                );
+                return (
+                    crate::permissions::forbidden_response(body),
+                    Some("Cross-tenant VehicleResource update rejected".to_string()),
+                    before_state,
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+            if before_state.is_none() {
+                before_state = ex.inner_content.clone();
+            }
+        }
+        let inner_mut = db_resource
+            .inner_content
+            .get_or_insert_with(|| serde_json::json!({}));
+        match crate::vehicle_reconciliation::prepare_vehicle_update_inner(
+            existing_vehicle.as_ref(),
+            inner_mut,
+            req,
+        ) {
+            Ok(exp) => vehicle_expected_version = exp,
+            Err((status, err_json)) => {
+                let msg = err_json
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("VehicleResource update conflict")
+                    .to_string();
+                return (
+                    HttpResponse::build(status).json(err_json),
+                    Some(msg),
+                    before_state,
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
+        }
+    }
+
+    let db_write_result = if let Some(exp_ver) = vehicle_expected_version
+        .filter(|_| resource_name == ResourceName::VehicleResource)
     {
+        match s_data
+            .db
+            .update_vehicle_resource_optimistic(id, exp_ver, &db_resource, &tenant_ctx)
+            .await
+        {
+            Ok(true) => Ok(1),
+            Ok(false) => {
+                if let Ok(latest) = s_data.db.read_resource(ResourceName::VehicleResource, id).await {
+                    if latest.id.is_some() {
+                        let current_ver = latest
+                            .inner_content
+                            .as_ref()
+                            .map(crate::vehicle_reconciliation::extract_vehicle_version)
+                            .unwrap_or(1);
+                        return (
+                            HttpResponse::Conflict().json(serde_json::json!({
+                                "error": "VERSION_CONFLICT",
+                                "message": "VehicleResource was modified concurrently",
+                                "expectedVersion": vehicle_expected_version,
+                                "currentVersion": current_ver,
+                                "latestVehicle": latest.inner_content,
+                            })),
+                            Some("VehicleResource DB optimistic lock conflict".to_string()),
+                            before_state,
+                            None,
+                            false,
+                            audit_required,
+                        );
+                    }
+                }
+                Ok(0)
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        s_data
+            .db
+            .update_resource_scoped_db_checked(resource_name, id, &db_resource, &tenant_ctx)
+            .await
+    };
+
+    match db_write_result {
         Ok(0) => {
             let msg = format!("Resource not found for id: {}", id);
             return (

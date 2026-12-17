@@ -69,6 +69,9 @@ pub mod action {
 
     // VehicleResource domain actions
     pub const CONFIRM_NUMBER_CHANGE: &str = "CONFIRM_NUMBER_CHANGE";
+    pub const LINK_IDENTITY: &str = "LINK_IDENTITY";
+    pub const UPDATE_SMS_PHONE: &str = "UPDATE_SMS_PHONE";
+    pub const UPDATE_TAGS: &str = "UPDATE_TAGS";
     pub const DISPLACE: &str = "DISPLACE";
 
     // BillingRuleResource domain actions
@@ -147,6 +150,10 @@ pub const ACTION_CATALOG: &[ResourceActionCatalogEntry] = &[
         basic_actions: CRUD_BASIC,
         domain_actions: &[
             action::CONFIRM_NUMBER_CHANGE,
+            action::RECONCILE,
+            action::LINK_IDENTITY,
+            action::UPDATE_SMS_PHONE,
+            action::UPDATE_TAGS,
             action::DISPLACE,
             action::BLACKLIST,
             action::UNBLACKLIST,
@@ -1135,6 +1142,10 @@ pub fn default_admin_policy(tenant_id: &str, actor_id: Option<i32>) -> RolePermi
             action::READ,
             action::UPDATE,
             action::CONFIRM_NUMBER_CHANGE,
+            action::RECONCILE,
+            action::LINK_IDENTITY,
+            action::UPDATE_SMS_PHONE,
+            action::UPDATE_TAGS,
             action::DISPLACE,
             action::BLACKLIST,
             action::UNBLACKLIST,

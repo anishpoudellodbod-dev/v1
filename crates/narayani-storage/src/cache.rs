@@ -48,6 +48,11 @@ pub struct Cache {
     pub member_number_sequences: HashMap<(String, String), i32>,
     /// Independent bill receipt sequence counters keyed by `(tenant_slug_lower, branch_code_upper, billing_entity_id_upper)`.
     pub bill_receipt_sequences: HashMap<(String, String, String), i32>,
+    /// Persisted distinct-vehicle links keyed by `(tenant_slug_lower, pair_hash)`.
+    pub vehicle_distinct_links: HashMap<(String, String), (String, Option<String>, Option<String>)>,
+    /// 24-hour idempotency response mirror keyed by `(tenant_slug_lower, endpoint, idempotency_key)`.
+    pub idempotency_cache:
+        HashMap<(String, String, String), (String, u16, Value, chrono::DateTime<chrono::Utc>)>,
     /// Fingerprint of inputs when global member-number backfill last ran.
     pub member_number_backfill_fp: String,
     settings_cache: Option<Arc<AppSettings>>,
@@ -88,6 +93,8 @@ impl Default for Cache {
             member_number_assignments: HashMap::new(),
             member_number_sequences: HashMap::new(),
             bill_receipt_sequences: HashMap::new(),
+            vehicle_distinct_links: HashMap::new(),
+            idempotency_cache: HashMap::new(),
             member_number_backfill_fp: String::new(),
             settings_cache: None,
             derived: ArcSwap::from_pointee(DerivedReadIndexes::default()),
@@ -159,6 +166,11 @@ impl Cache {
     #[inline]
     pub fn derived_arc(&self) -> Arc<DerivedReadIndexes> {
         self.derived.load_full()
+    }
+
+    #[inline]
+    pub fn is_history_dirty(&self) -> bool {
+        self.history_dirty
     }
 
     fn refresh_user_directory_from_raw(&mut self) {
@@ -1346,6 +1358,80 @@ impl Cache {
         next
     }
 
+    pub fn record_vehicle_distinct_link(
+        &mut self,
+        tenant_slug: &str,
+        pair_hash: &str,
+        source_vehicle_uid: &str,
+        target_tqms_vehicle_id: Option<String>,
+        target_canonical_plate: Option<String>,
+    ) {
+        let t_key = tenant_slug.trim().to_ascii_lowercase();
+        let p_hash = pair_hash.trim().to_string();
+        if t_key.is_empty() || p_hash.is_empty() {
+            return;
+        }
+        self.vehicle_distinct_links.insert(
+            (t_key, p_hash),
+            (
+                source_vehicle_uid.to_string(),
+                target_tqms_vehicle_id,
+                target_canonical_plate,
+            ),
+        );
+    }
+
+    pub fn has_vehicle_distinct_link(&self, tenant_slug: &str, pair_hash: &str) -> bool {
+        self.vehicle_distinct_links
+            .contains_key(&(tenant_slug.trim().to_ascii_lowercase(), pair_hash.trim().to_string()))
+    }
+
+    pub fn get_idempotency_cached(
+        &self,
+        tenant_slug: &str,
+        endpoint: &str,
+        key: &str,
+    ) -> Option<(String, u16, Value)> {
+        let lookup = (
+            tenant_slug.trim().to_ascii_lowercase(),
+            endpoint.trim().to_string(),
+            key.trim().to_string(),
+        );
+        let (req_hash, status, body, created_at) = self.idempotency_cache.get(&lookup)?;
+        if chrono::Utc::now() - *created_at <= chrono::Duration::hours(24) {
+            Some((req_hash.clone(), *status, body.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub fn put_idempotency_cached(
+        &mut self,
+        tenant_slug: &str,
+        endpoint: &str,
+        key: &str,
+        request_hash: String,
+        status_code: u16,
+        response_json: Value,
+    ) {
+        let now = chrono::Utc::now();
+        if self.idempotency_cache.len() >= 2048 {
+            self.idempotency_cache
+                .retain(|_, (_, _, _, ts)| now - *ts <= chrono::Duration::hours(24));
+            if self.idempotency_cache.len() >= 2048 {
+                self.idempotency_cache.clear();
+            }
+        }
+        self.idempotency_cache.insert(
+            (
+                tenant_slug.trim().to_ascii_lowercase(),
+                endpoint.trim().to_string(),
+                key.trim().to_string(),
+            ),
+            (request_hash, status_code, response_json, now),
+        );
+    }
+
     pub fn try_write(
         &mut self,
         resource_name: ResourceName,
@@ -1821,9 +1907,10 @@ impl Cache {
         });
         let users_fut = db.read_all_resource(ResourceName::UserResource);
         let assignments_fut = db.load_all_member_number_assignments();
+        let distinct_links_fut = db.load_all_vehicle_distinct_links();
 
-        let (results, users_res, assignments_res) =
-            tokio::join!(join_all(fetches), users_fut, assignments_fut);
+        let (results, users_res, assignments_res, distinct_links_res) =
+            tokio::join!(join_all(fetches), users_fut, assignments_fut, distinct_links_fut);
 
         for (i, (resource_name, fetch_res)) in results.into_iter().enumerate() {
             match fetch_res {
@@ -1865,6 +1952,17 @@ impl Cache {
         if let Ok(assignments) = assignments_res {
             for (t_slug, v_key, s_code, b_code, seq, m_num) in assignments {
                 self.record_member_number_assignment(&t_slug, &v_key, &s_code, &b_code, seq, m_num);
+            }
+        }
+        if let Ok(links) = distinct_links_res {
+            for row in links {
+                self.record_vehicle_distinct_link(
+                    &row.tenant_slug,
+                    &row.pair_hash,
+                    &row.source_vehicle_uid,
+                    row.target_tqms_vehicle_id,
+                    row.target_canonical_plate,
+                );
             }
         }
         self.rebuild_vehicle_secondary_indexes();

@@ -706,7 +706,7 @@ pub async fn bootstrap_handler(
         let user_ver = cache.user_version();
         let instance_id = cache.instance_id();
         let etag = make_etag(&[
-            "bootstrap/v6",
+            "bootstrap/v7",
             &cache_ver,
             &user_ver.to_string(),
             caller_sub,
@@ -1318,6 +1318,9 @@ pub async fn bootstrap_handler(
             "current": fy_selector.current_fiscal_year,
             "selectable": fy_selector.selectable_years,
             "archived": fy_selector.archived_years,
+        },
+        "capabilities": {
+            "vehicleReconciliationV2": true,
         },
         "settingsResolved": app_settings,
     });
@@ -7154,6 +7157,8 @@ impl MergeComplianceSectionsExt for Value {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BillsByVehicleQuery {
+    #[serde(alias = "vehicle_uid")]
+    pub vehicle_uid: Option<String>,
     #[serde(alias = "vehicle_number")]
     pub vehicle_number: Option<String>,
     #[serde(alias = "vehicle_id")]
@@ -7207,6 +7212,9 @@ pub async fn bills_by_vehicle_handler(
     }
 
     let q = query.into_inner();
+    let mut vehicle_uids: Vec<String> = Vec::new();
+    push_comma_tokens(q.vehicle_uid.as_deref(), &mut vehicle_uids);
+
     let mut vehicle_numbers: Vec<String> = Vec::new();
     push_comma_tokens(q.vehicle_number.as_deref(), &mut vehicle_numbers);
     push_comma_tokens(q.alt_vehicle_numbers.as_deref(), &mut vehicle_numbers);
@@ -7215,9 +7223,9 @@ pub async fn bills_by_vehicle_handler(
     push_comma_tokens(q.vehicle_id.as_deref(), &mut vehicle_ids);
     push_comma_tokens(q.alt_vehicle_ids.as_deref(), &mut vehicle_ids);
 
-    if vehicle_numbers.is_empty() && vehicle_ids.is_empty() {
+    if vehicle_numbers.is_empty() && vehicle_ids.is_empty() && vehicle_uids.is_empty() {
         return HttpResponse::BadRequest().json(json!({
-            "error": "At least one of vehicleNumber or vehicleId is required"
+            "error": "At least one of vehicleUid, vehicleNumber or vehicleId is required"
         }));
     }
 
@@ -7245,7 +7253,7 @@ pub async fn bills_by_vehicle_handler(
         ResourceName::VehicleHistoryResource,
     ]);
     let etag = make_etag(&[
-        "bills/by-vehicle/v4",
+        "bills/by-vehicle/v5",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -7281,6 +7289,69 @@ pub async fn bills_by_vehicle_handler(
     let mut target_plates: HashSet<String> = HashSet::new();
     let mut target_vids: HashSet<String> = HashSet::new();
     let mut target_db_ids: HashSet<i32> = HashSet::new();
+    let mut target_uids: HashSet<String> = vehicle_uids
+        .iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+    let explicit_uid_only = !target_uids.is_empty() && vehicle_numbers.is_empty() && vehicle_ids.is_empty();
+
+    if !target_uids.is_empty() {
+        for res in cache
+            .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+            .unwrap_or_default()
+        {
+            if !is_non_null_tombstone(res) {
+                continue;
+            }
+            let Some(inner) = res.inner_content.as_ref() else {
+                continue;
+            };
+            let res_uid = crate::vehicle_reconciliation::extract_or_derive_vehicle_uid(res, None);
+            if target_uids.contains(&res_uid)
+                || inner
+                    .get("vehicleUid")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| target_uids.contains(u.trim()))
+            {
+                if let Some(id) = res.id {
+                    target_db_ids.insert(id);
+                }
+                if let Some(vid) = crate::vehicle_reconciliation::extract_tqms_vehicle_id(inner) {
+                    push_vid(&mut target_vids, &vid);
+                }
+                for k in ["VehicleNumber", "vehicleNumber", "NormalizedVehicleNumber", "normalizedVehicleNumber"] {
+                    if let Some(p) = inner.get(k).and_then(Value::as_str) {
+                        push_plate(&mut target_plates, p);
+                    }
+                }
+            }
+        }
+        for hist in &history_refs {
+            if !tenant_ctx.allows_resource(hist) {
+                continue;
+            }
+            if let Some(h_inner) = hist.inner_content.as_ref() {
+                if h_inner
+                    .get("vehicleUid")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| target_uids.contains(u.trim()))
+                {
+                    if let Some(id) = h_inner.get("vehicleResourceId").and_then(Value::as_i64) {
+                        target_db_ids.insert(id as i32);
+                    }
+                    if let Some(vid) = extract_string_or_int(h_inner.get("tqmsVehicleId")) {
+                        push_vid(&mut target_vids, &vid);
+                    }
+                    for k in ["vehicleNumber", "previousVehicleNumber", "newVehicleNumber"] {
+                        if let Some(p) = h_inner.get(k).and_then(Value::as_str) {
+                            push_plate(&mut target_plates, p);
+                        }
+                    }
+                }
+            }
+        }
+    }
     for num in &vehicle_numbers {
         push_plate(&mut target_plates, num);
         if let Some(resolved) = derived.vehicle_aliases.resolve(None, Some(num)) {
@@ -7461,11 +7532,30 @@ pub async fn bills_by_vehicle_handler(
                 if let Some(id) = res.id {
                     target_db_ids.insert(id);
                 }
+                if !explicit_uid_only {
+                    let uid = crate::vehicle_reconciliation::extract_or_derive_vehicle_uid(res, None);
+                    if !uid.is_empty() {
+                        target_uids.insert(uid);
+                    }
+                }
                 for v in row_vids {
                     push_vid(&mut target_vids, &v);
                 }
                 for p in row_plates {
                     push_plate(&mut target_plates, &p);
+                }
+            }
+        }
+    }
+
+    if vri.built && !explicit_uid_only {
+        for &db_id in &target_db_ids {
+            if let Some(res) = cache.read(ResourceName::VehicleResource, db_id) {
+                if is_non_null_tombstone(&res) && tenant_ctx.allows_resource(&res) {
+                    let uid = crate::vehicle_reconciliation::extract_or_derive_vehicle_uid(&res, None);
+                    if !uid.is_empty() {
+                        target_uids.insert(uid);
+                    }
                 }
             }
         }
@@ -7488,6 +7578,27 @@ pub async fn bills_by_vehicle_handler(
         let Some(inner) = bill.inner_content.as_ref() else {
             return false;
         };
+        let bill_uid = inner
+            .get("vehicleUid")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                inner
+                    .get("vehicle")
+                    .and_then(|v| v.get("vehicleUid"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !target_uids.is_empty() {
+            if let Some(b_uid) = bill_uid {
+                if target_uids.contains(b_uid) {
+                    return true;
+                }
+                if explicit_uid_only {
+                    return false;
+                }
+            }
+        }
         // Include ALL valid and invalid/cancelled/voided/deleted/amended/rolled-back bills
         let (b_vid_opt, b_vnum_opt) = narayani_core::extract_bill_vehicle(inner);
         let veh_obj = inner.get("vehicle");
@@ -7526,7 +7637,7 @@ pub async fn bills_by_vehicle_handler(
         vid_matched || num_matched
     };
 
-    if cache.report_index.receipts.len() == bills_bucket_len {
+    if cache.report_index.receipts.len() == bills_bucket_len && target_uids.is_empty() {
         let candidate_bill_ids = cache.report_index.receipt_ids_for_vehicle_keys(
             &target_vids,
             &target_db_ids,
@@ -7587,6 +7698,19 @@ pub async fn bills_by_vehicle_handler(
             let raw_vt = narayani_core::extract_bill_vehicle_type(inner).unwrap_or_default();
             let (billing_cat, tqms_vt) =
                 derived.resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &raw_vt);
+            let bill_uid = inner
+                .get("vehicleUid")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    inner
+                        .get("vehicle")
+                        .and_then(|v| v.get("vehicleUid"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_string);
+            if let Some(uid) = bill_uid {
+                obj.insert("vehicleUid".to_string(), Value::String(uid));
+            }
             obj.insert("currentVehicleNumber".to_string(), Value::String(curr_vnum));
             obj.insert("billingCategory".to_string(), Value::String(billing_cat));
             obj.insert("tqmsVehicleType".to_string(), Value::String(tqms_vt));
@@ -7606,6 +7730,7 @@ pub async fn bills_by_vehicle_handler(
             "pageSize": pagination.page_size,
             "totalPages": pagination.total_pages,
             "matchedBy": {
+                "vehicleUids": vehicle_uids,
                 "vehicleNumbers": vehicle_numbers,
                 "vehicleIds": vehicle_ids,
             }
@@ -7616,6 +7741,7 @@ pub async fn bills_by_vehicle_handler(
             "items": items,
             "total": total,
             "matchedBy": {
+                "vehicleUids": vehicle_uids,
                 "vehicleNumbers": vehicle_numbers,
                 "vehicleIds": vehicle_ids,
             }
