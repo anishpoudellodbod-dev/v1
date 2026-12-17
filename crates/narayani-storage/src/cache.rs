@@ -62,6 +62,9 @@ pub struct Cache {
     history_by_db_id_index: HashMap<(String, i32), i32>,
     history_by_vid_index: HashMap<(String, String), i32>,
     history_by_plate_index: HashMap<(String, String), i32>,
+    history_by_db_id_any: HashMap<i32, i32>,
+    history_by_vid_any: HashMap<String, i32>,
+    history_by_plate_any: HashMap<String, i32>,
     user_directory_raw: Vec<DatabaseResource>,
     user_version: u64,
     bills_fy_dirty: bool,
@@ -106,6 +109,9 @@ impl Default for Cache {
             history_by_db_id_index: HashMap::new(),
             history_by_vid_index: HashMap::new(),
             history_by_plate_index: HashMap::new(),
+            history_by_db_id_any: HashMap::new(),
+            history_by_vid_any: HashMap::new(),
+            history_by_plate_any: HashMap::new(),
             user_directory_raw: Vec::new(),
             user_version: 0,
             bills_fy_dirty: false,
@@ -2273,12 +2279,14 @@ impl Cache {
         for did in db_ids {
             self.history_by_db_id_index
                 .insert((branch_key.clone(), did), hist_id);
+            self.history_by_db_id_any.insert(did, hist_id);
         }
         for vid in vids {
             let trimmed = vid.trim();
             if !trimmed.is_empty() {
                 self.history_by_vid_index
                     .insert((branch_key.clone(), trimmed.to_string()), hist_id);
+                self.history_by_vid_any.insert(trimmed.to_string(), hist_id);
             }
         }
         for norm in norm_nums {
@@ -2286,6 +2294,7 @@ impl Cache {
             if !trimmed.is_empty() {
                 self.history_by_plate_index
                     .insert((branch_key.clone(), trimmed.to_string()), hist_id);
+                self.history_by_plate_any.insert(trimmed.to_string(), hist_id);
             }
         }
     }
@@ -2301,17 +2310,26 @@ impl Cache {
             if self.history_by_db_id_index.get(&(branch_key.clone(), did)) == Some(&hist_id) {
                 self.history_by_db_id_index.remove(&(branch_key.clone(), did));
             }
+            if self.history_by_db_id_any.get(&did) == Some(&hist_id) {
+                self.history_by_db_id_any.remove(&did);
+            }
         }
         for vid in vids {
             let trimmed = vid.trim().to_string();
             if self.history_by_vid_index.get(&(branch_key.clone(), trimmed.clone())) == Some(&hist_id) {
-                self.history_by_vid_index.remove(&(branch_key.clone(), trimmed));
+                self.history_by_vid_index.remove(&(branch_key.clone(), trimmed.clone()));
+            }
+            if self.history_by_vid_any.get(&trimmed) == Some(&hist_id) {
+                self.history_by_vid_any.remove(&trimmed);
             }
         }
         for norm in norm_nums {
             let trimmed = norm.trim().to_string();
             if self.history_by_plate_index.get(&(branch_key.clone(), trimmed.clone())) == Some(&hist_id) {
-                self.history_by_plate_index.remove(&(branch_key.clone(), trimmed));
+                self.history_by_plate_index.remove(&(branch_key.clone(), trimmed.clone()));
+            }
+            if self.history_by_plate_any.get(&trimmed) == Some(&hist_id) {
+                self.history_by_plate_any.remove(&trimmed);
             }
         }
     }
@@ -2320,6 +2338,9 @@ impl Cache {
         self.history_by_db_id_index.clear();
         self.history_by_vid_index.clear();
         self.history_by_plate_index.clear();
+        self.history_by_db_id_any.clear();
+        self.history_by_vid_any.clear();
+        self.history_by_plate_any.clear();
         let entries: Vec<(i32, DatabaseResource)> = self
             .cache
             .get(&ResourceName::VehicleHistoryResource)
@@ -2342,22 +2363,52 @@ impl Cache {
         let branch_key = branch_hint
             .map(narayani_core::normalize_tenant_slug)
             .unwrap_or_default();
+        let v_clean = vid.map(str::trim).filter(|s| !s.is_empty());
+        let p_norm = plate_or_norm.and_then(Self::normalize_vehicle_number);
+
+        if !branch_key.is_empty() {
+            for bk in [branch_key.as_str(), ""] {
+                if let Some(did) = db_id {
+                    if let Some(&hid) = self.history_by_db_id_index.get(&(bk.to_string(), did)) {
+                        if let Some(res) = self.read_ref(ResourceName::VehicleHistoryResource, hid) {
+                            return Some(res);
+                        }
+                    }
+                }
+                if let Some(v) = v_clean {
+                    if let Some(&hid) = self.history_by_vid_index.get(&(bk.to_string(), v.to_string())) {
+                        if let Some(res) = self.read_ref(ResourceName::VehicleHistoryResource, hid) {
+                            return Some(res);
+                        }
+                    }
+                }
+                if let Some(ref norm) = p_norm {
+                    if let Some(&hid) = self.history_by_plate_index.get(&(bk.to_string(), norm.clone())) {
+                        if let Some(res) = self.read_ref(ResourceName::VehicleHistoryResource, hid) {
+                            return Some(res);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
         if let Some(did) = db_id {
-            if let Some(&hid) = self.history_by_db_id_index.get(&(branch_key.clone(), did)) {
+            if let Some(&hid) = self.history_by_db_id_any.get(&did) {
                 if let Some(res) = self.read_ref(ResourceName::VehicleHistoryResource, hid) {
                     return Some(res);
                 }
             }
         }
-        if let Some(v) = vid.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(&hid) = self.history_by_vid_index.get(&(branch_key.clone(), v.to_string())) {
+        if let Some(v) = v_clean {
+            if let Some(&hid) = self.history_by_vid_any.get(v) {
                 if let Some(res) = self.read_ref(ResourceName::VehicleHistoryResource, hid) {
                     return Some(res);
                 }
             }
         }
-        if let Some(norm) = plate_or_norm.and_then(Self::normalize_vehicle_number) {
-            if let Some(&hid) = self.history_by_plate_index.get(&(branch_key, norm)) {
+        if let Some(ref norm) = p_norm {
+            if let Some(&hid) = self.history_by_plate_any.get(norm) {
                 if let Some(res) = self.read_ref(ResourceName::VehicleHistoryResource, hid) {
                     return Some(res);
                 }

@@ -152,9 +152,17 @@ pub async fn record_vehicle_change_scoped(
             .find_vehicle_history_indexed(
                 effective_tenant.as_deref(),
                 db_id,
-                a_vid.as_deref().or(b_vid.as_deref()),
-                a_norm.as_deref().or(b_norm.as_deref()),
+                b_vid.as_deref(),
+                b_norm.as_deref().or(b_num.as_deref()),
             )
+            .or_else(|| {
+                cache.find_vehicle_history_indexed(
+                    effective_tenant.as_deref(),
+                    None,
+                    a_vid.as_deref(),
+                    a_norm.as_deref().or(a_num.as_deref()),
+                )
+            })
             .and_then(|res| {
                 let inner = res.inner_content.as_ref()?;
                 let chain = VehicleHistoryChain::from_json_value(inner).ok()?;
