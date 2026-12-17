@@ -1393,6 +1393,21 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
             serde_json::json!({ "body": { "inner_content": sample_inner } }),
             serde_json::json!({ "id": sample_id, "resource": canonical }),
         );
+        if !matches!(
+            resource,
+            resource::ResourceName::PermissionResource
+                | resource::ResourceName::ArchivedBillResource
+                | resource::ResourceName::AuditTrailResource
+        ) {
+            push_route(
+                &mut routes,
+                "POST",
+                format!("/api/v1/create-batch/{r_str}"),
+                "Bearer JWT (Admin|SuperAdmin)",
+                serde_json::json!({ "body": { "items": [{ "inner_content": sample_inner }] } }),
+                serde_json::json!({ "success": true, "resourceName": canonical, "count": 1, "ids": [sample_id] }),
+            );
+        }
         push_route(
             &mut routes,
             "GET",
