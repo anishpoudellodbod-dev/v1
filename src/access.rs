@@ -2152,12 +2152,12 @@ pub(crate) mod test_helpers {
                 QueryKind::SelectBranchConflictCandidates
             } else if table == "settingresource" && lower.contains("inner_content->>'sanghcode'") {
                 QueryKind::SelectSettingConflictCandidates
-            } else if table == "permissionresource" && lower.contains("'user_override'") && lower.contains("inner_content->>'userid'") {
+            } else if table == "permissionresource" && lower.contains("= 'user_override'") && lower.contains("inner_content->>'userid'") {
                 QueryKind::SelectUserPermissionOverride
-            } else if table == "permissionresource" && lower.contains("inner_content->>'userid'") {
-                QueryKind::SelectPermissionByUserId
             } else if table == "permissionresource" && lower.contains("inner_content->>'tenantid'") {
                 QueryKind::SelectPermissionByTenantRole
+            } else if table == "permissionresource" && lower.contains("inner_content->>'userid'") {
+                QueryKind::SelectPermissionByUserId
             } else {
                 QueryKind::SelectAll(table)
             }

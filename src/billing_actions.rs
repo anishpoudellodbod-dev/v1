@@ -203,6 +203,16 @@ fn collect_vehicle_history_identities(
     vid: &str,
     vnum: &str,
 ) -> (HashSet<String>, HashSet<String>) {
+    if !cache.is_history_dirty() {
+        let vid_opt = (!vid.trim().is_empty()).then_some(vid.trim());
+        let vnum_opt = (!vnum.trim().is_empty()).then_some(vnum.trim());
+        let (vids, plates, _, _, _) = cache
+            .derived()
+            .history_search_unscoped
+            .collect_identities(None, vid_opt, vnum_opt);
+        return (vids, plates);
+    }
+
     let mut vids: HashSet<String> = HashSet::new();
     let mut plates: HashSet<String> = HashSet::new();
     let vid_clean = narayani_core::normalize_ascii_digits(vid.trim()).to_ascii_lowercase();
@@ -3859,6 +3869,91 @@ pub async fn create_bill(
                             }),
                         };
 
+                    let cand_norm_global = normalize_vehicle_number(&cand_vnum);
+                    let (hist_vids, hist_norms, candidate_bills_narrowed): (
+                        HashSet<String>,
+                        HashSet<String>,
+                        Option<Vec<&DatabaseResource>>,
+                    ) = if rule_err.is_none() {
+                        let (hv, hn, hist_uids, hist_db_ids) = if !cache.is_history_dirty() {
+                            let cand_uid = candidate_inner
+                                .get("vehicleUid")
+                                .or_else(|| candidate_inner.pointer("/vehicle/vehicleUid"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let vid_opt =
+                                (!cand_vid.trim().is_empty()).then_some(cand_vid.trim());
+                            let vnum_opt =
+                                (!cand_vnum.trim().is_empty()).then_some(cand_vnum.trim());
+                            let (hv, hn, hdb, ruid, _) = cache
+                                .derived()
+                                .history_search_unscoped
+                                .collect_identities(cand_uid, vid_opt, vnum_opt);
+                            let mut uids = HashSet::new();
+                            if let Some(u) = cand_uid {
+                                uids.insert(u.to_string());
+                            }
+                            if let Some(u) = ruid {
+                                uids.insert(u);
+                            }
+                            (hv, hn, uids, hdb)
+                        } else {
+                            let (hv, hn) =
+                                collect_vehicle_history_identities(&cache, &cand_vid, &cand_vnum);
+                            let mut uids = HashSet::new();
+                            if let Some(u) = candidate_inner
+                                .get("vehicleUid")
+                                .or_else(|| candidate_inner.pointer("/vehicle/vehicleUid"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                uids.insert(u.to_string());
+                            }
+                            (hv, hn, uids, HashSet::new())
+                        };
+                        let narrowed = cache.cache.get(&ResourceName::BillResource).and_then(
+                            |bills_map| {
+                                if cache.report_index.receipts.len() != bills_map.len() {
+                                    return None;
+                                }
+                                let mut lookup_vids = hv.clone();
+                                if !cand_vid.trim().is_empty() {
+                                    lookup_vids.insert(cand_vid.trim().to_ascii_lowercase());
+                                    lookup_vids.insert(
+                                        narayani_core::normalize_ascii_digits(cand_vid.trim())
+                                            .to_ascii_lowercase(),
+                                    );
+                                }
+                                let mut lookup_norms = hn.clone();
+                                if !cand_vnum.trim().is_empty() {
+                                    lookup_norms.insert(cand_vnum.trim().to_string());
+                                }
+                                if !cand_norm_global.is_empty() {
+                                    lookup_norms.insert(cand_norm_global.clone());
+                                }
+                                if lookup_vids.is_empty()
+                                    && lookup_norms.is_empty()
+                                    && hist_uids.is_empty()
+                                    && hist_db_ids.is_empty()
+                                {
+                                    return None;
+                                }
+                                let ids = cache.report_index.receipt_ids_for_vehicle_and_uids(
+                                    &hist_uids,
+                                    &lookup_vids,
+                                    &hist_db_ids,
+                                    &lookup_norms,
+                                );
+                                Some(ids.into_iter().filter_map(|id| bills_map.get(&id)).collect())
+                            },
+                        );
+                        (hv, hn, narrowed)
+                    } else {
+                        (HashSet::new(), HashSet::new(), None)
+                    };
+
                     if rule_err.is_none() {
                     if let Some(app_settings) = crate::settings::load_settings_from_cache(&cache) {
                         let bill_fy_str = candidate_inner
@@ -3900,12 +3995,21 @@ pub async fn create_bill(
                                         items,
                                         &billing_rules,
                                     );
-                                let cand_norm = normalize_vehicle_number(&cand_vnum);
                                 let cand_branch = extract_bill_sangh_branch(candidate_inner);
-                                let vehicle_bills: Vec<&DatabaseResource> = cache
-                                    .read_all(ResourceName::BillResource)
-                                    .unwrap_or_default()
-                                    .into_iter()
+                                let all_bills_fallback;
+                                let bills_slice: &[&DatabaseResource] =
+                                    match candidate_bills_narrowed.as_deref() {
+                                        Some(narrowed) => narrowed,
+                                        None => {
+                                            all_bills_fallback = cache
+                                                .read_all(ResourceName::BillResource)
+                                                .unwrap_or_default();
+                                            &all_bills_fallback
+                                        }
+                                    };
+                                let vehicle_bills: Vec<&DatabaseResource> = bills_slice
+                                    .iter()
+                                    .copied()
                                     .filter(|b| {
                                         b.inner_content.as_ref().is_some_and(|inner| {
                                             if crate::dashboard_statistics::is_bill_ignored(inner) {
@@ -3924,8 +4028,9 @@ pub async fn create_bill(
                                             }
                                             let (b_vid, b_vnum) = extract_bill_vehicle_identity(inner);
                                             (!cand_vid.is_empty() && b_vid == cand_vid)
-                                                || (!cand_norm.is_empty()
-                                                    && normalize_vehicle_number(&b_vnum) == cand_norm)
+                                                || (!cand_norm_global.is_empty()
+                                                    && normalize_vehicle_number(&b_vnum)
+                                                        == cand_norm_global)
                                         })
                                     })
                                     .collect();
@@ -3986,24 +4091,32 @@ pub async fn create_bill(
                     }
 
                     if rule_err.is_none() {
-                        if let Some(dup_id) = cache
-                            .cache
-                            .get(&ResourceName::BillResource)
-                            .and_then(|bills_map| {
-                                find_duplicate_bill(candidate_inner, bills_map.values())
-                            })
-                            .map(|b| b.id.unwrap_or(0))
-                        {
+                        let dup_id_opt = match candidate_bills_narrowed.as_deref() {
+                            Some(narrowed) => {
+                                find_duplicate_bill(candidate_inner, narrowed.iter().copied())
+                                    .map(|b| b.id.unwrap_or(0))
+                            }
+                            None => cache
+                                .cache
+                                .get(&ResourceName::BillResource)
+                                .and_then(|bills_map| {
+                                    find_duplicate_bill(candidate_inner, bills_map.values())
+                                })
+                                .map(|b| b.id.unwrap_or(0)),
+                        };
+                        if let Some(dup_id) = dup_id_opt {
                             rule_err = Some(CreateBillRuleError::DuplicateBill(dup_id));
                         }
                     }
 
                     if rule_err.is_none() && !forced {
-                        let (hist_vids, hist_norms) =
-                            collect_vehicle_history_identities(&cache, &cand_vid, &cand_vnum);
-                        let existing_bills = cache
-                            .read_all(ResourceName::BillResource)
-                            .unwrap_or_default();
+                        let existing_bills: Vec<&DatabaseResource> = match candidate_bills_narrowed
+                        {
+                            Some(narrowed) => narrowed,
+                            None => cache
+                                .read_all(ResourceName::BillResource)
+                                .unwrap_or_default(),
+                        };
                         let settings = cache
                             .read_all(ResourceName::SettingResource)
                             .unwrap_or_default();
@@ -4200,8 +4313,6 @@ pub async fn create_bill(
     crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, id, false).await;
     let _ = crate::views::ensure_member_number_for_bill(&s_data, &resource).await;
     dispatch_bill_payment_webhook(&s_data, &resource, LODBOD_EVENT_PAYMENT_RECORDED, false).await;
-    println!("Created new bill with id: {}", id);
-    println!("Starting audit log for bill id: {}", id);
     // Record audit log
     let performed_by = req
         .extensions()
@@ -4238,7 +4349,6 @@ pub async fn create_bill(
         },
         ..Default::default()
     });
-    println!("Audit log recorded for bill id: {}", id);
     HttpResponse::Created().json(resource)
 }
 
@@ -12391,7 +12501,7 @@ mod tests {
         }));
     }
 
-    static LODBOD_WEBHOOK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::mock_webhook::tests::LODBOD_WEBHOOK_ENV_LOCK;
 
     struct EnvVarGuard {
         saved: Vec<(&'static str, Option<String>)>,

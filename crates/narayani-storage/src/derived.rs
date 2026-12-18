@@ -16,7 +16,8 @@ use narayani_settings::{
 };
 use narayani_vehicle_history::{
     extract_current_vehicle_number_field, pick_preferred_display_vehicle_number, VehicleAliasMap,
-    VehicleHistoryCurrentTagsIndex, VehicleHistoryLatestNumberIndex, VehicleSearchExpansion,
+    VehicleHistoryCurrentTagsIndex, VehicleHistoryLatestNumberIndex, VehicleHistorySearchIndex,
+    VehicleSearchExpansion,
 };
 use serde_json::Value;
 use std::borrow::Cow;
@@ -496,6 +497,9 @@ pub struct ProjectedVehicle {
     pub is_dummy_phone_used: bool,
     pub is_displaced: bool,
     pub is_blacklisted: bool,
+    pub has_valid_plate: bool,
+    pub vehicle_uid: Option<String>,
+    pub is_merged: bool,
     pub raw_vehicle_id_exact: Option<String>,
     pub raw_vehicle_number_exact: Option<String>,
     pub raw_is_blacklisted_true: bool,
@@ -1073,6 +1077,19 @@ impl ProjectedVehicle {
         let member_number_lower = member_number.to_ascii_lowercase();
         let is_displaced = pv_is_displaced(inner);
         let is_blacklisted = pv_is_blacklisted(inner);
+        let has_valid_plate =
+            !vehicle_number.is_empty() && narayani_plate::parse_vehicle_number(&vehicle_number).is_some();
+        let vehicle_uid = inner
+            .get("vehicleUid")
+            .or_else(|| inner.get("vehicle_uid"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let is_merged = inner
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("MERGED"));
         let raw_vehicle_id_exact = match inner.get("VehicleId") {
             Some(Value::String(s)) => Some(s.clone()),
             Some(Value::Number(n)) => Some(n.to_string()),
@@ -1120,6 +1137,9 @@ impl ProjectedVehicle {
             is_dummy_phone_used,
             is_displaced,
             is_blacklisted,
+            has_valid_plate,
+            vehicle_uid,
+            is_merged,
             raw_vehicle_id_exact,
             raw_vehicle_number_exact,
             raw_is_blacklisted_true,
@@ -1188,6 +1208,7 @@ pub struct VehicleReadIndex {
     pub vehicles: Vec<ProjectedVehicle>,
     pub all_indices: Vec<usize>,
     pub by_db_id: HashMap<i32, usize>,
+    pub by_uid: HashMap<String, Vec<usize>>,
     pub by_vehicle_id: HashMap<String, Vec<usize>>,
     pub by_plate_norm: HashMap<String, Vec<usize>>,
     pub by_tenant_slug: HashMap<String, Vec<usize>>,
@@ -1205,6 +1226,7 @@ impl VehicleReadIndex {
         let mut vehicles = Vec::with_capacity(raw.len());
         let mut all_indices = Vec::with_capacity(raw.len());
         let mut by_db_id = HashMap::with_capacity(raw.len());
+        let mut by_uid: HashMap<String, Vec<usize>> = HashMap::with_capacity(raw.len());
         let mut by_vehicle_id: HashMap<String, Vec<usize>> = HashMap::with_capacity(raw.len());
         let mut by_plate_norm: HashMap<String, Vec<usize>> = HashMap::with_capacity(raw.len() * 2);
         let mut by_tenant_slug: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1221,6 +1243,9 @@ impl VehicleReadIndex {
             }
             if pv.db_id > 0 {
                 by_db_id.insert(pv.db_id, idx);
+            }
+            if let Some(ref uid) = pv.vehicle_uid {
+                by_uid.entry(uid.clone()).or_default().push(idx);
             }
             if !pv.vehicle_id_lower.is_empty() {
                 by_vehicle_id
@@ -1279,6 +1304,7 @@ impl VehicleReadIndex {
             vehicles,
             all_indices,
             by_db_id,
+            by_uid,
             by_vehicle_id,
             by_plate_norm,
             by_tenant_slug,
@@ -1379,6 +1405,9 @@ pub struct DerivedReadIndexes {
     pub history_current_tags: Arc<VehicleHistoryCurrentTagsIndex>,
     pub history_current_tags_unscoped: Arc<VehicleHistoryCurrentTagsIndex>,
     pub history_current_tags_by_tenant: HashMap<String, Arc<VehicleHistoryCurrentTagsIndex>>,
+    pub history_search_index: Arc<VehicleHistorySearchIndex>,
+    pub history_search_unscoped: Arc<VehicleHistorySearchIndex>,
+    pub history_search_by_tenant: HashMap<String, Arc<VehicleHistorySearchIndex>>,
     pub valid_bill_plates: Arc<ValidBillCachePlateIndex>,
     pub vehicle_read_index: Arc<VehicleReadIndex>,
 }
@@ -1393,6 +1422,9 @@ impl DerivedReadIndexes {
         Arc<VehicleHistoryCurrentTagsIndex>,
         Arc<VehicleHistoryCurrentTagsIndex>,
         HashMap<String, Arc<VehicleHistoryCurrentTagsIndex>>,
+        Arc<VehicleHistorySearchIndex>,
+        Arc<VehicleHistorySearchIndex>,
+        HashMap<String, Arc<VehicleHistorySearchIndex>>,
     )
     where
         I: IntoIterator<Item = &'a DatabaseResource>,
@@ -1428,6 +1460,12 @@ impl DerivedReadIndexes {
         ));
         let mut tags_by_tenant = HashMap::with_capacity(by_tenant_rows.len());
 
+        let global_search = Arc::new(VehicleHistorySearchIndex::build(all.iter().copied()));
+        let unscoped_search = Arc::new(VehicleHistorySearchIndex::build(
+            unscoped_rows.iter().copied(),
+        ));
+        let mut search_by_tenant = HashMap::with_capacity(by_tenant_rows.len());
+
         for (slug, mut rows) in by_tenant_rows {
             rows.extend(unscoped_rows.iter().copied());
             latest_by_tenant.insert(
@@ -1435,8 +1473,12 @@ impl DerivedReadIndexes {
                 Arc::new(VehicleHistoryLatestNumberIndex::build(rows.iter().copied())),
             );
             tags_by_tenant.insert(
-                slug,
+                slug.clone(),
                 Arc::new(VehicleHistoryCurrentTagsIndex::build(rows.iter().copied())),
+            );
+            search_by_tenant.insert(
+                slug,
+                Arc::new(VehicleHistorySearchIndex::build(rows.iter().copied())),
             );
         }
 
@@ -1447,6 +1489,9 @@ impl DerivedReadIndexes {
             global_tags,
             unscoped_tags,
             tags_by_tenant,
+            global_search,
+            unscoped_search,
+            search_by_tenant,
         )
     }
 
@@ -1649,6 +1694,25 @@ impl DerivedReadIndexes {
                 .unwrap_or(&self.history_current_tags_unscoped);
         }
         &self.history_current_tags
+    }
+
+    pub fn history_search_for_tenant(&self, ctx: &TenantContext) -> &VehicleHistorySearchIndex {
+        if ctx.is_unrestricted_all_branches() {
+            return &self.history_search_index;
+        }
+        if let Some(branch) = ctx.sangh_branch() {
+            let tokens = split_sangh_branches(branch);
+            if tokens.len() == 1 {
+                let slug = normalize_tenant_slug(&tokens[0]);
+                if !slug.is_empty() {
+                    return self
+                        .history_search_by_tenant
+                        .get(&slug)
+                        .unwrap_or(&self.history_search_unscoped);
+                }
+            }
+        }
+        &self.history_search_index
     }
 
     pub fn settings_for_tenant(&self, ctx: &TenantContext) -> Arc<AppSettings> {

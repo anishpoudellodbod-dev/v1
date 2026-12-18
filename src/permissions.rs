@@ -87,6 +87,7 @@ pub async fn hydrate_role_policies(s_data: &ServerData) -> usize {
         .await
     {
         Ok(rows) => {
+            let raw_rows = rows.clone();
             let mut policies = Vec::new();
             let mut user_overrides = Vec::new();
             let mut legacy_by_user = std::collections::HashMap::new();
@@ -107,7 +108,8 @@ pub async fn hydrate_role_policies(s_data: &ServerData) -> usize {
                 }
             }
             let count = policies.len();
-            s_data.cache.write().await.replace_hydrated_permissions(
+            s_data.cache.write().await.replace_hydrated_permissions_with_raw(
+                raw_rows,
                 policies,
                 user_overrides,
                 legacy_by_user,
@@ -3192,6 +3194,7 @@ pub async fn repair_access_control(
         }
     };
 
+    let raw_rows = rows.clone();
     let mut reloaded = 0usize;
     let mut invalid = Vec::new();
     let mut valid_policies = Vec::new();
@@ -3245,11 +3248,16 @@ pub async fn repair_access_control(
             legacy_by_user.insert(uid, row);
         }
     }
-    s_data.cache.write().await.replace_hydrated_permissions(
-        valid_policies,
-        valid_overrides,
-        legacy_by_user,
-    );
+    s_data
+        .cache
+        .write()
+        .await
+        .replace_hydrated_permissions_with_raw(
+            raw_rows,
+            valid_policies,
+            valid_overrides,
+            legacy_by_user,
+        );
 
     audit::record_http_audit_async(HttpAuditEvent {
         req: Some(&req),

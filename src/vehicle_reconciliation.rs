@@ -1198,6 +1198,14 @@ fn collect_vehicle_alias_sets(
     tqms_vid: Option<&str>,
     plate: Option<&str>,
 ) -> (HashSet<String>, HashSet<String>, HashSet<i32>, Option<String>) {
+    if !cache.is_history_dirty() {
+        let (vids, canon_plates, db_ids, resolved_uid, _) = cache
+            .derived()
+            .history_search_for_tenant(tenant_ctx)
+            .collect_identities(vehicle_uid, tqms_vid, plate);
+        return (vids, canon_plates, db_ids, resolved_uid);
+    }
+
     let mut vids: HashSet<String> = HashSet::new();
     let mut canon_plates: HashSet<String> = HashSet::new();
     let mut db_ids: HashSet<i32> = HashSet::new();
@@ -1207,7 +1215,7 @@ fn collect_vehicle_alias_sets(
         .map(String::from);
 
     if let Some(v) = tqms_vid.map(str::trim).filter(|s| !s.is_empty()) {
-        vids.insert(normalize_ascii_digits(v));
+        vids.insert(normalize_ascii_digits(v).to_ascii_lowercase());
     }
     if let Some(p) = plate.map(str::trim).filter(|s| !s.is_empty()) {
         let c = canonical_plate_key(p);
@@ -1232,7 +1240,7 @@ fn collect_vehicle_alias_sets(
             let mut h_db_ids: HashSet<i32> = HashSet::new();
 
             if let Some(cvid) = extract_string_or_int(inner.get("currentVehicleId")) {
-                h_vids.insert(normalize_ascii_digits(&cvid));
+                h_vids.insert(normalize_ascii_digits(&cvid).to_ascii_lowercase());
             }
             if let Some(cp) = inner.get("currentVehicleNumber").and_then(Value::as_str) {
                 let c = canonical_plate_key(cp);
@@ -1247,7 +1255,7 @@ fn collect_vehicle_alias_sets(
                 for node in nodes {
                     for k in ["previousVehicleId", "newVehicleId"] {
                         if let Some(v) = extract_string_or_int(node.get(k)) {
-                            h_vids.insert(normalize_ascii_digits(&v));
+                            h_vids.insert(normalize_ascii_digits(&v).to_ascii_lowercase());
                         }
                     }
                     for k in [
@@ -1314,7 +1322,7 @@ fn bill_matches_vehicle_scope(
             .or_else(|| inner.get("vehicleId")),
     );
     if let Some(ref v) = b_vid {
-        if vids.contains(&normalize_ascii_digits(v)) {
+        if vids.contains(&normalize_ascii_digits(v).to_ascii_lowercase()) {
             return true;
         }
     }
@@ -1347,7 +1355,7 @@ fn count_active_bills_for_vehicle(
         .filter(|s| !s.is_empty());
     let vid = extract_tqms_vehicle_id(inner);
     let plate = extract_raw_plate(inner);
-    let (vids, canon_plates, _, resolved_uid) = collect_vehicle_alias_sets(
+    let (vids, canon_plates, db_ids, resolved_uid) = collect_vehicle_alias_sets(
         cache,
         tenant_ctx,
         uid,
@@ -1355,6 +1363,37 @@ fn count_active_bills_for_vehicle(
         plate.as_deref(),
     );
     let effective_uid = resolved_uid.as_deref().or(uid);
+    if let Some(bills_map) = cache.cache.get(&ResourceName::BillResource) {
+        if cache.report_index.receipts.len() == bills_map.len() {
+            let mut uid_set: HashSet<String> = HashSet::new();
+            if let Some(u) = effective_uid {
+                uid_set.insert(u.to_string());
+            }
+            if !uid_set.is_empty()
+                || !vids.is_empty()
+                || !db_ids.is_empty()
+                || !canon_plates.is_empty()
+            {
+                let ids = cache.report_index.receipt_ids_for_vehicle_and_uids(
+                    &uid_set,
+                    &vids,
+                    &db_ids,
+                    &canon_plates,
+                );
+                return ids
+                    .into_iter()
+                    .filter_map(|id| bills_map.get(&id))
+                    .filter(|b| {
+                        tenant_ctx.allows_resource(b)
+                            && b.inner_content
+                                .as_ref()
+                                .is_some_and(bill_counts_as_membership_history)
+                            && bill_matches_vehicle_scope(b, effective_uid, &vids, &canon_plates)
+                    })
+                    .count();
+            }
+        }
+    }
     cache
         .read_all_scoped(ResourceName::BillResource, tenant_ctx)
         .unwrap_or_default()
@@ -1416,42 +1455,106 @@ fn resolve_matched_vehicle<'a>(
         }
     }
 
-    let scoped_vehicles = cache
-        .read_all_scoped(ResourceName::VehicleResource, tenant_ctx)
-        .unwrap_or_default();
-
-    let mut candidates: Vec<(i32, &DatabaseResource)> = Vec::new();
-    for r in scoped_vehicles {
-        let Some(inner) = r.inner_content.as_ref() else {
-            continue;
+    let mut candidates: Vec<(i32, &DatabaseResource)> = if cache.is_vehicles_index_fresh() {
+        let mut best_by_idx: HashMap<usize, i32> = HashMap::new();
+        let derived = cache.derived();
+        let vri = &derived.vehicle_read_index;
+        let bucket = cache.cache.get(&ResourceName::VehicleResource);
+        let mut consider = |idx: usize, score: i32| {
+            let entry = best_by_idx.entry(idx).or_insert(0);
+            if score > *entry {
+                *entry = score;
+            }
         };
-        if is_merged_vehicle(inner) {
-            continue;
+        if let Some(uid) = target_uid {
+            if let Some(idxs) = vri.by_uid.get(uid) {
+                for &idx in idxs {
+                    consider(idx, 100);
+                }
+            }
         }
-        let r_uid = inner
-            .get("vehicleUid")
-            .and_then(Value::as_str)
-            .map(str::trim);
-        let r_vid = extract_tqms_vehicle_id(inner);
-        let r_plate = extract_raw_plate(inner).map(|p| canonical_plate_key(&p));
+        for vid in vids {
+            if let Some(idxs) = vri.by_vehicle_id.get(vid.as_str()) {
+                for &idx in idxs {
+                    consider(idx, 90);
+                }
+            }
+        }
+        for plate in canon_plates {
+            if !plate.is_empty() {
+                if let Some(idxs) = vri.by_plate_norm.get(plate.as_str()) {
+                    for &idx in idxs {
+                        consider(idx, 80);
+                    }
+                }
+            }
+        }
+        for did in hist_db_ids {
+            if let Some(&idx) = vri.by_db_id.get(did) {
+                consider(idx, 70);
+            }
+        }
 
-        let score = if target_uid.is_some() && r_uid == target_uid {
-            100
-        } else if r_vid.as_ref().is_some_and(|v| vids.contains(v)) {
-            90
-        } else if r_plate
-            .as_ref()
-            .is_some_and(|p| !p.is_empty() && canon_plates.contains(p))
-        {
-            80
-        } else if r.id.is_some_and(|id| hist_db_ids.contains(&id)) {
-            70
-        } else {
-            0
-        };
-        if score > 0 {
-            candidates.push((score, r));
+        let mut out = Vec::with_capacity(best_by_idx.len());
+        if let Some(bucket) = bucket {
+            for (idx, score) in best_by_idx {
+                let pv = &vri.vehicles[idx];
+                if pv.is_merged || !vri.allows_vehicle(pv, tenant_ctx) {
+                    continue;
+                }
+                if let Some(r) = bucket.get(&pv.db_id) {
+                    if r.inner_content.as_ref().is_some_and(|i| !is_merged_vehicle(i)) {
+                        out.push((score, r));
+                    }
+                }
+            }
         }
+        out
+    } else {
+        let scoped_vehicles = cache
+            .read_all_scoped(ResourceName::VehicleResource, tenant_ctx)
+            .unwrap_or_default();
+
+        let mut out: Vec<(i32, &DatabaseResource)> = Vec::new();
+        for r in scoped_vehicles {
+            let Some(inner) = r.inner_content.as_ref() else {
+                continue;
+            };
+            if is_merged_vehicle(inner) {
+                continue;
+            }
+            let r_uid = inner
+                .get("vehicleUid")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            let r_vid = extract_tqms_vehicle_id(inner).map(|v| v.to_ascii_lowercase());
+            let r_plate = extract_raw_plate(inner).map(|p| canonical_plate_key(&p));
+
+            let score = if target_uid.is_some() && r_uid == target_uid {
+                100
+            } else if r_vid.as_ref().is_some_and(|v| vids.contains(v)) {
+                90
+            } else if r_plate
+                .as_ref()
+                .is_some_and(|p| !p.is_empty() && canon_plates.contains(p))
+            {
+                80
+            } else if r.id.is_some_and(|id| hist_db_ids.contains(&id)) {
+                70
+            } else {
+                0
+            };
+            if score > 0 {
+                out.push((score, r));
+            }
+        }
+        out
+    };
+
+    if candidates.len() <= 1 {
+        return candidates
+            .pop()
+            .map(|(_, r)| follow_merged_target(cache, r));
     }
 
     candidates
@@ -1503,7 +1606,62 @@ fn check_vehicle_and_alias_blacklist(
         }
     }
 
-    if let Ok(vehicles) = cache.read_all_scoped(ResourceName::VehicleResource, tenant_ctx) {
+    if cache.is_vehicles_index_fresh() {
+        let derived = cache.derived();
+        let vri = &derived.vehicle_read_index;
+        let bucket = cache.cache.get(&ResourceName::VehicleResource);
+        let mut seen_idx: HashSet<usize> = HashSet::new();
+        let mut check_alias_indices = |idxs: &[usize]| -> Option<BlacklistStatus> {
+            let bucket = bucket?;
+            for &idx in idxs {
+                if !seen_idx.insert(idx) {
+                    continue;
+                }
+                let pv = &vri.vehicles[idx];
+                if matched_vehicle.is_some_and(|mv| mv.id == Some(pv.db_id)) {
+                    continue;
+                }
+                if !vri.allows_vehicle(pv, tenant_ctx) {
+                    continue;
+                }
+                if let Some(r) = bucket.get(&pv.db_id) {
+                    if let Some(inner) = r.inner_content.as_ref() {
+                        if let Some(reason) = check_inner_blacklist(inner) {
+                            return Some(BlacklistStatus {
+                                is_blacklisted: true,
+                                reason,
+                                matched_via: Some("VEHICLE_UID_ALIAS".to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+            None
+        };
+        if let Some(uid) = target_uid {
+            if let Some(idxs) = vri.by_uid.get(uid) {
+                if let Some(bl) = check_alias_indices(idxs) {
+                    return bl;
+                }
+            }
+        }
+        for vid in vids {
+            if let Some(idxs) = vri.by_vehicle_id.get(vid.as_str()) {
+                if let Some(bl) = check_alias_indices(idxs) {
+                    return bl;
+                }
+            }
+        }
+        for plate in canon_plates {
+            if !plate.is_empty() {
+                if let Some(idxs) = vri.by_plate_norm.get(plate.as_str()) {
+                    if let Some(bl) = check_alias_indices(idxs) {
+                        return bl;
+                    }
+                }
+            }
+        }
+    } else if let Ok(vehicles) = cache.read_all_scoped(ResourceName::VehicleResource, tenant_ctx) {
         for r in vehicles {
             if matched_vehicle.is_some_and(|mv| mv.id == r.id) {
                 continue;
@@ -1513,8 +1671,8 @@ fn check_vehicle_and_alias_blacklist(
             };
             let uid_hit = target_uid.is_some()
                 && inner.get("vehicleUid").and_then(Value::as_str) == target_uid;
-            let vid_hit =
-                extract_tqms_vehicle_id(inner).is_some_and(|v| vids.contains(&v));
+            let vid_hit = extract_tqms_vehicle_id(inner)
+                .is_some_and(|v| vids.contains(&v.to_ascii_lowercase()));
             let plate_hit = extract_raw_plate(inner)
                 .map(|p| canonical_plate_key(&p))
                 .is_some_and(|p| !p.is_empty() && canon_plates.contains(&p));
@@ -1530,7 +1688,42 @@ fn check_vehicle_and_alias_blacklist(
         }
     }
 
-    if let Ok(histories) = cache.read_all_scoped(ResourceName::VehicleHistoryResource, tenant_ctx) {
+    if !cache.is_history_dirty() {
+        let derived = cache.derived();
+        let hist_idx = derived.history_search_for_tenant(tenant_ctx);
+        let mut hist_blacklisted = if target_uid.is_some() {
+            hist_idx.collect_identities(target_uid, None, None).4
+        } else {
+            false
+        };
+        if !hist_blacklisted {
+            for vid in vids {
+                if hist_idx.collect_identities(None, Some(vid.as_str()), None).4 {
+                    hist_blacklisted = true;
+                    break;
+                }
+            }
+        }
+        if !hist_blacklisted {
+            for plate in canon_plates {
+                if !plate.is_empty()
+                    && hist_idx
+                        .collect_identities(None, None, Some(plate.as_str()))
+                        .4
+                {
+                    hist_blacklisted = true;
+                    break;
+                }
+            }
+        }
+        if hist_blacklisted {
+            return BlacklistStatus {
+                is_blacklisted: true,
+                reason: Some("Blacklisted in vehicle history record".to_string()),
+                matched_via: Some("HISTORY_TAG".to_string()),
+            };
+        }
+    } else if let Ok(histories) = cache.read_all_scoped(ResourceName::VehicleHistoryResource, tenant_ctx) {
         for h in histories {
             let Some(inner) = h.inner_content.as_ref() else {
                 continue;
@@ -1548,7 +1741,7 @@ fn check_vehicle_and_alias_blacklist(
             let uid_hit = target_uid.is_some()
                 && inner.get("vehicleUid").and_then(Value::as_str) == target_uid;
             let vid_hit = extract_string_or_int(inner.get("currentVehicleId"))
-                .is_some_and(|v| vids.contains(&normalize_ascii_digits(&v)));
+                .is_some_and(|v| vids.contains(&normalize_ascii_digits(&v).to_ascii_lowercase()));
             let plate_hit = inner
                 .get("currentVehicleNumber")
                 .and_then(Value::as_str)

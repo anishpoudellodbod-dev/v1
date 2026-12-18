@@ -4,8 +4,11 @@ use jsonwebtoken::{
     Header, Validation,
 };
 use narayani_core::Roles;
+use ring::rand::SystemRandom;
+use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA512};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
@@ -255,6 +258,77 @@ fn read_pem_file(file_name: &str) -> Vec<u8> {
 
 static ENCODING_KEY: OnceLock<EncodingKey> = OnceLock::new();
 static DECODING_KEY: OnceLock<DecodingKey> = OnceLock::new();
+static RING_RSA_PAIR: OnceLock<Option<RsaKeyPair>> = OnceLock::new();
+static RING_RNG: OnceLock<SystemRandom> = OnceLock::new();
+
+fn parse_pkcs8_pem(pem_bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(pem_bytes).ok()?;
+    let mut b64 = String::with_capacity(text.len());
+    let mut in_body = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t == "-----BEGIN PRIVATE KEY-----" {
+            in_body = true;
+            continue;
+        }
+        if t == "-----END PRIVATE KEY-----" {
+            break;
+        }
+        if in_body && !t.is_empty() {
+            b64.push_str(t);
+        }
+    }
+    if b64.is_empty() {
+        return None;
+    }
+    base64_decode_simple(&b64)
+}
+
+fn get_ring_rsa_pair() -> Option<&'static RsaKeyPair> {
+    RING_RSA_PAIR
+        .get_or_init(|| {
+            let pem = read_pem_file("private.pem");
+            let der = parse_pkcs8_pem(&pem)?;
+            RsaKeyPair::from_pkcs8(&der).ok()
+        })
+        .as_ref()
+}
+
+fn get_ring_rng() -> &'static SystemRandom {
+    RING_RNG.get_or_init(SystemRandom::new)
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    const URL_TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4 + 2) / 3);
+    let mut chunks = input.chunks_exact(3);
+    for c in &mut chunks {
+        let n = ((c[0] as usize) << 16) | ((c[1] as usize) << 8) | (c[2] as usize);
+        out.push(URL_TABLE[(n >> 18) & 63] as char);
+        out.push(URL_TABLE[(n >> 12) & 63] as char);
+        out.push(URL_TABLE[(n >> 6) & 63] as char);
+        out.push(URL_TABLE[n & 63] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = (*a as usize) << 16;
+            out.push(URL_TABLE[(n >> 18) & 63] as char);
+            out.push(URL_TABLE[(n >> 12) & 63] as char);
+        }
+        [a, b] => {
+            let n = ((*a as usize) << 16) | ((*b as usize) << 8);
+            out.push(URL_TABLE[(n >> 18) & 63] as char);
+            out.push(URL_TABLE[(n >> 12) & 63] as char);
+            out.push(URL_TABLE[(n >> 6) & 63] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+// base64url({"typ":"JWT","alg":"RS512"})
+const RS512_HEADER_B64: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzUxMiJ9";
 
 fn get_encoding_key() -> &'static EncodingKey {
     ENCODING_KEY.get_or_init(|| {
@@ -365,6 +439,32 @@ pub fn create_jwt_with_tenant_routes_and_branch(
             .filter(|b| !b.is_empty()),
     };
 
+    if let Some(rsa_pair) = get_ring_rsa_pair() {
+        if let Ok(payload_bytes) = serde_json::to_vec(&claims) {
+            let payload_b64 = base64url_encode(&payload_bytes);
+            let mut signing_input =
+                String::with_capacity(RS512_HEADER_B64.len() + 1 + payload_b64.len());
+            signing_input.push_str(RS512_HEADER_B64);
+            signing_input.push('.');
+            signing_input.push_str(&payload_b64);
+            let mut sig = vec![0u8; rsa_pair.public().modulus_len()];
+            if rsa_pair
+                .sign(
+                    &RSA_PKCS1_SHA512,
+                    get_ring_rng(),
+                    signing_input.as_bytes(),
+                    &mut sig,
+                )
+                .is_ok()
+            {
+                let sig_b64 = base64url_encode(&sig);
+                signing_input.push('.');
+                signing_input.push_str(&sig_b64);
+                return Ok(signing_input);
+            }
+        }
+    }
+
     encode(&Header::new(Algorithm::RS512), &claims, get_encoding_key())
 }
 
@@ -382,9 +482,14 @@ pub fn create_jwt_with_role(user_id: &str, role: &Roles) -> Result<String, JwtEr
     create_jwt_with_role_and_user_id(user_id, role, None)
 }
 
+const JWT_CACHE_SHARDS: usize = 32;
+const MAX_VERIFIED_JWT_PER_SHARD: usize = 128;
+
+#[repr(align(64))]
+struct JwtCacheShard(RwLock<HashMap<Box<str>, Claims>>);
+
 static JWT_VALIDATION: OnceLock<Validation> = OnceLock::new();
-static VERIFIED_JWT_CACHE: OnceLock<RwLock<HashMap<Box<str>, Claims>>> = OnceLock::new();
-const MAX_VERIFIED_JWT_CACHE: usize = 4096;
+static VERIFIED_JWT_CACHE: OnceLock<[JwtCacheShard; JWT_CACHE_SHARDS]> = OnceLock::new();
 
 fn jwt_validation() -> &'static Validation {
     JWT_VALIDATION.get_or_init(|| {
@@ -394,13 +499,20 @@ fn jwt_validation() -> &'static Validation {
     })
 }
 
-fn verified_jwt_cache() -> &'static RwLock<HashMap<Box<str>, Claims>> {
-    VERIFIED_JWT_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn verified_jwt_shard(token: &str) -> &'static RwLock<HashMap<Box<str>, Claims>> {
+    let shards = VERIFIED_JWT_CACHE.get_or_init(|| {
+        std::array::from_fn(|_| JwtCacheShard(RwLock::new(HashMap::new())))
+    });
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut hasher);
+    let idx = (hasher.finish() as usize) & (JWT_CACHE_SHARDS - 1);
+    &shards[idx].0
 }
 
 pub fn verify_jwt(token: &str) -> Result<Claims, JwtError> {
     let now = Utc::now().timestamp();
-    if let Ok(guard) = verified_jwt_cache().read() {
+    let shard = verified_jwt_shard(token);
+    if let Ok(guard) = shard.read() {
         if let Some(claims) = guard.get(token) {
             if now + 1 < claims.exp {
                 return Ok(claims.clone());
@@ -411,10 +523,10 @@ pub fn verify_jwt(token: &str) -> Result<Claims, JwtError> {
     match decode::<Claims>(token, get_decoding_key(), jwt_validation()) {
         Ok(token_data) => {
             if now + 1 < token_data.claims.exp {
-                if let Ok(mut guard) = verified_jwt_cache().write() {
-                    if guard.len() >= MAX_VERIFIED_JWT_CACHE {
+                if let Ok(mut guard) = shard.write() {
+                    if guard.len() >= MAX_VERIFIED_JWT_PER_SHARD {
                         guard.retain(|_, c| now + 1 < c.exp);
-                        if guard.len() >= MAX_VERIFIED_JWT_CACHE {
+                        if guard.len() >= MAX_VERIFIED_JWT_PER_SHARD {
                             guard.clear();
                         }
                     }

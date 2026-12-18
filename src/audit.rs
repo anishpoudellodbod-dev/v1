@@ -3,7 +3,7 @@ use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::mpsc;
@@ -689,6 +689,7 @@ async fn process_audit_batch(
     active_sink: Option<&AuditTrailDbSink>,
     total_persisted_hint: &AtomicUsize,
     in_flight_writes: &AtomicUsize,
+    mutation_epoch: &AtomicU64,
 ) {
     for entry in batch.iter_mut() {
         prepare_and_sanitize_entry(entry);
@@ -711,10 +712,11 @@ async fn process_audit_batch(
         persist_audit_batch_to_db(sink, batch).await;
         total_persisted_hint.fetch_add(batch.len(), Ordering::AcqRel);
     }
+    mutation_epoch.fetch_add(1, Ordering::AcqRel);
     in_flight_writes.fetch_sub(batch.len(), Ordering::AcqRel);
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditTrailQuery {
     pub category: Option<String>,
@@ -760,7 +762,7 @@ pub struct EntityAuditHistory {
     pub items: Vec<AuditTrailEntry>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditSummaryQuery {
     pub from: Option<String>,
@@ -994,18 +996,34 @@ fn timestamp_in_range(ts: &str, from: Option<&str>, to: Option<&str>) -> bool {
     true
 }
 
+static AUDIT_LOGGER_SEQ: AtomicU64 = AtomicU64::new(1);
+static AUDIT_BYTES_CACHE: OnceLock<
+    crate::http_cache::ShardedBytesCache<(u64, u64, &'static str, String)>,
+> = OnceLock::new();
+
+#[inline]
+fn audit_bytes_cache(
+) -> &'static crate::http_cache::ShardedBytesCache<(u64, u64, &'static str, String)> {
+    AUDIT_BYTES_CACHE.get_or_init(|| {
+        crate::http_cache::ShardedBytesCache::new(512, 32 * 1024 * 1024)
+    })
+}
+
 /// Asynchronous lock-free audit trail logger backed by an unbounded MPSC channel and persistent
 /// `ResourceName::AuditTrailResource` storage.
 pub struct AsyncAuditTrailLogger {
+    store_id: u64,
     tx: mpsc::UnboundedSender<AuditMsg>,
     store: Arc<RwLock<Vec<AuditTrailEntry>>>,
     db: RwLock<Option<Arc<crate::db::Database>>>,
     total_persisted_hint: Arc<AtomicUsize>,
     in_flight_writes: Arc<AtomicUsize>,
+    mutation_epoch: Arc<AtomicU64>,
 }
 
 impl AsyncAuditTrailLogger {
     pub fn spawn() -> Self {
+        let store_id = AUDIT_LOGGER_SEQ.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<AuditMsg>();
         let store = Arc::new(RwLock::new(Vec::new()));
         let worker_store = store.clone();
@@ -1013,6 +1031,8 @@ impl AsyncAuditTrailLogger {
         let worker_total_hint = total_persisted_hint.clone();
         let in_flight_writes = Arc::new(AtomicUsize::new(0));
         let worker_in_flight = in_flight_writes.clone();
+        let mutation_epoch = Arc::new(AtomicU64::new(1));
+        let worker_epoch = mutation_epoch.clone();
 
         std::thread::Builder::new()
             .name("async-audit-trail".to_string())
@@ -1057,6 +1077,7 @@ impl AsyncAuditTrailLogger {
                                 active_sink.as_ref(),
                                 &worker_total_hint,
                                 &worker_in_flight,
+                                &worker_epoch,
                             )
                             .await;
                         }
@@ -1074,11 +1095,13 @@ impl AsyncAuditTrailLogger {
             .expect("Failed to spawn async-audit-trail thread");
 
         Self {
+            store_id,
             tx,
             store,
             db: RwLock::new(None),
             total_persisted_hint,
             in_flight_writes,
+            mutation_epoch,
         }
     }
 
@@ -1136,6 +1159,7 @@ impl AsyncAuditTrailLogger {
                     }
                     seed_audit_24h_from_entries(&merged);
                     *guard = merged;
+                    self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
                 }
 
                 if let Some(ref cache_lock) = cache {
@@ -1163,6 +1187,7 @@ impl AsyncAuditTrailLogger {
             cache,
         })));
         self.flush().await;
+        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Lock-free, non-blocking enqueue onto the background audit worker channel.
@@ -1170,6 +1195,7 @@ impl AsyncAuditTrailLogger {
         if entry.action == AuditAction::Login {
             crate::user_login_index::global_user_login_index().record_audit_login(&entry);
         }
+        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
         self.in_flight_writes.fetch_add(1, Ordering::AcqRel);
         if self.tx.send(AuditMsg::Entry(entry)).is_err() {
             self.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
@@ -1400,11 +1426,11 @@ impl AsyncAuditTrailLogger {
         let branch = non_empty_trimmed(&params.branch);
 
         let mut total_entries = 0usize;
-        let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
-        let mut by_action: BTreeMap<String, usize> = BTreeMap::new();
-        let mut by_outcome: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_category_raw: HashMap<&'static str, usize> = HashMap::new();
+        let mut by_action_raw: HashMap<&'static str, usize> = HashMap::new();
+        let mut by_outcome_raw: HashMap<&'static str, usize> = HashMap::new();
         let mut by_resource: BTreeMap<String, usize> = BTreeMap::new();
-        let mut latest_timestamp: Option<String> = None;
+        let mut latest_ts: Option<&str> = None;
 
         let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
         for entry in guard.iter() {
@@ -1422,20 +1448,33 @@ impl AsyncAuditTrailLogger {
                 continue;
             }
             total_entries += 1;
-            *by_category
-                .entry(entry.category.as_str().to_string())
-                .or_insert(0) += 1;
-            *by_action
-                .entry(entry.action.as_str().to_string())
-                .or_insert(0) += 1;
-            *by_outcome
-                .entry(entry.outcome.as_str().to_string())
-                .or_insert(0) += 1;
+            *by_category_raw.entry(entry.category.as_str()).or_insert(0) += 1;
+            *by_action_raw.entry(entry.action.as_str()).or_insert(0) += 1;
+            *by_outcome_raw.entry(entry.outcome.as_str()).or_insert(0) += 1;
             if let Some(ref res) = entry.resource_name {
-                *by_resource.entry(res.clone()).or_insert(0) += 1;
+                if let Some(cnt) = by_resource.get_mut(res.as_str()) {
+                    *cnt += 1;
+                } else {
+                    by_resource.insert(res.clone(), 1);
+                }
             }
-            latest_timestamp = Some(entry.timestamp.clone());
+            latest_ts = Some(entry.timestamp.as_str());
         }
+        let latest_timestamp = latest_ts.map(str::to_string);
+        drop(guard);
+
+        let by_category: BTreeMap<String, usize> = by_category_raw
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let by_action: BTreeMap<String, usize> = by_action_raw
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let by_outcome: BTreeMap<String, usize> = by_outcome_raw
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
 
         AuditTrailSummary {
             total_entries,
@@ -1625,11 +1664,39 @@ pub fn record_http_audit_async(ev: HttpAuditEvent<'_>) {
 
 /// `GET /api/v1/audit` — Admin-only structured query over the audit trail (newest first).
 pub async fn get_audit_trail(query: web::Query<AuditTrailQuery>) -> HttpResponse {
-    match global_audit_logger()
-        .query_async(&query.into_inner())
-        .await
-    {
-        Ok(page) => HttpResponse::Ok().json(page),
+    let q = query.into_inner();
+    let logger = global_audit_logger();
+    let store_id = logger.store_id;
+    let in_flight_before = logger.in_flight_writes.load(Ordering::Acquire);
+    let epoch_before = logger.mutation_epoch.load(Ordering::Acquire);
+    let q_key = serde_json::to_string(&q).unwrap_or_default();
+    if in_flight_before == 0 {
+        if let Some(hit) =
+            audit_bytes_cache().get(&(store_id, epoch_before, "audit", q_key.clone()))
+        {
+            if let Some(bytes) = hit.bytes {
+                return HttpResponse::Ok().content_type("application/json").body(bytes);
+            }
+        }
+    }
+    match logger.query_async(&q).await {
+        Ok(page) => {
+            let bytes =
+                actix_web::web::Bytes::from(serde_json::to_vec(&page).unwrap_or_default());
+            let epoch_after = logger.mutation_epoch.load(Ordering::Acquire);
+            let in_flight_after = logger.in_flight_writes.load(Ordering::Acquire);
+            if in_flight_before == 0 && in_flight_after == 0 && epoch_before == epoch_after {
+                audit_bytes_cache().insert(
+                    (store_id, epoch_before, "audit", q_key),
+                    crate::http_cache::CachedHttpBytes {
+                        etag: String::new(),
+                        bytes: Some(bytes.clone()),
+                        count: 0,
+                    },
+                );
+            }
+            HttpResponse::Ok().content_type("application/json").body(bytes)
+        }
         Err(msg) => HttpResponse::BadRequest().json(serde_json::json!({
             "success": false,
             "message": msg
@@ -1666,10 +1733,36 @@ pub async fn get_entity_audit_history(
 
 /// `GET /api/v1/audit/summary` — Admin-only aggregate counts across the audit trail.
 pub async fn get_audit_summary(query: web::Query<AuditSummaryQuery>) -> HttpResponse {
-    let summary = global_audit_logger()
-        .summarize_async(&query.into_inner())
-        .await;
-    HttpResponse::Ok().json(summary)
+    let q = query.into_inner();
+    let logger = global_audit_logger();
+    let store_id = logger.store_id;
+    let in_flight_before = logger.in_flight_writes.load(Ordering::Acquire);
+    let epoch_before = logger.mutation_epoch.load(Ordering::Acquire);
+    let q_key = serde_json::to_string(&q).unwrap_or_default();
+    if in_flight_before == 0 {
+        if let Some(hit) =
+            audit_bytes_cache().get(&(store_id, epoch_before, "audit/summary", q_key.clone()))
+        {
+            if let Some(bytes) = hit.bytes {
+                return HttpResponse::Ok().content_type("application/json").body(bytes);
+            }
+        }
+    }
+    let summary = logger.summarize_async(&q).await;
+    let bytes = actix_web::web::Bytes::from(serde_json::to_vec(&summary).unwrap_or_default());
+    let epoch_after = logger.mutation_epoch.load(Ordering::Acquire);
+    let in_flight_after = logger.in_flight_writes.load(Ordering::Acquire);
+    if in_flight_before == 0 && in_flight_after == 0 && epoch_before == epoch_after {
+        audit_bytes_cache().insert(
+            (store_id, epoch_before, "audit/summary", q_key),
+            crate::http_cache::CachedHttpBytes {
+                etag: String::new(),
+                bytes: Some(bytes.clone()),
+                count: 0,
+            },
+        );
+    }
+    HttpResponse::Ok().content_type("application/json").body(bytes)
 }
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {

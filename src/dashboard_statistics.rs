@@ -173,6 +173,18 @@ pub(crate) fn get_or_compute_dashboard_statistics_cached(
     stats
 }
 
+static DASHBOARD_STATS_BYTES_CACHE: std::sync::OnceLock<
+    crate::http_cache::ShardedBytesCache<(u64, String)>,
+> = std::sync::OnceLock::new();
+
+#[inline]
+fn dashboard_stats_bytes_cache(
+) -> &'static crate::http_cache::ShardedBytesCache<(u64, String)> {
+    DASHBOARD_STATS_BYTES_CACHE.get_or_init(|| {
+        crate::http_cache::ShardedBytesCache::new(512, 32 * 1024 * 1024)
+    })
+}
+
 pub async fn get_dashboard_statistics(
     query: web::Query<DashboardQuery>,
     req: actix_web::HttpRequest,
@@ -181,6 +193,7 @@ pub async fn get_dashboard_statistics(
     let q = query.into_inner();
     if let Some(db_vehicles) = try_get_cached_db_vehicles(&s_data) {
         let cache = s_data.cache.read().await;
+        let instance_id = cache.instance_id();
         let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
             &req,
             &cache,
@@ -189,6 +202,11 @@ pub async fn get_dashboard_statistics(
         let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, "");
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
+        }
+        if let Some(hit) = dashboard_stats_bytes_cache().get(&(instance_id, etag.clone())) {
+            if let Some(bytes) = hit.bytes {
+                return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+            }
         }
         let stats = get_or_compute_dashboard_statistics_cached(
             &q,
@@ -197,11 +215,22 @@ pub async fn get_dashboard_statistics(
             current_date(),
             &tenant_ctx,
         );
-        return crate::http_cache::json_response_with_etag(&req, &etag, &stats);
+        drop(cache);
+        let cached = dashboard_stats_bytes_cache().insert_json(
+            (instance_id, etag.clone()),
+            etag.clone(),
+            &stats,
+        );
+        return crate::http_cache::bytes_response_with_etag(
+            &req,
+            &etag,
+            cached.bytes.unwrap_or_default(),
+        );
     }
 
     {
         let cache = s_data.cache.read().await;
+        let instance_id = cache.instance_id();
         let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
             &req,
             &cache,
@@ -211,10 +240,16 @@ pub async fn get_dashboard_statistics(
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
         }
+        if let Some(hit) = dashboard_stats_bytes_cache().get(&(instance_id, etag.clone())) {
+            if let Some(bytes) = hit.bytes {
+                return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+            }
+        }
     }
 
     let db_vehicles = get_cached_db_vehicles(&s_data).await;
     let cache = s_data.cache.read().await;
+    let instance_id = cache.instance_id();
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
         &req,
         &cache,
@@ -228,7 +263,13 @@ pub async fn get_dashboard_statistics(
         current_date(),
         &tenant_ctx,
     );
-    crate::http_cache::json_response_with_etag(&req, &etag, &stats)
+    drop(cache);
+    let cached = dashboard_stats_bytes_cache().insert_json(
+        (instance_id, etag.clone()),
+        etag.clone(),
+        &stats,
+    );
+    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
 pub async fn get_dashboard_statistics_by_fy(
@@ -249,6 +290,7 @@ pub async fn get_dashboard_statistics_by_fy(
 
     if let Some(db_vehicles) = try_get_cached_db_vehicles(&s_data) {
         let cache = s_data.cache.read().await;
+        let instance_id = cache.instance_id();
         let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
             &req,
             &cache,
@@ -257,6 +299,11 @@ pub async fn get_dashboard_statistics_by_fy(
         let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, &path_tag);
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
+        }
+        if let Some(hit) = dashboard_stats_bytes_cache().get(&(instance_id, etag.clone())) {
+            if let Some(bytes) = hit.bytes {
+                return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+            }
         }
         let stats = get_or_compute_dashboard_statistics_cached(
             &effective_query,
@@ -265,11 +312,22 @@ pub async fn get_dashboard_statistics_by_fy(
             current_date(),
             &tenant_ctx,
         );
-        return crate::http_cache::json_response_with_etag(&req, &etag, &stats);
+        drop(cache);
+        let cached = dashboard_stats_bytes_cache().insert_json(
+            (instance_id, etag.clone()),
+            etag.clone(),
+            &stats,
+        );
+        return crate::http_cache::bytes_response_with_etag(
+            &req,
+            &etag,
+            cached.bytes.unwrap_or_default(),
+        );
     }
 
     {
         let cache = s_data.cache.read().await;
+        let instance_id = cache.instance_id();
         let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
             &req,
             &cache,
@@ -279,10 +337,16 @@ pub async fn get_dashboard_statistics_by_fy(
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
         }
+        if let Some(hit) = dashboard_stats_bytes_cache().get(&(instance_id, etag.clone())) {
+            if let Some(bytes) = hit.bytes {
+                return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+            }
+        }
     }
 
     let db_vehicles = get_cached_db_vehicles(&s_data).await;
     let cache = s_data.cache.read().await;
+    let instance_id = cache.instance_id();
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
         &req,
         &cache,
@@ -296,7 +360,13 @@ pub async fn get_dashboard_statistics_by_fy(
         current_date(),
         &tenant_ctx,
     );
-    crate::http_cache::json_response_with_etag(&req, &etag, &stats)
+    drop(cache);
+    let cached = dashboard_stats_bytes_cache().insert_json(
+        (instance_id, etag.clone()),
+        etag.clone(),
+        &stats,
+    );
+    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
 #[cfg(test)]

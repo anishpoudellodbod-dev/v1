@@ -609,16 +609,15 @@ async fn setup_offline_server(
     (s_data, tmp_dir)
 }
 
-macro_rules! init_all_routes_service {
+macro_rules! build_all_routes_app {
     ($s_data:expr, $upload_cfg:expr) => {{
         let sa = Roles::SuperAdmin;
         let all_staff = &[Roles::User, Roles::Admin, Roles::Operator, Roles::SuperAdmin];
         let admin_op = &[Roles::Admin, Roles::Operator, Roles::SuperAdmin];
-        web_test::init_service(
-            App::new()
-                .app_data($s_data.clone())
-                .app_data(web::Data::new($upload_cfg.clone()))
-                .route("/", web::get().to(crate::server_routes))
+        App::new()
+            .app_data($s_data.clone())
+            .app_data(web::Data::new($upload_cfg.clone()))
+            .route("/", web::get().to(crate::server_routes))
                 .service(
                     web::scope("/api/v1/auth")
                         .route("/login", web::post().to(login::login))
@@ -824,10 +823,14 @@ macro_rules! init_all_routes_service {
                             "/read_all/VehicleTypes",
                             web::get().to(tqms_integration::read_all_vehicle_types),
                         )
-                        .route("/read/{resource_name}/{id}", web::get().to(actions::read)),
-                ),
-        )
-        .await
+                    .route("/read/{resource_name}/{id}", web::get().to(actions::read)),
+            )
+    }};
+}
+
+macro_rules! init_all_routes_service {
+    ($s_data:expr, $upload_cfg:expr) => {{
+        web_test::init_service(build_all_routes_app!($s_data, $upload_cfg)).await
     }};
 }
 
@@ -2836,5 +2839,849 @@ async fn perf_production_scale_read_write_sla() {
         );
     }
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(target_os = "linux")]
+mod cpu_profiler {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const MAX_SAMPLES: usize = 262_144;
+    static SAMPLE_PCS: [AtomicUsize; MAX_SAMPLES] = [const { AtomicUsize::new(0) }; MAX_SAMPLES];
+    static SAMPLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(target_arch = "x86_64")]
+    extern "C" fn sigprof_handler(
+        _sig: libc::c_int,
+        _info: *mut libc::siginfo_t,
+        uctx: *mut libc::c_void,
+    ) {
+        if !ACTIVE.load(Ordering::Relaxed) || uctx.is_null() {
+            return;
+        }
+        unsafe {
+            let uc = &*(uctx as *const libc::ucontext_t);
+            let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
+            let idx = SAMPLE_COUNT.fetch_add(1, Ordering::Relaxed);
+            if idx < MAX_SAMPLES {
+                SAMPLE_PCS[idx].store(rip, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    extern "C" fn sigprof_handler(
+        _sig: libc::c_int,
+        _info: *mut libc::siginfo_t,
+        _uctx: *mut libc::c_void,
+    ) {
+    }
+
+    pub struct CpuProfilerGuard {
+        active: bool,
+    }
+
+    pub fn start() -> CpuProfilerGuard {
+        SAMPLE_COUNT.store(0, Ordering::SeqCst);
+        ACTIVE.store(true, Ordering::SeqCst);
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = sigprof_handler as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            libc::sigaction(libc::SIGPROF, &sa, std::ptr::null_mut());
+
+            let timer = libc::itimerval {
+                it_interval: libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 1_003,
+                },
+                it_value: libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 1_003,
+                },
+            };
+            libc::setitimer(libc::ITIMER_PROF, &timer, std::ptr::null_mut());
+        }
+        CpuProfilerGuard { active: true }
+    }
+
+    fn elf_is_et_dyn(exe_path: &std::path::Path) -> bool {
+        let Ok(bytes) = std::fs::read(exe_path) else {
+            return true;
+        };
+        if bytes.len() >= 18 && &bytes[0..4] == b"\x7fELF" {
+            let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+            return e_type == 3;
+        }
+        true
+    }
+
+    fn read_self_binary_ranges(exe_path: &str) -> (usize, Vec<(usize, usize)>) {
+        let mut base_bias = usize::MAX;
+        let mut ranges = Vec::new();
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+            return (0, ranges);
+        };
+        let exe_short = exe_path.trim_end_matches(" (deleted)");
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(addr_range) = parts.next() else {
+                continue;
+            };
+            let Some(perms) = parts.next() else {
+                continue;
+            };
+            let Some(offset_hex) = parts.next() else {
+                continue;
+            };
+            let _dev = parts.next();
+            let _inode = parts.next();
+            let path = parts.collect::<Vec<_>>().join(" ");
+            if path != exe_short && !path.starts_with(exe_short) {
+                continue;
+            }
+            let Some((s_hex, e_hex)) = addr_range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end), Ok(offset)) = (
+                usize::from_str_radix(s_hex, 16),
+                usize::from_str_radix(e_hex, 16),
+                usize::from_str_radix(offset_hex, 16),
+            ) else {
+                continue;
+            };
+            if offset == 0 && start < base_bias {
+                base_bias = start;
+            }
+            if perms.contains('x') {
+                ranges.push((start, end));
+            }
+        }
+        if base_bias == usize::MAX {
+            base_bias = 0;
+        }
+        (base_bias, ranges)
+    }
+
+    impl CpuProfilerGuard {
+        pub fn stop_and_report(mut self, title: &str) {
+            self.stop_inner();
+            self.print_report(title);
+        }
+
+        fn stop_inner(&mut self) {
+            if !self.active {
+                return;
+            }
+            self.active = false;
+            ACTIVE.store(false, Ordering::SeqCst);
+            unsafe {
+                let zero: libc::itimerval = std::mem::zeroed();
+                libc::setitimer(libc::ITIMER_PROF, &zero, std::ptr::null_mut());
+            }
+        }
+
+        fn print_report(&self, title: &str) {
+            let raw_total = SAMPLE_COUNT.load(Ordering::SeqCst);
+            let total = raw_total.min(MAX_SAMPLES);
+            if total == 0 {
+                println!("[PROFILE][{title}] 0 SIGPROF samples collected");
+                return;
+            }
+
+            let Ok(exe_buf) = std::fs::read_link("/proc/self/exe") else {
+                println!("[PROFILE][{title}] collected {total} samples (failed to read /proc/self/exe)");
+                return;
+            };
+            let exe_str = exe_buf.to_string_lossy().trim_end_matches(" (deleted)").to_string();
+            let is_pie = elf_is_et_dyn(std::path::Path::new(&exe_str));
+            let (base_bias, exec_ranges) = read_self_binary_ranges(&exe_str);
+
+            let mut external_samples = 0usize;
+            let mut pc_counts: HashMap<usize, usize> = HashMap::new();
+            for i in 0..total {
+                let rip = SAMPLE_PCS[i].load(Ordering::Relaxed);
+                let in_self = exec_ranges
+                    .iter()
+                    .any(|&(start, end)| rip >= start && rip < end);
+                if in_self {
+                    let elf_addr = if is_pie { rip.saturating_sub(base_bias) } else { rip };
+                    *pc_counts.entry(elf_addr).or_insert(0) += 1;
+                } else {
+                    external_samples += 1;
+                }
+            }
+
+            let unique_addrs: Vec<usize> = pc_counts.keys().copied().collect();
+            let mut fn_counts: HashMap<(String, String), usize> = HashMap::new();
+
+            if !unique_addrs.is_empty() {
+                if let Ok(mut child) = Command::new("addr2line")
+                    .args(["-f", "-C", "-e", &exe_str])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let mut batch = String::with_capacity(unique_addrs.len() * 20);
+                        for addr in &unique_addrs {
+                            batch.push_str(&format!("0x{addr:x}\n"));
+                        }
+                        let _ = stdin.write_all(batch.as_bytes());
+                    }
+                    if let Ok(output) = child.wait_with_output() {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        let lines: Vec<&str> = stdout.lines().collect();
+                        for (idx, addr) in unique_addrs.iter().enumerate() {
+                            let count = pc_counts[addr];
+                            let func = lines.get(idx * 2).copied().unwrap_or("??").trim();
+                            let loc = lines.get(idx * 2 + 1).copied().unwrap_or("??:0").trim();
+                            let clean_func = func
+                                .rsplit_once("::h")
+                                .filter(|(_, h)| {
+                                    h.len() == 16 && h.chars().all(|c| c.is_ascii_hexdigit())
+                                })
+                                .map(|(prefix, _)| prefix)
+                                .unwrap_or(func)
+                                .to_string();
+                            let short_loc = if let Some((_, tail)) = loc.rsplit_once("/billing/v1/") {
+                                tail.to_string()
+                            } else if let Some((_, tail)) = loc.rsplit_once("/src/") {
+                                format!("src/{tail}")
+                            } else {
+                                loc.to_string()
+                            };
+                            *fn_counts.entry((clean_func, short_loc)).or_insert(0) += count;
+                        }
+                    }
+                }
+            }
+
+            if external_samples > 0 {
+                *fn_counts
+                    .entry((
+                        "[external / libc / tokio / malloc]".to_string(),
+                        "system".to_string(),
+                    ))
+                    .or_insert(0) += external_samples;
+            }
+
+            let mut by_func: HashMap<String, (usize, String)> = HashMap::new();
+            for ((func, loc), cnt) in fn_counts {
+                let entry = by_func.entry(func).or_insert((0, loc.clone()));
+                entry.0 += cnt;
+            }
+            let mut ranked: Vec<(String, usize, String)> = by_func
+                .into_iter()
+                .map(|(func, (cnt, loc))| (func, cnt, loc))
+                .collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1));
+
+            println!(
+                "[PROFILE][{title}] total_samples={total} (raw={raw_total}) self_pcs={} external={}",
+                total - external_samples,
+                external_samples
+            );
+            for (rank, (func, cnt, loc)) in ranked.into_iter().take(25).enumerate() {
+                let pct = (cnt as f64) * 100.0 / (total as f64);
+                let trunc_func = if func.len() > 88 {
+                    format!("{}...", &func[..85])
+                } else {
+                    func
+                };
+                println!(
+                    "[PROFILE][{title}] #{:<2} {:>6.2}% ({:>5} samples) | {:<88} | {}",
+                    rank + 1,
+                    pct,
+                    cnt,
+                    trunc_func,
+                    loc
+                );
+            }
+        }
+    }
+
+    impl Drop for CpuProfilerGuard {
+        fn drop(&mut self) {
+            self.stop_inner();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn perf_profiler_latency_and_throughput_benchmark() {
+    let mut db_state = build_realistic_mock_state(3_000, 600, 10_000, 800);
+    for i in 1..=10_500i32 {
+        let day = ((i / 380) % 28) + 1;
+        let hour = (i / 60) % 24;
+        let min = i % 60;
+        let entry = audit::AuditTrailEntry {
+            schema_version: audit::AUDIT_SCHEMA_VERSION,
+            audit_id: format!("AUD-PROF-{i}"),
+            timestamp: format!("2026-11-{day:02}T{hour:02}:{min:02}:00Z"),
+            category: if i % 3 == 0 {
+                audit::AuditCategory::Billing
+            } else {
+                audit::AuditCategory::Resource
+            },
+            action: audit::AuditAction::Update,
+            outcome: audit::AuditOutcome::Success,
+            status_code: 200,
+            resource_name: Some("VehicleResource".to_string()),
+            resource_id: Some(format!("{}", (i % 3_000) + 1)),
+            actor: audit::AuditActor {
+                email: Some("admin@narayani.test".to_string()),
+                user_id: Some(2),
+                role: Some("Admin".to_string()),
+                branch: Some("Loadboard sthaniya".to_string()),
+                ip_address: Some("10.0.0.1".to_string()),
+                user_agent: Some("ProfilerBench/1.0".to_string()),
+            },
+            request: audit::AuditRequestContext::default(),
+            summary: format!("Profiler audit {i}"),
+            before_state: None,
+            after_state: None,
+            changes: Vec::new(),
+            metadata: None,
+        };
+        db_state.seed(
+            ResourceName::AuditTrailResource,
+            DatabaseResource {
+                id: Some(i),
+                resource_name: Some(ResourceName::AuditTrailResource),
+                inner_content: Some(serde_json::to_value(&entry).unwrap()),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+    }
+
+    let (s_data, _) = create_offline_mock_server_data_with_state(db_state).await;
+    {
+        let mut cache = s_data.cache.write().await;
+        cache.load_from_db_runtime(&s_data.db).await;
+        cache.ensure_reports_fresh();
+    }
+    permissions::hydrate_role_policies(&s_data).await;
+    audit::init_persistent_audit_trail(s_data.db.clone(), Some(s_data.cache.clone())).await;
+
+    let seq = PERF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "narayani_prof_bench_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let upload_cfg = FileUploadConfig::new(&tmp_dir);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind profiler http server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}");
+
+    let s_srv = s_data.clone();
+    let cfg_srv = upload_cfg.clone();
+    let server = actix_web::HttpServer::new(move || build_all_routes_app!(s_srv, cfg_srv))
+        .workers(4)
+        .listen(listener)
+        .expect("listen")
+        .run();
+    let srv_handle = server.handle();
+    let srv_task = tokio::spawn(server);
+
+    let sa_tok = auth::create_jwt_with_tenant_context(
+        "superadmin@narayani.test",
+        &Roles::SuperAdmin,
+        Some(1),
+        Some("SuperAdmin".to_string()),
+        Some("all".to_string()),
+        None,
+    )
+    .unwrap();
+    let admin_tok = auth::create_jwt_with_tenant_context(
+        "user2@narayani.test",
+        &Roles::Admin,
+        Some(2),
+        Some("Admin".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+    )
+    .unwrap();
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(32)
+        .build()
+        .expect("reqwest client");
+
+    // Helper for HTTP calls + latency stats
+    let mut single_metrics: BTreeMap<&'static str, Vec<u128>> = BTreeMap::new();
+    let single_start = Instant::now();
+
+    macro_rules! bench_http {
+        ($label:expr, $method:expr, $path:expr, $tok_opt:expr, $body_opt:expr, $iters:expr) => {{
+            let tok_opt: Option<&str> = $tok_opt;
+            let body_opt: Option<Value> = $body_opt;
+            let url = format!("{base_url}{}", $path);
+            // Warmup request
+            let mut warm_req = client.request($method, &url);
+            if let Some(t) = tok_opt {
+                warm_req = warm_req.bearer_auth(t);
+            }
+            if let Some(ref b) = body_opt {
+                warm_req = warm_req.json(b);
+            }
+            let warm_resp = warm_req.send().await.expect("warm req");
+            assert!(
+                warm_resp.status().is_success(),
+                "Warm {} {} -> {}",
+                $method,
+                $path,
+                warm_resp.status()
+            );
+
+            for _ in 0..$iters {
+                let t0 = Instant::now();
+                let mut r = client.request($method, &url);
+                if let Some(t) = tok_opt {
+                    r = r.bearer_auth(t);
+                }
+                if let Some(ref b) = body_opt {
+                    r = r.json(b);
+                }
+                let resp = r.send().await.expect("bench req");
+                let status = resp.status();
+                let _bytes = resp.bytes().await.expect("bench body");
+                let ns = t0.elapsed().as_nanos();
+                assert!(
+                    status.is_success(),
+                    "{} {} -> {}",
+                    $method,
+                    $path,
+                    status
+                );
+                record_sample(&mut single_metrics, $label, ns);
+            }
+        }};
+    }
+
+    // 1. Single-client action-log hot routes latency (over real HTTP TCP keep-alive)
+    bench_http!(
+        "POST /api/v1/auth/login",
+        reqwest::Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "email": "user2@narayani.test", "password": "Password@123" })),
+        25
+    );
+    bench_http!(
+        "GET /api/v1/read/PermissionResource/all",
+        reqwest::Method::GET,
+        "/api/v1/read/PermissionResource/all",
+        Some(sa_tok.as_str()),
+        None,
+        25
+    );
+    bench_http!(
+        "GET /api/v1/read/UserResource/all",
+        reqwest::Method::GET,
+        "/api/v1/read/UserResource/all",
+        Some(admin_tok.as_str()),
+        None,
+        25
+    );
+    bench_http!(
+        "GET /api/v1/read/VehicleResource/all",
+        reqwest::Method::GET,
+        "/api/v1/read/VehicleResource/all",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/read/BillResource/all",
+        reqwest::Method::GET,
+        "/api/v1/read/BillResource/all",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/search/VehicleResource/Num",
+        reqwest::Method::GET,
+        "/api/v1/search/VehicleResource/VehicleNumber/NA-01-KHA-1000/20",
+        Some(admin_tok.as_str()),
+        None,
+        25
+    );
+    bench_http!(
+        "GET /api/v1/bootstrap",
+        reqwest::Method::GET,
+        "/api/v1/bootstrap",
+        Some(admin_tok.as_str()),
+        None,
+        25
+    );
+    bench_http!(
+        "GET /api/v1/dashboard/overview",
+        reqwest::Method::GET,
+        "/api/v1/dashboard/overview?fiscalYear=2083/84",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/dashboard/statistics",
+        reqwest::Method::GET,
+        "/api/v1/dashboard/statistics?fiscalYear=2083/84",
+        Some(admin_tok.as_str()),
+        None,
+        25
+    );
+    bench_http!(
+        "GET /api/v1/members/counts",
+        reqwest::Method::GET,
+        "/api/v1/members/counts?fiscalYear=2083/84",
+        Some(admin_tok.as_str()),
+        None,
+        25
+    );
+    bench_http!(
+        "GET /api/v1/members/list?tab=all",
+        reqwest::Method::GET,
+        "/api/v1/members/list?tab=all&fiscalYear=2083/84&page=1&pageSize=20",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/members",
+        reqwest::Method::GET,
+        "/api/v1/members?fiscal_year=2083/84",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/bills/list",
+        reqwest::Method::GET,
+        "/api/v1/bills/list?page=1&pageSize=20",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/bills/by-vehicle",
+        reqwest::Method::GET,
+        "/api/v1/bills/by-vehicle?vehicleNumber=NA-01-KHA-1000",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/vehicles/list",
+        reqwest::Method::GET,
+        "/api/v1/vehicles/list?page=1&pageSize=25",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/vehicles/owners",
+        reqwest::Method::GET,
+        "/api/v1/vehicles/owners?page=1&pageSize=25",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/vehicles/compliance/arrears",
+        reqwest::Method::GET,
+        "/api/v1/vehicles/compliance/arrears?view=membership&page=1&pageSize=25",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "POST /api/v1/reports/mahasang",
+        reqwest::Method::POST,
+        "/api/v1/reports/mahasang",
+        Some(admin_tok.as_str()),
+        Some(json!({ "fiscalYear": "2083/84", "page": 1, "pageSize": 25 })),
+        15
+    );
+    bench_http!(
+        "GET /api/v1/reports/member-tx/{k}",
+        reqwest::Method::GET,
+        "/api/v1/reports/member-transactions/NA-01-KHA-1000",
+        Some(admin_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "POST /api/v1/tqms/search",
+        reqwest::Method::POST,
+        "/api/v1/tqms/search",
+        Some(admin_tok.as_str()),
+        Some(json!({ "page": 1, "page_size": 20, "vehicle_number": "NA-01-KHA-1000" })),
+        15
+    );
+    bench_http!(
+        "GET /api/v1/audit/summary",
+        reqwest::Method::GET,
+        "/api/v1/audit/summary",
+        Some(sa_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/audit (offset=10000)",
+        reqwest::Method::GET,
+        "/api/v1/audit?offset=10000&limit=20",
+        Some(sa_tok.as_str()),
+        None,
+        15
+    );
+    bench_http!(
+        "GET /api/v1/users/list",
+        reqwest::Method::GET,
+        "/api/v1/users/list?page=1&pageSize=20",
+        Some(admin_tok.as_str()),
+        None,
+        25
+    );
+
+    print_perf_report(
+        "http-single-client-reads",
+        &single_metrics,
+        single_start.elapsed().as_nanos(),
+    );
+
+    // 2. Concurrent multi-worker throughput benchmark + SIGPROF CPU profiling (Read-heavy + Auth mix)
+    #[cfg(target_os = "linux")]
+    let read_prof = cpu_profiler::start();
+
+    for concurrency in [1usize, 4, 8] {
+        let dur = std::time::Duration::from_millis(1200);
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::with_capacity(concurrency);
+        let t_phase = Instant::now();
+        for worker_idx in 0..concurrency {
+            let cli = client.clone();
+            let base = base_url.clone();
+            let admin_t = admin_tok.clone();
+            let sa_t = sa_tok.clone();
+            let stop = Arc::clone(&stop_flag);
+            handles.push(tokio::spawn(async move {
+                let mut lat_us: Vec<u128> = Vec::with_capacity(4096);
+                let mut req_idx = worker_idx;
+                while !stop.load(Ordering::Relaxed) {
+                    let t0 = Instant::now();
+                    let resp = match req_idx % 12 {
+                        0 | 1 => {
+                            cli.get(format!(
+                                "{base}/api/v1/search/VehicleResource/VehicleNumber/NA-01-KHA-1000/20"
+                            ))
+                            .bearer_auth(&admin_t)
+                            .send()
+                            .await
+                        }
+                        2 => {
+                            cli.post(format!("{base}/api/v1/auth/login"))
+                                .json(&json!({ "email": "user2@narayani.test", "password": "Password@123" }))
+                                .send()
+                                .await
+                        }
+                        3 => {
+                            cli.get(format!("{base}/api/v1/read/PermissionResource/all"))
+                                .bearer_auth(&sa_t)
+                                .send()
+                                .await
+                        }
+                        4 => {
+                            cli.get(format!("{base}/api/v1/bills/by-vehicle?vehicleNumber=NA-01-KHA-1000"))
+                                .bearer_auth(&admin_t)
+                                .send()
+                                .await
+                        }
+                        5 => {
+                            cli.get(format!("{base}/api/v1/vehicles/list?page=1&pageSize=25"))
+                                .bearer_auth(&admin_t)
+                                .send()
+                            .await
+                        }
+                        6 => {
+                            cli.get(format!("{base}/api/v1/members/list?tab=all&fiscalYear=2083/84&page=1&pageSize=20"))
+                                .bearer_auth(&admin_t)
+                                .send()
+                                .await
+                        }
+                        7 => {
+                            cli.get(format!("{base}/api/v1/dashboard/overview?fiscalYear=2083/84"))
+                                .bearer_auth(&admin_t)
+                                .send()
+                                .await
+                        }
+                        8 => {
+                            cli.post(format!("{base}/api/v1/reports/mahasang"))
+                                .bearer_auth(&admin_t)
+                                .json(&json!({ "fiscalYear": "2083/84", "page": 1, "pageSize": 25 }))
+                                .send()
+                                .await
+                        }
+                        9 => {
+                            cli.post(format!("{base}/api/v1/tqms/search"))
+                                .bearer_auth(&admin_t)
+                                .json(&json!({ "page": 1, "page_size": 20, "vehicle_number": "NA-01-KHA-1000" }))
+                                .send()
+                                .await
+                        }
+                        10 => {
+                            cli.get(format!("{base}/api/v1/audit/summary"))
+                                .bearer_auth(&sa_t)
+                                .send()
+                                .await
+                        }
+                        _ => {
+                            cli.get(format!("{base}/api/v1/bootstrap"))
+                                .bearer_auth(&admin_t)
+                                .send()
+                                .await
+                        }
+                    };
+                    let r = resp.expect("concurrent req");
+                    let st = r.status();
+                    let _ = r.bytes().await.expect("concurrent body");
+                    assert!(st.is_success(), "concurrent status {st} on mix {}", req_idx % 12);
+                    lat_us.push(t0.elapsed().as_micros());
+                    req_idx += 1;
+                }
+                lat_us
+            }));
+        }
+        tokio::time::sleep(dur).await;
+        stop_flag.store(true, Ordering::Relaxed);
+        let mut all_lats: Vec<u128> = Vec::new();
+        for h in handles {
+            all_lats.extend(h.await.expect("worker join"));
+        }
+        let elapsed_s = t_phase.elapsed().as_secs_f64();
+        all_lats.sort_unstable();
+        let n = all_lats.len();
+        let rps = (n as f64) / elapsed_s.max(1e-6);
+        let avg_us = (all_lats.iter().sum::<u128>() as f64) / (n.max(1) as f64);
+        let p50_us = all_lats.get(n / 2).copied().unwrap_or(0) as f64;
+        let p95_us = all_lats.get(((n * 95) / 100).min(n.saturating_sub(1))).copied().unwrap_or(0) as f64;
+        let p99_us = all_lats.get(((n * 99) / 100).min(n.saturating_sub(1))).copied().unwrap_or(0) as f64;
+        println!(
+            "[THROUGHPUT][concurrent-hot-mix] workers={concurrency:<2} reqs={n:<6} secs={elapsed_s:.2} rps={rps:>8.1} avg={avg_us:>7.1}us p50={p50_us:>7.1}us p95={p95_us:>7.1}us p99={p99_us:>7.1}us"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    read_prof.stop_and_report("read-and-auth-hot-mix");
+
+    // 3. Write hot paths (bills/create + VehicleResource update) with SIGPROF CPU profiling
+    #[cfg(target_os = "linux")]
+    let write_prof = cpu_profiler::start();
+    let mut write_metrics: BTreeMap<&'static str, Vec<u128>> = BTreeMap::new();
+    let write_start = Instant::now();
+
+    for iter in 0..8usize {
+        let w_idx = 27 + iter * 6;
+        let w_vid = 36000 + w_idx as i32;
+        let w_db_id = 1000 + w_idx as i32;
+        let w_plate = format!("NA-{:02}-KHA-{:04}", (w_idx % 9) + 1, 1000 + w_idx);
+
+        let t0 = Instant::now();
+        let v_upd = client
+            .put(format!("{base_url}/api/v1/update/VehicleResource/{w_db_id}"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "resource_name": "VehicleResource",
+                "sanghBranch": "Loadboard sthaniya",
+                "inner_content": {
+                    "VehicleId": w_vid,
+                    "VehicleNumber": w_plate,
+                    "NormalizedVehicleNumber": w_plate,
+                    "VehicleType": "Truck 10 wheeler 17 ton",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "isBlacklisted": false,
+                    "Registration": { "Status": "ACTIVE" },
+                    "Owners": [{
+                        "Name": format!("Updated Owner {iter}"),
+                        "Phone": "9841000001",
+                        "Address": "Birgunj, Parsa",
+                        "OwnerId": 500 + (w_idx % 45),
+                        "Type": "INDIVIDUAL",
+                        "SanghBranch": "Loadboard sthaniya"
+                    }],
+                    "metadata": { "tags": [], "isDisplaced": false }
+                }
+            }))
+            .send()
+            .await
+            .expect("update vehicle");
+        assert!(v_upd.status().is_success(), "update vehicle -> {}", v_upd.status());
+        let _ = v_upd.bytes().await;
+        record_sample(
+            &mut write_metrics,
+            "PUT /api/v1/update/VehicleResource/{id}",
+            t0.elapsed().as_nanos(),
+        );
+
+        let t1 = Instant::now();
+        let bill_resp = client
+            .post(format!("{base_url}/api/v1/bills/create?forced=true"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "resource_name": "BillResource",
+                "sanghBranch": "Loadboard sthaniya",
+                "inner_content": {
+                    "sanghBranch": "Loadboard sthaniya",
+                    "fiscalYear": "2083/84",
+                    "billingDate": format!("2083-06-{:02}", 10 + iter),
+                    "paymentDate": format!("2083-06-{:02}", 10 + iter),
+                    "paymentMethod": "Cash",
+                    "billingType": "GENERAL",
+                    "status": "PAID",
+                    "subtotal": 500.0,
+                    "totalAmount": 500.0,
+                    "branch": { "id": 1, "name": "Loadboard sthaniya Main", "code": "LBM" },
+                    "items": [{ "feeHeadId": "101", "feeHead": "Sadahitkosh Sulka", "amount": 500.0 }],
+                    "vehicle": {
+                        "id": w_vid,
+                        "vehicleNumber": w_plate,
+                        "vehicleType": "Truck 10 wheeler 17 ton",
+                        "ownerName": format!("Owner {}", w_idx % 45)
+                    }
+                }
+            }))
+            .send()
+            .await
+            .expect("create bill");
+        assert!(bill_resp.status().is_success(), "create bill -> {}", bill_resp.status());
+        let _ = bill_resp.bytes().await;
+        record_sample(
+            &mut write_metrics,
+            "POST /api/v1/bills/create",
+            t1.elapsed().as_nanos(),
+        );
+    }
+
+    print_perf_report(
+        "http-writes",
+        &write_metrics,
+        write_start.elapsed().as_nanos(),
+    );
+    #[cfg(target_os = "linux")]
+    write_prof.stop_and_report("write-hot-paths");
+
+    srv_handle.stop(true).await;
+    let _ = srv_task.await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

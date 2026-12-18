@@ -1570,6 +1570,7 @@ dependencies = [
  "jsonwebtoken",
  "narayani-core",
  "narayani-settings",
+ "ring",
  "serde",
  "serde_json",
 ]
@@ -2982,6 +2983,7 @@ dependencies = [
  "dotenv",
  "futures-util",
  "jsonwebtoken",
+ "libc",
  "narayani-analytics",
  "narayani-auth",
  "narayani-billing",

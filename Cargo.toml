@@ -95,6 +95,9 @@ narayani-analytics.workspace = true
 narayani-file-upload.workspace = true
 narayani-pdf-pubsub.workspace = true
 
+[dev-dependencies]
+libc = "0.2.191"
+
 [profile.dev]
 debug = "line-tables-only"
 split-debuginfo = "packed"

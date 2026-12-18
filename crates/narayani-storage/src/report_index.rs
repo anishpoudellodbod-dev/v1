@@ -48,6 +48,8 @@ pub struct ProjectedReceipt {
     pub created_by_name: String,
     pub created_by_username: String,
     pub vehicle_id: String,
+    #[serde(default)]
+    pub vehicle_uid: String,
     pub vehicle_number: String,
     pub vehicle_number_norm: String,
     #[serde(default)]
@@ -271,6 +273,19 @@ impl ProjectedReceipt {
 
         let (vid_opt, vnum_opt) = extract_bill_vehicle(inner);
         let vehicle_id = vid_opt.unwrap_or_default();
+        let vehicle_uid = inner
+            .get("vehicleUid")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                inner
+                    .get("vehicle")
+                    .and_then(|v| v.get("vehicleUid"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
         let vehicle_number = vnum_opt.map(str::trim).unwrap_or("").to_string();
         let vehicle_number_norm = normalize_vehicle_number(&vehicle_number).unwrap_or_default();
         let canonical_plate = canonical_normalized_key(&vehicle_number).unwrap_or_default();
@@ -542,6 +557,7 @@ impl ProjectedReceipt {
             created_by_name,
             created_by_username,
             vehicle_id,
+            vehicle_uid,
             vehicle_number,
             vehicle_number_norm,
             canonical_plate,
@@ -593,6 +609,7 @@ pub struct ReportIndex {
     pub by_fee_head_id: HashMap<Box<str>, Vec<i32>>,
     pub by_vehicle_norm: HashMap<Box<str>, Vec<i32>>,
     pub by_vehicle_id: HashMap<Box<str>, Vec<i32>>,
+    pub by_vehicle_uid: HashMap<Box<str>, Vec<i32>>,
     pub by_canonical_plate: HashMap<Box<str>, Vec<i32>>,
     pub fee_heads_by_fy: HashMap<Box<str>, Vec<FeeHeadDef>>,
     pub all_fee_heads: Vec<FeeHeadDef>,
@@ -742,6 +759,9 @@ impl ReportIndex {
         for extra_vid in &arc.extra_vehicle_ids {
             push_set_idx(&mut self.by_vehicle_id, extra_vid, id);
         }
+        if !arc.vehicle_uid.is_empty() {
+            push_set_idx(&mut self.by_vehicle_uid, &arc.vehicle_uid, id);
+        }
         for item in &arc.items {
             if !item.fee_head_id.is_empty() {
                 push_set_idx(&mut self.by_fee_head_id, &item.fee_head_id, id);
@@ -784,6 +804,9 @@ impl ReportIndex {
         for extra_vid in &old.extra_vehicle_ids {
             remove_set_idx(&mut self.by_vehicle_id, extra_vid, bill_id);
         }
+        if !old.vehicle_uid.is_empty() {
+            remove_set_idx(&mut self.by_vehicle_uid, &old.vehicle_uid, bill_id);
+        }
         for item in &old.items {
             if !item.fee_head_id.is_empty() {
                 remove_set_idx(&mut self.by_fee_head_id, &item.fee_head_id, bill_id);
@@ -792,14 +815,23 @@ impl ReportIndex {
     }
 
     /// Returns deduplicated, ascending receipt IDs matching any of the supplied vehicle keys
-    /// across `by_vehicle_id`, `by_vehicle_norm`, and `by_canonical_plate`.
-    pub fn receipt_ids_for_vehicle_keys(
+    /// across `by_vehicle_id`, `by_vehicle_norm`, `by_canonical_plate`, and `by_vehicle_uid`.
+    pub fn receipt_ids_for_vehicle_and_uids(
         &self,
+        uids: &HashSet<String>,
         vehicle_ids: &HashSet<String>,
         db_ids: &HashSet<i32>,
         plates_norm_or_canon: &HashSet<String>,
     ) -> Vec<i32> {
         let mut out: Vec<i32> = Vec::new();
+        for uid in uids {
+            let t = uid.trim();
+            if !t.is_empty() {
+                if let Some(ids) = self.by_vehicle_uid.get(t) {
+                    out.extend_from_slice(ids);
+                }
+            }
+        }
         for vid in vehicle_ids {
             let t = vid.trim();
             if t.is_empty() {
@@ -841,6 +873,17 @@ impl ReportIndex {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    pub fn receipt_ids_for_vehicle_keys(
+        &self,
+        vehicle_ids: &HashSet<String>,
+        db_ids: &HashSet<i32>,
+        plates_norm_or_canon: &HashSet<String>,
+    ) -> Vec<i32> {
+        static EMPTY_UIDS: std::sync::LazyLock<HashSet<String>> =
+            std::sync::LazyLock::new(HashSet::new);
+        self.receipt_ids_for_vehicle_and_uids(&EMPTY_UIDS, vehicle_ids, db_ids, plates_norm_or_canon)
     }
 
     fn candidate_slices<'a>(

@@ -1,0 +1,262 @@
+{
+  "info": {
+    "_postman_id": "abdaf119-6afd-4769-8fb9-c1bc857135d6",
+    "name": "TQMS-CTS-API",
+    "description": "Postman collection for TQMS Vehicle REST API. Authentication via X-TQMS-Key header.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "_exporter_id": "2552927",
+    "_collection_link": "https://go.postman.co/collection/2552927-abdaf119-6afd-4769-8fb9-c1bc857135d6?source=collection_link"
+  },
+  "item": [
+    {
+      "name": "Get Vehicle Details",
+      "request": {
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{TOKEN}}",
+              "type": "string"
+            }
+          ]
+        },
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{base_url}}/api/v1/cts/vehicle/GA-01-GA-5555",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "cts",
+            "vehicle",
+            "GA-01-GA-5555"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Search Vehicles",
+      "request": {
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{TOKEN}}",
+              "type": "string"
+            }
+          ]
+        },
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{base_url}}/api/v1/cts/vehicle/search?page=1&pageSize=10&vehicleNumber=&ownerName=&sanghBranch=&status=",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "cts",
+            "vehicle",
+            "search"
+          ],
+          "query": [
+            {
+              "key": "page",
+              "value": "1"
+            },
+            {
+              "key": "pageSize",
+              "value": "10"
+            },
+            {
+              "key": "vehicleNumber",
+              "value": ""
+            },
+            {
+              "key": "ownerName",
+              "value": ""
+            },
+            {
+              "key": "sanghBranch",
+              "value": ""
+            },
+            {
+              "key": "status",
+              "value": ""
+            }
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Validate Vehicle",
+      "request": {
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{TOKEN}}",
+              "type": "string"
+            }
+          ]
+        },
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{base_url}}/api/v1/cts/vehicle/GA-01-GA-5555/validate",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "cts",
+            "vehicle",
+            "GA-01-GA-5555",
+            "validate"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Get Vehicle Documents",
+      "request": {
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{TOKEN}}",
+              "type": "string"
+            }
+          ]
+        },
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{base_url}}/api/v1/cts/vehicle/GA-01-GA-5555/documents",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "cts",
+            "vehicle",
+            "GA-01-GA-5555",
+            "documents"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Get Token",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test(\"Status code is 200\", function () {",
+              "    pm.response.to.have.status(200);",
+              "});",
+              "",
+              "pm.test(\"Response is valid JSON and contains access_token\", function () {",
+              "    let jsonData;",
+              "    try {",
+              "        jsonData = pm.response.json();",
+              "    } catch (e) {",
+              "        pm.expect.fail(\"Response is not valid JSON: \" + e.message);",
+              "    }",
+              "    ",
+              "    pm.expect(jsonData).to.have.property(\"access_token\");",
+              "    pm.expect(jsonData.access_token).to.be.a(\"string\");",
+              "    ",
+              "    // Store access_token in global variable",
+              "    pm.globals.set(\"TOKEN\", jsonData.access_token);",
+              "});"
+            ],
+            "type": "text/javascript",
+            "packages": {},
+            "requests": {}
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "urlencoded",
+          "urlencoded": [
+            {
+              "key": "client_id",
+              "value": "cts_client",
+              "type": "text"
+            },
+            {
+              "key": "client_secret",
+              "value": "cts_client_secret_tqms",
+              "type": "text"
+            },
+            {
+              "key": "grant_type",
+              "value": "client_credentials",
+              "type": "text"
+            }
+          ]
+        },
+        "url": {
+          "raw": "{{base_url}}/connect/token",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "connect",
+            "token"
+          ]
+        }
+      },
+      "response": []
+    }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "packages": {},
+        "requests": {},
+        "exec": [
+          ""
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "packages": {},
+        "requests": {},
+        "exec": [
+          ""
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "https://api.example.com"
+    }
+  ]
+}

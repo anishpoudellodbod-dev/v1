@@ -1593,7 +1593,6 @@ static VEHICLE_TYPE_BASE_CACHE: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 struct TqmsHistAliasIndex {
-    chains: Vec<(Vec<String>, Vec<String>)>,
     hist_vid_aliases: HashMap<String, HashSet<String>>,
     hist_norm_aliases: HashMap<String, HashSet<String>>,
 }
@@ -1620,7 +1619,6 @@ fn get_or_build_tqms_hist_aliases(cache: &crate::cache::Cache) -> Arc<TqmsHistAl
         }
     }
 
-    let mut chains = Vec::new();
     let mut hist_vid_aliases: HashMap<String, HashSet<String>> = HashMap::new();
     let mut hist_norm_aliases: HashMap<String, HashSet<String>> = HashMap::new();
     let histories = cache
@@ -1652,11 +1650,9 @@ fn get_or_build_tqms_hist_aliases(cache: &crate::cache::Cache) -> Arc<TqmsHistAl
                 .or_default()
                 .extend(h_norms.iter().cloned());
         }
-        chains.push((h_vids, h_norms));
     }
 
     let built = Arc::new(TqmsHistAliasIndex {
-        chains,
         hist_vid_aliases,
         hist_norm_aliases,
     });
@@ -2207,18 +2203,44 @@ fn merge_and_annotate_vehicle_results_scoped(
     let hist_norm_aliases = &tqms_hist.hist_norm_aliases;
     let derived = cache.derived();
     let latest_plate_index = resolve_latest_plate_index_from_cache(cache, &derived, tenant);
-    for (h_vids, h_norms) in &tqms_hist.chains {
-        if h_vids.iter().any(|id| tqms_ids.contains(id))
-            || h_norms.iter().any(|n| tqms_norms.contains(n))
-        {
-            tqms_ids.extend(h_vids.iter().cloned());
-            tqms_norms.extend(h_norms.iter().cloned());
+    if !tqms_ids.is_empty() || !tqms_norms.is_empty() {
+        let snap_ids: Vec<String> = tqms_ids.iter().cloned().collect();
+        let snap_norms: Vec<String> = tqms_norms.iter().cloned().collect();
+        for id in &snap_ids {
+            if let Some(s) = hist_vid_aliases.get(id) {
+                tqms_ids.extend(s.iter().cloned());
+            }
+            if let Some(s) = hist_norm_aliases.get(id) {
+                tqms_norms.extend(s.iter().cloned());
+            }
         }
-        if h_vids.iter().any(|id| cache_ids.contains(id))
-            || h_norms.iter().any(|n| cache_norms.contains(n))
-        {
-            cache_ids.extend(h_vids.iter().cloned());
-            cache_norms.extend(h_norms.iter().cloned());
+        for n in &snap_norms {
+            if let Some(s) = hist_vid_aliases.get(n) {
+                tqms_ids.extend(s.iter().cloned());
+            }
+            if let Some(s) = hist_norm_aliases.get(n) {
+                tqms_norms.extend(s.iter().cloned());
+            }
+        }
+    }
+    if !cache_ids.is_empty() || !cache_norms.is_empty() {
+        let snap_ids: Vec<String> = cache_ids.iter().cloned().collect();
+        let snap_norms: Vec<String> = cache_norms.iter().cloned().collect();
+        for id in &snap_ids {
+            if let Some(s) = hist_vid_aliases.get(id) {
+                cache_ids.extend(s.iter().cloned());
+            }
+            if let Some(s) = hist_norm_aliases.get(id) {
+                cache_norms.extend(s.iter().cloned());
+            }
+        }
+        for n in &snap_norms {
+            if let Some(s) = hist_vid_aliases.get(n) {
+                cache_ids.extend(s.iter().cloned());
+            }
+            if let Some(s) = hist_norm_aliases.get(n) {
+                cache_norms.extend(s.iter().cloned());
+            }
         }
     }
 

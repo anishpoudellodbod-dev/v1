@@ -385,62 +385,40 @@ fn read_all_cache_control(resource_name: ResourceName) -> &'static str {
     }
 }
 
-const READ_ALL_CACHE_MAX_ENTRIES: usize = 128;
-const READ_ALL_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
-const SEARCH_CACHE_MAX_ENTRIES: usize = 256;
-const SEARCH_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-
-#[derive(Clone)]
-struct CachedPayloadEntry {
-    bytes: Option<actix_web::web::Bytes>,
-    count: usize,
-}
-
-struct BoundedPayloadCache<K> {
-    map: std::collections::HashMap<K, CachedPayloadEntry>,
-    total_bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-}
-
-impl<K: std::cmp::Eq + std::hash::Hash> BoundedPayloadCache<K> {
-    fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            map: std::collections::HashMap::with_capacity(64),
-            total_bytes: 0,
-            max_entries,
-            max_bytes,
-        }
-    }
-
-    fn insert(&mut self, key: K, val: CachedPayloadEntry) {
-        let sz = val.bytes.as_ref().map_or(0, actix_web::web::Bytes::len);
-        if sz > self.max_bytes / 2 {
-            return;
-        }
-        if let Some(old) = self.map.remove(&key) {
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(old.bytes.as_ref().map_or(0, actix_web::web::Bytes::len));
-        }
-        if self.map.len() >= self.max_entries || self.total_bytes + sz > self.max_bytes {
-            self.map.clear();
-            self.total_bytes = 0;
-        }
-        self.total_bytes += sz;
-        self.map.insert(key, val);
-    }
-}
+const READ_ALL_CACHE_MAX_ENTRIES: usize = 256;
+const READ_ALL_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+const SEARCH_CACHE_MAX_ENTRIES: usize = 512;
+const SEARCH_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 type ReadAllCacheKey = (u64, ResourceName, u64, String);
 type SearchCacheKey = (u64, ResourceName, u64, u64, String);
 
 static READ_ALL_BYTES_CACHE: std::sync::OnceLock<
-    std::sync::RwLock<BoundedPayloadCache<ReadAllCacheKey>>,
+    crate::http_cache::ShardedBytesCache<ReadAllCacheKey>,
 > = std::sync::OnceLock::new();
 static SEARCH_BYTES_CACHE: std::sync::OnceLock<
-    std::sync::RwLock<BoundedPayloadCache<SearchCacheKey>>,
+    crate::http_cache::ShardedBytesCache<SearchCacheKey>,
 > = std::sync::OnceLock::new();
+
+#[inline]
+fn read_all_bytes_cache() -> &'static crate::http_cache::ShardedBytesCache<ReadAllCacheKey> {
+    READ_ALL_BYTES_CACHE.get_or_init(|| {
+        crate::http_cache::ShardedBytesCache::new(
+            READ_ALL_CACHE_MAX_ENTRIES,
+            READ_ALL_CACHE_MAX_BYTES,
+        )
+    })
+}
+
+#[inline]
+fn search_bytes_cache() -> &'static crate::http_cache::ShardedBytesCache<SearchCacheKey> {
+    SEARCH_BYTES_CACHE.get_or_init(|| {
+        crate::http_cache::ShardedBytesCache::new(
+            SEARCH_CACHE_MAX_ENTRIES,
+            SEARCH_CACHE_MAX_BYTES,
+        )
+    })
+}
 
 #[inline]
 fn bytes_response_with_cache_control(
@@ -864,36 +842,32 @@ async fn search_inner(
         hist_ver_u64,
         etag.clone(),
     );
-    if let Some(cache_lock) = SEARCH_BYTES_CACHE.get() {
-        if let Ok(guard) = cache_lock.read() {
-            if let Some(entry) = guard.map.get(&search_cache_key) {
-                let metadata = Some(serde_json::json!({
-                    "searchItem": search_item,
-                    "searchQuery": search_query,
-                    "limit": limit,
-                    "resultCount": entry.count,
-                }));
-                if let Some(ref b) = entry.bytes {
-                    return (
-                        bytes_response_with_cache_control(&etag, "private, no-cache", b.clone()),
-                        resource_label,
-                        Some(format!("Matched {} resource(s)", entry.count)),
-                        metadata,
-                        false,
-                    );
-                } else {
-                    return (
-                        HttpResponse::NotFound().body(format!(
-                            "No resources found for search query: {}",
-                            search_query
-                        )),
-                        resource_label,
-                        Some(format!("No results for '{}'", search_query)),
-                        metadata,
-                        false,
-                    );
-                }
-            }
+    if let Some(entry) = search_bytes_cache().get(&search_cache_key) {
+        let metadata = Some(serde_json::json!({
+            "searchItem": search_item,
+            "searchQuery": search_query,
+            "limit": limit,
+            "resultCount": entry.count,
+        }));
+        if let Some(b) = entry.bytes {
+            return (
+                bytes_response_with_cache_control(&etag, "private, no-cache", b),
+                resource_label,
+                Some(format!("Matched {} resource(s)", entry.count)),
+                metadata,
+                false,
+            );
+        } else {
+            return (
+                HttpResponse::NotFound().body(format!(
+                    "No resources found for search query: {}",
+                    search_query
+                )),
+                resource_label,
+                Some(format!("No results for '{}'", search_query)),
+                metadata,
+                false,
+            );
         }
     }
 
@@ -951,17 +925,14 @@ async fn search_inner(
     }));
 
     if result_count == 0 {
-        let lock = SEARCH_BYTES_CACHE
-            .get_or_init(|| std::sync::RwLock::new(BoundedPayloadCache::new(SEARCH_CACHE_MAX_ENTRIES, SEARCH_CACHE_MAX_BYTES)));
-        if let Ok(mut guard) = lock.write() {
-            guard.insert(
-                search_cache_key,
-                CachedPayloadEntry {
-                    bytes: None,
-                    count: 0,
-                },
-            );
-        }
+        search_bytes_cache().insert(
+            search_cache_key,
+            crate::http_cache::CachedHttpBytes {
+                etag: etag.clone(),
+                bytes: None,
+                count: 0,
+            },
+        );
         (
             HttpResponse::NotFound().body(format!(
                 "No resources found for search query: {}",
@@ -976,17 +947,14 @@ async fn search_inner(
         let bytes = actix_web::web::Bytes::from(
             serde_json::to_vec(&db_resources).unwrap_or_else(|_| b"[[],0]".to_vec()),
         );
-        let lock = SEARCH_BYTES_CACHE
-            .get_or_init(|| std::sync::RwLock::new(BoundedPayloadCache::new(SEARCH_CACHE_MAX_ENTRIES, SEARCH_CACHE_MAX_BYTES)));
-        if let Ok(mut guard) = lock.write() {
-            guard.insert(
-                search_cache_key,
-                CachedPayloadEntry {
-                    bytes: Some(bytes.clone()),
-                    count: result_count,
-                },
-            );
-        }
+        search_bytes_cache().insert(
+            search_cache_key,
+            crate::http_cache::CachedHttpBytes {
+                etag: etag.clone(),
+                bytes: Some(bytes.clone()),
+                count: result_count,
+            },
+        );
         (
             bytes_response_with_cache_control(&etag, "private, no-cache", bytes),
             resource_label,
@@ -3217,12 +3185,7 @@ async fn read_inner(
                     } else {
                         let cache_key: ReadAllCacheKey =
                             (cache.instance_id(), resource_name, user_ver_u64, etag.clone());
-                        let cached_hit = READ_ALL_BYTES_CACHE.get().and_then(|lock| {
-                            lock.read()
-                                .ok()
-                                .and_then(|g| g.map.get(&cache_key).cloned())
-                        });
-                        if let Some(entry) = cached_hit {
+                        if let Some(entry) = read_all_bytes_cache().get(&cache_key) {
                             if let Some(b) = entry.bytes {
                                 Some((
                                     bytes_response_with_cache_control(&etag, cache_control, b),
@@ -3258,21 +3221,14 @@ async fn read_inner(
                             if count == 0 {
                                 drop(derived);
                                 drop(cache);
-                                let lock = READ_ALL_BYTES_CACHE.get_or_init(|| {
-                                    std::sync::RwLock::new(BoundedPayloadCache::new(
-                                        READ_ALL_CACHE_MAX_ENTRIES,
-                                        READ_ALL_CACHE_MAX_BYTES,
-                                    ))
-                                });
-                                if let Ok(mut guard) = lock.write() {
-                                    guard.insert(
-                                        cache_key,
-                                        CachedPayloadEntry {
-                                            bytes: None,
-                                            count: 0,
-                                        },
-                                    );
-                                }
+                                read_all_bytes_cache().insert(
+                                    cache_key,
+                                    crate::http_cache::CachedHttpBytes {
+                                        etag: etag.clone(),
+                                        bytes: None,
+                                        count: 0,
+                                    },
+                                );
                                 Some((
                                     HttpResponse::NotFound().body(format!(
                                         "No resources found for resource name: {} in database",
@@ -3293,21 +3249,14 @@ async fn read_inner(
                                 drop(derived);
                                 drop(cache);
                                 let bytes = actix_web::web::Bytes::from(raw_vec);
-                                let lock = READ_ALL_BYTES_CACHE.get_or_init(|| {
-                                    std::sync::RwLock::new(BoundedPayloadCache::new(
-                                        READ_ALL_CACHE_MAX_ENTRIES,
-                                        READ_ALL_CACHE_MAX_BYTES,
-                                    ))
-                                });
-                                if let Ok(mut guard) = lock.write() {
-                                    guard.insert(
-                                        cache_key,
-                                        CachedPayloadEntry {
-                                            bytes: Some(bytes.clone()),
-                                            count,
-                                        },
-                                    );
-                                }
+                                read_all_bytes_cache().insert(
+                                    cache_key,
+                                    crate::http_cache::CachedHttpBytes {
+                                        etag: etag.clone(),
+                                        bytes: Some(bytes.clone()),
+                                        count,
+                                    },
+                                );
                                 Some((
                                     bytes_response_with_cache_control(&etag, cache_control, bytes),
                                     format!("Read {} UserResource row(s)", count),
@@ -3411,6 +3360,149 @@ async fn read_inner(
                 false,
             );
         }
+        let is_all_req = id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all"));
+        if is_all_req {
+            let fields = crate::http_cache::parse_fields_param(req);
+            let qfp = crate::http_cache::query_fingerprint(req);
+            let scope_key = format!(
+                "{:?}:{}:{}",
+                tenant_ctx,
+                allow_sms_secrets,
+                fields.as_ref().map(|f| f.join(",")).unwrap_or_default()
+            );
+            let cache = s_data.cache.read().await;
+            if cache.is_permission_rows_hydrated() {
+                let res_ver_u64 = cache.resource_version(resource_name);
+                let res_ver = res_ver_u64.to_string();
+                let etag = crate::http_cache::make_etag(&[
+                    &resource_label,
+                    &res_ver,
+                    &scope_key,
+                    &qfp,
+                ]);
+                let cache_control = read_all_cache_control(resource_name);
+                if crate::http_cache::if_none_match_matches(req, &etag) {
+                    return (
+                        crate::http_cache::json_response_with_cache_control(
+                            req,
+                            &etag,
+                            cache_control,
+                            &serde_json::Value::Null,
+                        ),
+                        resource_label,
+                        resource_id_log,
+                        Some("Read PermissionResource cache (304 Not Modified)".to_string()),
+                        false,
+                    );
+                }
+                let cache_key: ReadAllCacheKey =
+                    (cache.instance_id(), resource_name, res_ver_u64, etag.clone());
+                if let Some(entry) = read_all_bytes_cache().get(&cache_key) {
+                    if let Some(b) = entry.bytes {
+                        return (
+                            bytes_response_with_cache_control(&etag, cache_control, b),
+                            resource_label,
+                            resource_id_log,
+                            Some(format!("Read {} row(s) from cache", entry.count)),
+                            false,
+                        );
+                    } else {
+                        return (
+                            HttpResponse::NotFound().body(format!(
+                                "No resources found for resource name: {:?} in database",
+                                resource_name
+                            )),
+                            resource_label,
+                            resource_id_log,
+                            Some("No tenant-scoped PermissionResource rows in cache".to_string()),
+                            false,
+                        );
+                    }
+                }
+                let mut rows: Vec<&DatabaseResource> = cache
+                    .read_all_permission_rows_scoped(&tenant_ctx)
+                    .into_iter()
+                    .filter(|r| crate::http_cache::is_non_null_tombstone(r))
+                    .collect();
+                rows.sort_by_key(|r| r.id.unwrap_or(0));
+                {
+                    let count = rows.len();
+                    if count == 0 {
+                        drop(cache);
+                        read_all_bytes_cache().insert(
+                            cache_key,
+                            crate::http_cache::CachedHttpBytes {
+                                etag: etag.clone(),
+                                bytes: None,
+                                count: 0,
+                            },
+                        );
+                        return (
+                            HttpResponse::NotFound().body(format!(
+                                "No resources found for resource name: {:?} in database",
+                                resource_name
+                            )),
+                            resource_label,
+                            resource_id_log,
+                            Some("No tenant-scoped PermissionResource rows in cache".to_string()),
+                            false,
+                        );
+                    }
+                    let raw_vec = if let Some(ref f) = fields {
+                        let projected: Vec<serde_json::Value> = rows
+                            .into_iter()
+                            .map(|r| crate::http_cache::project_resource_fields(r, f))
+                            .collect();
+                        serde_json::to_vec(&projected).unwrap_or_default()
+                    } else {
+                        serde_json::to_vec(&rows).unwrap_or_default()
+                    };
+                    drop(cache);
+                    let bytes = actix_web::web::Bytes::from(raw_vec);
+                    read_all_bytes_cache().insert(
+                        cache_key,
+                        crate::http_cache::CachedHttpBytes {
+                            etag: etag.clone(),
+                            bytes: Some(bytes.clone()),
+                            count,
+                        },
+                    );
+                    return (
+                        bytes_response_with_cache_control(&etag, cache_control, bytes),
+                        resource_label,
+                        resource_id_log,
+                        Some(format!("Read {} row(s) from cache", count)),
+                        false,
+                    );
+                }
+            }
+        } else if let Some(parsed_id) = id.as_deref().and_then(|s| s.parse::<i32>().ok()) {
+            let cache = s_data.cache.read().await;
+            if cache.is_permission_rows_hydrated() {
+                if let Some(res) = cache
+                    .read_permission_row_scoped(parsed_id, &tenant_ctx)
+                    .filter(|r| crate::http_cache::is_non_null_tombstone(r))
+                {
+                    let cloned = res.clone();
+                    drop(cache);
+                    return (
+                        HttpResponse::Ok().json(cloned),
+                        resource_label,
+                        resource_id_log,
+                        Some(format!("Read PermissionResource {} from cache", parsed_id)),
+                        false,
+                    );
+                } else {
+                    return (
+                        HttpResponse::NotFound().body(format!("Resource not found for id: {}", parsed_id)),
+                        resource_label,
+                        resource_id_log,
+                        Some(format!("PermissionResource {} not found", parsed_id)),
+                        false,
+                    );
+                }
+            }
+        }
         let (resp, lbl, rid, det) = read_uncached_resource_from_db(
             ResourceName::PermissionResource,
             id,
@@ -3472,30 +3564,26 @@ async fn read_inner(
 
                 let cache_key: ReadAllCacheKey =
                     (cache.instance_id(), resource_name, res_ver_u64, etag.clone());
-                if let Some(cache_lock) = READ_ALL_BYTES_CACHE.get() {
-                    if let Ok(guard) = cache_lock.read() {
-                        if let Some(entry) = guard.map.get(&cache_key) {
-                            if let Some(ref b) = entry.bytes {
-                                return (
-                                    bytes_response_with_cache_control(&etag, cache_control, b.clone()),
-                                    resource_label,
-                                    resource_id_log,
-                                    Some(format!("Read {} row(s) from cache", entry.count)),
-                                    false,
-                                );
-                            } else {
-                                return (
-                                    HttpResponse::NotFound().body(format!(
-                                        "No resources found for resource name: {:?} in database",
-                                        resource_name
-                                    )),
-                                    resource_label,
-                                    resource_id_log,
-                                    Some("No tenant-scoped resources found in cache".to_string()),
-                                    false,
-                                );
-                            }
-                        }
+                if let Some(entry) = read_all_bytes_cache().get(&cache_key) {
+                    if let Some(b) = entry.bytes {
+                        return (
+                            bytes_response_with_cache_control(&etag, cache_control, b),
+                            resource_label,
+                            resource_id_log,
+                            Some(format!("Read {} row(s) from cache", entry.count)),
+                            false,
+                        );
+                    } else {
+                        return (
+                            HttpResponse::NotFound().body(format!(
+                                "No resources found for resource name: {:?} in database",
+                                resource_name
+                            )),
+                            resource_label,
+                            resource_id_log,
+                            Some("No tenant-scoped resources found in cache".to_string()),
+                            false,
+                        );
                     }
                 }
 
@@ -3567,21 +3655,14 @@ async fn read_inner(
                         };
                         drop(cache);
                         let bytes = actix_web::web::Bytes::from(raw_vec);
-                        let lock = READ_ALL_BYTES_CACHE.get_or_init(|| {
-                            std::sync::RwLock::new(BoundedPayloadCache::new(
-                                READ_ALL_CACHE_MAX_ENTRIES,
-                                READ_ALL_CACHE_MAX_BYTES,
-                            ))
-                        });
-                        if let Ok(mut guard) = lock.write() {
-                            guard.insert(
-                                cache_key,
-                                CachedPayloadEntry {
-                                    bytes: Some(bytes.clone()),
-                                    count,
-                                },
-                            );
-                        }
+                        read_all_bytes_cache().insert(
+                            cache_key,
+                            crate::http_cache::CachedHttpBytes {
+                                etag: etag.clone(),
+                                bytes: Some(bytes.clone()),
+                                count,
+                            },
+                        );
                         return (
                             bytes_response_with_cache_control(&etag, cache_control, bytes),
                             resource_label,
@@ -3591,21 +3672,14 @@ async fn read_inner(
                         );
                     }
                     drop(cache);
-                    let lock = READ_ALL_BYTES_CACHE.get_or_init(|| {
-                        std::sync::RwLock::new(BoundedPayloadCache::new(
-                            READ_ALL_CACHE_MAX_ENTRIES,
-                            READ_ALL_CACHE_MAX_BYTES,
-                        ))
-                    });
-                    if let Ok(mut guard) = lock.write() {
-                        guard.insert(
-                            cache_key,
-                            CachedPayloadEntry {
-                                bytes: None,
-                                count: 0,
-                            },
-                        );
-                    }
+                    read_all_bytes_cache().insert(
+                        cache_key,
+                        crate::http_cache::CachedHttpBytes {
+                            etag: etag.clone(),
+                            bytes: None,
+                            count: 0,
+                        },
+                    );
                     // Fully loaded cache already contains all tenants' rows; 0 scoped rows means empty for this tenant.
                     return (
                         HttpResponse::NotFound().body(format!(
@@ -4160,6 +4234,8 @@ async fn delete_inner(
         let rem = cache.remove(resource_name, id);
         if resource_name == ResourceName::PermissionResource {
             cache.remove_role_policy_by_id(id);
+            cache.remove_user_permission_override_by_id(id);
+            cache.sync_permission_row_remove(id);
         }
         rem
     };
@@ -5054,6 +5130,7 @@ pub async fn write_batch(
                 let rid = created_ids[idx];
                 item.id = Some(rid);
                 cache.write(ResourceName::PermissionResource, rid, item.clone());
+                cache.sync_permission_row_upsert(rid, item.clone());
                 stored_generic.push((rid, item));
             }
         }

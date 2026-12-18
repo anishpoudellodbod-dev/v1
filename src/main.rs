@@ -23,6 +23,7 @@ pub mod members;
 mod api_stream;
 pub use narayani_date as date;
 pub mod log;
+pub mod mock_webhook;
 pub mod audit;
 pub mod sms;
 pub mod access;
@@ -604,6 +605,49 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         "Bearer LODBOD_SERVICE_TOKEN or Admin/Operator JWT",
         serde_json::json!({ "pathParams": { "lodbodPaymentReferenceId": ctx.payment_ref } }),
         serde_json::json!({ "success": true, "receipts": sample_bill }),
+    );
+    push_route(
+        &mut routes,
+        "POST",
+        "/_webhooks/lodbod/billing/payment-updates",
+        "Bearer DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN",
+        serde_json::json!({
+            "body": {
+                "eventId": "EVT-1001",
+                "eventType": "BILLING_PAYMENT_RECORDED",
+                "sthaniyaBranch": ctx.branch,
+                "vehicleId": ctx.vehicle_id,
+                "vehicleNumber": ctx.vehicle_number,
+                "billingId": format!("BILL-{}", ctx.bill_id),
+                "feeId": "FEE-01",
+                "feeTitle": "Sadahitkosh Sulka",
+                "fiscalYear": ctx.fiscal_year,
+                "billingPeriod": "2083-04",
+                "amount": "2000.00",
+                "currency": "NPR",
+                "paymentStatus": "PAID",
+                "paymentMethod": "CASH",
+                "paymentDate": "2026-10-28",
+                "receiptNumber": "MAIN.215"
+            }
+        }),
+        serde_json::json!({ "success": true, "received": true, "eventId": "EVT-1001", "totalReceived": 1 }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/_webhooks/lodbod/billing/payment-updates/events",
+        "None (mock webhook inspector)",
+        serde_json::json!({}),
+        serde_json::json!({ "success": true, "count": 0, "events": [] }),
+    );
+    push_route(
+        &mut routes,
+        "DELETE",
+        "/_webhooks/lodbod/billing/payment-updates/events",
+        "None (mock webhook inspector)",
+        serde_json::json!({}),
+        serde_json::json!({ "success": true, "cleared": 0 }),
     );
 
     // Bills
@@ -2890,6 +2934,7 @@ async fn main() -> std::io::Result<()> {
         "WARNING: running a debug build; deploy with `cargo build --release` (`target/release/v1`) for production throughput."
     );
     println!("Starting server on {}:{}", app_host, app_port);
+    let mock_webhook_store = web::Data::new(Arc::new(mock_webhook::MockWebhookStore::new()));
     // Create and start HTTP server
     let mut server = HttpServer::new(move || {
         let cors = Cors::default()
@@ -2918,6 +2963,8 @@ async fn main() -> std::io::Result<()> {
             .wrap(cors)
             //.app_data(web::Data::new(server_data.clone()))
             .app_data(web::Data::new(Arc::new(server_data.clone())))
+            .app_data(mock_webhook_store.clone())
+            .configure(mock_webhook::configure_routes)
             .route("/", web::get().to(server_routes))
             .service(
                 web::scope("/api/v1/auth")

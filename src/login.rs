@@ -56,31 +56,55 @@ async fn login_inner(
     let mut credentials_for_logging = credentials.clone();
     credentials_for_logging.password = None;
 
-    let user = match s_data.db.find_user_by_email(&credentials.email).await {
-        Ok(Some(user)) => user,
-        Ok(None) => {
-            return (
-                HttpResponse::NotFound().json(serde_json::json!({
-                    "success": false,
-                    "message": "User not found in all users"
-                })),
-                None,
-                None,
-                Some("User not found".to_string()),
-            );
-        }
-        Err(error) => {
-            eprintln!("Error looking up user by email: {:?}", error);
+    let email_lower = credentials.email.trim().to_ascii_lowercase();
+    let supplied_pw_opt = credentials.password.as_deref().filter(|p| !p.is_empty());
+    let cached_user = if !email_lower.is_empty() {
+        s_data.cache.read().await.get_login_user_by_email(&email_lower)
+    } else {
+        None
+    };
+    let use_cached_user = cached_user.as_ref().is_some_and(|u| match supplied_pw_opt {
+        Some(pw) => u
+            .inner_content
+            .as_ref()
+            .and_then(|ic| ic.get("password"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|stored| stored == pw),
+        None => true,
+    });
 
-            return (
-                HttpResponse::InternalServerError().json(serde_json::json!({
-                    "success": false,
-                    "message": "Database error"
-                })),
-                None,
-                None,
-                Some("Database error reading users".to_string()),
-            );
+    let user = if use_cached_user {
+        cached_user.expect("use_cached_user implies Some")
+    } else {
+        match s_data.db.find_user_by_email(&credentials.email).await {
+            Ok(Some(user)) => {
+                s_data.cache.write().await.cache_login_user(user.clone());
+                user
+            }
+            Ok(None) => {
+                return (
+                    HttpResponse::NotFound().json(serde_json::json!({
+                        "success": false,
+                        "message": "User not found in all users"
+                    })),
+                    None,
+                    None,
+                    Some("User not found".to_string()),
+                );
+            }
+            Err(error) => {
+                eprintln!("Error looking up user by email: {:?}", error);
+
+                return (
+                    HttpResponse::InternalServerError().json(serde_json::json!({
+                        "success": false,
+                        "message": "Database error"
+                    })),
+                    None,
+                    None,
+                    Some("Database error reading users".to_string()),
+                );
+            }
         }
     };
 
@@ -310,58 +334,102 @@ async fn login_inner(
             }
         }
 
-        let cached_policy = {
+        let (
+            cached_policy,
+            policy_known_missing,
+            cached_override,
+            override_known_missing,
+            cached_legacy_perm,
+            permissions_hydrated,
+        ) = {
             let cache = s_data.cache.read().await;
-            candidate_tenants
+            let hydrated = cache.is_permissions_hydrated();
+            let policy = candidate_tenants
                 .iter()
-                .find_map(|tid| cache.get_role_policy(tid, &raw_role_name).cloned())
+                .find_map(|tid| cache.get_role_policy(tid, &raw_role_name).cloned());
+            let policy_missing = policy.is_some()
+                || hydrated
+                || candidate_tenants
+                    .iter()
+                    .all(|tid| cache.is_role_policy_known_missing(tid, &raw_role_name));
+            let ovr = candidate_tenants
+                .iter()
+                .find_map(|tid| cache.get_user_permission_override(tid, user_id).cloned());
+            let ovr_missing = ovr.is_some()
+                || hydrated
+                || candidate_tenants
+                    .iter()
+                    .all(|tid| cache.is_user_override_known_missing(tid, user_id));
+            let legacy = cache
+                .get_cached_legacy_permission(user_id)
+                .map(|opt| opt.cloned());
+            (policy, policy_missing, ovr, ovr_missing, legacy, hydrated)
         };
+
         let role_policy = match cached_policy {
             Some(p) => Some(p),
+            None if policy_known_missing => None,
             None => {
                 let mut found = None;
+                let mut missing_tids = Vec::new();
                 for tid in &candidate_tenants {
-                    if let Ok(Some(p)) = crate::permissions::find_role_policy_in_db(
+                    match crate::permissions::find_role_policy_in_db(
                         &s_data.db,
                         tid,
                         &raw_role_name,
                     )
                     .await
                     {
-                        s_data.cache.write().await.upsert_role_policy(p.clone());
-                        found = Some(p);
-                        break;
+                        Ok(Some(p)) => {
+                            found = Some(p);
+                            break;
+                        }
+                        Ok(None) => missing_tids.push(tid.clone()),
+                        Err(_) => {}
+                    }
+                }
+                if found.is_some() || !missing_tids.is_empty() {
+                    let mut cache = s_data.cache.write().await;
+                    if let Some(ref p) = found {
+                        cache.upsert_role_policy(p.clone());
+                    }
+                    for tid in missing_tids {
+                        cache.mark_role_policy_missing(&tid, &raw_role_name);
                     }
                 }
                 found
             }
         };
 
-        let cached_override = {
-            let cache = s_data.cache.read().await;
-            candidate_tenants
-                .iter()
-                .find_map(|tid| cache.get_user_permission_override(tid, user_id).cloned())
-        };
         let user_override = match cached_override {
             Some(o) => Some(o),
+            None if override_known_missing => None,
             None => {
                 let mut found = None;
+                let mut missing_tids = Vec::new();
                 for tid in &candidate_tenants {
-                    if let Ok(Some(o)) = crate::permissions::find_user_override_in_db(
+                    match crate::permissions::find_user_override_in_db(
                         &s_data.db,
                         tid,
                         user_id,
                     )
                     .await
                     {
-                        s_data
-                            .cache
-                            .write()
-                            .await
-                            .upsert_user_permission_override(o.clone());
-                        found = Some(o);
-                        break;
+                        Ok(Some(o)) => {
+                            found = Some(o);
+                            break;
+                        }
+                        Ok(None) => missing_tids.push(tid.clone()),
+                        Err(_) => {}
+                    }
+                }
+                if found.is_some() || !missing_tids.is_empty() {
+                    let mut cache = s_data.cache.write().await;
+                    if let Some(ref o) = found {
+                        cache.upsert_user_permission_override(o.clone());
+                    }
+                    for tid in missing_tids {
+                        cache.mark_user_override_missing(&tid, user_id);
                     }
                 }
                 found
@@ -375,9 +443,32 @@ async fn login_inner(
             if let Ok(pr_json) = serde_json::to_value(policy.to_database_resource()) {
                 response_data.insert("permissionResource".to_owned(), pr_json);
             }
-            if let Ok(Some(user_perm)) = crate::access::find_permission_by_user_id_in_db(&s_data.db, user_id).await {
-                loaded_perm_inner = serde_json::to_value(&user_perm.inner_content).ok();
-            }
+            loaded_perm_inner = if let Some(cached_opt) = cached_legacy_perm {
+                cached_opt.and_then(|user_perm| serde_json::to_value(&user_perm.inner_content).ok())
+            } else if permissions_hydrated {
+                None
+            } else {
+                match crate::access::find_permission_by_user_id_in_db(&s_data.db, user_id).await {
+                    Ok(Some(user_perm)) => {
+                        let val = serde_json::to_value(&user_perm.inner_content).ok();
+                        s_data
+                            .cache
+                            .write()
+                            .await
+                            .cache_legacy_permission_read(user_id, Some(user_perm.to_database_resource()));
+                        val
+                    }
+                    Ok(None) => {
+                        s_data
+                            .cache
+                            .write()
+                            .await
+                            .cache_legacy_permission_read(user_id, None);
+                        None
+                    }
+                    Err(_) => None,
+                }
+            };
         } else if user_override.is_none() && is_builtin_legacy_role {
             let permission_resource =
                 match crate::access::load_permission_on_login(&s_data, &user, &role).await {

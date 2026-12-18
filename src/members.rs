@@ -249,13 +249,26 @@ struct MemberPaginationQuery {
     pub page_size: Option<usize>,
 }
 
+static MEMBERS_BYTES_CACHE: std::sync::OnceLock<
+    crate::http_cache::ShardedBytesCache<(u64, &'static str, String)>,
+> = std::sync::OnceLock::new();
+
+#[inline]
+fn members_bytes_cache(
+) -> &'static crate::http_cache::ShardedBytesCache<(u64, &'static str, String)> {
+    MEMBERS_BYTES_CACHE.get_or_init(|| {
+        crate::http_cache::ShardedBytesCache::new(512, 64 * 1024 * 1024)
+    })
+}
+
 async fn compute_members_etag(
     req: &HttpRequest,
     s_data: &Arc<ServerData>,
     tag_prefix: &str,
     requested_sangh: Option<&str>,
-) -> String {
+) -> (u64, String) {
     let cache = s_data.cache.read().await;
+    let instance_id = cache.instance_id();
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
         req,
         &cache,
@@ -278,14 +291,15 @@ async fn compute_members_etag(
     );
     let assign_fp = cache.member_number_assignments.len().to_string();
     let qfp = crate::http_cache::query_fingerprint(req);
-    crate::http_cache::make_etag(&[
+    let etag = crate::http_cache::make_etag(&[
         tag_prefix,
         &ver_fp,
         &assign_fp,
         &today_str,
         &format!("{tenant_ctx:?}"),
         &qfp,
-    ])
+    ]);
+    (instance_id, etag)
 }
 
 async fn respond_member_list(
@@ -311,7 +325,7 @@ async fn respond_member_list(
     crate::views::ensure_reports_fresh_if_needed(s_data).await;
     crate::views::ensure_all_billed_member_numbers_assigned(s_data).await;
 
-    let etag = compute_members_etag(
+    let (instance_id, etag) = compute_members_etag(
         req,
         s_data,
         "members/bucket/v2",
@@ -324,6 +338,18 @@ async fn respond_member_list(
             &etag,
             &serde_json::Value::Null,
         );
+    }
+    let route_tag = match kind {
+        MemberBucketKind::Total => "members/total",
+        MemberBucketKind::Active => "members/active",
+        MemberBucketKind::New => "members/new",
+        MemberBucketKind::Displaced => "members/displaced",
+        MemberBucketKind::Inactive => "members/inactive",
+    };
+    if let Some(hit) = members_bytes_cache().get(&(instance_id, route_tag, etag.clone())) {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_etag(req, &etag, bytes);
+        }
     }
 
     let page_q = web::Query::<MemberPaginationQuery>::from_query(req.query_string())
@@ -345,7 +371,16 @@ async fn respond_member_list(
         let end = offset.saturating_add(page_size).min(total);
         let slice = &sources[offset..end];
         let rows = crate::views::materialize_member_rows(s_data, &ctx, slice, false).await;
-        return crate::http_cache::json_response_with_etag(req, &etag, &rows);
+        let cached = members_bytes_cache().insert_json(
+            (instance_id, route_tag, etag.clone()),
+            etag.clone(),
+            &rows,
+        );
+        return crate::http_cache::bytes_response_with_etag(
+            req,
+            &etag,
+            cached.bytes.unwrap_or_default(),
+        );
     }
 
     let members = load_members_for_query(query, req, s_data).await;
@@ -356,7 +391,12 @@ async fn respond_member_list(
         MemberBucketKind::Displaced => &members.displaced_users,
         MemberBucketKind::Inactive => &members.inactive_year,
     };
-    crate::http_cache::json_response_with_etag(req, &etag, rows)
+    let cached = members_bytes_cache().insert_json(
+        (instance_id, route_tag, etag.clone()),
+        etag.clone(),
+        rows,
+    );
+    crate::http_cache::bytes_response_with_etag(req, &etag, cached.bytes.unwrap_or_default())
 }
 
 async fn respond_members_all(
@@ -381,7 +421,7 @@ async fn respond_members_all(
     crate::views::ensure_reports_fresh_if_needed(&s_data).await;
     crate::views::ensure_all_billed_member_numbers_assigned(&s_data).await;
 
-    let etag = compute_members_etag(
+    let (instance_id, etag) = compute_members_etag(
         &req,
         &s_data,
         "members/all/v2",
@@ -395,9 +435,19 @@ async fn respond_members_all(
             &serde_json::Value::Null,
         );
     }
+    if let Some(hit) = members_bytes_cache().get(&(instance_id, "members/all", etag.clone())) {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+        }
+    }
 
     let members = load_members_for_query(&query, &req, &s_data).await;
-    crate::http_cache::json_response_with_etag(&req, &etag, &*members)
+    let cached = members_bytes_cache().insert_json(
+        (instance_id, "members/all", etag.clone()),
+        etag.clone(),
+        &*members,
+    );
+    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
 pub async fn get_members(

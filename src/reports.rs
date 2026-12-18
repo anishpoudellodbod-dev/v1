@@ -399,6 +399,17 @@ fn report_etag(
     crate::http_cache::make_etag(&[endpoint_tag, &ver, &caller_key, &qfp])
 }
 
+type ReportsBytesCacheKey = (u64, &'static str, String);
+static REPORTS_BYTES_CACHE: OnceLock<crate::http_cache::ShardedBytesCache<ReportsBytesCacheKey>> =
+    OnceLock::new();
+
+#[inline]
+fn reports_bytes_cache() -> &'static crate::http_cache::ShardedBytesCache<ReportsBytesCacheKey> {
+    REPORTS_BYTES_CACHE.get_or_init(|| {
+        crate::http_cache::ShardedBytesCache::new(1024, 128 * 1024 * 1024)
+    })
+}
+
 async fn ensure_reports_fresh_if_dirty(s_data: &ServerData) {
     if !s_data.cache.read().await.is_reports_dirty() {
         return;
@@ -420,8 +431,16 @@ pub async fn get_filter_options_handler(
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
     let etag_tag = format!("reports/filter-options/v3|{tenant_ctx:?}");
     let etag = report_etag(&cache, &caller, &etag_tag, &req);
+    let instance_id = cache.instance_id();
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
+    if let Some(hit) =
+        reports_bytes_cache().get(&(instance_id, "reports/filter-options", etag.clone()))
+    {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+        }
     }
     let settings = cache.cached_settings_for_tenant(&tenant_ctx);
     let vehicles = cache
@@ -435,7 +454,13 @@ pub async fn get_filter_options_handler(
         &vehicles,
         &settings,
     );
-    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
+    drop(cache);
+    let cached = reports_bytes_cache().insert_json(
+        (instance_id, "reports/filter-options", etag.clone()),
+        etag.clone(),
+        &resp,
+    );
+    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
 pub async fn get_income_report_handler(
@@ -452,8 +477,14 @@ pub async fn get_income_report_handler(
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
     let etag = report_etag(&cache, &caller, "reports/income/v3", &req);
+    let instance_id = cache.instance_id();
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
+    if let Some(hit) = reports_bytes_cache().get(&(instance_id, "reports/income", etag.clone())) {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+        }
     }
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
@@ -464,7 +495,14 @@ pub async fn get_income_report_handler(
         &users,
         Some(latest_plate_index),
     );
-    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
+    drop(derived);
+    drop(cache);
+    let cached = reports_bytes_cache().insert_json(
+        (instance_id, "reports/income", etag.clone()),
+        etag.clone(),
+        &resp,
+    );
+    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
 pub async fn export_income_report_handler(
@@ -518,8 +556,16 @@ pub async fn get_fee_head_wise_handler(
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
     let etag = report_etag(&cache, &caller, "reports/fee-head-wise/v3", &req);
+    let instance_id = cache.instance_id();
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
+    if let Some(hit) =
+        reports_bytes_cache().get(&(instance_id, "reports/fee-head-wise", etag.clone()))
+    {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+        }
     }
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
@@ -530,7 +576,14 @@ pub async fn get_fee_head_wise_handler(
         &users,
         Some(latest_plate_index),
     );
-    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
+    drop(derived);
+    drop(cache);
+    let cached = reports_bytes_cache().insert_json(
+        (instance_id, "reports/fee-head-wise", etag.clone()),
+        etag.clone(),
+        &resp,
+    );
+    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
 pub async fn export_fee_head_wise_handler(
@@ -584,8 +637,16 @@ pub async fn get_vehicle_category_handler(
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
     let etag = report_etag(&cache, &caller, "reports/vehicle-category/v3", &req);
+    let instance_id = cache.instance_id();
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
+    if let Some(hit) =
+        reports_bytes_cache().get(&(instance_id, "reports/vehicle-category", etag.clone()))
+    {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+        }
     }
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
@@ -597,7 +658,14 @@ pub async fn get_vehicle_category_handler(
         Some(latest_plate_index),
         &users,
     );
-    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
+    drop(derived);
+    drop(cache);
+    let cached = reports_bytes_cache().insert_json(
+        (instance_id, "reports/vehicle-category", etag.clone()),
+        etag.clone(),
+        &resp,
+    );
+    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
 pub async fn export_vehicle_category_handler(
@@ -753,8 +821,9 @@ pub async fn post_mahasang_handler(
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let etag = {
+    let (instance_id, etag) = {
         let cache = s_data.cache.read().await;
+        let instance_id = cache.instance_id();
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
         let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
@@ -772,13 +841,25 @@ pub async fn post_mahasang_handler(
                 &serde_json::Value::Null,
             );
         }
-        etag
+        (instance_id, etag)
     };
+    if let Some(hit) =
+        reports_bytes_cache().get(&(instance_id, "reports/mahasang/post", etag.clone()))
+    {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+        }
+    }
     let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, Some(&users), |caller, index, aliases, settings, active_ctx| {
         compute_mahasang_report_with_context(&filter_req, caller, index, aliases, settings, active_ctx)
     })
     .await;
-    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
+    let cached = reports_bytes_cache().insert_json(
+        (instance_id, "reports/mahasang/post", etag.clone()),
+        etag.clone(),
+        &resp,
+    );
+    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
 pub async fn get_mahasang_handler(
@@ -790,8 +871,9 @@ pub async fn get_mahasang_handler(
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let etag = {
+    let (instance_id, etag) = {
         let cache = s_data.cache.read().await;
+        let instance_id = cache.instance_id();
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
         let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
@@ -804,13 +886,25 @@ pub async fn get_mahasang_handler(
                 &serde_json::Value::Null,
             );
         }
-        etag
+        (instance_id, etag)
     };
+    if let Some(hit) =
+        reports_bytes_cache().get(&(instance_id, "reports/mahasang/get", etag.clone()))
+    {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+        }
+    }
     let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, Some(&users), |caller, index, aliases, settings, active_ctx| {
         compute_mahasang_report_with_context(&filter_req, caller, index, aliases, settings, active_ctx)
     })
     .await;
-    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
+    let cached = reports_bytes_cache().insert_json(
+        (instance_id, "reports/mahasang/get", etag.clone()),
+        etag.clone(),
+        &resp,
+    );
+    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
 pub async fn post_mahasang_export_handler(
@@ -931,14 +1025,40 @@ pub async fn search_member_transactions_handler(
     ensure_reports_fresh_if_dirty(&s_data).await;
     crate::views::ensure_all_billed_member_numbers_assigned(&s_data).await;
     let cache = s_data.cache.read().await;
+    let instance_id = cache.instance_id();
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+    let ep_tag = format!("reports/member-transactions/search/v1|{tenant_ctx:?}");
+    let cache_key_str = report_etag(&cache, &caller, &ep_tag, &req);
+    if let Some(hit) = reports_bytes_cache().get(&(
+        instance_id,
+        "reports/member-transactions/search",
+        cache_key_str.clone(),
+    )) {
+        if let Some(bytes) = hit.bytes {
+            return HttpResponse::Ok()
+                .content_type("application/json")
+                .body(bytes);
+        }
+    }
     let prebuilt = get_or_build_member_tx_prebuilt(&cache, &caller, &tenant_ctx);
     let histories = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
     let resp = search_member_transactions_prebuilt(&query.into_inner(), &prebuilt, &histories);
-    HttpResponse::Ok().json(resp)
+    drop(cache);
+    let cached = reports_bytes_cache().insert_json(
+        (
+            instance_id,
+            "reports/member-transactions/search",
+            cache_key_str.clone(),
+        ),
+        cache_key_str,
+        &resp,
+    );
+    HttpResponse::Ok()
+        .content_type("application/json")
+        .body(cached.bytes.unwrap_or_default())
 }
 
 pub async fn get_member_transactions_handler(
@@ -965,12 +1085,22 @@ pub async fn get_member_transactions_handler(
     ensure_reports_fresh_if_dirty(&s_data).await;
     crate::views::ensure_all_billed_member_numbers_assigned(&s_data).await;
     let cache = s_data.cache.read().await;
+    let instance_id = cache.instance_id();
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
     let ep_tag = format!("reports/member-transactions/v4/{vehicle_key}");
     let etag = report_etag(&cache, &caller, &ep_tag, &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
+    }
+    if let Some(hit) = reports_bytes_cache().get(&(
+        instance_id,
+        "reports/member-transactions/detail",
+        etag.clone(),
+    )) {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+        }
     }
     let prebuilt = get_or_build_member_tx_prebuilt(&cache, &caller, &tenant_ctx);
     let histories = cache
@@ -1000,7 +1130,18 @@ pub async fn get_member_transactions_handler(
         &histories,
         true,
     );
-    crate::http_cache::json_response_with_etag(&req, &etag, &resp)
+    drop(derived);
+    drop(cache);
+    let cached = reports_bytes_cache().insert_json(
+        (
+            instance_id,
+            "reports/member-transactions/detail",
+            etag.clone(),
+        ),
+        etag.clone(),
+        &resp,
+    );
+    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
 pub async fn export_member_transactions_handler(

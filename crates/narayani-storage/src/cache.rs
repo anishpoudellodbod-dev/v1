@@ -35,6 +35,10 @@ pub struct Cache {
     pub user_permission_overrides:
         HashMap<(String, i32), narayani_auth::UserPermissionOverrideResource>,
     permissions_hydrated: bool,
+    permission_rows_hydrated: bool,
+    /// Full PermissionResource rows cache (policies + overrides + legacy), kept separate
+    /// from `self.cache[PermissionResource]` which acts as the active logged-in session cache.
+    permission_rows_cache: HashMap<i32, DatabaseResource>,
     missing_role_policies: HashSet<(String, String)>,
     missing_user_overrides: HashSet<(String, i32)>,
     legacy_permissions_by_user: HashMap<i32, Option<DatabaseResource>>,
@@ -55,6 +59,8 @@ pub struct Cache {
         HashMap<(String, String, String), (String, u16, Value, chrono::DateTime<chrono::Utc>)>,
     /// Fingerprint of inputs when global member-number backfill last ran.
     pub member_number_backfill_fp: String,
+    /// Allocation-free numeric epoch matching `member_number_backfill_fp`.
+    pub member_number_backfill_epoch: Option<(u64, u64, u64, u64, u64, u64, usize, usize)>,
     settings_cache: Option<Arc<AppSettings>>,
     derived: ArcSwap<DerivedReadIndexes>,
     vehicle_id_index: HashMap<(String, String), i32>,
@@ -67,10 +73,16 @@ pub struct Cache {
     history_by_plate_any: HashMap<String, i32>,
     user_directory_raw: Vec<DatabaseResource>,
     user_version: u64,
+    /// Per-user login lookup cache populated before full `UserResource` directory hydration,
+    /// kept isolated from `user_version` so `/read/UserResource/all` and `/users/list` never
+    /// treat single-user logins as a full directory sync.
+    login_users_by_email: HashMap<String, DatabaseResource>,
     bills_fy_dirty: bool,
     dimensions_dirty: bool,
     aliases_dirty: bool,
     history_dirty: bool,
+    history_dirty_ids: Vec<i32>,
+    history_needs_full_rebuild: bool,
     categories_dirty: bool,
     settings_dirty: bool,
     branches_dirty: bool,
@@ -90,6 +102,8 @@ impl Default for Cache {
             role_policies: HashMap::new(),
             user_permission_overrides: HashMap::new(),
             permissions_hydrated: false,
+            permission_rows_hydrated: false,
+            permission_rows_cache: HashMap::new(),
             missing_role_policies: HashSet::new(),
             missing_user_overrides: HashSet::new(),
             legacy_permissions_by_user: HashMap::new(),
@@ -102,6 +116,7 @@ impl Default for Cache {
             vehicle_distinct_links: HashMap::new(),
             idempotency_cache: HashMap::new(),
             member_number_backfill_fp: String::new(),
+            member_number_backfill_epoch: None,
             settings_cache: None,
             derived: ArcSwap::from_pointee(DerivedReadIndexes::default()),
             vehicle_id_index: HashMap::new(),
@@ -114,10 +129,13 @@ impl Default for Cache {
             history_by_plate_any: HashMap::new(),
             user_directory_raw: Vec::new(),
             user_version: 0,
+            login_users_by_email: HashMap::new(),
             bills_fy_dirty: false,
             dimensions_dirty: false,
             aliases_dirty: false,
             history_dirty: false,
+            history_dirty_ids: Vec::new(),
+            history_needs_full_rebuild: false,
             categories_dirty: false,
             settings_dirty: false,
             branches_dirty: false,
@@ -199,12 +217,60 @@ impl Cache {
         self.derived.store(Arc::new(next));
     }
 
+    fn extract_user_email_lower(user: &DatabaseResource) -> Option<String> {
+        let inner = user.inner_content.as_ref()?;
+        inner
+            .get("email")
+            .or_else(|| inner.get("Email"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    }
+
+    pub fn get_login_user_by_email(&self, email_lower: &str) -> Option<DatabaseResource> {
+        if email_lower.is_empty() {
+            return None;
+        }
+        if self.user_version > 0 {
+            let derived = self.derived();
+            if let Some(arc) = derived.user_directory.by_email_lower.get(email_lower) {
+                return Some((**arc).clone());
+            }
+        }
+        self.login_users_by_email.get(email_lower).cloned()
+    }
+
+    pub fn cache_login_user(&mut self, user: DatabaseResource) {
+        if let Some(email_lower) = Self::extract_user_email_lower(&user) {
+            if let Some(uid) = user.id {
+                self.login_users_by_email
+                    .retain(|k, existing| existing.id != Some(uid) || k == &email_lower);
+            }
+            self.login_users_by_email.insert(email_lower, user.clone());
+        }
+        if self.user_version > 0 {
+            self.upsert_user_in_directory(user);
+        }
+    }
+
     pub fn sync_user_directory(&mut self, users: Vec<DatabaseResource>) {
+        self.login_users_by_email.clear();
         self.user_directory_raw = users;
         self.refresh_user_directory_from_raw();
     }
 
     pub fn upsert_user_in_directory(&mut self, user: DatabaseResource) {
+        if let Some(email_lower) = Self::extract_user_email_lower(&user) {
+            if let Some(uid) = user.id {
+                self.login_users_by_email
+                    .retain(|k, existing| existing.id != Some(uid) || k == &email_lower);
+            }
+            self.login_users_by_email.insert(email_lower, user.clone());
+        } else if let Some(uid) = user.id {
+            self.login_users_by_email
+                .retain(|_, existing| existing.id != Some(uid));
+        }
         if let Some(uid) = user.id {
             if let Some(pos) = self.user_directory_raw.iter().position(|u| u.id == Some(uid)) {
                 self.user_directory_raw[pos] = user;
@@ -218,6 +284,7 @@ impl Cache {
     }
 
     pub fn remove_user_from_directory(&mut self, id: i32) {
+        self.login_users_by_email.retain(|_, u| u.id != Some(id));
         let before = self.user_directory_raw.len();
         self.user_directory_raw.retain(|u| u.id != Some(id));
         if self.user_directory_raw.len() != before {
@@ -238,6 +305,61 @@ impl Cache {
             .join(",")
     }
 
+    #[inline]
+    pub fn resources_version_hash(&self, resources: &[ResourceName]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &r in resources {
+            let tag = r as u64;
+            h ^= tag;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            let ver = self.resource_version(r);
+            for b in ver.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    fn sync_perm_row_insert(&mut self, id_opt: Option<i32>, res: DatabaseResource) {
+        if let Some(id) = id_opt {
+            self.permission_rows_cache.insert(id, res);
+        }
+    }
+
+    fn sync_perm_row_remove(&mut self, id_opt: Option<i32>) {
+        if let Some(id) = id_opt {
+            self.permission_rows_cache.remove(&id);
+        }
+    }
+
+    pub fn sync_permission_row_upsert(&mut self, id: i32, res: DatabaseResource) {
+        self.permission_rows_cache.insert(id, res);
+        self.bump_version(Some(ResourceName::PermissionResource));
+    }
+
+    pub fn sync_permission_row_remove(&mut self, id: i32) {
+        self.permission_rows_cache.remove(&id);
+        self.bump_version(Some(ResourceName::PermissionResource));
+    }
+
+    pub fn read_all_permission_rows_scoped(&self, ctx: &TenantContext) -> Vec<&DatabaseResource> {
+        self.permission_rows_cache
+            .values()
+            .filter(|r| ctx.allows_resource(r))
+            .collect()
+    }
+
+    pub fn read_permission_row_scoped(
+        &self,
+        id: i32,
+        ctx: &TenantContext,
+    ) -> Option<&DatabaseResource> {
+        self.permission_rows_cache
+            .get(&id)
+            .filter(|r| ctx.allows_resource(r))
+    }
+
     pub fn upsert_role_policy(&mut self, mut policy: narayani_auth::RolePermissionResource) {
         let tenant_key = narayani_auth::normalize_tenant_id(&policy.inner_content.tenant_id);
         let role_key = policy.inner_content.role.trim().to_ascii_lowercase();
@@ -251,7 +373,10 @@ impl Cache {
                 return;
             }
         }
+        let pid = policy.id;
+        let db_res = policy.to_database_resource();
         self.role_policies.insert((tenant_key, role_key), policy);
+        self.sync_perm_row_insert(pid, db_res);
         self.bump_version(Some(ResourceName::PermissionResource));
     }
 
@@ -271,6 +396,7 @@ impl Cache {
             } else {
                 self.missing_role_policies.remove(&target_key);
             }
+            self.sync_perm_row_remove(Some(id));
             self.bump_version(Some(ResourceName::PermissionResource));
         }
         removed
@@ -290,6 +416,16 @@ impl Cache {
     #[inline]
     pub fn set_permissions_hydrated(&mut self, hydrated: bool) {
         self.permissions_hydrated = hydrated;
+    }
+
+    #[inline]
+    pub fn is_permission_rows_hydrated(&self) -> bool {
+        self.permission_rows_hydrated
+    }
+
+    #[inline]
+    pub fn set_permission_rows_hydrated(&mut self, hydrated: bool) {
+        self.permission_rows_hydrated = hydrated;
     }
 
     #[inline]
@@ -317,16 +453,25 @@ impl Cache {
     }
 
     pub fn upsert_legacy_permission_for_user(&mut self, user_id: i32, perm: DatabaseResource) {
-        self.legacy_permissions_by_user.insert(user_id, Some(perm));
+        let pid = perm.id;
+        self.legacy_permissions_by_user
+            .insert(user_id, Some(perm.clone()));
+        self.sync_perm_row_insert(pid, perm);
         self.bump_version(Some(ResourceName::PermissionResource));
     }
 
     pub fn delete_legacy_permission_for_user(&mut self, user_id: i32) {
+        let prev_id = self
+            .legacy_permissions_by_user
+            .get(&user_id)
+            .and_then(|opt| opt.as_ref())
+            .and_then(|r| r.id);
         if self.permissions_hydrated {
             self.legacy_permissions_by_user.insert(user_id, None);
         } else {
             self.legacy_permissions_by_user.remove(&user_id);
         }
+        self.sync_perm_row_remove(prev_id);
         self.bump_version(Some(ResourceName::PermissionResource));
     }
 
@@ -362,6 +507,24 @@ impl Cache {
         self.bump_version(Some(ResourceName::PermissionResource));
     }
 
+    pub fn replace_hydrated_permissions_with_raw(
+        &mut self,
+        raw_rows: Vec<DatabaseResource>,
+        role_policies: Vec<narayani_auth::RolePermissionResource>,
+        user_overrides: Vec<narayani_auth::UserPermissionOverrideResource>,
+        legacy_by_user: HashMap<i32, DatabaseResource>,
+    ) {
+        self.permission_rows_cache.clear();
+        self.permission_rows_cache.reserve(raw_rows.len());
+        for row in raw_rows {
+            if let Some(id) = row.id {
+                self.permission_rows_cache.insert(id, row);
+            }
+        }
+        self.permission_rows_hydrated = true;
+        self.replace_hydrated_permissions(role_policies, user_overrides, legacy_by_user);
+    }
+
     pub fn upsert_user_permission_override(
         &mut self,
         mut ov: narayani_auth::UserPermissionOverrideResource,
@@ -380,8 +543,11 @@ impl Cache {
                 return;
             }
         }
+        let oid = ov.id;
+        let db_res = ov.to_database_resource();
         self.user_permission_overrides
             .insert((tenant_key, uid), ov);
+        self.sync_perm_row_insert(oid, db_res);
         self.bump_version(Some(ResourceName::PermissionResource));
     }
 
@@ -399,7 +565,8 @@ impl Cache {
         } else {
             self.missing_user_overrides.remove(&(tenant_key, user_id));
         }
-        if removed.is_some() {
+        if let Some(ref rem) = removed {
+            self.sync_perm_row_remove(rem.id);
             self.bump_version(Some(ResourceName::PermissionResource));
         }
         removed
@@ -421,6 +588,7 @@ impl Cache {
             } else {
                 self.missing_user_overrides.remove(&target_key);
             }
+            self.sync_perm_row_remove(Some(id));
             self.bump_version(Some(ResourceName::PermissionResource));
         }
         removed
@@ -896,17 +1064,22 @@ impl Cache {
             let query_lower = effective_query.to_lowercase();
             let path: Vec<&str> = field_name.split('.').collect();
             let vehicle_expansion = if is_vehicle_number_search {
-                let histories = self.cache.get(&ResourceName::VehicleHistoryResource);
-                if histories.is_none_or(|m| m.is_empty()) {
-                    None
+                if !self.history_dirty {
+                    let h_idx = derived.history_search_for_tenant(ctx);
+                    Some(h_idx.expand_query(effective_query.as_ref()))
                 } else {
-                    Some(narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-                        histories
-                            .into_iter()
-                            .flat_map(|m| m.values())
-                            .filter(|h| ctx.allows_resource(h)),
-                        effective_query.as_ref(),
-                    ))
+                    let histories = self.cache.get(&ResourceName::VehicleHistoryResource);
+                    if histories.is_none_or(|m| m.is_empty()) {
+                        None
+                    } else {
+                        Some(narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+                            histories
+                                .into_iter()
+                                .flat_map(|m| m.values())
+                                .filter(|h| ctx.allows_resource(h)),
+                            effective_query.as_ref(),
+                        ))
+                    }
                 }
             } else {
                 None
@@ -1486,7 +1659,6 @@ impl Cache {
         match resource_name {
             ResourceName::BillResource => {
                 self.report_index.upsert_bill(&resource, &mut self.fy_config);
-                self.bill_plate_index_dirty = true;
                 self.cache.entry(resource_name).or_default().insert(id, resource);
                 return;
             }
@@ -1525,6 +1697,16 @@ impl Cache {
             ResourceName::VehicleHistoryResource => {
                 self.aliases_dirty = true;
                 self.history_dirty = true;
+                if !self.history_needs_full_rebuild {
+                    if self.history_dirty_ids.len() < 8 {
+                        if !self.history_dirty_ids.contains(&id) {
+                            self.history_dirty_ids.push(id);
+                        }
+                    } else {
+                        self.history_needs_full_rebuild = true;
+                        self.history_dirty_ids.clear();
+                    }
+                }
                 if let Some(prev) = self
                     .cache
                     .get(&ResourceName::VehicleHistoryResource)
@@ -2004,7 +2186,6 @@ impl Cache {
             match resource_name {
                 ResourceName::BillResource => {
                     self.report_index.remove_bill(id);
-                    self.bill_plate_index_dirty = true;
                 }
                 ResourceName::SettingResource => {
                     self.settings_cache = None;
@@ -2028,6 +2209,8 @@ impl Cache {
                 ResourceName::VehicleHistoryResource => {
                     self.aliases_dirty = true;
                     self.history_dirty = true;
+                    self.history_needs_full_rebuild = true;
+                    self.history_dirty_ids.clear();
                     self.unindex_vehicle_history(id, rem);
                 }
                 ResourceName::PermissionResource => {
@@ -2165,6 +2348,9 @@ impl Cache {
             history_current_tags,
             history_current_tags_unscoped,
             history_current_tags_by_tenant,
+            history_search_index,
+            history_search_unscoped,
+            history_search_by_tenant,
         ) = DerivedReadIndexes::build_history_indexes(histories_vec);
 
         let next_derived = DerivedReadIndexes {
@@ -2197,6 +2383,9 @@ impl Cache {
             history_current_tags,
             history_current_tags_unscoped,
             history_current_tags_by_tenant,
+            history_search_index,
+            history_search_unscoped,
+            history_search_by_tenant,
             valid_bill_plates: Arc::new(ValidBillCachePlateIndex::from_report_index(
                 &self.report_index,
             )),
@@ -2213,6 +2402,8 @@ impl Cache {
         self.dimensions_dirty = false;
         self.aliases_dirty = false;
         self.history_dirty = false;
+        self.history_dirty_ids.clear();
+        self.history_needs_full_rebuild = false;
         self.categories_dirty = false;
         self.settings_dirty = false;
         self.branches_dirty = false;
@@ -2523,7 +2714,6 @@ impl Cache {
             || self.categories_dirty
             || self.settings_dirty
             || self.branches_dirty
-            || self.bill_plate_index_dirty
             || self.users_dirty
             || self.vehicles_dirty
             || (self.report_index.receipts.is_empty()
@@ -2538,12 +2728,88 @@ impl Cache {
                     .is_some_and(|m| !m.is_empty()))
     }
 
-    pub fn ensure_history_fresh(&mut self) {
-        if !self.history_dirty {
-            return;
+    fn apply_history_updates(&mut self, next: &mut DerivedReadIndexes) {
+        let can_incremental = !self.history_needs_full_rebuild
+            && !self.history_dirty_ids.is_empty()
+            && self.history_dirty_ids.len() <= 8;
+        if can_incremental {
+            if let Some(hist_map) = self.cache.get(&ResourceName::VehicleHistoryResource) {
+                let mut rows: Vec<&DatabaseResource> =
+                    Vec::with_capacity(self.history_dirty_ids.len());
+                let mut ok = true;
+                for &hid in &self.history_dirty_ids {
+                    if let Some(res) = hist_map.get(&hid) {
+                        if let Some(sb) = extract_sangh_branch_from_resource(res) {
+                            for tok in split_sangh_branches(&sb) {
+                                let slug = normalize_tenant_slug(&tok);
+                                if !slug.is_empty()
+                                    && !next.history_search_by_tenant.contains_key(&slug)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        rows.push(res);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let g_lat = Arc::make_mut(&mut next.history_latest_number);
+                    let g_tag = Arc::make_mut(&mut next.history_current_tags);
+                    let g_sch = Arc::make_mut(&mut next.history_search_index);
+                    for &res in &rows {
+                        g_lat.upsert_history_resource(res);
+                        g_tag.upsert_history_resource(res);
+                        g_sch.upsert_history_resource(res);
+                        if let Some(sb) = extract_sangh_branch_from_resource(res) {
+                            for tok in split_sangh_branches(&sb) {
+                                let slug = normalize_tenant_slug(&tok);
+                                if !slug.is_empty() {
+                                    if let Some(a) = next.history_latest_by_tenant.get_mut(&slug) {
+                                        Arc::make_mut(a).upsert_history_resource(res);
+                                    }
+                                    if let Some(a) =
+                                        next.history_current_tags_by_tenant.get_mut(&slug)
+                                    {
+                                        Arc::make_mut(a).upsert_history_resource(res);
+                                    }
+                                    if let Some(a) = next.history_search_by_tenant.get_mut(&slug) {
+                                        Arc::make_mut(a).upsert_history_resource(res);
+                                    }
+                                }
+                            }
+                        } else {
+                            Arc::make_mut(&mut next.history_latest_unscoped)
+                                .upsert_history_resource(res);
+                            Arc::make_mut(&mut next.history_current_tags_unscoped)
+                                .upsert_history_resource(res);
+                            Arc::make_mut(&mut next.history_search_unscoped)
+                                .upsert_history_resource(res);
+                            for a in next.history_latest_by_tenant.values_mut() {
+                                Arc::make_mut(a).upsert_history_resource(res);
+                            }
+                            for a in next.history_current_tags_by_tenant.values_mut() {
+                                Arc::make_mut(a).upsert_history_resource(res);
+                            }
+                            for a in next.history_search_by_tenant.values_mut() {
+                                Arc::make_mut(a).upsert_history_resource(res);
+                            }
+                        }
+                    }
+                    self.history_dirty = false;
+                    self.history_dirty_ids.clear();
+                    self.history_needs_full_rebuild = false;
+                    return;
+                }
+            }
         }
-        let cur = self.derived.load();
-        let mut next = (**cur).clone();
+
         let histories_vec: Vec<&DatabaseResource> = self
             .cache
             .get(&ResourceName::VehicleHistoryResource)
@@ -2557,6 +2823,9 @@ impl Cache {
             history_current_tags,
             history_current_tags_unscoped,
             history_current_tags_by_tenant,
+            history_search_index,
+            history_search_unscoped,
+            history_search_by_tenant,
         ) = DerivedReadIndexes::build_history_indexes(histories_vec);
         next.history_latest_number = history_latest_number;
         next.history_latest_unscoped = history_latest_unscoped;
@@ -2564,8 +2833,22 @@ impl Cache {
         next.history_current_tags = history_current_tags;
         next.history_current_tags_unscoped = history_current_tags_unscoped;
         next.history_current_tags_by_tenant = history_current_tags_by_tenant;
-        self.derived.store(Arc::new(next));
+        next.history_search_index = history_search_index;
+        next.history_search_unscoped = history_search_unscoped;
+        next.history_search_by_tenant = history_search_by_tenant;
         self.history_dirty = false;
+        self.history_dirty_ids.clear();
+        self.history_needs_full_rebuild = false;
+    }
+
+    pub fn ensure_history_fresh(&mut self) {
+        if !self.history_dirty {
+            return;
+        }
+        let cur = self.derived.load();
+        let mut next = (**cur).clone();
+        self.apply_history_updates(&mut next);
+        self.derived.store(Arc::new(next));
     }
 
     pub fn is_branches_or_settings_dirty(&self) -> bool {
@@ -2666,7 +2949,6 @@ impl Cache {
             || self.categories_dirty
             || self.settings_dirty
             || self.branches_dirty
-            || self.bill_plate_index_dirty
             || self.users_dirty
             || self.vehicles_dirty
             || missing_vehicles;
@@ -2771,31 +3053,7 @@ impl Cache {
         }
 
         if self.history_dirty {
-            let histories_vec: Vec<&DatabaseResource> = self
-                .cache
-                .get(&ResourceName::VehicleHistoryResource)
-                .into_iter()
-                .flat_map(|m| m.values())
-                .collect();
-            let (
-                history_latest_number,
-                history_latest_unscoped,
-                history_latest_by_tenant,
-                history_current_tags,
-                history_current_tags_unscoped,
-                history_current_tags_by_tenant,
-            ) = DerivedReadIndexes::build_history_indexes(histories_vec);
-            next.history_latest_number = history_latest_number;
-            next.history_latest_unscoped = history_latest_unscoped;
-            next.history_latest_by_tenant = history_latest_by_tenant;
-            next.history_current_tags = history_current_tags;
-            next.history_current_tags_unscoped = history_current_tags_unscoped;
-            next.history_current_tags_by_tenant = history_current_tags_by_tenant;
-        }
-
-        if self.bill_plate_index_dirty {
-            next.valid_bill_plates =
-                Arc::new(ValidBillCachePlateIndex::from_report_index(&self.report_index));
+            self.apply_history_updates(&mut next);
         }
 
         if self.vehicles_dirty || missing_vehicles {
@@ -2811,7 +3069,6 @@ impl Cache {
 
         self.dimensions_dirty = false;
         self.aliases_dirty = false;
-        self.history_dirty = false;
         self.categories_dirty = false;
         self.settings_dirty = false;
         self.branches_dirty = false;

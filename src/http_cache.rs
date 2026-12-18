@@ -1,8 +1,10 @@
 use crate::resource::DatabaseResource;
-use actix_web::{http::header, HttpRequest, HttpResponse};
+use actix_web::{http::header, web::Bytes, HttpRequest, HttpResponse};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::RwLock;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -91,6 +93,127 @@ pub fn json_response_with_etag<T: Serialize>(
     body: &T,
 ) -> HttpResponse {
     json_response_with_cache_control(req, etag, "private, no-cache", body)
+}
+
+/// Serves pre-serialized JSON `Bytes` with `ETag` and `Cache-Control`, or returns
+/// `304 Not Modified` when `If-None-Match` matches.
+pub fn bytes_response_with_cache_control(
+    req: &HttpRequest,
+    etag: &str,
+    cache_control: &str,
+    bytes: Bytes,
+) -> HttpResponse {
+    let vary_val = "Authorization, X-Sangh-Branch, X-Tenant-Id";
+    if if_none_match_matches(req, etag) {
+        return HttpResponse::NotModified()
+            .insert_header((header::ETAG, etag))
+            .insert_header((header::CACHE_CONTROL, cache_control))
+            .insert_header((header::VARY, vary_val))
+            .finish();
+    }
+    HttpResponse::Ok()
+        .content_type("application/json")
+        .insert_header((header::ETAG, etag))
+        .insert_header((header::CACHE_CONTROL, cache_control))
+        .insert_header((header::VARY, vary_val))
+        .body(bytes)
+}
+
+#[inline]
+pub fn bytes_response_with_etag(req: &HttpRequest, etag: &str, bytes: Bytes) -> HttpResponse {
+    bytes_response_with_cache_control(req, etag, "private, no-cache", bytes)
+}
+
+#[derive(Clone)]
+pub struct CachedHttpBytes {
+    pub etag: String,
+    pub bytes: Option<Bytes>,
+    pub count: usize,
+}
+
+struct BytesCacheInner<K> {
+    map: HashMap<K, CachedHttpBytes>,
+    total_bytes: usize,
+}
+
+impl<K> Default for BytesCacheInner<K> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+#[repr(align(64))]
+struct BytesCacheShard<K>(RwLock<BytesCacheInner<K>>);
+
+pub struct ShardedBytesCache<K> {
+    shards: [BytesCacheShard<K>; 32],
+    max_entries_per_shard: usize,
+    max_bytes_per_shard: usize,
+}
+
+impl<K: Eq + Hash> ShardedBytesCache<K> {
+    pub fn new(max_entries_total: usize, max_bytes_total: usize) -> Self {
+        let max_entries_per_shard = (max_entries_total / 32).max(4);
+        let max_bytes_per_shard = (max_bytes_total / 32).max(64 * 1024);
+        Self {
+            shards: std::array::from_fn(|_| BytesCacheShard(RwLock::new(BytesCacheInner::default()))),
+            max_entries_per_shard,
+            max_bytes_per_shard,
+        }
+    }
+
+    #[inline]
+    fn shard_for(&self, key: &K) -> &RwLock<BytesCacheInner<K>> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        let idx = (h.finish() as usize) & 31;
+        &self.shards[idx].0
+    }
+
+    #[inline]
+    pub fn get(&self, key: &K) -> Option<CachedHttpBytes> {
+        let guard = self.shard_for(key).read().ok()?;
+        guard.map.get(key).cloned()
+    }
+
+    #[inline]
+    pub fn insert(&self, key: K, val: CachedHttpBytes) {
+        let sz = val.bytes.as_ref().map_or(0, Bytes::len);
+        if sz > self.max_bytes_per_shard {
+            return;
+        }
+        let Ok(mut guard) = self.shard_for(&key).write() else {
+            return;
+        };
+        if let Some(old) = guard.map.remove(&key) {
+            guard.total_bytes = guard
+                .total_bytes
+                .saturating_sub(old.bytes.as_ref().map_or(0, Bytes::len));
+        }
+        if guard.map.len() >= self.max_entries_per_shard
+            || guard.total_bytes + sz > self.max_bytes_per_shard
+        {
+            guard.map.clear();
+            guard.total_bytes = 0;
+        }
+        guard.total_bytes += sz;
+        guard.map.insert(key, val);
+    }
+
+    pub fn insert_json<T: Serialize>(&self, key: K, etag: String, payload: &T) -> CachedHttpBytes {
+        let raw = serde_json::to_vec(payload).unwrap_or_default();
+        let bytes = Bytes::from(raw);
+        let entry = CachedHttpBytes {
+            etag,
+            bytes: Some(bytes),
+            count: 0,
+        };
+        self.insert(key, entry.clone());
+        entry
+    }
 }
 
 /// Returns `false` for dead/tombstone rows whose `inner_content` is SQL `NULL` or JSON `null`.
@@ -285,20 +408,43 @@ pub fn project_json_fields(val: &Value, fields: &[String]) -> Value {
 
 /// Builds a canonical key for ETag scoping from query string + tenant context.
 pub fn query_fingerprint(req: &HttpRequest) -> String {
-    let pairs: BTreeMap<String, String> = req
-        .query_string()
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .filter_map(|p| {
-            let (k, v) = p.split_once('=').unwrap_or((p, ""));
-            Some((k.to_string(), v.to_string()))
-        })
-        .collect();
-    pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
+    let qs = req.query_string();
+    if qs.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for p in qs.split('&') {
+        if p.is_empty() {
+            continue;
+        }
+        let (k, v) = p.split_once('=').unwrap_or((p, ""));
+        pairs.push((k, v));
+    }
+    if pairs.is_empty() {
+        return String::new();
+    }
+    // Stable sort keeps duplicate keys in appearance order so last-wins deduplication
+    // produces the exact same canonical output as `BTreeMap::insert`.
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = String::with_capacity(qs.len());
+    let mut i = 0;
+    while i < pairs.len() {
+        let k = pairs[i].0;
+        let mut last_v = pairs[i].1;
+        let mut j = i + 1;
+        while j < pairs.len() && pairs[j].0 == k {
+            last_v = pairs[j].1;
+            j += 1;
+        }
+        if !out.is_empty() {
+            out.push('&');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(last_v);
+        i = j;
+    }
+    out
 }
 
 #[cfg(test)]
