@@ -1,13 +1,14 @@
 use crate::branch_registry::{BranchBranding, ContactBranch};
 use crate::nepali_format::{
     amount_to_nepali_words, format_ad_or_bs_to_bs_nepali, format_bs_period_id_range,
-    format_kathmandu_date_en, format_kathmandu_time_12h, format_kathmandu_time_12h_dt,
-    format_nepali_currency, parse_timestamp_or_now, to_nepali_digits,
+    format_kathmandu_date_en, format_kathmandu_time_24h_np, format_kathmandu_time_24h_np_dt,
+    format_nepali_currency_slash, parse_timestamp_or_now, to_nepali_digits,
 };
 use crate::PdfRenderJob;
 use narayani_date::canonical_fiscal_year_short;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptItem {
@@ -129,14 +130,16 @@ impl ReceiptRenderData {
                 .or_else(|| content.get("regNumber"))
                 .or_else(|| org_obj.and_then(|o| o.get("registrationNumber"))),
         )
-        .or_else(|| branding.registration_number.clone());
+        .or_else(|| branding.registration_number.clone())
+        .map(|s| to_nepali_digits(&s));
         let pan_number = non_empty_str(
             content
                 .get("panNumber")
                 .or_else(|| content.get("pan"))
                 .or_else(|| org_obj.and_then(|o| o.get("panNumber"))),
         )
-        .or_else(|| branding.pan_number.clone());
+        .or_else(|| branding.pan_number.clone())
+        .map(|s| to_nepali_digits(&s));
 
         // Billing type & void status
         let billing_type_raw = non_empty_str(content.get("billingType"))
@@ -179,7 +182,7 @@ impl ReceiptRenderData {
             .filter(|&id| id > 0)
             .unwrap_or(job.bill_id as i64);
 
-        let receipt_number = non_empty_str(content.get("receiptNumber"))
+        let raw_receipt_number = non_empty_str(content.get("receiptNumber"))
             .or_else(|| {
                 let r = job.receipt_number.trim();
                 (!r.is_empty()).then(|| r.to_string())
@@ -191,6 +194,7 @@ impl ReceiptRenderData {
                     format!("{branch_code}.{bill_id}")
                 }
             });
+        let receipt_number = to_nepali_digits(&raw_receipt_number);
 
         let raw_billing_date = non_empty_str(content.get("billingDate"))
             .or_else(|| non_empty_str(content.get("billing_date")))
@@ -214,7 +218,7 @@ impl ReceiptRenderData {
             })
             .unwrap_or_else(|| job.processed_at.clone());
         let created_time =
-            format_kathmandu_time_12h(&raw_created_time).unwrap_or_else(|| "12:00:00 AM".to_string());
+            format_kathmandu_time_24h_np(&raw_created_time).unwrap_or_else(|| "००:००:००".to_string());
 
         // Party & Vehicle details
         let vehicle_obj = content.get("vehicle");
@@ -230,7 +234,8 @@ impl ReceiptRenderData {
             .unwrap_or_else(|| "—".to_string());
         let customer_pan = non_empty_str(
             customer_obj.and_then(|c| c.get("panNumber").or_else(|| c.get("pan"))),
-        );
+        )
+        .map(|s| to_nepali_digits(&s));
         let phone = non_empty_str(customer_obj.and_then(|c| c.get("phone")))
             .or_else(|| non_empty_str(vehicle_obj.and_then(|v| v.get("smsPhone"))))
             .or_else(|| non_empty_str(vehicle_obj.and_then(|v| v.get("phone"))));
@@ -256,57 +261,22 @@ impl ReceiptRenderData {
             .or_else(|| non_empty_str(content.get("fiscalYearId")))
             .unwrap_or_else(|| "—".to_string());
         let canonical_fy = canonical_fiscal_year_short(&raw_fy);
-        let fiscal_year = if canonical_fy.is_empty() {
+        let base_fy = if canonical_fy.is_empty() {
             raw_fy
         } else {
             canonical_fy
         };
+        let fiscal_year = to_nepali_digits(&base_fy);
 
         let (period_start_bs, period_end_bs) = extract_period_bs_bounds(content);
 
-        // Items, totals & remarks
-        let items_arr = content
+        // Items (render-time aggregation per fee head/period kind/unit rate), totals & remarks
+        let items_slice = content
             .get("items")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut items = Vec::with_capacity(items_arr.len());
-        let mut computed_subtotal = 0.0_f64;
-
-        for (idx, item) in items_arr.iter().enumerate() {
-            let sn = to_nepali_digits(&(idx + 1).to_string());
-            let base_title = non_empty_str(
-                item.get("title")
-                    .or_else(|| item.get("feeTitle"))
-                    .or_else(|| item.get("description")),
-            )
-            .unwrap_or_else(|| "—".to_string());
-            let billing_months = value_as_u64(item.get("billingMonths")).unwrap_or(0);
-            let description = if billing_months >= 1 {
-                format!(
-                    "{} ({} महिना)",
-                    base_title,
-                    to_nepali_digits(&billing_months.to_string())
-                )
-            } else {
-                base_title
-            };
-
-            let item_amount = value_as_f64(item.get("amount").or_else(|| item.get("total")))
-                .unwrap_or(0.0);
-            let item_rate = value_as_f64(item.get("rate")).unwrap_or(item_amount);
-            computed_subtotal += item_amount;
-            let remarks = non_empty_str(item.get("remarks").or_else(|| item.get("note")))
-                .unwrap_or_default();
-
-            items.push(ReceiptItem {
-                sn,
-                description,
-                rate: format_nepali_currency(item_rate),
-                amount: format_nepali_currency(item_amount),
-                remarks,
-            });
-        }
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (items, computed_subtotal) = aggregate_receipt_items(items_slice, &fiscal_year);
 
         let subtotal = value_as_f64(content.get("subtotal")).unwrap_or(computed_subtotal);
         let discount = value_as_f64(content.get("discount")).unwrap_or(0.0);
@@ -316,8 +286,8 @@ impl ReceiptRenderData {
             .or_else(|| job.paid_amount.trim().parse::<f64>().ok())
             .unwrap_or_else(|| (subtotal - discount + vat_amount).max(0.0));
 
-        let discount_formatted = format_nepali_currency(discount);
-        let total_formatted = format_nepali_currency(total);
+        let discount_formatted = format_nepali_currency_slash(discount);
+        let total_formatted = format_nepali_currency_slash(total);
         let amount_in_words_np = amount_to_nepali_words(total);
 
         let note_or_payment_method = non_empty_str(content.get("note"))
@@ -338,7 +308,7 @@ impl ReceiptRenderData {
         let printed_at_raw = non_empty_str(content.get("printedAt"));
         let printed_dt = parse_timestamp_or_now(printed_at_raw.as_deref());
         let printed_date_en = format_kathmandu_date_en(printed_dt);
-        let printed_time = format_kathmandu_time_12h_dt(printed_dt);
+        let printed_time = format_kathmandu_time_24h_np_dt(printed_dt);
 
         let issued_by = non_empty_str(content.get("createdBy").and_then(|cb| {
             cb.get("name")
@@ -390,6 +360,210 @@ impl ReceiptRenderData {
             issued_by,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FeePeriodKind {
+    Monthly,
+    Yearly,
+    OneTime,
+}
+
+struct AggregatedItemGroup {
+    base_title: String,
+    kind: FeePeriodKind,
+    unit_rate: f64,
+    total_units: u64,
+    total_amount: f64,
+    remarks: Vec<String>,
+}
+
+/// Aggregates repeated fee-head line items (monthly, yearly, and multi-count)
+/// at render time without mutating underlying `BillResource` items.
+fn aggregate_receipt_items(items_arr: &[Value], fiscal_year_np: &str) -> (Vec<ReceiptItem>, f64) {
+    let mut groups: Vec<AggregatedItemGroup> = Vec::with_capacity(items_arr.len());
+    let mut group_index: HashMap<(String, String, FeePeriodKind, i64), usize> =
+        HashMap::with_capacity(items_arr.len());
+    let mut computed_subtotal = 0.0_f64;
+
+    for item in items_arr {
+        let base_title = non_empty_str(
+            item.get("title")
+                .or_else(|| item.get("feeTitle"))
+                .or_else(|| item.get("description")),
+        )
+        .unwrap_or_else(|| "—".to_string());
+        let rule_key = non_empty_str(
+            item.get("ruleId")
+                .or_else(|| item.get("feeHeadId"))
+                .or_else(|| item.get("feeId")),
+        )
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+        let period_type = non_empty_str(
+            item.get("billingPeriodType")
+                .or_else(|| item.get("billingCycle"))
+                .or_else(|| item.get("frequency"))
+                .or_else(|| item.get("periodType")),
+        )
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_default();
+        let billing_months = value_as_u64(item.get("billingMonths")).unwrap_or(0);
+        let billing_years = value_as_u64(item.get("billingYears")).unwrap_or(0);
+        let periods_arr = item.get("periods").and_then(Value::as_array);
+        let has_period_id = non_empty_str(item.get("periodId")).is_some();
+
+        let kind = if matches!(period_type.as_str(), "YEAR" | "YEARLY" | "ANNUAL")
+            || billing_years >= 1
+            || base_title.contains("वार्षिक")
+        {
+            FeePeriodKind::Yearly
+        } else if matches!(period_type.as_str(), "MONTH" | "MONTHLY")
+            || billing_months >= 1
+            || has_period_id
+            || periods_arr.is_some_and(|p| !p.is_empty())
+        {
+            FeePeriodKind::Monthly
+        } else {
+            FeePeriodKind::OneTime
+        };
+
+        let units = match kind {
+            FeePeriodKind::Monthly => {
+                if billing_months >= 1 {
+                    billing_months
+                } else if let Some(p) = periods_arr.filter(|a| !a.is_empty()) {
+                    p.len() as u64
+                } else {
+                    1
+                }
+            }
+            FeePeriodKind::Yearly => {
+                if billing_years >= 1 {
+                    billing_years
+                } else if let Some(p) = periods_arr.filter(|a| !a.is_empty()) {
+                    p.len() as u64
+                } else {
+                    1
+                }
+            }
+            FeePeriodKind::OneTime => value_as_u64(item.get("quantity").or_else(|| item.get("count")))
+                .filter(|&q| q >= 1)
+                .unwrap_or(1),
+        };
+
+        let item_amount = value_as_f64(item.get("amount").or_else(|| item.get("total")))
+            .unwrap_or_else(|| {
+                periods_arr
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| value_as_f64(p.get("amount")))
+                            .sum()
+                    })
+                    .unwrap_or(0.0)
+            });
+        let unit_rate = value_as_f64(item.get("rate")).unwrap_or_else(|| {
+            if units > 1 {
+                item_amount / (units as f64)
+            } else {
+                item_amount
+            }
+        });
+        let unit_rate_paisa = (unit_rate * 100.0).round() as i64;
+        computed_subtotal += item_amount;
+
+        let remark_opt = non_empty_str(item.get("remarks").or_else(|| item.get("note")));
+        let key = (
+            rule_key,
+            base_title.to_ascii_lowercase(),
+            kind,
+            unit_rate_paisa,
+        );
+
+        if let Some(&idx) = group_index.get(&key) {
+            let entry = &mut groups[idx];
+            entry.total_units = entry.total_units.saturating_add(units);
+            entry.total_amount += item_amount;
+            if let Some(rem) = remark_opt {
+                if !entry.remarks.iter().any(|existing| existing == &rem) {
+                    entry.remarks.push(rem);
+                }
+            }
+        } else {
+            let idx = groups.len();
+            group_index.insert(key, idx);
+            groups.push(AggregatedItemGroup {
+                base_title,
+                kind,
+                unit_rate,
+                total_units: units,
+                total_amount: item_amount,
+                remarks: remark_opt.into_iter().collect(),
+            });
+        }
+    }
+
+    let items = groups
+        .into_iter()
+        .enumerate()
+        .map(|(idx, group)| {
+            let sn = to_nepali_digits(&format!("{:02}", idx + 1));
+            let description = match group.kind {
+                FeePeriodKind::Yearly => {
+                    if group.base_title.contains("वार्षिक") {
+                        group.base_title
+                    } else if group.total_units > 1 {
+                        format!(
+                            "{} ({} वर्ष)",
+                            group.base_title,
+                            to_nepali_digits(&group.total_units.to_string())
+                        )
+                    } else {
+                        format!("{} (वार्षिक)", group.base_title)
+                    }
+                }
+                FeePeriodKind::Monthly => {
+                    if group.base_title.contains("महिना") {
+                        group.base_title
+                    } else {
+                        format!(
+                            "{} ({} महिना)",
+                            group.base_title,
+                            to_nepali_digits(&group.total_units.to_string())
+                        )
+                    }
+                }
+                FeePeriodKind::OneTime => {
+                    if group.total_units > 1 {
+                        format!(
+                            "{} ({})",
+                            group.base_title,
+                            to_nepali_digits(&group.total_units.to_string())
+                        )
+                    } else {
+                        group.base_title
+                    }
+                }
+            };
+            let remarks = if !group.remarks.is_empty() {
+                group.remarks.join(", ")
+            } else if group.kind == FeePeriodKind::Yearly && fiscal_year_np != "—" {
+                fiscal_year_np.to_string()
+            } else {
+                String::new()
+            };
+            ReceiptItem {
+                sn,
+                description,
+                rate: format_nepali_currency_slash(group.unit_rate),
+                amount: format_nepali_currency_slash(group.total_amount),
+                remarks,
+            }
+        })
+        .collect();
+
+    (items, computed_subtotal)
 }
 
 fn extract_period_bs_bounds(content: &Value) -> (String, String) {

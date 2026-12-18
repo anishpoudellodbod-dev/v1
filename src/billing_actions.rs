@@ -2288,6 +2288,7 @@ pub async fn submit_vehicle_payment(
     }
 
     let resolved_payment_method = resolve_lodbod_payment_method(payload.payment_method.as_deref());
+    let bill_payment_method = normalize_bill_payment_method(&resolved_payment_method);
     let requires_tx_id =
         payload.payment_method.is_none() || resolved_payment_method.eq_ignore_ascii_case("esewa");
 
@@ -2589,7 +2590,7 @@ pub async fn submit_vehicle_payment(
                     "paidAt": processed_at,
                     "total": total_amount,
                     "items": bill_items,
-                    "paymentMethod": resolved_payment_method,
+                    "paymentMethod": bill_payment_method.clone(),
                     "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
                     "esewaTransactionId": if payload.esewa_transaction_id.trim().is_empty() {
                         Value::Null
@@ -2919,7 +2920,7 @@ pub async fn submit_vehicle_payment(
         "paymentVerifiedAt": payload.payment_verified_at,
         "paidAt": processed_at,
         "vehicle": vehicle_json,
-        "paymentMethod": resolved_payment_method,
+        "paymentMethod": bill_payment_method,
         "lodbodPaymentReferenceId": payload.lodbod_payment_reference_id,
         "esewaTransactionId": esewa_tx_json,
         "receiptNumber": receipt_number,
@@ -3783,6 +3784,8 @@ pub async fn create_bill(
         return api_forbidden_from_body("TENANT_FORBIDDEN", denied, &req);
     }
 
+    normalize_bill_payment_method_on_resource(&mut resource);
+
     if let Some(ref mut candidate_inner) = resource.inner_content {
         let (cand_vid, cand_vnum) = extract_bill_vehicle_identity(candidate_inner);
         let req_branch = extract_bill_sangh_branch(candidate_inner);
@@ -4459,6 +4462,33 @@ pub(crate) fn check_bill_creator_ownership(
     Err(denied)
 }
 
+pub(crate) const ONLINE_PAYMENT_METHOD_NP: &str = "अनलाइन";
+
+pub(crate) fn normalize_bill_payment_method(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("esewa") {
+        ONLINE_PAYMENT_METHOD_NP.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn normalize_bill_payment_method_on_resource(resource: &mut DatabaseResource) {
+    let Some(Value::Object(map)) = resource.inner_content.as_mut() else {
+        return;
+    };
+    let should_replace = map
+        .get("paymentMethod")
+        .and_then(Value::as_str)
+        .is_some_and(|pm| pm.trim().eq_ignore_ascii_case("esewa"));
+    if should_replace {
+        map.insert(
+            "paymentMethod".to_string(),
+            Value::String(ONLINE_PAYMENT_METHOD_NP.to_string()),
+        );
+    }
+}
+
 pub(crate) async fn stamp_bill_creator_from_request(
     req: &HttpRequest,
     s_data: &ServerData,
@@ -4920,6 +4950,7 @@ pub async fn modify_bill(
     }
 
     // Link new bill to superseded bill and preserve/stamp creator metadata
+    normalize_bill_payment_method_on_resource(&mut new_resource);
     if let Some(ref mut inner) = new_resource.inner_content {
         inner["supersedesBillId"] = Value::Number(old_id.into());
     }
@@ -15286,7 +15317,7 @@ mod tests {
             };
 
             let b_esewa = find_by_ref("LB-PM-ESW-");
-            assert_eq!(b_esewa["paymentMethod"], "Esewa");
+            assert_eq!(b_esewa["paymentMethod"], ONLINE_PAYMENT_METHOD_NP);
             assert_eq!(b_esewa["note"], "Online payment via LODBOD Esewa");
 
             let b_cips = find_by_ref("LB-PM-CIPS-");
@@ -15302,7 +15333,7 @@ mod tests {
             assert_eq!(b_khalti["branch"]["name"], "Esewa");
 
             let b_def = find_by_ref("LB-PM-DEF-");
-            assert_eq!(b_def["paymentMethod"], "eSewa");
+            assert_eq!(b_def["paymentMethod"], ONLINE_PAYMENT_METHOD_NP);
             assert_eq!(b_def["note"], "Online payment via LODBOD eSewa");
         }
 
@@ -15331,10 +15362,15 @@ mod tests {
             .iter()
             .map(|h| h.payment_method.as_str())
             .collect();
-        assert!(methods.contains(&"Esewa"));
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|&&m| m == ONLINE_PAYMENT_METHOD_NP)
+                .count(),
+            2
+        );
         assert!(methods.contains(&"Connect IPS"));
         assert!(methods.contains(&"Khalti"));
-        assert!(methods.contains(&"eSewa"));
     }
 
     #[actix_web::test]
@@ -15885,5 +15921,201 @@ mod tests {
         )
         .await;
         assert_eq!(super_rbac_ok.status(), StatusCode::OK);
+    }
+
+    #[actix_web::test]
+    async fn test_esewa_payment_method_normalized_to_online_np_on_new_bills_only() {
+        assert_eq!(normalize_bill_payment_method("eSewa"), ONLINE_PAYMENT_METHOD_NP);
+        assert_eq!(normalize_bill_payment_method("Esewa"), ONLINE_PAYMENT_METHOD_NP);
+        assert_eq!(normalize_bill_payment_method("ESEWA"), ONLINE_PAYMENT_METHOD_NP);
+        assert_eq!(normalize_bill_payment_method(" esewa "), ONLINE_PAYMENT_METHOD_NP);
+        assert_eq!(normalize_bill_payment_method("नगद"), "नगद");
+        assert_eq!(normalize_bill_payment_method("CASH"), "CASH");
+        assert_eq!(normalize_bill_payment_method("Connect IPS"), "Connect IPS");
+        assert_eq!(normalize_bill_payment_method("Khalti"), "Khalti");
+
+        let s_data = create_mock_server_data().await;
+        let uniq = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let tenant = "Loadboard sthaniya";
+
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::VehicleResource,
+                93001,
+                DatabaseResource {
+                    id: Some(93001),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 93001,
+                        "VehicleNumber": "BA-93-KHA-3001",
+                        "VehicleType": "Bus",
+                        "SanghBranch": tenant,
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Online Method Owner", "Phone": "9800093001" }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant.to_string()),
+                },
+            );
+            // Seed an existing historical bill with legacy "eSewa"
+            cache.write(
+                ResourceName::BillResource,
+                93010,
+                DatabaseResource {
+                    id: Some(93010),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(serde_json::json!({
+                        "billingDate": "2026-10-01",
+                        "fiscalYear": "2083/84",
+                        "paymentMethod": "eSewa",
+                        "status": "PAID",
+                        "total": 1000,
+                        "branch": { "id": "3", "name": "Main Branch" },
+                        "createdBy": { "id": 1, "email": "admin@narayani.test" },
+                        "vehicle": { "id": "93001", "vehicleNumber": "BA-93-KHA-3001" },
+                        "sanghBranch": tenant
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant.to_string()),
+                },
+            );
+            for res_name in [
+                ResourceName::VehicleResource,
+                ResourceName::BillResource,
+                ResourceName::SettingResource,
+                ResourceName::BillingRuleResource,
+                ResourceName::VehicleHistoryResource,
+                ResourceName::VehicleCategoryResource,
+            ] {
+                cache.mark_fully_loaded(res_name);
+            }
+        }
+
+        let admin_req = || {
+            let req = actix_web::test::TestRequest::default().to_http_request();
+            req.extensions_mut().insert(crate::auth::Claims {
+                sub: "admin@narayani.test".to_string(),
+                exp: 9999999999,
+                iat: 1000000000,
+                role: crate::roles::Roles::Admin,
+                user_id: Some(1),
+                jti: None,
+                role_name: Some("Admin".to_string()),
+                tenant_id: Some("loadboard-sthaniya".to_string()),
+                sangh_branch: Some(tenant.to_string()),
+                allowed_routes: None,
+                branch_id: None,
+            });
+            req
+        };
+
+        // 1. create_bill with "eSewa" -> stores "अनलाइन"
+        let resp_esewa = create_bill(
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "billingDate": "2026-12-18",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "eSewa",
+                    "status": "PAID",
+                    "total": 2000,
+                    "receiptNumber": format!("REC-ONL-1-{uniq}"),
+                    "branch": { "id": "3", "name": "Main Branch" },
+                    "vehicle": { "id": "93001", "vehicleNumber": "BA-93-KHA-3001" },
+                    "sanghBranch": tenant
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            }),
+            admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_esewa.status(), StatusCode::CREATED);
+        let created_esewa: DatabaseResource = serde_json::from_slice(
+            &actix_web::body::to_bytes(resp_esewa.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            created_esewa.inner_content.as_ref().unwrap()["paymentMethod"],
+            ONLINE_PAYMENT_METHOD_NP
+        );
+
+        // 2. create_bill with "नगद" -> preserves "नगद"
+        let resp_cash = create_bill(
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "billingDate": "2026-12-18",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "नगद",
+                    "status": "PAID",
+                    "total": 500,
+                    "receiptNumber": format!("REC-CASH-2-{uniq}"),
+                    "branch": { "id": "3", "name": "Main Branch" },
+                    "vehicle": { "id": "93001", "vehicleNumber": "BA-93-KHA-3001" },
+                    "sanghBranch": tenant
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            }),
+            admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_cash.status(), StatusCode::CREATED);
+        let created_cash: DatabaseResource = serde_json::from_slice(
+            &actix_web::body::to_bytes(resp_cash.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            created_cash.inner_content.as_ref().unwrap()["paymentMethod"],
+            "नगद"
+        );
+
+        // 3. modify_bill with "Esewa" -> stores "अनलाइन" on newly created amended bill
+        let resp_mod = modify_bill(
+            web::Path::from(93010),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "billingDate": "2026-12-18",
+                    "fiscalYear": "2083/84",
+                    "paymentMethod": "Esewa",
+                    "status": "PAID",
+                    "total": 1200,
+                    "receiptNumber": format!("REC-MOD-3-{uniq}"),
+                    "branch": { "id": "3", "name": "Main Branch" },
+                    "vehicle": { "id": "93001", "vehicleNumber": "BA-93-KHA-3001" },
+                    "sanghBranch": tenant
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            }),
+            admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(resp_mod.status(), StatusCode::OK);
+        let modified_bill: DatabaseResource = serde_json::from_slice(
+            &actix_web::body::to_bytes(resp_mod.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            modified_bill.inner_content.as_ref().unwrap()["paymentMethod"],
+            ONLINE_PAYMENT_METHOD_NP
+        );
+
+        // 4. Existing historical bill retains its original "eSewa" paymentMethod
+        let cache = s_data.cache.read().await;
+        let orig_bill = cache.read_ref(ResourceName::BillResource, 93010).unwrap();
+        assert_eq!(
+            orig_bill.inner_content.as_ref().unwrap()["paymentMethod"],
+            "eSewa"
+        );
     }
 }

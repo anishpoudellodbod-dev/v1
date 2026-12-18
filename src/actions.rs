@@ -2937,6 +2937,7 @@ async fn write_inner(
             }
         }
         if resource_name == ResourceName::BillResource {
+            crate::billing_actions::normalize_bill_payment_method_on_resource(&mut db_resource);
             crate::billing_actions::stamp_bill_creator_from_request(req, &s_data, &mut db_resource)
                 .await;
             let _ =
@@ -9248,5 +9249,92 @@ mod tests {
         )
         .await;
         assert_eq!(r_dup_branch.status(), actix_web::http::StatusCode::CONFLICT);
+    }
+
+    #[actix_web::test]
+    async fn test_create_bill_resource_normalizes_esewa_to_online_np() {
+        use actix_web::{test as web_test, App};
+        let tenant = "Loadboard sthaniya";
+        let (s_data, _db_state) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(
+                crate::access::test_helpers::MockDbState::default(),
+            )
+            .await;
+
+        let admin_tok = crate::auth::create_jwt_with_tenant_context(
+            "admin@narayani.test",
+            &crate::roles::Roles::Admin,
+            Some(1),
+            None,
+            Some(tenant.to_string()),
+            Some(tenant.to_string()),
+        )
+        .unwrap();
+
+        let app = web_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1")
+                    .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                        crate::roles::Roles::User,
+                        crate::roles::Roles::Admin,
+                    ]))
+                    .service(
+                        web::resource("/create/{resource_name}").route(web::post().to(write)),
+                    ),
+            ),
+        )
+        .await;
+
+        let r_esewa = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/create/BillResource")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(serde_json::json!({
+                    "inner_content": {
+                        "billingDate": "2026-12-18",
+                        "fiscalYear": "2083/84",
+                        "total": 1000,
+                        "paymentMethod": "eSewa",
+                        "sanghBranch": tenant,
+                        "vehicle": { "id": "777", "vehicleNumber": "BA-01-KHA-0777" }
+                    },
+                    "sanghBranch": tenant
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_esewa.status(), actix_web::http::StatusCode::OK);
+        let j_esewa: DatabaseResource = web_test::read_body_json(r_esewa).await;
+        assert_eq!(
+            j_esewa.inner_content.as_ref().unwrap()["paymentMethod"],
+            crate::billing_actions::ONLINE_PAYMENT_METHOD_NP
+        );
+
+        let r_cash = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/create/BillResource")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(serde_json::json!({
+                    "inner_content": {
+                        "billingDate": "2026-12-18",
+                        "fiscalYear": "2083/84",
+                        "total": 500,
+                        "paymentMethod": "CASH",
+                        "sanghBranch": tenant,
+                        "vehicle": { "id": "778", "vehicleNumber": "BA-01-KHA-0778" }
+                    },
+                    "sanghBranch": tenant
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_cash.status(), actix_web::http::StatusCode::OK);
+        let j_cash: DatabaseResource = web_test::read_body_json(r_cash).await;
+        assert_eq!(
+            j_cash.inner_content.as_ref().unwrap()["paymentMethod"],
+            "CASH"
+        );
     }
 }

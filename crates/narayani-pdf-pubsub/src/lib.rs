@@ -11,7 +11,9 @@ pub use branch_registry::{
 };
 pub use fontasy::{fontasy_from_unicode, split_script_segments, ParsedTtfFont, ScriptSegment};
 pub use narayani_pdf::render_narayani_receipt_pdf;
-pub use nepali_format::{amount_to_nepali_words, format_nepali_currency, to_nepali_digits};
+pub use nepali_format::{
+    amount_to_nepali_words, format_nepali_currency, format_nepali_currency_slash, to_nepali_digits,
+};
 pub use receipt_data::{ReceiptItem, ReceiptRenderData};
 
 use narayani_file_upload::{save_file_to_disk_sync, FileMetadata, FileUploadConfig};
@@ -187,7 +189,8 @@ impl PdfRenderer for BranchPdfRenderer {
             }
         };
 
-        let filename = sanitized_receipt_filename(&data.receipt_number, job.bill_id);
+        let ascii_receipt_number = narayani_core::normalize_ascii_digits(&data.receipt_number);
+        let filename = sanitized_receipt_filename(&ascii_receipt_number, job.bill_id);
         Ok(RenderedPdf {
             filename,
             bytes,
@@ -789,29 +792,24 @@ mod tests {
         assert!(rendered.bytes.ends_with(b"%%EOF\n"));
 
         let raw_text = String::from_utf8_lossy(&rendered.bytes);
-        assert!(raw_text.contains("/MediaBox [0 0 841.89 595.28]"));
+        assert!(raw_text.contains("/MediaBox [0 0 595.276 419.528]"));
         assert!(raw_text.contains("/Width 1120 /Height 1100"));
         assert!(raw_text.contains("/Filter /DCTDecode"));
         assert!(raw_text.contains("/FONTASYHIMALITTNORMAL"));
 
         let stream = extract_pdf_content_stream(&rendered.bytes);
-        assert!(stream.contains("475.28"));
-        assert!(stream.contains("448.28"));
-        assert!(stream.contains("148"));
+        assert!(stream.contains("334.251"));
+        assert!(stream.contains("318.747"));
+        assert!(stream.contains("103.0895"));
 
         // Verify Latin/English segments appear as exact WinAnsi hex in content stream
         let winansi_checks = [
-            ". 8/038.039",
-            ". MAIN.296 (Main Branch)",
-            ". 601168051",
-            " (11:13:37 AM)",
-            ": Raja Thapa Owner (9800770000) ",
+            ". MAIN.",
+            ": Raja Thapa Owner (9800770000)",
             ": Bagmati Province (P3), Nuwakot, Thali, Thali",
-            ".: GA-56-GHA-56 (nabinaa)",
-            ": 2083/84 ",
+            ".  GA-56-GHA-56 (nabinaa)",
             ": test tippani",
             "Monday, November 30, 2026",
-            "11:34:44 AM",
             "System Administrator",
         ];
         for expected in winansi_checks {
@@ -822,9 +820,20 @@ mod tests {
             );
         }
 
-        // Verify exact Fontasy Identity-H GID sequences for signatures & amount-in-words
+        // Verify exact Fontasy Identity-H GID sequences for signatures, Nepali numbers & labels
         let ttf = ParsedTtfFont::shared();
-        for np in ["त्रियान्नब्बे", "बुझाउनेको", "बुझिलिनेको"] {
+        for np in [
+            "त्रियान्नब्बे",
+            "बुझाउनेको",
+            "बुझिलिनेको",
+            "अक्षरेपी",
+            "निम्नानुसार",
+            "६०११६८०५१",
+            "७००",
+            "११",
+            "३४",
+            "४४",
+        ] {
             let fontasy = fontasy_from_unicode(np);
             let gid_hex = ttf.encode_identity_h_hex(&fontasy);
             assert!(
@@ -832,6 +841,140 @@ mod tests {
                 "content stream missing Fontasy GIDs for '{np}' ({fontasy} -> <{gid_hex}>)"
             );
         }
+    }
+
+    #[test]
+    fn test_receipt_items_group_ten_month_payment_yearly_and_count_without_mutating_data() {
+        let branding = BranchReceiptTemplate::loadboard_sthaniya_default()
+            .manifest
+            .branding;
+
+        let mut raw_items = Vec::new();
+        for m in 1..=10 {
+            raw_items.push(serde_json::json!({
+                "ruleId": "FEE-01",
+                "title": "स दु हितकोष सहयोग",
+                "periodId": format!("2083-{m:02}"),
+                "billingPeriodType": "MONTH",
+                "amount": 2000.0
+            }));
+        }
+        raw_items.push(serde_json::json!({
+            "ruleId": "FEE-02",
+            "title": "सदस्यता नविकरण शूल्क",
+            "billingPeriodType": "YEAR",
+            "amount": 0.0
+        }));
+        raw_items.push(serde_json::json!({
+            "ruleId": "FEE-03",
+            "title": "नामसरी तथा नम्बर परिवर्तन वापत",
+            "amount": 500.0
+        }));
+
+        let job = PdfRenderJob {
+            job_id: "job-10mo".to_string(),
+            bill_id: 4839,
+            billing_id: "BILL-4839".to_string(),
+            lodbod_payment_reference_id: "LB-4839".to_string(),
+            esewa_transaction_id: "ESW-4839".to_string(),
+            vehicle_id: "903".to_string(),
+            vehicle_number: "BA PRA-06-001-KHA-0903".to_string(),
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+            receipt_number: "2.4839".to_string(),
+            paid_amount: "20500.00".to_string(),
+            currency: "NPR".to_string(),
+            processed_at: "2026-12-18T12:03:24+05:45".to_string(),
+            bill_payload: serde_json::json!({
+                "id": 4839,
+                "branch": { "BranchCode": "2", "name": "चितवन" },
+                "billingDate": "2026-12-18T12:03:24+05:45",
+                "createdAt": "2026-12-18T12:03:24+05:45",
+                "printedAt": "2026-12-18T12:51:38+05:45",
+                "fiscalYear": "2083/84",
+                "periodStart": "2027-01-15",
+                "periodEnd": "2027-07-16",
+                "vehicle": {
+                    "ownerName": "Chiranjibi Kumar Kalwar",
+                    "phone": "9855082645",
+                    "address": "Bagmati Province (P3), Chitwan, ,",
+                    "vehicleNumber": "BA PRA-06-001-KHA-0903",
+                    "vehicleType": "Mini Truck 6 wheel 8 Ton"
+                },
+                "items": raw_items,
+                "total": 20500.0,
+                "note": "नगद | बा.प्र.०१.००६ख १९०२ बाट नं परिवर्तन भएको",
+                "copyNumber": 2,
+                "createdBy": { "name": "श्याम बहादुर गुरुङ" }
+            }),
+        };
+
+        let data = ReceiptRenderData::from_job(&job, &branding);
+
+        // Stored BillResource items in job.bill_payload must remain completely untouched
+        assert_eq!(
+            job.bill_payload["items"].as_array().unwrap().len(),
+            12,
+            "original bill items array must not be mutated"
+        );
+
+        // Aggregated render rows: 3 rows total (10 months + yearly + one-time)
+        assert_eq!(data.items.len(), 3);
+        assert_eq!(data.items[0].sn, "०१");
+        assert_eq!(data.items[0].description, "स दु हितकोष सहयोग (१० महिना)");
+        assert_eq!(data.items[0].rate, "२,०००/००");
+        assert_eq!(data.items[0].amount, "२०,०००/००");
+        assert_eq!(data.items[0].remarks, "");
+
+        assert_eq!(data.items[1].sn, "०२");
+        assert_eq!(data.items[1].description, "सदस्यता नविकरण शूल्क (वार्षिक)");
+        assert_eq!(data.items[1].rate, "०/००");
+        assert_eq!(data.items[1].amount, "०/००");
+        assert_eq!(data.items[1].remarks, "२०८३/८४");
+
+        assert_eq!(data.items[2].sn, "०३");
+        assert_eq!(data.items[2].description, "नामसरी तथा नम्बर परिवर्तन वापत");
+        assert_eq!(data.items[2].rate, "५००/००");
+        assert_eq!(data.items[2].amount, "५००/००");
+
+        assert_eq!(data.total_formatted, "२०,५००/००");
+        assert_eq!(data.receipt_number, "२.४८३९");
+        assert_eq!(data.created_time, "१२:०३:२४");
+        assert_eq!(data.printed_time, "१२:५१:३८");
+        assert_eq!(data.copy_number_np, "२");
+
+        let renderer = BranchPdfRenderer::default_renderer();
+        let pdf = renderer.render(&job).expect("render 10-month receipt PDF");
+        assert!(pdf.bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(String::from_utf8_lossy(&pdf.bytes).contains("/MediaBox [0 0 595.276 419.528]"));
+
+        // Verify pre-aggregated billingMonths item & repeated one-time items
+        let mut pre_agg_job = job.clone();
+        pre_agg_job.bill_payload["items"] = serde_json::json!([
+            {
+                "ruleId": "FEE-01",
+                "title": "स दु हितकोष सहयोग",
+                "billingMonths": 6,
+                "amount": 12000.0
+            },
+            {
+                "ruleId": "FEE-04",
+                "title": "स्टिकर शुल्क",
+                "amount": 250.0
+            },
+            {
+                "ruleId": "FEE-04",
+                "title": "स्टिकर शुल्क",
+                "amount": 250.0
+            }
+        ]);
+        let pre_data = ReceiptRenderData::from_job(&pre_agg_job, &branding);
+        assert_eq!(pre_data.items.len(), 2);
+        assert_eq!(pre_data.items[0].description, "स दु हितकोष सहयोग (६ महिना)");
+        assert_eq!(pre_data.items[0].rate, "२,०००/००");
+        assert_eq!(pre_data.items[0].amount, "१२,०००/००");
+        assert_eq!(pre_data.items[1].description, "स्टिकर शुल्क (२)");
+        assert_eq!(pre_data.items[1].rate, "२५०/००");
+        assert_eq!(pre_data.items[1].amount, "५००/००");
     }
 
     #[tokio::test]
@@ -889,11 +1032,12 @@ mod tests {
             stream.contains(&helvetica_metrics::encode_winansi_hex(": Sita Traders (9811223344)")),
             "expected customer details"
         );
+        let ttf = ParsedTtfFont::shared();
+        let cpan_hex = ttf.encode_identity_h_hex(&fontasy_from_unicode("३०२२११४४५"));
         assert!(
-            stream.contains(&helvetica_metrics::encode_winansi_hex(": 302211445")),
+            stream.contains(&format!("<{cpan_hex}>")),
             "expected customer PAN"
         );
-        let ttf = ParsedTtfFont::shared();
         let disc_hex = ttf.encode_identity_h_hex(&fontasy_from_unicode("छुट"));
         assert!(stream.contains(&format!("<{disc_hex}>")), "expected discount row");
 

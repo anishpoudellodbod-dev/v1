@@ -17,9 +17,7 @@ pub fn to_nepali_digits(input: &str) -> String {
         .collect()
 }
 
-/// Format numeric amount using Indian digit grouping (`1,23,456.00`), 2 decimal places,
-/// Nepali digits, and no currency symbol prefix.
-pub fn format_nepali_currency(amount: f64) -> String {
+fn format_nepali_currency_with_sep(amount: f64, sep: char) -> String {
     let is_neg = amount < -0.004;
     let abs = if amount.is_finite() { amount.abs() } else { 0.0 };
     let total_paisa = (abs * 100.0).round() as u64;
@@ -45,12 +43,24 @@ pub fn format_nepali_currency(amount: f64) -> String {
     };
 
     let ascii = format!(
-        "{}{}.{:02}",
+        "{}{}{sep}{:02}",
         if is_neg { "-" } else { "" },
         grouped,
         paisa
     );
     to_nepali_digits(&ascii)
+}
+
+/// Format numeric amount using Indian digit grouping (`1,23,456.00`), 2 decimal places,
+/// Nepali digits, and no currency symbol prefix.
+pub fn format_nepali_currency(amount: f64) -> String {
+    format_nepali_currency_with_sep(amount, '.')
+}
+
+/// Format numeric amount using Indian digit grouping (`१,२३,४५६/००`), `/` rupee/paisa separator,
+/// 2 decimal places, Nepali digits, and no currency symbol prefix.
+pub fn format_nepali_currency_slash(amount: f64) -> String {
+    format_nepali_currency_with_sep(amount, '/')
 }
 
 const NEPALI_UNDER_100: [&str; 100] = [
@@ -269,32 +279,40 @@ pub fn format_bs_period_id_range(period_id: &str) -> Option<(String, String)> {
     ))
 }
 
-/// Format a timestamp string in `Asia/Kathmandu` (`UTC+05:45`) using 12-hour `H:MM:SS AM/PM`
-/// to match the Priority 1 PDF (`11:13:37 AM`).
-pub fn format_kathmandu_time_12h(raw: &str) -> Option<String> {
+fn parse_kathmandu_local_datetime(raw: &str) -> Option<DateTime<FixedOffset>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let kt = kathmandu_offset();
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        let local = dt.with_timezone(&kt);
-        return Some(local.format("%-I:%M:%S %p").to_string());
+        return Some(dt.with_timezone(&kt));
     }
     if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
-        let local = kt.from_local_datetime(&ndt).single()?;
-        return Some(local.format("%-I:%M:%S %p").to_string());
+        return kt.from_local_datetime(&ndt).single();
     }
     if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-        let local = kt.from_local_datetime(&ndt).single()?;
-        return Some(local.format("%-I:%M:%S %p").to_string());
+        return kt.from_local_datetime(&ndt).single();
     }
     if let Ok(nd) = NaiveDate::parse_from_str(&trimmed.chars().take(10).collect::<String>(), "%Y-%m-%d") {
         let ndt = nd.and_hms_opt(0, 0, 0)?;
-        let local = kt.from_local_datetime(&ndt).single()?;
-        return Some(local.format("%-I:%M:%S %p").to_string());
+        return kt.from_local_datetime(&ndt).single();
     }
     None
+}
+
+/// Format a timestamp string in `Asia/Kathmandu` (`UTC+05:45`) using 12-hour `H:MM:SS AM/PM`
+/// to match the Priority 1 PDF (`11:13:37 AM`).
+pub fn format_kathmandu_time_12h(raw: &str) -> Option<String> {
+    let local = parse_kathmandu_local_datetime(raw)?;
+    Some(local.format("%-I:%M:%S %p").to_string())
+}
+
+/// Format a timestamp string in `Asia/Kathmandu` (`UTC+05:45`) as 24-hour `HH:MM:SS`
+/// in Nepali digits (`१२:०३:२४`).
+pub fn format_kathmandu_time_24h_np(raw: &str) -> Option<String> {
+    let local = parse_kathmandu_local_datetime(raw)?;
+    Some(to_nepali_digits(&local.format("%H:%M:%S").to_string()))
 }
 
 /// Parse timestamp string or return `Utc::now()`.
@@ -324,4 +342,10 @@ pub fn format_kathmandu_time_12h_dt(dt: DateTime<Utc>) -> String {
     dt.with_timezone(&kathmandu_offset())
         .format("%-I:%M:%S %p")
         .to_string()
+}
+
+/// Format UTC timestamp as 24-hour `HH:MM:SS` in `Asia/Kathmandu` using Nepali digits (`१२:५१:३८`).
+pub fn format_kathmandu_time_24h_np_dt(dt: DateTime<Utc>) -> String {
+    let ascii = dt.with_timezone(&kathmandu_offset()).format("%H:%M:%S").to_string();
+    to_nepali_digits(&ascii)
 }

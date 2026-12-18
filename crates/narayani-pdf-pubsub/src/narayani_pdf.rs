@@ -8,12 +8,16 @@ use flate2::Compression;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-const PAGE_WIDTH: f64 = 841.89;
-const PAGE_HEIGHT: f64 = 595.28;
-const MARGIN: f64 = 32.0;
-const CONTENT_WIDTH: f64 = 777.89; // 841.89 - 64.0
-const RIGHT_EDGE: f64 = PAGE_WIDTH - MARGIN; // 809.89
-const CENTER_X: f64 = PAGE_WIDTH / 2.0; // 420.945
+const PAGE_WIDTH: f64 = 595.276;
+const PAGE_HEIGHT: f64 = 419.528;
+const MARGIN: f64 = 16.914286;
+const CONTENT_WIDTH: f64 = 561.447019; // PAGE_WIDTH - 2 * MARGIN
+const RIGHT_EDGE: f64 = PAGE_WIDTH - MARGIN; // 578.361714
+const CENTER_X: f64 = PAGE_WIDTH / 2.0; // 297.638
+
+const INK_DARK: (f64, f64, f64) = (0.05, 0.05, 0.05);
+const INK_BODY: (f64, f64, f64) = (0.14, 0.13, 0.13);
+const INK_MUTED: (f64, f64, f64) = (0.34, 0.33, 0.33);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextAlign {
@@ -153,6 +157,19 @@ fn draw_mixed_text(
                     pt(cursor_x),
                     pt(baseline_y),
                 );
+                if bold {
+                    // Fontasy TTF has a single Regular weight; subtle faux-bold pass matches sample PDF headers.
+                    let _ = writeln!(
+                        stream,
+                        "q\nBT\n{} {} {} rg\n/F3 {} Tf\n1 0 0 1 {} {} Tm\n<{hex}> Tj\nET\nQ",
+                        pt(rgb.0),
+                        pt(rgb.1),
+                        pt(rgb.2),
+                        pt(size_pt),
+                        pt(cursor_x + 0.3),
+                        pt(baseline_y),
+                    );
+                }
                 cursor_x += width_pt;
             }
             PreparedSegment::Latin {
@@ -214,13 +231,12 @@ fn compress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("zlib finish error: {e}"))
 }
 
-/// Render a pixel-accurate Narayani Receipt A4 Landscape PDF (`841.89 x 595.28 pt`)
-/// matching the Priority 1 reference PDF layout, PAN/reg positioning, and embedded Fontasy font + JPEG logo.
+/// Render a pixel-accurate Narayani Receipt A5 Landscape PDF (`595.276 x 419.528 pt`)
+/// matching `invoice-cmxslkez20v97o44dklr6b2a1.pdf` layout, colors, typography, and embedded Fontasy font + JPEG logo.
 pub fn render_narayani_receipt_pdf(
     data: &ReceiptRenderData,
     logo_jpeg: Option<(&[u8], u32, u32)>,
 ) -> Result<Vec<u8>, String> {
-    let ink = (0.08, 0.08, 0.08);
     let mut stream = String::with_capacity(16 * 1024);
 
     // 1. Optional VOID watermark behind foreground content (with /GS_VOID 0.55 alpha)
@@ -230,8 +246,8 @@ pub fn render_narayani_receipt_pdf(
             &mut stream,
             "रद्द",
             CENTER_X,
-            269.0,
-            100.0,
+            185.0,
+            72.0,
             true,
             TextAlign::Center,
             (0.68, 0.68, 0.68),
@@ -239,30 +255,30 @@ pub fn render_narayani_receipt_pdf(
         stream.push_str("Q\n");
     }
 
-    // ================= HEADER (top 595.28 -> 475.28) =================
+    // ================= HEADER (top 419.528 -> 334.251) =================
     if let Some(ref reg) = data.registration_number {
         let reg_label = format!("द.नं. {reg}");
         draw_mixed_text(
             &mut stream,
             &reg_label,
             MARGIN,
-            561.78,
-            9.5,
+            397.68,
+            7.068,
             false,
             TextAlign::Left,
-            ink,
+            INK_MUTED,
         );
     }
 
-    // Logo fitted within 62x62 box at left=72, top=552.28 (vertically centered like Priority 1 PDF)
+    // Logo fitted within 43.70x43.70 box at left=47.22, bottom=345.53 (yields 43.70x42.91 at y=345.92 for 1120x1100)
     if let Some((_, w, h)) = logo_jpeg {
-        let max_dim = 62.0;
+        let max_dim = 43.695238;
         let scale = (max_dim / (w.max(1) as f64)).min(max_dim / (h.max(1) as f64));
         let draw_w = (w as f64) * scale;
         let draw_h = (h as f64) * scale;
-        let logo_x = MARGIN + 40.0 + (max_dim - draw_w) / 2.0; // 72.0 when square-ish
-        let box_bottom = 552.28 - max_dim; // 490.28
-        let logo_y = box_bottom + (max_dim - draw_h) / 2.0; // 490.833571 for 1120x1100
+        let logo_x = 47.219048 + (max_dim - draw_w) / 2.0;
+        let box_bottom = 345.527559;
+        let logo_y = box_bottom + (max_dim - draw_h) / 2.0;
         let _ = writeln!(
             stream,
             "q\n1 0 0 1 {} {} cm\n{} 0 0 {} 0 0 cm\n/Im1 Do\nQ",
@@ -273,30 +289,30 @@ pub fn render_narayani_receipt_pdf(
         );
     }
 
-    // Top-right contact numbers box (x = 689.89)
-    let contacts_x = PAGE_WIDTH - MARGIN - 120.0; // 689.89
+    // Top-right contact numbers box (x = 495.20)
+    let contacts_x = 495.1994;
     draw_mixed_text(
         &mut stream,
         "सम्पर्क नम्बरहरू:",
         contacts_x,
-        555.28,
-        9.0,
+        391.337,
+        7.812,
         true,
         TextAlign::Left,
-        ink,
+        INK_DARK,
     );
     for (i, cb) in data.contact_branches.iter().enumerate() {
-        let cy = 541.78 - (i as f64) * 12.0;
+        let cy = 383.585 - (i as f64) * 9.286;
         let line = format!("{}: {}", cb.name, cb.phones);
         draw_mixed_text(
             &mut stream,
             &line,
             contacts_x,
             cy,
-            8.5,
+            7.254,
             false,
             TextAlign::Left,
-            ink,
+            INK_BODY,
         );
     }
 
@@ -305,66 +321,66 @@ pub fn render_narayani_receipt_pdf(
         &mut stream,
         &data.organization_name,
         CENTER_X,
-        554.28,
-        19.0,
+        390.632,
+        16.182,
         true,
         TextAlign::Center,
-        ink,
+        INK_DARK,
     );
     draw_mixed_text(
         &mut stream,
         &data.office_address,
         CENTER_X,
-        538.28,
-        11.0,
+        379.360,
+        9.672,
         true,
         TextAlign::Center,
-        ink,
+        INK_DARK,
     );
     draw_mixed_text(
         &mut stream,
         &data.regional_office_text,
         CENTER_X,
-        523.78,
-        9.5,
+        366.670,
+        7.905,
         false,
         TextAlign::Center,
-        ink,
+        INK_BODY,
     );
     draw_mixed_text(
         &mut stream,
         &data.organization_purpose,
         CENTER_X,
-        506.28,
-        11.0,
+        353.280,
+        10.509,
         false,
         TextAlign::Center,
-        ink,
+        INK_DARK,
     );
     draw_mixed_text(
         &mut stream,
         &data.receipt_title,
         CENTER_X,
-        485.28,
-        14.0,
+        338.480,
+        12.648,
         true,
         TextAlign::Center,
-        ink,
+        INK_DARK,
     );
 
-    draw_line(&mut stream, MARGIN, 475.28, RIGHT_EDGE, 475.28, 1.0);
+    draw_line(&mut stream, MARGIN, 334.251, RIGHT_EDGE, 334.251, 0.9);
 
-    // ================= META STRIP (475.28 -> 448.28) =================
-    let bill_label = format!("बिल नं. {} ({})", data.receipt_number, data.branch_name);
+    // ================= META STRIP (334.251 -> 318.747) =================
+    let bill_label = format!("बिल नं. {}   ({})", data.receipt_number, data.branch_name);
     draw_mixed_text(
         &mut stream,
         &bill_label,
-        MARGIN + 8.0, // 40.0
-        459.28,
-        10.0,
+        23.26,
+        322.78,
+        8.556,
         true,
         TextAlign::Left,
-        ink,
+        INK_DARK,
     );
 
     if let Some(ref pan) = data.pan_number {
@@ -373,11 +389,11 @@ pub fn render_narayani_receipt_pdf(
             &mut stream,
             &pan_label,
             CENTER_X,
-            459.78,
-            9.5,
+            322.78,
+            8.37,
             true,
             TextAlign::Center,
-            ink,
+            INK_DARK,
         );
     }
 
@@ -385,69 +401,141 @@ pub fn render_narayani_receipt_pdf(
     draw_mixed_text(
         &mut stream,
         &date_label,
-        RIGHT_EDGE - 8.0, // 801.89
-        459.78,
-        9.5,
+        RIGHT_EDGE - 6.35, // 572.01
+        322.78,
+        8.37,
         false,
         TextAlign::Right,
-        ink,
+        INK_DARK,
     );
 
-    draw_line(&mut stream, MARGIN, 448.28, RIGHT_EDGE, 448.28, 0.8);
+    draw_line(&mut stream, MARGIN, 318.747, RIGHT_EDGE, 318.747, 0.9);
 
-    // ================= DETAILS BLOCK (starts y = 428.28) =================
-    let detail_left_x = MARGIN + 10.0; // 42.0
-    let detail_right_x = MARGIN + 10.0 + (CONTENT_WIDTH - 20.0) * 0.54 + 6.0; // 456.06
-    let detail_left_max = detail_right_x - detail_left_x - 10.0;
-    let detail_right_max = RIGHT_EDGE - 10.0 - detail_right_x;
-    let detail_full_max = RIGHT_EDGE - 10.0 - detail_left_x;
+    // ================= DETAILS BLOCK (starts y = 301.83) =================
+    let detail_left_x = 23.96;
+    let detail_right_x = 326.0;
+    let detail_left_max = detail_right_x - detail_left_x - 8.0;
+    let detail_right_max = RIGHT_EDGE - 6.0 - detail_right_x;
+    let detail_full_max = RIGHT_EDGE - 6.0 - detail_left_x;
+    let detail_step = 13.39;
+    let detail_wrap_step = 10.8;
 
-    let mut y_detail = 428.28;
+    let mut y_detail = 301.83;
 
-    let party_text = if data.is_general_bill {
-        match &data.phone {
+    let party_lines_count: usize;
+    if data.is_general_bill {
+        let party_text = match &data.phone {
             Some(ph) => format!("ग्राहकको नाम: {} ({ph})", data.customer_name),
             None => format!("ग्राहकको नाम: {}", data.customer_name),
+        };
+        let lines = wrap_mixed_text(&party_text, detail_left_max, 8.649, false);
+        party_lines_count = lines.len();
+        for (li, line) in lines.iter().enumerate() {
+            draw_mixed_text(
+                &mut stream,
+                line,
+                detail_left_x,
+                y_detail - (li as f64) * detail_wrap_step,
+                8.649,
+                false,
+                TextAlign::Left,
+                INK_DARK,
+            );
         }
     } else {
-        match &data.phone {
-            Some(ph) => format!(
-                "सदस्यको नाम: {} ({ph}) बाट संघको विधान बमोजिम",
-                data.owner_name
-            ),
-            None => format!("सदस्यको नाम: {} बाट संघको विधान बमोजिम", data.owner_name),
+        let main_party = match &data.phone {
+            Some(ph) => format!("सदस्यको नाम: {} ({ph})", data.owner_name),
+            None => format!("सदस्यको नाम: {}", data.owner_name),
+        };
+        let suffix_text = " बाट संघको विधान बमोजिम";
+        let main_w = measure_mixed_text(&main_party, 8.649, false);
+        let suffix_w = measure_mixed_text(suffix_text, 7.068, false);
+        if main_w + suffix_w <= detail_left_max {
+            draw_mixed_text(
+                &mut stream,
+                &main_party,
+                detail_left_x,
+                y_detail,
+                8.649,
+                false,
+                TextAlign::Left,
+                INK_DARK,
+            );
+            draw_mixed_text(
+                &mut stream,
+                suffix_text,
+                detail_left_x + main_w,
+                y_detail,
+                7.068,
+                false,
+                TextAlign::Left,
+                INK_MUTED,
+            );
+            party_lines_count = 1;
+        } else {
+            let mut lines = wrap_mixed_text(&main_party, detail_left_max, 8.649, false);
+            let last_w = lines
+                .last()
+                .map(|l| measure_mixed_text(l, 8.649, false))
+                .unwrap_or(0.0);
+            let last_idx = lines.len().saturating_sub(1);
+            for (li, line) in lines.iter().enumerate() {
+                draw_mixed_text(
+                    &mut stream,
+                    line,
+                    detail_left_x,
+                    y_detail - (li as f64) * detail_wrap_step,
+                    8.649,
+                    false,
+                    TextAlign::Left,
+                    INK_DARK,
+                );
+            }
+            if last_w + suffix_w <= detail_left_max {
+                draw_mixed_text(
+                    &mut stream,
+                    suffix_text,
+                    detail_left_x + last_w,
+                    y_detail - (last_idx as f64) * detail_wrap_step,
+                    7.068,
+                    false,
+                    TextAlign::Left,
+                    INK_MUTED,
+                );
+                party_lines_count = lines.len();
+            } else {
+                draw_mixed_text(
+                    &mut stream,
+                    suffix_text.trim_start(),
+                    detail_left_x,
+                    y_detail - (lines.len() as f64) * detail_wrap_step,
+                    7.068,
+                    false,
+                    TextAlign::Left,
+                    INK_MUTED,
+                );
+                lines.push(String::new());
+                party_lines_count = lines.len();
+            }
         }
-    };
-    let addr_text = format!("ठेगाना: {}", data.address);
-
-    let party_lines = wrap_mixed_text(&party_text, detail_left_max, 10.0, false);
-    let addr_lines = wrap_mixed_text(&addr_text, detail_right_max, 10.0, false);
-    for (li, line) in party_lines.iter().enumerate() {
-        draw_mixed_text(
-            &mut stream,
-            line,
-            detail_left_x,
-            y_detail - (li as f64) * 14.0,
-            10.0,
-            false,
-            TextAlign::Left,
-            ink,
-        );
     }
+
+    let addr_text = format!("ठेगाना: {}", data.address);
+    let addr_lines = wrap_mixed_text(&addr_text, detail_right_max, 8.556, false);
     for (li, line) in addr_lines.iter().enumerate() {
         draw_mixed_text(
             &mut stream,
             line,
             detail_right_x,
-            y_detail - (li as f64) * 14.0,
-            10.0,
+            y_detail - (li as f64) * detail_wrap_step,
+            8.556,
             false,
             TextAlign::Left,
-            ink,
+            INK_DARK,
         );
     }
-    let split_extra = party_lines.len().max(addr_lines.len()).saturating_sub(1);
-    y_detail -= 19.0 + (split_extra as f64) * 14.0;
+    let split_extra = party_lines_count.max(addr_lines.len()).saturating_sub(1);
+    y_detail -= detail_step + (split_extra as f64) * detail_wrap_step;
 
     if data.is_general_bill {
         if let Some(ref cpan) = data.customer_pan {
@@ -457,131 +545,138 @@ pub fn render_narayani_receipt_pdf(
                 &line,
                 detail_left_x,
                 y_detail,
-                10.0,
+                8.649,
                 false,
                 TextAlign::Left,
-                ink,
+                INK_DARK,
             );
-            y_detail -= 19.0;
+            y_detail -= detail_step;
         }
     } else {
         if let Some(ref op) = data.operator_name {
             let op_line = format!("संचालकको नाम: {op}");
-            for line in wrap_mixed_text(&op_line, detail_full_max, 10.0, false) {
+            let op_lines = wrap_mixed_text(&op_line, detail_full_max, 8.649, false);
+            for (li, line) in op_lines.iter().enumerate() {
                 draw_mixed_text(
                     &mut stream,
-                    &line,
+                    line,
                     detail_left_x,
-                    y_detail,
-                    10.0,
+                    y_detail - (li as f64) * detail_wrap_step,
+                    8.649,
                     false,
                     TextAlign::Left,
-                    ink,
+                    INK_DARK,
                 );
-                y_detail -= 14.0;
             }
-            y_detail -= 5.0;
+            y_detail -= detail_step + (op_lines.len().saturating_sub(1) as f64) * detail_wrap_step;
         }
 
         let veh_line = match &data.vehicle_type {
-            Some(vt) => format!("सवारी नं.: {} ({vt})", data.vehicle_number),
-            None => format!("सवारी नं.: {}", data.vehicle_number),
+            Some(vt) => format!("सवारी नं.  {} ({vt})", data.vehicle_number),
+            None => format!("सवारी नं.  {}", data.vehicle_number),
         };
-        let veh_lines = wrap_mixed_text(&veh_line, detail_full_max, 10.0, false);
+        let veh_lines = wrap_mixed_text(&veh_line, detail_full_max, 8.649, false);
         for (li, line) in veh_lines.iter().enumerate() {
             draw_mixed_text(
                 &mut stream,
                 line,
                 detail_left_x,
-                y_detail - (li as f64) * 14.0,
-                10.0,
+                y_detail - (li as f64) * detail_wrap_step,
+                8.649,
                 false,
                 TextAlign::Left,
-                ink,
+                INK_DARK,
             );
         }
-        y_detail -= 19.0 + (veh_lines.len().saturating_sub(1) as f64) * 14.0;
+        y_detail -= detail_step + (veh_lines.len().saturating_sub(1) as f64) * detail_wrap_step;
     }
 
     let fy_line = if !data.period_start_bs.is_empty() || !data.period_end_bs.is_empty() {
         if data.is_general_bill {
             format!(
-                "आर्थिक वर्ष: {} को लागि मिति {} देखि {} सम्म",
+                "आर्थिक वर्ष:  {} को लागि मिति {} देखि {} सम्म",
                 data.fiscal_year, data.period_start_bs, data.period_end_bs
             )
         } else {
             format!(
-                "आर्थिक वर्ष: {} को लागि मिति {} देखि {} सम्म संघको नियमानुसार रकम प्राप्त भयो",
+                "आर्थिक वर्ष:  {} को लागि मिति {} देखि {} सम्मको निम्नानुसार रकम प्राप्त भयो",
                 data.fiscal_year, data.period_start_bs, data.period_end_bs
             )
         }
     } else if data.is_general_bill {
-        format!("आर्थिक वर्ष: {}", data.fiscal_year)
+        format!("आर्थिक वर्ष:  {}", data.fiscal_year)
     } else {
         format!(
-            "आर्थिक वर्ष: {} संघको नियमानुसार रकम प्राप्त भयो",
+            "आर्थिक वर्ष:  {} को लागि निम्नानुसार रकम प्राप्त भयो",
             data.fiscal_year
         )
     };
-    let fy_lines = wrap_mixed_text(&fy_line, detail_full_max, 10.0, false);
+    let fy_lines = wrap_mixed_text(&fy_line, detail_full_max, 8.277, false);
     for (li, line) in fy_lines.iter().enumerate() {
         draw_mixed_text(
             &mut stream,
             line,
             detail_left_x,
-            y_detail - (li as f64) * 14.0,
-            10.0,
+            y_detail - (li as f64) * detail_wrap_step,
+            8.277,
             false,
             TextAlign::Left,
-            ink,
+            INK_BODY,
         );
     }
-    let last_detail_y = y_detail - (fy_lines.len().saturating_sub(1) as f64) * 14.0;
+    let last_detail_y = y_detail - (fy_lines.len().saturating_sub(1) as f64) * detail_wrap_step;
 
-    // ================= ITEMS TABLE (starts at last_detail_y - 11.0 == 379.28 for 3 lines) =================
-    let col_widths = [42.0_f64, 435.89, 95.0, 95.0, 110.0];
+    // ================= ITEMS TABLE (starts at last_detail_y - 4.93 == 270.12 for 3 lines) =================
+    let col_widths = [29.600_f64, 361.2946, 54.9714, 62.0190, 53.5620];
     let col_x = [
-        MARGIN,                              // 32.0
-        MARGIN + col_widths[0],              // 74.0
-        MARGIN + col_widths[0] + col_widths[1], // 509.89
-        MARGIN + col_widths[0] + col_widths[1] + col_widths[2], // 604.89
-        MARGIN + col_widths[0] + col_widths[1] + col_widths[2] + col_widths[3], // 699.89
-        RIGHT_EDGE,                          // 809.89
+        MARGIN,
+        MARGIN + col_widths[0],
+        MARGIN + col_widths[0] + col_widths[1],
+        MARGIN + col_widths[0] + col_widths[1] + col_widths[2],
+        MARGIN + col_widths[0] + col_widths[1] + col_widths[2] + col_widths[3],
+        RIGHT_EDGE,
     ];
 
-    let mut y_cursor = last_detail_y - 11.0;
+    let table_top = last_detail_y - 4.93;
+    let mut y_cursor = table_top;
 
-    // Header row (height = 22.0)
-    let hdr_h = 22.0;
+    // Header row (height = 14.095)
+    let hdr_h = 14.0952;
     let hdr_bottom = y_cursor - hdr_h;
     let headers = ["सि.नं.", "रसिद विवरण", "रकम दर", "जम्मा रकम", "कैफियत"];
     for c in 0..5 {
-        draw_rect(&mut stream, col_x[c], hdr_bottom, col_widths[c], hdr_h, 0.6);
         draw_mixed_text(
             &mut stream,
             headers[c],
             col_x[c] + col_widths[c] / 2.0,
-            hdr_bottom + 7.5,
-            10.0,
+            hdr_bottom + 4.23,
+            8.928,
             true,
             TextAlign::Center,
-            ink,
+            INK_DARK,
         );
     }
+    draw_line(&mut stream, MARGIN, hdr_bottom, RIGHT_EDGE, hdr_bottom, 0.8);
     y_cursor = hdr_bottom;
 
-    // Item rows (verticalBordersOnly = true)
+    // Item rows (no horizontal lines between rows; outer box + full-height column dividers drawn below)
+    let single_row_h = if data.items.len() > 6 { 13.5 } else { 18.32 };
+    let row_wrap_step = 10.8;
     for item in &data.items {
-        let desc_lines = wrap_mixed_text(&item.description, col_widths[1] - 12.0, 9.5, false);
-        let rem_lines = wrap_mixed_text(&item.remarks, col_widths[4] - 12.0, 9.5, false);
+        let desc_lines = wrap_mixed_text(&item.description, col_widths[1] - 10.0, 8.649, false);
+        let rem_lines = wrap_mixed_text(&item.remarks, col_widths[4] - 8.0, 8.091, false);
         let max_lines = desc_lines.len().max(rem_lines.len()).max(1);
-        let row_h = (max_lines as f64 * 12.5 + 10.5).max(23.0);
+        let row_h = if max_lines == 1 {
+            single_row_h
+        } else {
+            (max_lines as f64 * row_wrap_step + 7.5).max(single_row_h)
+        };
         let row_bottom = y_cursor - row_h;
 
         let text_top_y = if max_lines == 1 {
-            row_bottom + 8.25
+            row_bottom + (row_h - 6.0) / 2.0
         } else {
-            y_cursor - 13.0
+            y_cursor - 10.5
         };
 
         draw_mixed_text(
@@ -589,42 +684,42 @@ pub fn render_narayani_receipt_pdf(
             &item.sn,
             col_x[0] + col_widths[0] / 2.0,
             text_top_y,
-            9.5,
+            8.649,
             false,
             TextAlign::Center,
-            ink,
+            INK_DARK,
         );
         for (li, line) in desc_lines.iter().enumerate() {
             draw_mixed_text(
                 &mut stream,
                 line,
-                col_x[1] + 6.0,
-                text_top_y - (li as f64) * 12.5,
-                9.5,
+                col_x[1] + 5.3,
+                text_top_y - (li as f64) * row_wrap_step,
+                8.649,
                 false,
                 TextAlign::Left,
-                ink,
+                INK_DARK,
             );
         }
         draw_mixed_text(
             &mut stream,
             &item.rate,
-            col_x[3] - 6.0,
+            col_x[3] - 5.5,
             text_top_y,
-            9.5,
+            8.649,
             false,
             TextAlign::Right,
-            ink,
+            INK_DARK,
         );
         draw_mixed_text(
             &mut stream,
             &item.amount,
-            col_x[4] - 6.0,
+            col_x[4] - 5.5,
             text_top_y,
-            9.5,
+            8.649,
             false,
             TextAlign::Right,
-            ink,
+            INK_DARK,
         );
         for (li, line) in rem_lines.iter().enumerate() {
             if !line.is_empty() {
@@ -632,81 +727,76 @@ pub fn render_narayani_receipt_pdf(
                     &mut stream,
                     line,
                     col_x[4] + col_widths[4] / 2.0,
-                    text_top_y - (li as f64) * 12.5,
-                    9.5,
+                    text_top_y - (li as f64) * row_wrap_step,
+                    8.091,
                     false,
                     TextAlign::Center,
-                    ink,
+                    INK_BODY,
                 );
             }
-        }
-
-        // Draw vertical column dividers only
-        for &vx in &col_x {
-            draw_line(&mut stream, vx, row_bottom, vx, y_cursor, 0.6);
         }
 
         y_cursor = row_bottom;
     }
 
-    // Optional Discount Row (full cell borders)
+    // Optional Discount Row (top horizontal rule 0.8 w)
     if data.has_discount {
-        let disc_h = 23.0;
+        draw_line(&mut stream, MARGIN, y_cursor, RIGHT_EDGE, y_cursor, 0.8);
+        let disc_h = 14.80;
         let disc_bottom = y_cursor - disc_h;
-        for c in 0..5 {
-            draw_rect(&mut stream, col_x[c], disc_bottom, col_widths[c], disc_h, 0.6);
-        }
         draw_mixed_text(
             &mut stream,
             "छुट:",
             col_x[0] + col_widths[0] / 2.0,
-            disc_bottom + 8.25,
-            9.5,
+            disc_bottom + 4.5,
+            8.091,
             false,
             TextAlign::Center,
-            ink,
+            INK_BODY,
         );
         let neg_disc = format!("-{}", data.discount_formatted);
         draw_mixed_text(
             &mut stream,
             &neg_disc,
-            col_x[3] - 6.0,
-            disc_bottom + 8.25,
-            9.5,
+            col_x[3] - 5.5,
+            disc_bottom + 4.5,
+            8.649,
             false,
             TextAlign::Right,
-            ink,
+            INK_DARK,
         );
         draw_mixed_text(
             &mut stream,
             &neg_disc,
-            col_x[4] - 6.0,
-            disc_bottom + 8.25,
-            9.5,
+            col_x[4] - 5.5,
+            disc_bottom + 4.5,
+            8.649,
             false,
             TextAlign::Right,
-            ink,
+            INK_DARK,
         );
         y_cursor = disc_bottom;
     }
 
-    // Total Row (full cell borders)
+    // Total Row (top horizontal rule 0.8 w)
+    draw_line(&mut stream, MARGIN, y_cursor, RIGHT_EDGE, y_cursor, 0.8);
     let route_lines = if !data.is_general_bill && !data.vehicle_route.is_empty() {
-        wrap_mixed_text(&data.vehicle_route, col_widths[1] - 12.0, 9.5, false)
+        wrap_mixed_text(&data.vehicle_route, col_widths[1] - 10.0, 8.091, false)
     } else {
         vec![]
     };
     let route_line_count = route_lines.len().max(1);
-    let total_h = (route_line_count as f64 * 12.5 + 11.5).max(24.0);
+    let total_h = if route_line_count == 1 {
+        14.80
+    } else {
+        (route_line_count as f64 * row_wrap_step + 7.0).max(14.80)
+    };
     let total_bottom = y_cursor - total_h;
-    for c in 0..5 {
-        draw_rect(&mut stream, col_x[c], total_bottom, col_widths[c], total_h, 0.6);
-    }
 
     let total_base_y = if route_line_count == 1 {
-        total_bottom + 8.75
+        total_bottom + 4.6
     } else {
-        y_cursor - 13.5
+        y_cursor - 10.2
     };
     if !data.is_general_bill {
         draw_mixed_text(
@@ -714,43 +804,43 @@ pub fn render_narayani_receipt_pdf(
             "रुट:",
             col_x[0] + col_widths[0] / 2.0,
             total_base_y,
-            9.5,
+            8.091,
             false,
             TextAlign::Center,
-            ink,
+            INK_BODY,
         );
         for (li, line) in route_lines.iter().enumerate() {
             draw_mixed_text(
                 &mut stream,
                 line,
-                col_x[1] + 6.0,
-                total_base_y - (li as f64) * 12.5,
-                9.5,
+                col_x[1] + 5.3,
+                total_base_y - (li as f64) * row_wrap_step,
+                8.091,
                 false,
                 TextAlign::Left,
-                ink,
+                INK_BODY,
             );
         }
     }
     draw_mixed_text(
         &mut stream,
         "जम्मा रु.",
-        col_x[3] - 6.0,
-        total_bottom + 8.75,
-        9.5,
+        col_x[2] + col_widths[2] / 2.0,
+        total_bottom + 4.46,
+        8.835,
         true,
-        TextAlign::Right,
-        ink,
+        TextAlign::Center,
+        INK_DARK,
     );
     draw_mixed_text(
         &mut stream,
         &data.total_formatted,
-        col_x[4] - 6.0,
-        total_bottom + 8.75,
-        9.5,
+        col_x[4] - 5.5,
+        total_bottom + 4.28,
+        9.021,
         true,
         TextAlign::Right,
-        ink,
+        INK_DARK,
     );
     if data.show_copy_label {
         let copy_text = format!("प्रतिलिपि {}", data.copy_number_np);
@@ -758,126 +848,155 @@ pub fn render_narayani_receipt_pdf(
             &mut stream,
             &copy_text,
             col_x[4] + col_widths[4] / 2.0,
-            total_bottom + 8.75,
-            9.5,
+            total_bottom + 4.37,
+            8.835,
             data.is_multi_copy,
             TextAlign::Center,
-            ink,
+            INK_DARK,
         );
     }
-    y_cursor = total_bottom;
+    let table_bottom = total_bottom;
+    y_cursor = table_bottom;
+
+    // Outer table border (0.9 w) and internal full-height column dividers (0.7 w)
+    draw_rect(
+        &mut stream,
+        MARGIN,
+        table_bottom,
+        CONTENT_WIDTH,
+        table_top - table_bottom,
+        0.9,
+    );
+    for &vx in &col_x[1..=4] {
+        draw_line(&mut stream, vx, table_bottom, vx, table_top, 0.7);
+    }
 
     // ================= REMARKS BOXES =================
-    let words_text = format!("अक्षरमा: {}", data.amount_in_words_np);
-    let words_lines = wrap_mixed_text(&words_text, CONTENT_WIDTH - 12.0, 9.5, false);
-    let words_h = (words_lines.len() as f64 * 12.5 + 5.5).max(18.0);
-    let words_bottom = y_cursor - words_h;
-    draw_rect(&mut stream, MARGIN, words_bottom, CONTENT_WIDTH, words_h, 0.6);
-    let words_y = if words_lines.len() == 1 {
-        words_bottom + 5.5
+    let rem_top = y_cursor - 4.93;
+    let words_text = format!("अक्षरेपी: {} ।", data.amount_in_words_np);
+    let words_lines = wrap_mixed_text(&words_text, CONTENT_WIDTH - 12.0, 8.277, false);
+    let words_h = if words_lines.len() == 1 {
+        12.686
     } else {
-        y_cursor - 12.5
+        (words_lines.len() as f64 * 10.8 + 4.5).max(12.686)
+    };
+    let words_bottom = rem_top - words_h;
+    let words_y = if words_lines.len() == 1 {
+        words_bottom + 3.4
+    } else {
+        rem_top - 9.5
     };
     for (li, line) in words_lines.iter().enumerate() {
         draw_mixed_text(
             &mut stream,
             line,
-            MARGIN + 6.0,
-            words_y - (li as f64) * 12.5,
-            9.5,
+            23.26,
+            words_y - (li as f64) * 10.8,
+            8.277,
             false,
             TextAlign::Left,
-            ink,
+            INK_BODY,
         );
     }
-    y_cursor = words_bottom;
 
     let rem_box_text = format!("कैफियत: {}", data.note_or_payment_method);
-    let rem_box_lines = wrap_mixed_text(&rem_box_text, CONTENT_WIDTH - 12.0, 9.5, false);
-    let rem_box_h = (rem_box_lines.len() as f64 * 12.5 + 5.5).max(18.0);
-    let rem_box_bottom = y_cursor - rem_box_h;
-    draw_rect(
-        &mut stream,
-        MARGIN,
-        rem_box_bottom,
-        CONTENT_WIDTH,
-        rem_box_h,
-        0.6,
-    );
-    let rem_box_y = if rem_box_lines.len() == 1 {
-        rem_box_bottom + 5.5
+    let rem_box_lines = wrap_mixed_text(&rem_box_text, CONTENT_WIDTH - 12.0, 8.277, false);
+    let rem_box_h = if rem_box_lines.len() == 1 {
+        12.686
     } else {
-        y_cursor - 12.5
+        (rem_box_lines.len() as f64 * 10.8 + 4.5).max(12.686)
+    };
+    let rem_box_bottom = words_bottom - rem_box_h;
+    let rem_box_y = if rem_box_lines.len() == 1 {
+        rem_box_bottom + 3.4
+    } else {
+        words_bottom - 9.5
     };
     for (li, line) in rem_box_lines.iter().enumerate() {
         draw_mixed_text(
             &mut stream,
             line,
-            MARGIN + 6.0,
-            rem_box_y - (li as f64) * 12.5,
-            9.5,
+            23.26,
+            rem_box_y - (li as f64) * 10.8,
+            8.277,
             false,
             TextAlign::Left,
-            ink,
+            INK_BODY,
         );
     }
+    draw_rect(
+        &mut stream,
+        MARGIN,
+        rem_box_bottom,
+        CONTENT_WIDTH,
+        rem_top - rem_box_bottom,
+        0.7,
+    );
+    draw_line(
+        &mut stream,
+        MARGIN,
+        words_bottom,
+        RIGHT_EDGE,
+        words_bottom,
+        0.7,
+    );
     y_cursor = rem_box_bottom;
 
     // ================= FOOTER & SIGNATURES =================
-    let sig_line_y = 148.0_f64.min((y_cursor - 24.0).max(52.0));
-    draw_line(&mut stream, 42.0, sig_line_y, 134.0, sig_line_y, 0.7);
-    draw_line(&mut stream, 717.89, sig_line_y, 809.89, sig_line_y, 0.7);
+    let sig_line_y = 103.0895_f64.min((y_cursor - 20.0).max(34.0));
+    draw_line(&mut stream, 25.371, sig_line_y, 90.210, sig_line_y, 0.6);
+    draw_line(&mut stream, 505.066, sig_line_y, 569.904, sig_line_y, 0.6);
 
     draw_mixed_text(
         &mut stream,
         "बुझाउनेको सही",
-        42.0,
-        sig_line_y - 13.0,
-        10.0,
+        25.371,
+        sig_line_y - 10.571,
+        8.277,
         true,
         TextAlign::Left,
-        ink,
+        INK_DARK,
     );
     draw_mixed_text(
         &mut stream,
         "बुझिलिनेको सही",
-        799.89,
-        sig_line_y - 13.0,
-        10.0,
+        569.904,
+        sig_line_y - 10.571,
+        8.277,
         true,
         TextAlign::Right,
-        ink,
+        INK_DARK,
     );
 
     draw_mixed_text(
         &mut stream,
         &data.printed_date_en,
-        42.0,
-        sig_line_y - 29.5,
-        8.5,
+        25.371,
+        sig_line_y - 21.848,
+        7.068,
         false,
         TextAlign::Left,
-        ink,
+        INK_MUTED,
     );
     draw_mixed_text(
         &mut stream,
         &data.printed_time,
         CENTER_X,
-        sig_line_y - 30.0,
-        9.0,
+        sig_line_y - 21.848,
+        7.254,
         false,
         TextAlign::Center,
-        ink,
+        INK_MUTED,
     );
     draw_mixed_text(
         &mut stream,
         &data.issued_by,
-        799.89,
-        sig_line_y - 29.5,
-        8.5,
+        569.904,
+        sig_line_y - 21.848,
+        7.161,
         false,
         TextAlign::Right,
-        ink,
+        INK_MUTED,
     );
 
     assemble_pdf_document(stream.as_bytes(), logo_jpeg)
