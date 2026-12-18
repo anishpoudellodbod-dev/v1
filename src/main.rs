@@ -2850,6 +2850,7 @@ async fn main() -> std::io::Result<()> {
         Ok(count) => println!("Backfilled {count} receipts into report_receipts"),
         Err(e) => eprintln!("Warning: report_receipts startup backfill skipped: {e}"),
     }
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let tqms_client = Arc::new(tqms_integration::TQMSClient::new().await);
     let server_data = ServerData {
         db: Arc::new(db),

@@ -1633,6 +1633,7 @@ dependencies = [
  "narayani-settings",
  "narayani-storage",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",

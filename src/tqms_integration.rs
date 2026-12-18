@@ -2574,9 +2574,14 @@ pub async fn search_vehicles(
     }
 
     let tqms_result = s_data.tqms_client.search_vehicles(params.clone()).await;
-    if let Ok(ref val) = tqms_result {
-        let tqms_items = extract_tqms_vehicle_items(val);
-        ensure_tqms_vehicles_in_cache_and_db(&s_data, &tqms_items).await;
+    match tqms_result {
+        Ok(ref val) => {
+            let tqms_items = extract_tqms_vehicle_items(val);
+            ensure_tqms_vehicles_in_cache_and_db(&s_data, &tqms_items).await;
+        }
+        Err(ref err) => {
+            eprintln!("[TQMS] search_vehicles failed: {err:#}");
+        }
     }
 
     let cold_tables: Vec<crate::resource::ResourceName> = {
@@ -2635,19 +2640,42 @@ pub async fn search_vehicles(
     }
 }
 
-pub async fn get_all_vehicles_tqms() -> Result<Vec<Value>> {
-    const PAGE_SIZE: u32 = 50;
-    const CONCURRENCY_LIMIT: usize = 100;
-    const MAX_ATTEMPTS: u32 = 5;
+fn tqms_sync_timeout() -> Duration {
+    let secs = std::env::var("TQMS_SYNC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(30)
+        .max(5);
+    Duration::from_secs(secs)
+}
 
+fn tqms_sync_concurrency() -> usize {
+    std::env::var("TQMS_SYNC_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(8)
+        .clamp(1, 32)
+}
+
+pub async fn get_all_vehicles_tqms() -> Result<Vec<Value>> {
     let tqms_client = TQMSClient::new().await;
+    get_all_vehicles_tqms_with_client(&tqms_client).await
+}
+
+pub async fn get_all_vehicles_tqms_with_client(tqms_client: &TQMSClient) -> Result<Vec<Value>> {
+    const PAGE_SIZE: u32 = 50;
+    const MAX_ATTEMPTS: u32 = 5;
+    let concurrency_limit = tqms_sync_concurrency();
+
     tqms_client
         .ensure_token()
         .await
         .context("TQMS token is missing after authentication")?;
 
     // Fetch page 1 first to obtain TotalItems and TotalPages.
-    let mut first_page = fetch_tqms_vehicle_page(&tqms_client, 1, PAGE_SIZE, MAX_ATTEMPTS)
+    let mut first_page = fetch_tqms_vehicle_page(tqms_client, 1, PAGE_SIZE, MAX_ATTEMPTS)
         .await
         .context("Failed to fetch the first TQMS vehicle page")?;
 
@@ -2711,7 +2739,7 @@ pub async fn get_all_vehicles_tqms() -> Result<Vec<Value>> {
                     (page, result)
                 }
             })
-            .buffer_unordered(CONCURRENCY_LIMIT);
+            .buffer_unordered(concurrency_limit);
 
         while let Some((requested_page, result)) = page_stream.next().await {
             match result {
@@ -2821,15 +2849,17 @@ pub async fn get_all_vehicles_tqms() -> Result<Vec<Value>> {
 
     println!("Total unique vehicles fetched from TQMS: {}", vehicles.len());
 
-    if vehicles.len() as u64 != total_items {
+    if vehicles.is_empty() && total_items > 0 {
         bail!(
-            "Incomplete TQMS result: Data.Paging.TotalItems is {}, \
-             but {} unique vehicles were fetched. \
-             Raw records: {}, duplicates: {}",
-            total_items,
-            vehicles.len(),
-            vehicles.len() + duplicate_count,
-            duplicate_count
+            "Incomplete TQMS result: Data.Paging.TotalItems is {total_items}, \
+             but 0 unique vehicles were fetched across {total_pages} pages"
+        );
+    }
+
+    if vehicles.len() as u64 != total_items {
+        eprintln!(
+            "Warning: TQMS reported TotalItems={total_items}, fetched {} unique vehicles ({duplicate_count} duplicate(s) removed) across {total_pages} pages",
+            vehicles.len()
         );
     }
 
@@ -2854,17 +2884,21 @@ async fn fetch_tqms_vehicle_page_with_backoff(
 ) -> Result<Value> {
     let mut last_error = None;
     let attempts = max_attempts.max(1);
+    let sync_timeout = tqms_sync_timeout();
 
     for attempt in 1..=attempts {
         let result = client
-            .search_vehicles(VehicleSearchParameters {
-                page: Some(page),
-                page_size: Some(page_size),
-                vehicle_number: None,
-                owner_name: None,
-                sangh_branch: None,
-                status: None,
-            })
+            .search_vehicles_with_timeout(
+                VehicleSearchParameters {
+                    page: Some(page),
+                    page_size: Some(page_size),
+                    vehicle_number: None,
+                    owner_name: None,
+                    sangh_branch: None,
+                    status: None,
+                },
+                sync_timeout,
+            )
             .await;
 
         match result {
@@ -2939,12 +2973,15 @@ fn take_vehicles(response: &mut Value) -> Result<Vec<Value>> {
 /// Shared helper to fetch from TQMS, expand per sanghBranch, diff against existing DB records,
 /// and return `(new_vehicles, vehicles_to_update)`.
 async fn prepare_new_vehicles_for_sync(
-    db: &crate::db::Database,
+    s_data: &ServerData,
 ) -> Result<(Vec<DatabaseResource>, Vec<(i32, DatabaseResource)>, Vec<String>), HttpResponse> {
-    let vehicles = get_all_vehicles_tqms().await.map_err(|e| {
-        HttpResponse::InternalServerError()
-            .body(format!("Failed to get vehicles from TQMS: {e:?}"))
-    })?;
+    let db = &s_data.db;
+    let vehicles = get_all_vehicles_tqms_with_client(&s_data.tqms_client)
+        .await
+        .map_err(|e| {
+            HttpResponse::InternalServerError()
+                .body(format!("Failed to get vehicles from TQMS: {e:?}"))
+        })?;
 
     println!("Fetched {} vehicles from TQMS", vehicles.len());
 
@@ -3126,8 +3163,8 @@ async fn update_vehicle_cache(
     }
 }
 
-pub async fn get_vehicle_from_tqms() -> HttpResponse {
-    match get_all_vehicles_tqms().await {
+pub async fn get_vehicle_from_tqms(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
+    match get_all_vehicles_tqms_with_client(&s_data.tqms_client).await {
         Ok(_) => HttpResponse::Ok()
             .json(json!({"success": "true", "message": "Vehicles fetched successfully"})),
         Err(e) => HttpResponse::InternalServerError()
@@ -3137,7 +3174,7 @@ pub async fn get_vehicle_from_tqms() -> HttpResponse {
 
 pub async fn sync_vehicles_tqms(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
     let db = &s_data.db;
-    let (db_vehicles, vehicles_to_update, all_plates) = match prepare_new_vehicles_for_sync(db).await {
+    let (db_vehicles, vehicles_to_update, all_plates) = match prepare_new_vehicles_for_sync(&s_data).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -3193,10 +3230,9 @@ pub async fn sync_vehicle_tqms_concurrency_limited(
     s_data: web::Data<Arc<ServerData>>,
     concurrency: web::Path<usize>,
 ) -> HttpResponse {
-    let db = &s_data.db;
     let concurrency = concurrency.into_inner().max(1);
 
-    let (db_vehicles, vehicles_to_update, all_plates) = match prepare_new_vehicles_for_sync(db).await {
+    let (db_vehicles, vehicles_to_update, all_plates) = match prepare_new_vehicles_for_sync(&s_data).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -8700,5 +8736,277 @@ mod tests {
             "Code": 200,
             "Data": []
         })));
+    }
+
+    #[actix_web::test]
+    async fn test_get_all_vehicles_tqms_with_client_paginates_retries_and_deduplicates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let page2_attempts = Arc::new(AtomicUsize::new(0));
+        let p2a = page2_attempts.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let p2a = p2a.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = req.lines().next().unwrap_or("");
+                    let (status, body) = if line.starts_with("POST /connect/token ") {
+                        (
+                            "200 OK",
+                            json!({ "access_token": "tok-sync-1", "expires_in": 3600 }).to_string(),
+                        )
+                    } else if line.contains("page=1&") {
+                        (
+                            "200 OK",
+                            json!({
+                                "Code": 200,
+                                "Message": "Success",
+                                "Data": {
+                                    "Data": [
+                                        { "VehicleId": 101, "VehicleNumber": "BA-1-PA-101" },
+                                        { "VehicleId": 102, "VehicleNumber": "BA-1-PA-102" }
+                                    ],
+                                    "Paging": { "Page": 1, "PageSize": 50, "TotalItems": 5, "TotalPages": 3 }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if line.contains("page=2&") {
+                        let attempt = p2a.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            ("500 Internal Server Error", r#"{"Code":500,"Message":"transient"}"#.to_string())
+                        } else {
+                            (
+                                "200 OK",
+                                json!({
+                                    "Code": 200,
+                                    "Message": "Success",
+                                    "Data": {
+                                        "Data": [
+                                            { "VehicleId": 103, "VehicleNumber": "BA-1-PA-103" },
+                                            { "VehicleId": 104, "VehicleNumber": "BA-1-PA-104" }
+                                        ],
+                                        "Paging": { "Page": 2, "PageSize": 50, "TotalItems": 5, "TotalPages": 3 }
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        }
+                    } else if line.contains("page=3&") {
+                        // Contains duplicate VehicleId 104 alongside 105
+                        (
+                            "200 OK",
+                            json!({
+                                "Code": 200,
+                                "Message": "Success",
+                                "Data": {
+                                    "Data": [
+                                        { "VehicleId": 104, "VehicleNumber": "BA-1-PA-104" },
+                                        { "VehicleId": 105, "VehicleNumber": "BA-1-PA-105" }
+                                    ],
+                                    "Paging": { "Page": 3, "PageSize": 50, "TotalItems": 5, "TotalPages": 3 }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = TQMSClient::with_base_url(format!("http://{addr}/"));
+        let vehicles = get_all_vehicles_tqms_with_client(&client)
+            .await
+            .expect("multi-page sync with transient 500 and cross-page duplicate must succeed");
+        assert_eq!(vehicles.len(), 5);
+        assert!(page2_attempts.load(Ordering::SeqCst) >= 2);
+        server_task.abort();
+    }
+
+    #[actix_web::test]
+    async fn test_tqms_routes_with_trailing_slash_and_401_refresh() {
+        use crate::access::test_helpers::{create_mock_server_data_with_state, MockDbState};
+        use actix_web::{http::StatusCode, test, App};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let tc = token_calls.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let tc = tc.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = req.lines().next().unwrap_or("");
+                    if line.starts_with("POST /connect/token ") {
+                        tc.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"access_token":"fresh-route-token","expires_in":3600}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let authed = req.contains("Bearer fresh-route-token");
+                    if !authed {
+                        let body = r#"{"error":"expired"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let body = if line.contains("/api/v1/cts/vehicle/search") {
+                        json!({
+                            "Code": 200,
+                            "Message": "Success",
+                            "Data": {
+                                "Data": [{
+                                    "VehicleId": 88001,
+                                    "VehicleNumber": "GA-2-GA-8801",
+                                    "NormalizedVehicleNumber": "GA-2-GA-8801",
+                                    "VehicleType": "Truck",
+                                    "Registration": { "Status": "ACTIVE" },
+                                    "Owners": [{ "Name": "Test Owner", "SanghBranch": "Pokhara" }]
+                                }],
+                                "Paging": { "Page": 1, "PageSize": 50, "TotalItems": 1, "TotalPages": 1 }
+                            }
+                        })
+                        .to_string()
+                    } else if line.contains("/validate") {
+                        json!({ "Code": 200, "Message": "Success", "Data": { "Valid": true, "Message": "" } }).to_string()
+                    } else if line.contains("/documents") {
+                        json!({ "Code": 200, "Message": "Success", "Data": { "Data": [] } }).to_string()
+                    } else {
+                        json!({
+                            "Code": 200,
+                            "Message": "Success",
+                            "Data": {
+                                "VehicleId": 88001,
+                                "VehicleNumber": "GA-2-GA-8801",
+                                "VehicleType": "Truck"
+                            }
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (base_data, _db_state) = create_mock_server_data_with_state(MockDbState::default()).await;
+        {
+            let mut cache_w = base_data.cache.write().await;
+            cache_w.mark_fully_loaded(ResourceName::VehicleHistoryResource);
+            cache_w.mark_fully_loaded(ResourceName::BillResource);
+            cache_w.mark_fully_loaded(ResourceName::VehicleCategoryResource);
+        }
+        let custom_state = web::Data::new(Arc::new(ServerData {
+            db: base_data.db.clone(),
+            tqms_client: Arc::new(TQMSClient::with_base_url_and_token(
+                format!("http://{addr}/"),
+                "stale-route-token".to_string(),
+            )),
+            cache: base_data.cache.clone(),
+        }));
+
+        let app = test::init_service(
+            App::new()
+                .app_data(custom_state)
+                .route("/api/v1/get_vehicles_tqms", web::get().to(get_vehicle_from_tqms))
+                .service(
+                    web::scope("/api/v1/tqms")
+                        .route("/search", web::post().to(search_vehicles))
+                        .route("/validate/{vehicle_number}", web::get().to(validate_vehicle))
+                        .route("/vehicle_details/{vehicle_number}", web::get().to(get_vehicle_details))
+                        .route("/vehicle_documents/{vehicle_number}", web::get().to(get_vehicle_documents)),
+                ),
+        )
+        .await;
+
+        let search_resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/tqms/search")
+                .set_json(json!({ "vehicle_number": "GA-2-GA-8801" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let search_json: Value = test::read_body_json(search_resp).await;
+        assert_eq!(search_json["Data"]["tqms_results"].as_array().unwrap().len(), 1);
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+
+        let details_resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/tqms/vehicle_details/GA-2-GA-8801")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(details_resp.status(), StatusCode::OK);
+
+        let docs_resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/tqms/vehicle_documents/GA-2-GA-8801")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(docs_resp.status(), StatusCode::OK);
+
+        let val_resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/tqms/validate/GA-2-GA-8801")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(val_resp.status(), StatusCode::OK);
+
+        let get_all_resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/get_vehicles_tqms")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(get_all_resp.status(), StatusCode::OK);
+
+        server_task.abort();
     }
 }
