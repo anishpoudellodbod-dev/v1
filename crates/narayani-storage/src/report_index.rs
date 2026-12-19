@@ -2,7 +2,7 @@ use chrono::{Datelike, NaiveDate};
 use narayani_core::{
     extract_bill_vehicle, extract_bill_vehicle_type, extract_sangh_branch_from_resource,
     extract_string_or_int, is_bill_ignored, normalize_ascii_digits, normalize_key,
-    normalize_tenant_slug, normalize_vehicle_number,
+    normalize_tenant_slug, normalize_vehicle_alnum_upper, normalize_vehicle_number,
     resolve_bill_status as core_resolve_bill_status, split_sangh_branches, DatabaseResource,
     VehicleCategoryLookup,
 };
@@ -613,6 +613,7 @@ pub struct ReportIndex {
     pub by_sangh_branch_slug: HashMap<Box<str>, Vec<i32>>,
     pub by_fee_head_id: HashMap<Box<str>, Vec<i32>>,
     pub by_vehicle_norm: HashMap<Box<str>, Vec<i32>>,
+    pub by_vehicle_alnum: HashMap<Box<str>, Vec<i32>>,
     pub by_vehicle_id: HashMap<Box<str>, Vec<i32>>,
     pub by_vehicle_uid: HashMap<Box<str>, Vec<i32>>,
     pub by_canonical_plate: HashMap<Box<str>, Vec<i32>>,
@@ -748,9 +749,23 @@ impl ReportIndex {
             }
         }
         push_set_idx(&mut self.by_vehicle_norm, &arc.vehicle_number_norm, id);
+        if !arc.vehicle_number.is_empty() {
+            let alnum_raw = normalize_vehicle_alnum_upper(&arc.vehicle_number);
+            if !alnum_raw.is_empty() {
+                push_set_idx(&mut self.by_vehicle_alnum, &alnum_raw, id);
+            }
+            let alnum_ascii = normalize_vehicle_alnum_upper(&normalize_ascii_digits(&arc.vehicle_number));
+            if !alnum_ascii.is_empty() && alnum_ascii != alnum_raw {
+                push_set_idx(&mut self.by_vehicle_alnum, &alnum_ascii, id);
+            }
+        }
         for extra_p in &arc.extra_plates_norm {
             push_set_idx(&mut self.by_vehicle_norm, extra_p, id);
             push_set_idx(&mut self.by_canonical_plate, extra_p, id);
+            let extra_alnum = normalize_vehicle_alnum_upper(extra_p);
+            if !extra_alnum.is_empty() {
+                push_set_idx(&mut self.by_vehicle_alnum, &extra_alnum, id);
+            }
         }
         if !arc.canonical_plate.is_empty() {
             push_set_idx(&mut self.by_canonical_plate, &arc.canonical_plate, id);
@@ -793,9 +808,23 @@ impl ReportIndex {
             }
         }
         remove_set_idx(&mut self.by_vehicle_norm, &old.vehicle_number_norm, bill_id);
+        if !old.vehicle_number.is_empty() {
+            let alnum_raw = normalize_vehicle_alnum_upper(&old.vehicle_number);
+            if !alnum_raw.is_empty() {
+                remove_set_idx(&mut self.by_vehicle_alnum, &alnum_raw, bill_id);
+            }
+            let alnum_ascii = normalize_vehicle_alnum_upper(&normalize_ascii_digits(&old.vehicle_number));
+            if !alnum_ascii.is_empty() && alnum_ascii != alnum_raw {
+                remove_set_idx(&mut self.by_vehicle_alnum, &alnum_ascii, bill_id);
+            }
+        }
         for extra_p in &old.extra_plates_norm {
             remove_set_idx(&mut self.by_vehicle_norm, extra_p, bill_id);
             remove_set_idx(&mut self.by_canonical_plate, extra_p, bill_id);
+            let extra_alnum = normalize_vehicle_alnum_upper(extra_p);
+            if !extra_alnum.is_empty() {
+                remove_set_idx(&mut self.by_vehicle_alnum, &extra_alnum, bill_id);
+            }
         }
         if !old.canonical_plate.is_empty() {
             remove_set_idx(&mut self.by_canonical_plate, &old.canonical_plate, bill_id);

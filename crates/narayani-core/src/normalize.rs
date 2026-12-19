@@ -143,6 +143,30 @@ pub fn normalize_vehicle_number(raw: &str) -> Option<String> {
     }
 }
 
+/// Alphanumeric-only uppercase normalization matching `tqms_integration::normalize_vehicle_num`
+/// and `lodbod::normalize_vehicle_number` (strips whitespace, ASCII/Unicode punctuation, and
+/// zero-width characters; preserves alphanumeric chars uppercased).
+pub fn normalize_vehicle_alnum_upper(raw: &str) -> String {
+    if raw.is_ascii() {
+        let mut out = Vec::with_capacity(raw.len());
+        for &b in raw.as_bytes() {
+            if b.is_ascii_alphanumeric() {
+                out.push(b.to_ascii_uppercase());
+            }
+        }
+        return String::from_utf8(out).unwrap_or_default();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_alphanumeric() {
+            for uc in c.to_uppercase() {
+                out.push(uc);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

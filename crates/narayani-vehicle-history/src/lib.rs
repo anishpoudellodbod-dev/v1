@@ -2093,9 +2093,35 @@ pub struct VehicleAliasMap {
     by_curr_plate_norm: HashMap<Box<str>, Arc<VehicleAliasTarget>>,
     by_curr_canonical_norm: HashMap<Box<str>, Arc<VehicleAliasTarget>>,
     by_db_id: HashMap<i32, Arc<VehicleAliasTarget>>,
+    linked_prev_vids_by_db: HashMap<i32, Vec<Box<str>>>,
+    linked_prev_norms_by_db: HashMap<i32, Vec<Box<str>>>,
 }
 
 impl VehicleAliasMap {
+    #[inline]
+    fn insert_prev_vid(&mut self, key: Box<str>, target: &Arc<VehicleAliasTarget>) {
+        if let std::collections::hash_map::Entry::Vacant(v) =
+            self.by_prev_vehicle_id.entry(key.clone())
+        {
+            v.insert(Arc::clone(target));
+            if let Some(did) = target.db_id {
+                self.linked_prev_vids_by_db.entry(did).or_default().push(key);
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_prev_norm(&mut self, key: Box<str>, target: &Arc<VehicleAliasTarget>) {
+        if let std::collections::hash_map::Entry::Vacant(v) =
+            self.by_prev_plate_norm.entry(key.clone())
+        {
+            v.insert(Arc::clone(target));
+            if let Some(did) = target.db_id {
+                self.linked_prev_norms_by_db.entry(did).or_default().push(key);
+            }
+        }
+    }
+
     pub fn build<'a, IV, IH>(vehicles: IV, histories: IH) -> Self
     where
         IV: IntoIterator<Item = &'a DatabaseResource>,
@@ -2130,17 +2156,13 @@ impl VehicleAliasMap {
             }
             for pid in &target.previous_vehicle_ids {
                 if !pid.eq_ignore_ascii_case(&target.vehicle_id) {
-                    map.by_prev_vehicle_id
-                        .entry(pid.trim().to_ascii_lowercase().into_boxed_str())
-                        .or_insert_with(|| Arc::clone(&target));
+                    map.insert_prev_vid(pid.trim().to_ascii_lowercase().into_boxed_str(), &target);
                 }
             }
             for pnum in &target.previous_vehicle_numbers {
                 if let Some(pnorm) = normalize_vehicle_number(pnum) {
                     if pnorm != target.norm_vehicle_number {
-                        map.by_prev_plate_norm
-                            .entry(pnorm.into_boxed_str())
-                            .or_insert_with(|| Arc::clone(&target));
+                        map.insert_prev_norm(pnorm.into_boxed_str(), &target);
                     }
                 }
             }
@@ -2179,16 +2201,12 @@ impl VehicleAliasMap {
             let (_, vids, norms) = extract_all_identifiers_from_history(inner);
             for vid in vids {
                 if !vid.eq_ignore_ascii_case(&target.vehicle_id) {
-                    map.by_prev_vehicle_id
-                        .entry(vid.trim().to_ascii_lowercase().into_boxed_str())
-                        .or_insert_with(|| Arc::clone(&target));
+                    map.insert_prev_vid(vid.trim().to_ascii_lowercase().into_boxed_str(), &target);
                 }
             }
             for norm in norms {
                 if norm != target.norm_vehicle_number {
-                    map.by_prev_plate_norm
-                        .entry(norm.into_boxed_str())
-                        .or_insert_with(|| Arc::clone(&target));
+                    map.insert_prev_norm(norm.into_boxed_str(), &target);
                 }
             }
         }
@@ -2232,8 +2250,154 @@ impl VehicleAliasMap {
                 self.by_curr_canonical_norm.remove(canon.as_str());
             }
         }
-        self.by_prev_vehicle_id.retain(|_, v| !Arc::ptr_eq(v, &old));
-        self.by_prev_plate_norm.retain(|_, v| !Arc::ptr_eq(v, &old));
+        if let Some(keys) = self.linked_prev_vids_by_db.remove(&db_id) {
+            for k in keys {
+                if self
+                    .by_prev_vehicle_id
+                    .get(k.as_ref())
+                    .is_some_and(|v| Arc::ptr_eq(v, &old))
+                {
+                    self.by_prev_vehicle_id.remove(k.as_ref());
+                }
+            }
+        }
+        if let Some(keys) = self.linked_prev_norms_by_db.remove(&db_id) {
+            for k in keys {
+                if self
+                    .by_prev_plate_norm
+                    .get(k.as_ref())
+                    .is_some_and(|v| Arc::ptr_eq(v, &old))
+                {
+                    self.by_prev_plate_norm.remove(k.as_ref());
+                }
+            }
+        }
+    }
+
+    /// Updates an existing vehicle's metadata in-place in O(1) while preserving all
+    /// `by_prev_*` history links when none of its identity keys changed.
+    /// Returns `false` if the vehicle is missing, invalid, or any identity key changed
+    /// (caller should then fall back to marking `aliases_dirty = true` or inserting new).
+    pub fn try_update_vehicle_preserving_aliases(&mut self, res: &DatabaseResource) -> bool {
+        let Some(db_id) = res.id.filter(|&id| id > 0) else {
+            return false;
+        };
+        let Some(old) = self.by_db_id.get(&db_id).cloned() else {
+            return false;
+        };
+        let Some(new_built) = build_vehicle_alias_target_from_resource(res) else {
+            return false;
+        };
+        let identity_unchanged = old.vehicle_id == new_built.vehicle_id
+            && old.norm_vehicle_number == new_built.norm_vehicle_number
+            && narayani_plate::canonical_normalized_key(&old.vehicle_number)
+                == narayani_plate::canonical_normalized_key(&new_built.vehicle_number)
+            && old.previous_vehicle_ids == new_built.previous_vehicle_ids
+            && old.previous_vehicle_numbers == new_built.previous_vehicle_numbers;
+        if !identity_unchanged {
+            return false;
+        }
+        let metadata_unchanged = old.vehicle_number == new_built.vehicle_number
+            && old.vehicle_type == new_built.vehicle_type
+            && old.owner_name == new_built.owner_name
+            && old.sangh_branch == new_built.sangh_branch
+            && old.is_displaced == new_built.is_displaced;
+        if metadata_unchanged {
+            return true;
+        }
+
+        let new_arc = Arc::new(new_built);
+        self.by_db_id.insert(db_id, Arc::clone(&new_arc));
+        if !old.vehicle_id.is_empty() {
+            let key = old.vehicle_id.to_ascii_lowercase();
+            if let Some(slot) = self.by_curr_vehicle_id.get_mut(key.as_str()) {
+                if Arc::ptr_eq(slot, &old) {
+                    *slot = Arc::clone(&new_arc);
+                }
+            }
+        }
+        if !old.norm_vehicle_number.is_empty() {
+            if let Some(slot) = self.by_curr_plate_norm.get_mut(old.norm_vehicle_number.as_str()) {
+                if Arc::ptr_eq(slot, &old) {
+                    *slot = Arc::clone(&new_arc);
+                }
+            }
+        }
+        if let Some(canon) = narayani_plate::canonical_normalized_key(&old.vehicle_number) {
+            if let Some(slot) = self.by_curr_canonical_norm.get_mut(canon.as_str()) {
+                if Arc::ptr_eq(slot, &old) {
+                    *slot = Arc::clone(&new_arc);
+                }
+            }
+        }
+        if let Some(keys) = self.linked_prev_vids_by_db.get(&db_id) {
+            for k in keys {
+                if let Some(slot) = self.by_prev_vehicle_id.get_mut(k.as_ref()) {
+                    if Arc::ptr_eq(slot, &old) {
+                        *slot = Arc::clone(&new_arc);
+                    }
+                }
+            }
+        }
+        if let Some(keys) = self.linked_prev_norms_by_db.get(&db_id) {
+            for k in keys {
+                if let Some(slot) = self.by_prev_plate_norm.get_mut(k.as_ref()) {
+                    if Arc::ptr_eq(slot, &old) {
+                        *slot = Arc::clone(&new_arc);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn has_key_collision_for_new_vehicle(&self, res: &DatabaseResource) -> bool {
+        if let Some(id) = res.id {
+            if self.by_db_id.contains_key(&id) {
+                return true;
+            }
+        }
+        let Some(built) = build_vehicle_alias_target_from_resource(res) else {
+            return false;
+        };
+        if !built.vehicle_id.is_empty()
+            && self
+                .by_curr_vehicle_id
+                .contains_key(built.vehicle_id.to_ascii_lowercase().as_str())
+        {
+            return true;
+        }
+        if !built.norm_vehicle_number.is_empty()
+            && self
+                .by_curr_plate_norm
+                .contains_key(built.norm_vehicle_number.as_str())
+        {
+            return true;
+        }
+        if let Some(canon) = narayani_plate::canonical_normalized_key(&built.vehicle_number) {
+            if self.by_curr_canonical_norm.contains_key(canon.as_str()) {
+                return true;
+            }
+        }
+        for pid in &built.previous_vehicle_ids {
+            if !pid.eq_ignore_ascii_case(&built.vehicle_id)
+                && self
+                    .by_prev_vehicle_id
+                    .contains_key(pid.trim().to_ascii_lowercase().as_str())
+            {
+                return true;
+            }
+        }
+        for pnum in &built.previous_vehicle_numbers {
+            if let Some(pnorm) = normalize_vehicle_number(pnum) {
+                if pnorm != built.norm_vehicle_number
+                    && self.by_prev_plate_norm.contains_key(pnorm.as_str())
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn upsert_vehicle_with_history_ids(
@@ -2270,32 +2434,24 @@ impl VehicleAliasMap {
         }
         for pid in &target.previous_vehicle_ids {
             if !pid.eq_ignore_ascii_case(&target.vehicle_id) {
-                self.by_prev_vehicle_id
-                    .entry(pid.trim().to_ascii_lowercase().into_boxed_str())
-                    .or_insert_with(|| Arc::clone(&target));
+                self.insert_prev_vid(pid.trim().to_ascii_lowercase().into_boxed_str(), &target);
             }
         }
         for pnum in &target.previous_vehicle_numbers {
             if let Some(pnorm) = normalize_vehicle_number(pnum) {
                 if pnorm != target.norm_vehicle_number {
-                    self.by_prev_plate_norm
-                        .entry(pnorm.into_boxed_str())
-                        .or_insert_with(|| Arc::clone(&target));
+                    self.insert_prev_norm(pnorm.into_boxed_str(), &target);
                 }
             }
         }
         for vid in hist_vids {
             if !vid.eq_ignore_ascii_case(&target.vehicle_id) {
-                self.by_prev_vehicle_id
-                    .entry(vid.trim().to_ascii_lowercase().into_boxed_str())
-                    .or_insert_with(|| Arc::clone(&target));
+                self.insert_prev_vid(vid.trim().to_ascii_lowercase().into_boxed_str(), &target);
             }
         }
         for norm in hist_norms {
             if norm != &target.norm_vehicle_number {
-                self.by_prev_plate_norm
-                    .entry(norm.clone().into_boxed_str())
-                    .or_insert_with(|| Arc::clone(&target));
+                self.insert_prev_norm(norm.clone().into_boxed_str(), &target);
             }
         }
     }
@@ -2331,16 +2487,12 @@ impl VehicleAliasMap {
         let (_, vids, norms) = extract_all_identifiers_from_history(inner);
         for vid in vids {
             if !vid.eq_ignore_ascii_case(&target.vehicle_id) {
-                self.by_prev_vehicle_id
-                    .entry(vid.trim().to_ascii_lowercase().into_boxed_str())
-                    .or_insert_with(|| Arc::clone(&target));
+                self.insert_prev_vid(vid.trim().to_ascii_lowercase().into_boxed_str(), &target);
             }
         }
         for norm in norms {
             if norm != target.norm_vehicle_number {
-                self.by_prev_plate_norm
-                    .entry(norm.into_boxed_str())
-                    .or_insert_with(|| Arc::clone(&target));
+                self.insert_prev_norm(norm.into_boxed_str(), &target);
             }
         }
     }
@@ -2439,6 +2591,7 @@ pub struct VehicleHistoryLatestNumberIndex {
     by_vehicle_id: HashMap<String, LatestNumberEntry>,
     by_norm_number: HashMap<String, LatestNumberEntry>,
     by_canonical_number: HashMap<String, LatestNumberEntry>,
+    latest_by_hist_id: HashMap<i32, String>,
 }
 
 fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
@@ -2804,6 +2957,9 @@ impl VehicleHistoryLatestNumberIndex {
             let Some((latest_num, rank)) = extract_latest_vehicle_number_and_rank(res) else {
                 continue;
             };
+            if let Some(hid) = res.id.filter(|&id| id > 0) {
+                idx.latest_by_hist_id.insert(hid, latest_num.clone());
+            }
             let entry = LatestNumberEntry {
                 rank,
                 value: latest_num.clone(),
@@ -2831,6 +2987,14 @@ impl VehicleHistoryLatestNumberIndex {
         let Some((latest_num, rank)) = extract_latest_vehicle_number_and_rank(res) else {
             return;
         };
+        let prev_same_for_hist_id = res
+            .id
+            .filter(|&id| id > 0)
+            .and_then(|hid| self.latest_by_hist_id.get(&hid))
+            .is_some_and(|prev| prev == &latest_num);
+        if let Some(hid) = res.id.filter(|&id| id > 0) {
+            self.latest_by_hist_id.insert(hid, latest_num.clone());
+        }
         let mut entry = LatestNumberEntry {
             rank,
             value: latest_num.clone(),
@@ -2871,7 +3035,7 @@ impl VehicleHistoryLatestNumberIndex {
             &entry,
             true,
         );
-        if !had_same_latest || has_outgoing_hop {
+        if !prev_same_for_hist_id || !had_same_latest || has_outgoing_hop {
             self.flatten_transitive_hops();
         }
     }

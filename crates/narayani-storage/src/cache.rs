@@ -1746,17 +1746,50 @@ impl Cache {
                 } else {
                     self.aliases_dirty = true;
                 }
-                if let Some(prev) = self
+                let prev_opt = self
                     .cache
                     .get(&ResourceName::VehicleHistoryResource)
                     .and_then(|m| m.get(&id))
-                    .cloned()
-                {
-                    self.unindex_vehicle_history(id, &prev);
+                    .cloned();
+                if let Some(ref prev) = prev_opt {
+                    self.unindex_vehicle_history(id, prev);
                 }
                 self.index_vehicle_history(id, &resource);
                 if !self.aliases_dirty {
-                    self.vehicle_aliases.upsert_history_resource(&resource);
+                    let can_patch_aliases = if let (Some(prev_inner), Some(new_inner)) = (
+                        prev_opt.as_ref().and_then(|p| p.inner_content.as_ref()),
+                        resource.inner_content.as_ref(),
+                    ) {
+                        let (p_db_ids, p_vids, p_norms) =
+                            narayani_vehicle_history::extract_all_identifiers_from_history(prev_inner);
+                        let (n_db_ids, n_vids, n_norms) =
+                            narayani_vehicle_history::extract_all_identifiers_from_history(new_inner);
+                        let p_curr_db = prev_inner.get("currentDbId").and_then(Value::as_i64);
+                        let n_curr_db = new_inner.get("currentDbId").and_then(Value::as_i64);
+                        let p_curr_vid =
+                            narayani_core::extract_string_or_int(prev_inner.get("currentVehicleId"));
+                        let n_curr_vid =
+                            narayani_core::extract_string_or_int(new_inner.get("currentVehicleId"));
+                        let p_curr_num =
+                            narayani_vehicle_history::extract_current_vehicle_number_field(prev_inner);
+                        let n_curr_num =
+                            narayani_vehicle_history::extract_current_vehicle_number_field(new_inner);
+                        p_curr_db == n_curr_db
+                            && p_curr_vid == n_curr_vid
+                            && p_curr_num == n_curr_num
+                            && p_db_ids.iter().all(|d| n_db_ids.contains(d))
+                            && p_vids
+                                .iter()
+                                .all(|v| n_vids.iter().any(|nv| nv.eq_ignore_ascii_case(v)))
+                            && p_norms.iter().all(|n| n_norms.contains(n))
+                    } else {
+                        prev_opt.is_none()
+                    };
+                    if can_patch_aliases {
+                        self.vehicle_aliases.upsert_history_resource(&resource);
+                    } else {
+                        self.aliases_dirty = true;
+                    }
                 }
                 self.cache.entry(resource_name).or_default().insert(id, resource);
                 return;
@@ -2910,12 +2943,37 @@ impl Cache {
             return;
         }
 
-        let hist_ids_opt = if !self.aliases_dirty {
-            self.cache
-                .get(&ResourceName::VehicleResource)
-                .and_then(|m| m.get(&winner_id))
-                .and_then(|w_res| {
-                    let b_hint = extract_sangh_branch_from_resource(w_res);
+        let w_res_opt = self
+            .cache
+            .get(&ResourceName::VehicleResource)
+            .and_then(|m| m.get(&winner_id))
+            .cloned();
+
+        let mut next = self.take_derived_for_mutation();
+        {
+            let vri = Arc::make_mut(&mut next.vehicle_read_index);
+            for &did in displaced_ids {
+                vri.remove_by_db_id(did);
+            }
+            if let Some(ref w_res) = w_res_opt {
+                vri.upsert_vehicle(w_res);
+            }
+        }
+        if !self.aliases_dirty {
+            if !displaced_ids.is_empty() {
+                self.aliases_dirty = true;
+            } else if let Some(ref w_res) = w_res_opt {
+                if self.vehicle_aliases.try_update_vehicle_preserving_aliases(w_res) {
+                    if !Arc::make_mut(&mut next.vehicle_aliases)
+                        .try_update_vehicle_preserving_aliases(w_res)
+                    {
+                        self.aliases_dirty = true;
+                    }
+                } else if self.vehicle_aliases.get_by_db_id(winner_id).is_some()
+                    || self.vehicle_aliases.has_key_collision_for_new_vehicle(w_res)
+                {
+                    self.aliases_dirty = true;
+                } else {
                     let (vid, num) = w_res
                         .inner_content
                         .as_ref()
@@ -2926,60 +2984,30 @@ impl Cache {
                             )
                         })
                         .unwrap_or((None, None));
-                    self.find_vehicle_history_indexed(
-                        b_hint.as_deref(),
-                        Some(winner_id),
-                        vid.as_deref(),
-                        num.as_deref(),
-                    )
-                    .and_then(|h| h.inner_content.as_ref())
-                    .map(|hi| {
-                        let (_, hv, hn) =
-                            narayani_vehicle_history::extract_all_identifiers_from_history(hi);
-                        (hv, hn)
-                    })
-                })
-        } else {
-            None
-        };
-
-        let mut next = self.take_derived_for_mutation();
-        {
-            let vri = Arc::make_mut(&mut next.vehicle_read_index);
-            for &did in displaced_ids {
-                vri.remove_by_db_id(did);
-            }
-            if let Some(w_res) = self
-                .cache
-                .get(&ResourceName::VehicleResource)
-                .and_then(|m| m.get(&winner_id))
-            {
-                vri.upsert_vehicle(w_res);
-            }
-        }
-        if !self.aliases_dirty {
-            let (hv, hn) = hist_ids_opt.unwrap_or_default();
-            for &did in displaced_ids {
-                self.vehicle_aliases.remove_vehicle(did);
-            }
-            if let Some(w_res) = self
-                .cache
-                .get(&ResourceName::VehicleResource)
-                .and_then(|m| m.get(&winner_id))
-            {
-                self.vehicle_aliases
-                    .upsert_vehicle_with_history_ids(w_res, &hv, &hn);
-            }
-            let va = Arc::make_mut(&mut next.vehicle_aliases);
-            for &did in displaced_ids {
-                va.remove_vehicle(did);
-            }
-            if let Some(w_res) = self
-                .cache
-                .get(&ResourceName::VehicleResource)
-                .and_then(|m| m.get(&winner_id))
-            {
-                va.upsert_vehicle_with_history_ids(w_res, &hv, &hn);
+                    let num_opt = num.as_deref();
+                    let num_slice: &[&str] = num_opt.as_ref().map_or(&[], std::slice::from_ref);
+                    let no_histories = self
+                        .cache
+                        .get(&ResourceName::VehicleHistoryResource)
+                        .is_none_or(|m| m.is_empty())
+                        || (!self.history_dirty
+                            && next
+                                .history_search_index
+                                .resolve_chain_uid_for_lookup(
+                                    Some(winner_id),
+                                    vid.as_deref(),
+                                    num_slice,
+                                )
+                                .is_none());
+                    if no_histories {
+                        self.vehicle_aliases
+                            .upsert_vehicle_with_history_ids(w_res, &[], &[]);
+                        Arc::make_mut(&mut next.vehicle_aliases)
+                            .upsert_vehicle_with_history_ids(w_res, &[], &[]);
+                    } else {
+                        self.aliases_dirty = true;
+                    }
+                }
             }
         }
         self.derived.store(Arc::new(next));
@@ -2993,10 +3021,7 @@ impl Cache {
         }
         let mut next = self.take_derived_for_mutation();
         Arc::make_mut(&mut next.vehicle_read_index).remove_by_db_id(id);
-        if !self.aliases_dirty {
-            self.vehicle_aliases.remove_vehicle(id);
-            Arc::make_mut(&mut next.vehicle_aliases).remove_vehicle(id);
-        }
+        self.aliases_dirty = true;
         self.derived.store(Arc::new(next));
     }
 

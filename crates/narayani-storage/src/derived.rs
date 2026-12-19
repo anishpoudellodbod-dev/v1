@@ -2,9 +2,9 @@ use crate::report_index::ReportIndex;
 use narayani_core::{
     extract_branch_code, extract_branch_name, extract_sangh_branch_from_resource,
     extract_setting_sangh_code, extract_string_or_int, extract_user_sthaniya_branches,
-    normalize_ascii_digits, normalize_key, normalize_tenant_slug, normalize_vehicle_number,
-    normalize_vehicle_search, primary_sangh_branch, split_sangh_branches, DatabaseResource,
-    TenantContext, VehicleCategoryLookup,
+    normalize_ascii_digits, normalize_key, normalize_tenant_slug, normalize_vehicle_alnum_upper,
+    normalize_vehicle_number, normalize_vehicle_search, primary_sangh_branch, split_sangh_branches,
+    DatabaseResource, TenantContext, VehicleCategoryLookup,
 };
 use narayani_date::{
     format_bs_fiscal_year_full, FiscalYearConfig, DEFAULT_FISCAL_YEAR_START,
@@ -473,8 +473,10 @@ pub struct ProjectedVehicle {
     pub canonical_plate: String,
     pub search_plate: String,
     pub extra_plates_norm: Vec<String>,
+    pub raw_plates_alnum: Vec<String>,
     pub vehicle_type: String,
     pub vehicle_type_norm: String,
+    pub tqms_vehicle_type_lower: String,
     pub sangh_branch: String,
     pub sangh_branch_opt: Option<String>,
     pub row_tenant_slug: String,
@@ -734,9 +736,28 @@ impl ProjectedVehicle {
         let search_plate = normalize_vehicle_search(&vehicle_number);
 
         let mut extra_plates_norm = Vec::new();
+        let mut raw_plates_alnum = Vec::new();
+        let mut push_alnum = |raw_str: &str| {
+            let a_raw = normalize_vehicle_alnum_upper(raw_str);
+            if !a_raw.is_empty() && !raw_plates_alnum.contains(&a_raw) {
+                raw_plates_alnum.push(a_raw);
+            }
+            let a_ascii = normalize_vehicle_alnum_upper(&normalize_ascii_digits(raw_str));
+            if !a_ascii.is_empty() && !raw_plates_alnum.contains(&a_ascii) {
+                raw_plates_alnum.push(a_ascii);
+            }
+        };
+        if !vehicle_number.is_empty() {
+            push_alnum(&vehicle_number);
+        }
         for k in PLATE_KEYS {
             if let Some(s) = inner.get(*k).and_then(Value::as_str) {
-                let ascii = normalize_ascii_digits(s.trim());
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                push_alnum(trimmed);
+                let ascii = normalize_ascii_digits(trimmed);
                 if ascii.is_empty() {
                     continue;
                 }
@@ -755,6 +776,15 @@ impl ProjectedVehicle {
                 }
             }
         }
+        if !canonical_plate.is_empty() {
+            push_alnum(&canonical_plate);
+        }
+
+        let tqms_vehicle_type_lower = ["VehicleType", "vehicleType", "tqmsVehicleType"]
+            .into_iter()
+            .find_map(|k| inner.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
 
         const VTYPE_KEYS: &[&str] = &[
             "VehicleType",
@@ -1144,8 +1174,10 @@ impl ProjectedVehicle {
             canonical_plate,
             search_plate,
             extra_plates_norm,
+            raw_plates_alnum,
             vehicle_type,
             vehicle_type_norm,
+            tqms_vehicle_type_lower,
             sangh_branch,
             sangh_branch_opt,
             row_tenant_slug,
@@ -1238,12 +1270,14 @@ pub struct VehicleReadIndex {
     pub by_db_id: HashMap<i32, usize>,
     pub by_uid: HashMap<String, Vec<usize>>,
     pub by_vehicle_id: HashMap<String, Vec<usize>>,
+    pub by_vehicle_id_numeric: HashMap<i64, Vec<usize>>,
     pub by_plate_norm: HashMap<String, Vec<usize>>,
+    pub by_plate_alnum: HashMap<String, Vec<usize>>,
     pub by_plate_trigram: HashMap<[u8; 3], Vec<usize>>,
     pub by_tenant_slug: HashMap<String, Vec<usize>>,
     pub blacklisted_indices: Vec<usize>,
-    pub type_id_by_name_all: HashMap<String, Value>,
-    pub type_id_by_name_by_tenant: HashMap<String, HashMap<String, Value>>,
+    pub type_id_by_name_all: HashMap<String, Vec<(i32, Value)>>,
+    pub type_id_by_name_by_tenant: HashMap<String, HashMap<String, Vec<(i32, Value)>>>,
     pub dead_slots: usize,
 }
 
@@ -1293,10 +1327,7 @@ fn remove_slot_sorted_by_db_id(
 #[inline]
 fn collect_plate_trigrams(pv: &ProjectedVehicle, out: &mut Vec<[u8; 3]>) {
     out.clear();
-    for s in std::iter::once(pv.vehicle_number_norm.as_str())
-        .chain(std::iter::once(pv.canonical_plate.as_str()))
-        .chain(pv.extra_plates_norm.iter().map(String::as_str))
-    {
+    let push_windows = |s: &str, out: &mut Vec<[u8; 3]>| {
         if s.len() >= 3 {
             for w in s.as_bytes().windows(3) {
                 let tri: [u8; 3] = [w[0], w[1], w[2]];
@@ -1305,6 +1336,34 @@ fn collect_plate_trigrams(pv: &ProjectedVehicle, out: &mut Vec<[u8; 3]>) {
                 }
             }
         }
+    };
+    for s in std::iter::once(pv.vehicle_number_norm.as_str())
+        .chain(std::iter::once(pv.canonical_plate.as_str()))
+        .chain(pv.extra_plates_norm.iter().map(String::as_str))
+        .chain(pv.raw_plates_alnum.iter().map(String::as_str))
+    {
+        push_windows(s, out);
+    }
+}
+
+#[inline]
+fn upsert_type_id_sorted(vec: &mut Vec<(i32, Value)>, db_id: i32, val: Value) {
+    if vec.last().is_none_or(|(id, _)| *id < db_id) {
+        vec.push((db_id, val));
+        return;
+    }
+    let pos = vec.partition_point(|(id, _)| *id < db_id);
+    if vec.get(pos).is_some_and(|(id, _)| *id == db_id) {
+        vec[pos].1 = val;
+    } else {
+        vec.insert(pos, (db_id, val));
+    }
+}
+
+#[inline]
+fn remove_type_id_sorted(vec: &mut Vec<(i32, Value)>, db_id: i32) {
+    if let Ok(pos) = vec.binary_search_by_key(&db_id, |(id, _)| *id) {
+        vec.remove(pos);
     }
 }
 
@@ -1323,7 +1382,9 @@ impl VehicleReadIndex {
             by_db_id: HashMap::with_capacity(raw.len()),
             by_uid: HashMap::with_capacity(raw.len()),
             by_vehicle_id: HashMap::with_capacity(raw.len()),
+            by_vehicle_id_numeric: HashMap::with_capacity(raw.len()),
             by_plate_norm: HashMap::with_capacity(raw.len() * 2),
+            by_plate_alnum: HashMap::with_capacity(raw.len() * 2),
             by_plate_trigram: HashMap::with_capacity(raw.len() * 4),
             by_tenant_slug: HashMap::new(),
             blacklisted_indices: Vec::new(),
@@ -1371,11 +1432,17 @@ impl VehicleReadIndex {
                 self.by_vehicle_id.entry(pv.vehicle_id_lower.clone()).or_default(),
                 slot,
             );
+            if let Ok(num) = pv.vehicle_id_lower.parse::<i64>() {
+                push_slot_unique(self.by_vehicle_id_numeric.entry(num).or_default(), slot);
+            }
         }
         for evid in &pv.extra_vehicle_ids {
             let lower = evid.to_ascii_lowercase();
             if lower != pv.vehicle_id_lower {
-                push_slot_unique(self.by_vehicle_id.entry(lower).or_default(), slot);
+                push_slot_unique(self.by_vehicle_id.entry(lower.clone()).or_default(), slot);
+            }
+            if let Ok(num) = lower.parse::<i64>() {
+                push_slot_unique(self.by_vehicle_id_numeric.entry(num).or_default(), slot);
             }
         }
         if !pv.vehicle_number_norm.is_empty() {
@@ -1394,6 +1461,9 @@ impl VehicleReadIndex {
         }
         for ep in &pv.extra_plates_norm {
             push_slot_unique(self.by_plate_norm.entry(ep.clone()).or_default(), slot);
+        }
+        for ap in &pv.raw_plates_alnum {
+            push_slot_unique(self.by_plate_alnum.entry(ap.clone()).or_default(), slot);
         }
 
         collect_plate_trigrams(pv, tri_buf);
@@ -1424,17 +1494,24 @@ impl VehicleReadIndex {
         }
 
         if let Some(ref vtid) = pv.vehicle_type_id {
-            if !pv.vehicle_type.is_empty() {
-                let vt_lower = pv.vehicle_type.to_ascii_lowercase();
-                self.type_id_by_name_all
-                    .entry(vt_lower.clone())
-                    .or_insert_with(|| vtid.clone());
+            if !pv.tqms_vehicle_type_lower.is_empty() {
+                let db_id = pv.db_id;
+                let vt_lower = pv.tqms_vehicle_type_lower.clone();
+                upsert_type_id_sorted(
+                    self.type_id_by_name_all.entry(vt_lower.clone()).or_default(),
+                    db_id,
+                    vtid.clone(),
+                );
                 for tkey in &tenant_keys {
-                    self.type_id_by_name_by_tenant
-                        .entry(tkey.clone())
-                        .or_default()
-                        .entry(vt_lower.clone())
-                        .or_insert_with(|| vtid.clone());
+                    upsert_type_id_sorted(
+                        self.type_id_by_name_by_tenant
+                            .entry(tkey.clone())
+                            .or_default()
+                            .entry(vt_lower.clone())
+                            .or_default(),
+                        db_id,
+                        vtid.clone(),
+                    );
                 }
             }
         }
@@ -1472,6 +1549,14 @@ impl VehicleReadIndex {
                     self.by_vehicle_id.remove(&pv.vehicle_id_lower);
                 }
             }
+            if let Ok(num) = pv.vehicle_id_lower.parse::<i64>() {
+                if let Some(v) = self.by_vehicle_id_numeric.get_mut(&num) {
+                    remove_slot_val(v, slot);
+                    if v.is_empty() {
+                        self.by_vehicle_id_numeric.remove(&num);
+                    }
+                }
+            }
         }
         for evid in &pv.extra_vehicle_ids {
             let lower = evid.to_ascii_lowercase();
@@ -1480,6 +1565,14 @@ impl VehicleReadIndex {
                     remove_slot_val(v, slot);
                     if v.is_empty() {
                         self.by_vehicle_id.remove(&lower);
+                    }
+                }
+            }
+            if let Ok(num) = lower.parse::<i64>() {
+                if let Some(v) = self.by_vehicle_id_numeric.get_mut(&num) {
+                    remove_slot_val(v, slot);
+                    if v.is_empty() {
+                        self.by_vehicle_id_numeric.remove(&num);
                     }
                 }
             }
@@ -1508,6 +1601,22 @@ impl VehicleReadIndex {
                 }
             }
         }
+        for ap in &pv.raw_plates_alnum {
+            if let Some(v) = self.by_plate_alnum.get_mut(ap) {
+                remove_slot_val(v, slot);
+                if v.is_empty() {
+                    self.by_plate_alnum.remove(ap);
+                }
+            }
+        }
+        if pv.vehicle_type_id.is_some() && !pv.tqms_vehicle_type_lower.is_empty() {
+            if let Some(vec) = self.type_id_by_name_all.get_mut(&pv.tqms_vehicle_type_lower) {
+                remove_type_id_sorted(vec, db_id);
+                if vec.is_empty() {
+                    self.type_id_by_name_all.remove(&pv.tqms_vehicle_type_lower);
+                }
+            }
+        }
         collect_plate_trigrams(pv, tri_buf);
         for &tri in tri_buf.iter() {
             if let Some(v) = self.by_plate_trigram.get_mut(&tri) {
@@ -1526,6 +1635,19 @@ impl VehicleReadIndex {
                     slug
                 };
                 if !key.is_empty() {
+                    if pv.vehicle_type_id.is_some() && !pv.tqms_vehicle_type_lower.is_empty() {
+                        if let Some(tmap) = self.type_id_by_name_by_tenant.get_mut(&key) {
+                            if let Some(vec) = tmap.get_mut(&pv.tqms_vehicle_type_lower) {
+                                remove_type_id_sorted(vec, db_id);
+                                if vec.is_empty() {
+                                    tmap.remove(&pv.tqms_vehicle_type_lower);
+                                }
+                            }
+                            if tmap.is_empty() {
+                                self.type_id_by_name_by_tenant.remove(&key);
+                            }
+                        }
+                    }
                     if let Some(v) = self.by_tenant_slug.get_mut(&key) {
                         remove_slot_sorted_by_db_id(v, slot, db_id, &self.vehicles);
                         if v.is_empty() {
@@ -1572,15 +1694,21 @@ impl VehicleReadIndex {
                 && old.vehicle_number_norm == pv.vehicle_number_norm
                 && old.canonical_plate == pv.canonical_plate
                 && old.extra_plates_norm == pv.extra_plates_norm
+                && old.raw_plates_alnum == pv.raw_plates_alnum
                 && old.sangh_branch_opt == pv.sangh_branch_opt;
             if keys_unchanged {
-                if let Some(ref vtid) = pv.vehicle_type_id {
-                    if !pv.vehicle_type.is_empty() {
-                        let vt_lower = pv.vehicle_type.to_ascii_lowercase();
-                        self.type_id_by_name_all
-                            .entry(vt_lower.clone())
-                            .or_insert_with(|| vtid.clone());
-                        if let Some(ref sb) = pv.sangh_branch_opt {
+                let type_id_changed = old.tqms_vehicle_type_lower != pv.tqms_vehicle_type_lower
+                    || old.vehicle_type_id != pv.vehicle_type_id;
+                if type_id_changed {
+                    let db_id = old.db_id;
+                    if old.vehicle_type_id.is_some() && !old.tqms_vehicle_type_lower.is_empty() {
+                        if let Some(vec) = self.type_id_by_name_all.get_mut(&old.tqms_vehicle_type_lower) {
+                            remove_type_id_sorted(vec, db_id);
+                            if vec.is_empty() {
+                                self.type_id_by_name_all.remove(&old.tqms_vehicle_type_lower);
+                            }
+                        }
+                        if let Some(ref sb) = old.sangh_branch_opt {
                             for tok in split_sangh_branches(sb) {
                                 let slug = normalize_tenant_slug(&tok);
                                 let key = if slug.is_empty() {
@@ -1589,11 +1717,48 @@ impl VehicleReadIndex {
                                     slug
                                 };
                                 if !key.is_empty() {
-                                    self.type_id_by_name_by_tenant
-                                        .entry(key)
-                                        .or_default()
-                                        .entry(vt_lower.clone())
-                                        .or_insert_with(|| vtid.clone());
+                                    if let Some(tmap) = self.type_id_by_name_by_tenant.get_mut(&key) {
+                                        if let Some(vec) = tmap.get_mut(&old.tqms_vehicle_type_lower) {
+                                            remove_type_id_sorted(vec, db_id);
+                                            if vec.is_empty() {
+                                                tmap.remove(&old.tqms_vehicle_type_lower);
+                                            }
+                                        }
+                                        if tmap.is_empty() {
+                                            self.type_id_by_name_by_tenant.remove(&key);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref vtid) = pv.vehicle_type_id {
+                        if !pv.tqms_vehicle_type_lower.is_empty() {
+                            let vt_lower = pv.tqms_vehicle_type_lower.clone();
+                            upsert_type_id_sorted(
+                                self.type_id_by_name_all.entry(vt_lower.clone()).or_default(),
+                                db_id,
+                                vtid.clone(),
+                            );
+                            if let Some(ref sb) = pv.sangh_branch_opt {
+                                for tok in split_sangh_branches(sb) {
+                                    let slug = normalize_tenant_slug(&tok);
+                                    let key = if slug.is_empty() {
+                                        tok.trim().to_ascii_lowercase()
+                                    } else {
+                                        slug
+                                    };
+                                    if !key.is_empty() {
+                                        upsert_type_id_sorted(
+                                            self.type_id_by_name_by_tenant
+                                                .entry(key)
+                                                .or_default()
+                                                .entry(vt_lower.clone())
+                                                .or_default(),
+                                            db_id,
+                                            vtid.clone(),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1641,14 +1806,18 @@ impl VehicleReadIndex {
         out: &mut HashMap<String, Value>,
     ) {
         let Some(ctx) = tenant else {
-            for (k, v) in &self.type_id_by_name_all {
-                out.entry(k.clone()).or_insert_with(|| v.clone());
+            for (k, vec) in &self.type_id_by_name_all {
+                if let Some((_, v)) = vec.first() {
+                    out.entry(k.clone()).or_insert_with(|| v.clone());
+                }
             }
             return;
         };
         if ctx.is_unrestricted_all_branches() {
-            for (k, v) in &self.type_id_by_name_all {
-                out.entry(k.clone()).or_insert_with(|| v.clone());
+            for (k, vec) in &self.type_id_by_name_all {
+                if let Some((_, v)) = vec.first() {
+                    out.entry(k.clone()).or_insert_with(|| v.clone());
+                }
             }
             return;
         }
@@ -1661,8 +1830,10 @@ impl VehicleReadIndex {
                     slug
                 };
                 if let Some(m) = self.type_id_by_name_by_tenant.get(&key) {
-                    for (k, v) in m {
-                        out.entry(k.clone()).or_insert_with(|| v.clone());
+                    for (k, vec) in m {
+                        if let Some((_, v)) = vec.first() {
+                            out.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
                     }
                 }
             }

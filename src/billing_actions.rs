@@ -733,7 +733,7 @@ pub(crate) async fn assign_server_bill_receipt_number(
                     if seq <= floor_seq {
                         return;
                     }
-                    if !use_tenant_index && normalize_bill_counter_tenant_slug(bill) != tenant_slug {
+                    if normalize_bill_counter_tenant_slug(bill) != tenant_slug {
                         return;
                     }
                     let (b_code, b_branch_match) =
@@ -1813,9 +1813,15 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
             m.and_then(|m| {
                 let mut cand_idxs: Vec<usize> = Vec::new();
                 if let Some(vid) = vid_opt {
-                    let vid_lower = narayani_core::normalize_ascii_digits(vid).to_ascii_lowercase();
+                    let vid_ascii = narayani_core::normalize_ascii_digits(vid);
+                    let vid_lower = vid_ascii.to_ascii_lowercase();
                     if let Some(idxs) = vri.by_vehicle_id.get(&vid_lower) {
                         cand_idxs.extend_from_slice(idxs);
+                    }
+                    if let Ok(num_id) = vid_ascii.parse::<i64>() {
+                        if let Some(idxs) = vri.by_vehicle_id_numeric.get(&num_id) {
+                            cand_idxs.extend_from_slice(idxs);
+                        }
                     }
                 }
                 if let Some(vn) = vnorm_opt {
@@ -1827,6 +1833,20 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
                     }
                     if let Some(c) = crate::vehicle_number::canonical_normalized_key(vn) {
                         if let Some(idxs) = vri.by_plate_norm.get(&c) {
+                            cand_idxs.extend_from_slice(idxs);
+                        }
+                    }
+                    let alnum_raw = narayani_core::normalize_vehicle_alnum_upper(vn);
+                    if !alnum_raw.is_empty() {
+                        if let Some(idxs) = vri.by_plate_alnum.get(&alnum_raw) {
+                            cand_idxs.extend_from_slice(idxs);
+                        }
+                    }
+                    let alnum_ascii = narayani_core::normalize_vehicle_alnum_upper(
+                        &narayani_core::normalize_ascii_digits(vn),
+                    );
+                    if !alnum_ascii.is_empty() && alnum_ascii != alnum_raw {
+                        if let Some(idxs) = vri.by_plate_alnum.get(&alnum_ascii) {
                             cand_idxs.extend_from_slice(idxs);
                         }
                     }

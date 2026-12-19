@@ -689,10 +689,16 @@ fn search_cache_vehicles_with_id_lookup_scoped(
                         if let Some(idxs) = vri.by_plate_norm.get(&query_norm_num) {
                             cands.extend_from_slice(idxs);
                         }
+                        if let Some(idxs) = vri.by_plate_alnum.get(&query_norm_num) {
+                            cands.extend_from_slice(idxs);
+                        }
                     }
                     if let Some(ref exp) = expansion {
                         if let Some(ref qc) = exp.query_canonical_norm {
                             if let Some(idxs) = vri.by_plate_norm.get(qc) {
+                                cands.extend_from_slice(idxs);
+                            }
+                            if let Some(idxs) = vri.by_plate_alnum.get(qc) {
                                 cands.extend_from_slice(idxs);
                             }
                         }
@@ -712,9 +718,15 @@ fn search_cache_vehicles_with_id_lookup_scoped(
                             if let Some(idxs) = vri.by_plate_norm.get(norm) {
                                 cands.extend_from_slice(idxs);
                             }
+                            if let Some(idxs) = vri.by_plate_alnum.get(norm) {
+                                cands.extend_from_slice(idxs);
+                            }
                         }
                         for canon in &exp.matched_canonical_norms {
                             if let Some(idxs) = vri.by_plate_norm.get(canon) {
+                                cands.extend_from_slice(idxs);
+                            }
+                            if let Some(idxs) = vri.by_plate_alnum.get(canon) {
                                 cands.extend_from_slice(idxs);
                             }
                         }
@@ -739,6 +751,9 @@ fn search_cache_vehicles_with_id_lookup_scoped(
                     }
                     for p in lat_plates {
                         if let Some(idxs) = vri.by_plate_norm.get(&p) {
+                            cands.extend_from_slice(idxs);
+                        }
+                        if let Some(idxs) = vri.by_plate_alnum.get(&p) {
                             cands.extend_from_slice(idxs);
                         }
                     }
@@ -2248,7 +2263,11 @@ fn lookup_valid_bill_stats_from_report_index(
         let mut max_id = 0i32;
         let mut cnt = 0usize;
         let mut seen_ids: Vec<i32> = Vec::new();
-        for map in [&report_index.by_vehicle_norm, &report_index.by_canonical_plate] {
+        for map in [
+            &report_index.by_vehicle_norm,
+            &report_index.by_canonical_plate,
+            &report_index.by_vehicle_alnum,
+        ] {
             if let Some(ids) = map.get(plate) {
                 for &id in ids {
                     if seen_ids.contains(&id) {
@@ -2256,7 +2275,15 @@ fn lookup_valid_bill_stats_from_report_index(
                     }
                     if let Some(r) = report_index.receipts.get(&id) {
                         if allows_receipt(r)
-                            && (r.vehicle_number_norm == plate || r.canonical_plate == plate)
+                            && (r.vehicle_number_norm == plate
+                                || r.canonical_plate == plate
+                                || (!r.vehicle_number.is_empty()
+                                    && (normalize_vehicle_num(&r.vehicle_number) == plate
+                                        || narayani_core::normalize_vehicle_alnum_upper(
+                                            &narayani_core::normalize_ascii_digits(
+                                                &r.vehicle_number,
+                                            ),
+                                        ) == plate)))
                         {
                             seen_ids.push(id);
                             max_id = max_id.max(r.receipt_id);
