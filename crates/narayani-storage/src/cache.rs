@@ -2918,6 +2918,9 @@ impl Cache {
         next.history_search_index = history_search_index;
         next.history_search_unscoped = history_search_unscoped;
         next.history_search_by_tenant = history_search_by_tenant;
+        if !self.aliases_dirty {
+            next.vehicle_aliases = Arc::new(self.vehicle_aliases.clone());
+        }
         self.history_dirty = false;
         self.history_dirty_ids.clear();
         self.history_needs_full_rebuild = false;
