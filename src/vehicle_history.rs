@@ -374,7 +374,7 @@ async fn sync_member_number_after_history_update(
     extra_vids: [Option<String>; 2],
     extra_plates: [Option<String>; 2],
 ) {
-    let (_, mut vids, mut plates) = extract_all_identifiers_from_history(&chain.to_json_value());
+    let (_, mut vids, mut plates) = extract_all_identifiers_from_chain(chain);
     for v in extra_vids.into_iter().flatten() {
         if !v.trim().is_empty() && !vids.contains(&v) {
             vids.push(v);

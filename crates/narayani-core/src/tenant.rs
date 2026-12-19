@@ -650,7 +650,7 @@ impl TenantContext {
     }
 
     #[inline]
-    fn allows_branch_list(&self, row_branches: &str) -> bool {
+    pub fn allows_branch_list(&self, row_branches: &str) -> bool {
         match self {
             Self::SuperAdmin | Self::AllBranches => true,
             Self::SuperAdminScoped(allowed)

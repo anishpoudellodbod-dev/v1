@@ -203,13 +203,23 @@ impl Cache {
         self.history_dirty
     }
 
+    /// Unwraps `self.derived` for in-place mutation without forcing inner `Arc::make_mut`
+    /// deep clones when no external snapshot (`derived_arc()`) is currently held.
+    #[inline]
+    fn take_derived_for_mutation(&self) -> DerivedReadIndexes {
+        let old = self.derived.swap(Arc::new(DerivedReadIndexes::default()));
+        match Arc::try_unwrap(old) {
+            Ok(owned) => owned,
+            Err(shared) => (*shared).clone(),
+        }
+    }
+
     fn refresh_user_directory_from_raw(&mut self) {
         self.user_version = self.user_version.wrapping_add(1);
         self.users_dirty = true;
         self.dimensions_dirty = true;
         self.branches_dirty = true;
-        let current = self.derived.load();
-        let mut next = (**current).clone();
+        let mut next = self.take_derived_for_mutation();
         next.user_directory = Arc::new(UserDirectory::from_resources(
             self.user_directory_raw.clone(),
             self.user_version,
@@ -1658,6 +1668,33 @@ impl Cache {
 
         match resource_name {
             ResourceName::BillResource => {
+                if !self.bill_receipt_sequences.is_empty() {
+                    if let Some(inner) = resource.inner_content.as_ref() {
+                        if let Some(raw_rcp) = inner
+                            .get("receiptNumber")
+                            .or_else(|| inner.get("billNumber"))
+                            .and_then(Value::as_str)
+                        {
+                            if let Some((prefix, num_part)) = raw_rcp.trim().rsplit_once('.') {
+                                if let Ok(seq) = num_part.trim().parse::<i32>() {
+                                    if seq > 0 {
+                                        let branch_upper = prefix.trim().to_ascii_uppercase();
+                                        let t_slug = extract_sangh_branch_from_resource(&resource)
+                                            .and_then(|sb| {
+                                                narayani_core::primary_sangh_branch(&sb)
+                                                    .map(|p| normalize_tenant_slug(&p))
+                                                    .or_else(|| Some(normalize_tenant_slug(&sb)))
+                                            })
+                                            .unwrap_or_default();
+                                        self.bill_receipt_sequences.retain(|(t, b, _), v| {
+                                            !(t == &t_slug && b == &branch_upper && *v < seq)
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 self.report_index.upsert_bill(&resource, &mut self.fy_config);
                 self.cache.entry(resource_name).or_default().insert(id, resource);
                 return;
@@ -1695,7 +1732,6 @@ impl Cache {
                 return;
             }
             ResourceName::VehicleHistoryResource => {
-                self.aliases_dirty = true;
                 self.history_dirty = true;
                 if !self.history_needs_full_rebuild {
                     if self.history_dirty_ids.len() < 8 {
@@ -1705,7 +1741,10 @@ impl Cache {
                     } else {
                         self.history_needs_full_rebuild = true;
                         self.history_dirty_ids.clear();
+                        self.aliases_dirty = true;
                     }
+                } else {
+                    self.aliases_dirty = true;
                 }
                 if let Some(prev) = self
                     .cache
@@ -1716,13 +1755,13 @@ impl Cache {
                     self.unindex_vehicle_history(id, &prev);
                 }
                 self.index_vehicle_history(id, &resource);
+                if !self.aliases_dirty {
+                    self.vehicle_aliases.upsert_history_resource(&resource);
+                }
                 self.cache.entry(resource_name).or_default().insert(id, resource);
                 return;
             }
-            ResourceName::VehicleResource => {
-                self.aliases_dirty = true;
-                self.vehicles_dirty = true;
-            }
+            ResourceName::VehicleResource => {}
             ResourceName::PermissionResource => {
                 self.missing_role_policies.clear();
                 self.missing_user_overrides.clear();
@@ -1806,6 +1845,7 @@ impl Cache {
                     .insert((incoming_branch_key, vnum), id);
             }
             entry.insert(id, resource);
+            self.apply_incremental_vehicle_write(id, &[]);
             return;
         }
 
@@ -1820,8 +1860,10 @@ impl Cache {
         let incoming_rank = Self::vehicle_record_rank(&resource, Some(id));
         candidates.push((incoming_rank, 1, id, resource));
 
+        let mut displaced_ids: Vec<i32> = Vec::with_capacity(matching_keys.len());
         for key in matching_keys {
             if let Some(existing) = entry.remove(&key) {
+                displaced_ids.push(key);
                 let eb = Self::vehicle_branch_dedup_key(&existing);
                 if let Some(ref inner) = existing.inner_content {
                     if let Some(evid) = Self::extract_vehicle_id(inner) {
@@ -1858,6 +1900,11 @@ impl Cache {
                 }
             }
             entry.insert(winner_key, winner_res);
+            displaced_ids.retain(|&k| k != winner_key);
+            self.apply_incremental_vehicle_write(winner_key, &displaced_ids);
+        } else {
+            self.vehicles_dirty = true;
+            self.aliases_dirty = true;
         }
     }
 
@@ -2227,8 +2274,6 @@ impl Cache {
                     }
                 }
                 ResourceName::VehicleResource => {
-                    self.aliases_dirty = true;
-                    self.vehicles_dirty = true;
                     let branch_key = Self::vehicle_branch_dedup_key(rem);
                     if let Some(ref inner) = rem.inner_content {
                         if let Some(vid) = Self::extract_vehicle_id(inner) {
@@ -2246,6 +2291,7 @@ impl Cache {
                             }
                         }
                     }
+                    self.apply_incremental_vehicle_remove(id);
                 }
                 _ => {}
             }
@@ -2801,6 +2847,9 @@ impl Cache {
                                 Arc::make_mut(a).upsert_history_resource(res);
                             }
                         }
+                        if !self.aliases_dirty {
+                            Arc::make_mut(&mut next.vehicle_aliases).upsert_history_resource(res);
+                        }
                     }
                     self.history_dirty = false;
                     self.history_dirty_ids.clear();
@@ -2841,12 +2890,121 @@ impl Cache {
         self.history_needs_full_rebuild = false;
     }
 
+    fn apply_incremental_vehicle_write(&mut self, winner_id: i32, displaced_ids: &[i32]) {
+        if winner_id <= 0 || self.vehicles_dirty {
+            self.vehicles_dirty = true;
+            self.aliases_dirty = true;
+            return;
+        }
+        let (built, needs_compact) = {
+            let d = self.derived.load();
+            (
+                d.vehicle_read_index.built,
+                d.vehicle_read_index.dead_slots > 256
+                    && d.vehicle_read_index.dead_slots * 2 > d.vehicle_read_index.vehicles.len(),
+            )
+        };
+        if !built || needs_compact {
+            self.vehicles_dirty = true;
+            self.aliases_dirty = true;
+            return;
+        }
+
+        let hist_ids_opt = if !self.aliases_dirty {
+            self.cache
+                .get(&ResourceName::VehicleResource)
+                .and_then(|m| m.get(&winner_id))
+                .and_then(|w_res| {
+                    let b_hint = extract_sangh_branch_from_resource(w_res);
+                    let (vid, num) = w_res
+                        .inner_content
+                        .as_ref()
+                        .map(|i| {
+                            (
+                                Self::extract_vehicle_id(i),
+                                Self::extract_normalized_vehicle_number(i),
+                            )
+                        })
+                        .unwrap_or((None, None));
+                    self.find_vehicle_history_indexed(
+                        b_hint.as_deref(),
+                        Some(winner_id),
+                        vid.as_deref(),
+                        num.as_deref(),
+                    )
+                    .and_then(|h| h.inner_content.as_ref())
+                    .map(|hi| {
+                        let (_, hv, hn) =
+                            narayani_vehicle_history::extract_all_identifiers_from_history(hi);
+                        (hv, hn)
+                    })
+                })
+        } else {
+            None
+        };
+
+        let mut next = self.take_derived_for_mutation();
+        {
+            let vri = Arc::make_mut(&mut next.vehicle_read_index);
+            for &did in displaced_ids {
+                vri.remove_by_db_id(did);
+            }
+            if let Some(w_res) = self
+                .cache
+                .get(&ResourceName::VehicleResource)
+                .and_then(|m| m.get(&winner_id))
+            {
+                vri.upsert_vehicle(w_res);
+            }
+        }
+        if !self.aliases_dirty {
+            let (hv, hn) = hist_ids_opt.unwrap_or_default();
+            for &did in displaced_ids {
+                self.vehicle_aliases.remove_vehicle(did);
+            }
+            if let Some(w_res) = self
+                .cache
+                .get(&ResourceName::VehicleResource)
+                .and_then(|m| m.get(&winner_id))
+            {
+                self.vehicle_aliases
+                    .upsert_vehicle_with_history_ids(w_res, &hv, &hn);
+            }
+            let va = Arc::make_mut(&mut next.vehicle_aliases);
+            for &did in displaced_ids {
+                va.remove_vehicle(did);
+            }
+            if let Some(w_res) = self
+                .cache
+                .get(&ResourceName::VehicleResource)
+                .and_then(|m| m.get(&winner_id))
+            {
+                va.upsert_vehicle_with_history_ids(w_res, &hv, &hn);
+            }
+        }
+        self.derived.store(Arc::new(next));
+    }
+
+    fn apply_incremental_vehicle_remove(&mut self, id: i32) {
+        if id <= 0 || self.vehicles_dirty || !self.derived.load().vehicle_read_index.built {
+            self.vehicles_dirty = true;
+            self.aliases_dirty = true;
+            return;
+        }
+        let mut next = self.take_derived_for_mutation();
+        Arc::make_mut(&mut next.vehicle_read_index).remove_by_db_id(id);
+        if !self.aliases_dirty {
+            self.vehicle_aliases.remove_vehicle(id);
+            Arc::make_mut(&mut next.vehicle_aliases).remove_vehicle(id);
+        }
+        self.derived.store(Arc::new(next));
+    }
+
     pub fn ensure_history_fresh(&mut self) {
         if !self.history_dirty {
             return;
         }
-        let cur = self.derived.load();
-        let mut next = (**cur).clone();
+        let mut next = self.take_derived_for_mutation();
         self.apply_history_updates(&mut next);
         self.derived.store(Arc::new(next));
     }
@@ -2861,8 +3019,7 @@ impl Cache {
         if !self.is_branches_or_settings_dirty() {
             return;
         }
-        let cur = self.derived.load();
-        let mut next = (**cur).clone();
+        let mut next = self.take_derived_for_mutation();
 
         let settings_vec: Vec<&DatabaseResource> = self
             .cache
@@ -2957,8 +3114,7 @@ impl Cache {
             return;
         }
 
-        let cur = self.derived.load();
-        let mut next = (**cur).clone();
+        let mut next = self.take_derived_for_mutation();
 
         let settings_vec: Vec<&DatabaseResource> = self
             .cache

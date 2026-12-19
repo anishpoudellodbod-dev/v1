@@ -1,9 +1,10 @@
 use chrono::{Datelike, NaiveDate};
 use narayani_core::{
     extract_bill_vehicle, extract_bill_vehicle_type, extract_sangh_branch_from_resource,
-    extract_string_or_int, normalize_ascii_digits, normalize_key, normalize_tenant_slug,
-    normalize_vehicle_number, resolve_bill_status as core_resolve_bill_status, split_sangh_branches,
-    DatabaseResource, VehicleCategoryLookup,
+    extract_string_or_int, is_bill_ignored, normalize_ascii_digits, normalize_key,
+    normalize_tenant_slug, normalize_vehicle_number,
+    resolve_bill_status as core_resolve_bill_status, split_sangh_branches, DatabaseResource,
+    VehicleCategoryLookup,
 };
 use narayani_date::{
     ad_date_str_to_bs_ymd, canonical_fiscal_year_short, parse_naive_date_converting_bs_to_ad,
@@ -36,6 +37,8 @@ pub struct ProjectedReceipt {
     pub billing_type: String,
     pub status: String,
     pub is_paid: bool,
+    #[serde(default)]
+    pub is_ignored: bool,
     pub branch_id: String,
     pub branch_name: String,
     pub branch_name_lower: String,
@@ -210,6 +213,7 @@ impl ProjectedReceipt {
         }
 
         let (status, is_paid) = resolve_bill_status(inner);
+        let is_ignored = is_bill_ignored(inner);
 
         let raw_btype = s_opt(inner.get("billingType").or_else(|| inner.get("BillingType")));
         let billing_type = if raw_btype.is_empty() {
@@ -546,6 +550,7 @@ impl ProjectedReceipt {
             billing_type,
             status,
             is_paid,
+            is_ignored,
             branch_id,
             branch_name,
             branch_name_lower,

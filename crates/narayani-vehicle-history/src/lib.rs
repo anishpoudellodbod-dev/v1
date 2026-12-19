@@ -814,6 +814,98 @@ pub fn extract_all_identifiers_from_history(
     (db_ids, vehicle_ids, norm_numbers)
 }
 
+/// Zero-serialization equivalent of [`extract_all_identifiers_from_history`] operating directly on
+/// a typed [`VehicleHistoryChain`].
+pub fn extract_all_identifiers_from_chain(
+    chain: &VehicleHistoryChain,
+) -> (Vec<i32>, Vec<String>, Vec<String>) {
+    let mut db_ids = Vec::new();
+    let mut vehicle_ids = Vec::new();
+    let mut norm_numbers = Vec::new();
+    let mut raw_plates = Vec::new();
+    let mut canonical_keys = Vec::new();
+
+    if let Some(id) = chain.current_db_id {
+        push_unique_i32(&mut db_ids, id);
+    }
+    if let Some(ref vid) = chain.current_vehicle_id {
+        push_unique_str(&mut vehicle_ids, vid);
+    }
+    if let Some(ref raw) = chain.current_vehicle_number {
+        push_plate_variants_and_canon(raw, &mut norm_numbers, &mut raw_plates, &mut canonical_keys);
+    }
+    for &id in &chain.known_db_ids {
+        push_unique_i32(&mut db_ids, id);
+    }
+    for vid in &chain.known_vehicle_ids {
+        push_unique_str(&mut vehicle_ids, vid);
+    }
+    for raw in &chain.known_vehicle_numbers {
+        push_plate_variants_and_canon(raw, &mut norm_numbers, &mut raw_plates, &mut canonical_keys);
+    }
+    for raw in &chain.known_canonical_vehicle_numbers {
+        push_plate_variants_and_canon(raw, &mut norm_numbers, &mut raw_plates, &mut canonical_keys);
+    }
+
+    let mut cursor = chain.head.as_deref();
+    while let Some(node) = cursor {
+        if let Some(id) = node.db_id {
+            push_unique_i32(&mut db_ids, id);
+        }
+        if let Some(ref vid) = node.vehicle_id {
+            push_unique_str(&mut vehicle_ids, vid);
+        }
+        for raw_opt in [
+            node.normalized_vehicle_number.as_deref(),
+            node.canonical_vehicle_number.as_deref(),
+            node.vehicle_number.as_deref(),
+        ] {
+            if let Some(raw) = raw_opt {
+                push_plate_variants_and_canon(
+                    raw,
+                    &mut norm_numbers,
+                    &mut raw_plates,
+                    &mut canonical_keys,
+                );
+            }
+        }
+        if let Some(ref snap) = node.snapshot {
+            extract_identifiers_from_snapshot_full(
+                snap,
+                &mut vehicle_ids,
+                &mut norm_numbers,
+                &mut raw_plates,
+                &mut canonical_keys,
+            );
+        }
+        for diff in &node.changed_fields {
+            if is_vehicle_number_field(&diff.field)
+                || diff.field.eq_ignore_ascii_case("currentVehicleNumber")
+            {
+                for val in [&diff.before, &diff.after] {
+                    if let Some(raw) = val.as_str() {
+                        push_plate_variants_and_canon(
+                            raw,
+                            &mut norm_numbers,
+                            &mut raw_plates,
+                            &mut canonical_keys,
+                        );
+                    }
+                }
+            } else if diff.field.eq_ignore_ascii_case("VehicleId") {
+                for val in [&diff.before, &diff.after] {
+                    if let Some(vid) = extract_string_or_int(Some(val)) {
+                        push_unique_str(&mut vehicle_ids, &vid);
+                    }
+                }
+            }
+        }
+        cursor = node.next.as_deref();
+    }
+
+    (db_ids, vehicle_ids, norm_numbers)
+}
+
 /// Read-only expansion index built from `vehicle_number` canonical parsing and cached
 /// `VehicleHistoryResource` chains to broaden vehicle search without altering stored vehicle data.
 #[derive(Debug, Default)]
@@ -1015,6 +1107,7 @@ impl HistoryChainIdentity {
         let hist_res_id = res.id.unwrap_or(0);
         let vehicle_uid = inner
             .get("vehicleUid")
+            .or_else(|| inner.get("vehicle_uid"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1372,6 +1465,306 @@ impl VehicleHistorySearchIndex {
         }
 
         (vids, plates, db_ids, resolved_uid, any_blacklisted_tag)
+    }
+
+    /// Collects 1-hop history aliases (`vids` and `norms`) for any chain matching the supplied
+    /// `vids` or `plates` (normalized/canonical), avoiding rebuilding a separate flat alias cache.
+    pub fn collect_direct_aliases_into(
+        &self,
+        vids: &[&str],
+        plates: &[&str],
+        out_vids: &mut HashSet<String>,
+        out_norms: &mut HashSet<String>,
+    ) {
+        let mut slots: Vec<usize> = Vec::new();
+        for &vid in vids {
+            let trimmed = vid.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if let Some(s) = self.by_vid_lower.get(&lower) {
+                for &slot in s {
+                    if self.entries[slot].vids.iter().any(|v| v == trimmed) {
+                        slots.push(slot);
+                    }
+                }
+            }
+            if let Some(s) = self.by_norm_lower.get(&lower) {
+                for &slot in s {
+                    if self.entries[slot].norms.iter().any(|n| n == trimmed) {
+                        slots.push(slot);
+                    }
+                }
+            }
+        }
+        for &plate in plates {
+            let trimmed = plate.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if let Some(s) = self.by_vid_lower.get(&lower) {
+                for &slot in s {
+                    if self.entries[slot].vids.iter().any(|v| v == trimmed) {
+                        slots.push(slot);
+                    }
+                }
+            }
+            if let Some(s) = self.by_norm_lower.get(&lower) {
+                for &slot in s {
+                    if self.entries[slot].norms.iter().any(|n| n == trimmed) {
+                        slots.push(slot);
+                    }
+                }
+            }
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        for slot in slots {
+            let e = &self.entries[slot];
+            for v in &e.vids {
+                out_vids.insert(v.clone());
+            }
+            for n in &e.norms {
+                out_norms.insert(n.clone());
+            }
+        }
+    }
+
+    fn effective_uid(e: &HistoryChainIdentity) -> Option<Cow<'_, str>> {
+        if let Some(ref u) = e.vehicle_uid {
+            Some(Cow::Borrowed(u.as_str()))
+        } else if e.hist_res_id > 0 {
+            Some(Cow::Owned(format!("hid:{}", e.hist_res_id)))
+        } else {
+            None
+        }
+    }
+
+    fn resolve_chain_slot(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> Option<usize> {
+        if let Some(id) = db_id {
+            if let Some(slots) = self.by_db_id.get(&id) {
+                for &s in slots {
+                    if Self::effective_uid(&self.entries[s]).is_some() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        if let Some(v) = vid.map(str::trim).filter(|s| !s.is_empty()) {
+            let v_lower = v.to_ascii_lowercase();
+            if let Some(slots) = self.by_vid_lower.get(&v_lower) {
+                for &s in slots {
+                    let e = &self.entries[s];
+                    if e.vids.iter().any(|ev| ev == v) && Self::effective_uid(e).is_some() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        for p in plates {
+            if let Some(norm) = normalize_vehicle_number(p) {
+                let nl = norm.to_ascii_lowercase();
+                if let Some(slots) = self.by_norm_lower.get(&nl) {
+                    for &s in slots {
+                        let e = &self.entries[s];
+                        if e.norms.iter().any(|en| en == &norm) && Self::effective_uid(e).is_some() {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+            if let Some(canon) = narayani_plate::canonical_normalized_key(p) {
+                let cl = canon.to_ascii_lowercase();
+                if let Some(slots) = self.by_canon_lower.get(&cl) {
+                    for &s in slots {
+                        let e = &self.entries[s];
+                        if e.canonical_keys.iter().any(|ec| ec == &canon)
+                            && Self::effective_uid(e).is_some()
+                        {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn resolve_chain_uid_for_lookup(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> Option<String> {
+        let slot = self.resolve_chain_slot(db_id, vid, plates)?;
+        Self::effective_uid(&self.entries[slot]).map(Cow::into_owned)
+    }
+
+    fn collect_chain_slots_for_uid(&self, uid: &str, primary_slot: usize) -> Vec<usize> {
+        let mut out = vec![primary_slot];
+        let uid_lower = uid.to_ascii_lowercase();
+        if let Some(slots) = self.by_uid_lower.get(&uid_lower) {
+            for &s in slots {
+                if s != primary_slot && self.entries[s].vehicle_uid.as_deref() == Some(uid) {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn candidate_keys_for_lookup(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> Vec<String> {
+        let mut keys = Vec::new();
+        let slot_opt = self.resolve_chain_slot(db_id, vid, plates);
+        let chain_uid = slot_opt.and_then(|s| Self::effective_uid(&self.entries[s]).map(Cow::into_owned));
+        if let Some(ref uid) = chain_uid {
+            keys.push(format!("vhist:{uid}"));
+        }
+        if let Some(v) = vid.map(str::trim).filter(|s| !s.is_empty()) {
+            let k = format!("vid:{v}");
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        for p in plates {
+            if let Some(canon) = narayani_plate::canonical_normalized_key(p) {
+                let k = format!("plate:{canon}");
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            } else if let Some(norm) = normalize_vehicle_number(p) {
+                let k = format!("plate:{norm}");
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        if let Some(id) = db_id.filter(|i| *i > 0) {
+            let k = format!("db:{id}");
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        if let (Some(slot), Some(uid)) = (slot_opt, chain_uid.as_deref()) {
+            for s in self.collect_chain_slots_for_uid(uid, slot) {
+                let e = &self.entries[s];
+                for v in &e.vids {
+                    let k = format!("vid:{v}");
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                for p in &e.norms {
+                    let k = format!("plate:{p}");
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                for c in &e.canonical_keys {
+                    let k = format!("plate:{c}");
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                for id in e.db_ids.iter().copied().filter(|i| *i > 0) {
+                    let k = format!("db:{id}");
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    pub fn primary_canonical_key_for_lookup(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> String {
+        if let Some(uid) = self.resolve_chain_uid_for_lookup(db_id, vid, plates) {
+            return format!("vhist:{uid}");
+        }
+        if let Some(v) = vid.map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("vid:{v}");
+        }
+        for p in plates {
+            if let Some(canon) = narayani_plate::canonical_normalized_key(p) {
+                return format!("plate:{canon}");
+            }
+            if let Some(norm) = normalize_vehicle_number(p) {
+                return format!("plate:{norm}");
+            }
+        }
+        db_id
+            .map(|id| format!("db:{id}"))
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    pub fn all_vids_and_plates_for_lookup(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut vids = Vec::new();
+        let mut plate_keys = Vec::new();
+        if let Some(v) = vid.map(str::trim).filter(|s| !s.is_empty()) {
+            vids.push(v.to_string());
+        }
+        for p in plates {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !plate_keys.iter().any(|x| x == trimmed) {
+                plate_keys.push(trimmed.to_string());
+            }
+            if let Some(norm) = normalize_vehicle_number(p) {
+                if !plate_keys.contains(&norm) {
+                    plate_keys.push(norm);
+                }
+            }
+            if let Some(canon) = narayani_plate::canonical_normalized_key(p) {
+                if !plate_keys.contains(&canon) {
+                    plate_keys.push(canon);
+                }
+            }
+        }
+        if let Some(slot) = self.resolve_chain_slot(db_id, vid, plates) {
+            if let Some(uid) = Self::effective_uid(&self.entries[slot]) {
+                let uid_owned = uid.into_owned();
+                for s in self.collect_chain_slots_for_uid(&uid_owned, slot) {
+                    let e = &self.entries[s];
+                    for v in &e.vids {
+                        if !vids.contains(v) {
+                            vids.push(v.clone());
+                        }
+                    }
+                    for n in &e.norms {
+                        if !plate_keys.contains(n) {
+                            plate_keys.push(n.clone());
+                        }
+                    }
+                    for c in &e.canonical_keys {
+                        if !plate_keys.contains(c) {
+                            plate_keys.push(c.clone());
+                        }
+                    }
+                }
+            }
+        }
+        (vids, plate_keys)
     }
 }
 
@@ -1805,6 +2198,151 @@ impl VehicleAliasMap {
 
     pub fn get_by_db_id(&self, db_id: i32) -> Option<&Arc<VehicleAliasTarget>> {
         self.by_db_id.get(&db_id)
+    }
+
+    pub fn remove_vehicle(&mut self, db_id: i32) {
+        let Some(old) = self.by_db_id.remove(&db_id) else {
+            return;
+        };
+        if !old.vehicle_id.is_empty() {
+            let key = old.vehicle_id.to_ascii_lowercase();
+            if self
+                .by_curr_vehicle_id
+                .get(key.as_str())
+                .is_some_and(|e| Arc::ptr_eq(e, &old))
+            {
+                self.by_curr_vehicle_id.remove(key.as_str());
+            }
+        }
+        if !old.norm_vehicle_number.is_empty() {
+            if self
+                .by_curr_plate_norm
+                .get(old.norm_vehicle_number.as_str())
+                .is_some_and(|e| Arc::ptr_eq(e, &old))
+            {
+                self.by_curr_plate_norm.remove(old.norm_vehicle_number.as_str());
+            }
+        }
+        if let Some(canon) = narayani_plate::canonical_normalized_key(&old.vehicle_number) {
+            if self
+                .by_curr_canonical_norm
+                .get(canon.as_str())
+                .is_some_and(|e| Arc::ptr_eq(e, &old))
+            {
+                self.by_curr_canonical_norm.remove(canon.as_str());
+            }
+        }
+        self.by_prev_vehicle_id.retain(|_, v| !Arc::ptr_eq(v, &old));
+        self.by_prev_plate_norm.retain(|_, v| !Arc::ptr_eq(v, &old));
+    }
+
+    pub fn upsert_vehicle_with_history_ids(
+        &mut self,
+        res: &DatabaseResource,
+        hist_vids: &[String],
+        hist_norms: &[String],
+    ) {
+        if let Some(id) = res.id {
+            self.remove_vehicle(id);
+        }
+        let Some(built) = build_vehicle_alias_target_from_resource(res) else {
+            return;
+        };
+        let target = Arc::new(built);
+
+        if let Some(id) = res.id {
+            self.by_db_id.insert(id, Arc::clone(&target));
+        }
+        if !target.vehicle_id.is_empty() {
+            self.by_curr_vehicle_id
+                .entry(target.vehicle_id.to_ascii_lowercase().into_boxed_str())
+                .or_insert_with(|| Arc::clone(&target));
+        }
+        if !target.norm_vehicle_number.is_empty() {
+            self.by_curr_plate_norm
+                .entry(target.norm_vehicle_number.clone().into_boxed_str())
+                .or_insert_with(|| Arc::clone(&target));
+        }
+        if let Some(canon) = narayani_plate::canonical_normalized_key(&target.vehicle_number) {
+            self.by_curr_canonical_norm
+                .entry(canon.into_boxed_str())
+                .or_insert_with(|| Arc::clone(&target));
+        }
+        for pid in &target.previous_vehicle_ids {
+            if !pid.eq_ignore_ascii_case(&target.vehicle_id) {
+                self.by_prev_vehicle_id
+                    .entry(pid.trim().to_ascii_lowercase().into_boxed_str())
+                    .or_insert_with(|| Arc::clone(&target));
+            }
+        }
+        for pnum in &target.previous_vehicle_numbers {
+            if let Some(pnorm) = normalize_vehicle_number(pnum) {
+                if pnorm != target.norm_vehicle_number {
+                    self.by_prev_plate_norm
+                        .entry(pnorm.into_boxed_str())
+                        .or_insert_with(|| Arc::clone(&target));
+                }
+            }
+        }
+        for vid in hist_vids {
+            if !vid.eq_ignore_ascii_case(&target.vehicle_id) {
+                self.by_prev_vehicle_id
+                    .entry(vid.trim().to_ascii_lowercase().into_boxed_str())
+                    .or_insert_with(|| Arc::clone(&target));
+            }
+        }
+        for norm in hist_norms {
+            if norm != &target.norm_vehicle_number {
+                self.by_prev_plate_norm
+                    .entry(norm.clone().into_boxed_str())
+                    .or_insert_with(|| Arc::clone(&target));
+            }
+        }
+    }
+
+    pub fn upsert_history_resource(&mut self, hres: &DatabaseResource) {
+        let Some(inner) = hres.inner_content.as_ref() else {
+            return;
+        };
+        let curr_db_id = inner
+            .get("currentDbId")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        let curr_vid = extract_string_or_int(inner.get("currentVehicleId"));
+        let curr_num = extract_current_vehicle_number_field(inner);
+        let target_opt = curr_db_id
+            .and_then(|id| self.by_db_id.get(&id).cloned())
+            .or_else(|| {
+                curr_vid.as_deref().and_then(|vid| {
+                    self.by_curr_vehicle_id
+                        .get(vid.trim().to_ascii_lowercase().as_str())
+                        .cloned()
+                })
+            })
+            .or_else(|| {
+                curr_num
+                    .as_deref()
+                    .and_then(normalize_vehicle_number)
+                    .and_then(|norm| self.by_curr_plate_norm.get(norm.as_str()).cloned())
+            });
+        let Some(target) = target_opt else {
+            return;
+        };
+        let (_, vids, norms) = extract_all_identifiers_from_history(inner);
+        for vid in vids {
+            if !vid.eq_ignore_ascii_case(&target.vehicle_id) {
+                self.by_prev_vehicle_id
+                    .entry(vid.trim().to_ascii_lowercase().into_boxed_str())
+                    .or_insert_with(|| Arc::clone(&target));
+            }
+        }
+        for norm in norms {
+            if norm != target.norm_vehicle_number {
+                self.by_prev_plate_norm
+                    .entry(norm.into_boxed_str())
+                    .or_insert_with(|| Arc::clone(&target));
+            }
+        }
     }
 
     /// Resolves `(vehicle_id, vehicle_number)` in strict priority order:
@@ -2293,10 +2831,36 @@ impl VehicleHistoryLatestNumberIndex {
         let Some((latest_num, rank)) = extract_latest_vehicle_number_and_rank(res) else {
             return;
         };
-        let entry = LatestNumberEntry {
+        let mut entry = LatestNumberEntry {
             rank,
             value: latest_num.clone(),
         };
+        if let Some(resolved) =
+            Self::resolve_chain_target(&self.by_norm_number, &self.by_canonical_number, &entry)
+        {
+            entry.value = resolved.to_string();
+        }
+        let latest_norm = normalize_vehicle_number(&entry.value);
+        let latest_canon = narayani_plate::canonical_normalized_key(&entry.value);
+        let had_same_latest = latest_norm
+            .as_ref()
+            .and_then(|n| self.by_norm_number.get(n))
+            .is_some_and(|e| normalize_vehicle_number(&e.value).as_ref() == latest_norm.as_ref())
+            || latest_canon
+                .as_ref()
+                .and_then(|c| self.by_canonical_number.get(c))
+                .is_some_and(|e| {
+                    narayani_plate::canonical_normalized_key(&e.value).as_ref()
+                        == latest_canon.as_ref()
+                });
+        let has_outgoing_hop = latest_norm
+            .as_ref()
+            .and_then(|n| self.by_norm_number.get(n))
+            .is_some_and(|e| e.value != entry.value && e.rank >= entry.rank)
+            || latest_canon
+                .as_ref()
+                .and_then(|c| self.by_canonical_number.get(c))
+                .is_some_and(|e| e.value != entry.value && e.rank >= entry.rank);
         insert_indexed_entry(
             &mut self.by_db_id,
             &mut self.by_vehicle_id,
@@ -2307,7 +2871,45 @@ impl VehicleHistoryLatestNumberIndex {
             &entry,
             true,
         );
-        self.flatten_transitive_hops();
+        if !had_same_latest || has_outgoing_hop {
+            self.flatten_transitive_hops();
+        }
+    }
+
+    /// Collects `(db_ids, vids_lower, plates_norm_or_canon)` whose resolved latest plate
+    /// satisfies `pred`, allowing callers to probe `VehicleReadIndex` in O(1) instead of
+    /// scanning every vehicle.
+    pub fn collect_matching_keys_for_query<F>(
+        &self,
+        mut pred: F,
+    ) -> (Vec<i32>, Vec<String>, Vec<String>)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut db_ids = Vec::new();
+        let mut vids = Vec::new();
+        let mut plates = Vec::new();
+        for (&did, entry) in &self.by_db_id {
+            if pred(&entry.value) {
+                db_ids.push(did);
+            }
+        }
+        for (vid, entry) in &self.by_vehicle_id {
+            if pred(&entry.value) {
+                vids.push(vid.clone());
+            }
+        }
+        for (norm, entry) in &self.by_norm_number {
+            if pred(&entry.value) {
+                plates.push(norm.clone());
+            }
+        }
+        for (canon, entry) in &self.by_canonical_number {
+            if pred(&entry.value) {
+                plates.push(canon.clone());
+            }
+        }
+        (db_ids, vids, plates)
     }
 
     fn resolve_chain_target<'a>(

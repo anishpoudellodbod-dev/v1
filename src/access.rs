@@ -426,8 +426,28 @@ pub async fn load_permission_on_login(
         .id
         .ok_or_else(|| "Loaded PermissionResource missing id".to_string())?;
 
-    {
-        let db_res = perm.to_database_resource();
+    let db_res = perm.to_database_resource();
+    let already_cached = {
+        let cache = s_data.cache.read().await;
+        let active_matches = cache
+            .cache
+            .get(&ResourceName::PermissionResource)
+            .is_some_and(|m| {
+                m.get(&perm_id) == Some(&db_res)
+                    && !m.iter().any(|(&k, r)| {
+                        k != perm_id
+                            && r.inner_content
+                                .as_ref()
+                                .and_then(extract_permission_user_id)
+                                == Some(user_id)
+                    })
+            });
+        let legacy_matches = cache
+            .get_cached_legacy_permission(user_id)
+            .is_some_and(|opt| opt == Some(&db_res));
+        active_matches && legacy_matches
+    };
+    if !already_cached {
         let mut cache = s_data.cache.write().await;
         remove_user_permissions_from_cache(&mut cache, user_id);
         cache.write(ResourceName::PermissionResource, perm_id, db_res.clone());

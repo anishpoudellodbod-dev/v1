@@ -623,17 +623,31 @@ fn search_cache_vehicles_with_id_lookup_scoped(
         .map(normalize_vehicle_num)
         .unwrap_or_default();
 
-    let histories_list = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
+    let derived = cache.derived();
+    let scope_ctx = tenant.unwrap_or(&narayani_core::TenantContext::SuperAdmin);
     let q_number_raw = params
         .vehicle_number
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let expansion = q_number_raw
-        .map(|q| narayani_vehicle_history::VehicleSearchExpansion::from_histories(histories_list.iter().copied(), q));
-    let derived = cache.derived();
+    let expansion = q_number_raw.map(|q| {
+        if !cache.is_history_dirty() {
+            derived.history_search_for_tenant(scope_ctx).expand_query(q)
+        } else {
+            let histories_list = match tenant {
+                Some(ctx) => cache
+                    .read_all_scoped(ResourceName::VehicleHistoryResource, ctx)
+                    .unwrap_or_default(),
+                None => cache
+                    .read_all(ResourceName::VehicleHistoryResource)
+                    .unwrap_or_default(),
+            };
+            narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+                histories_list.into_iter(),
+                q,
+            )
+        }
+    });
     let latest_plate_index = resolve_latest_plate_index_from_cache(cache, &derived, tenant);
     let query_parsed = expansion.as_ref().and_then(|e| e.query_parsed.as_ref());
 
@@ -658,12 +672,90 @@ fn search_cache_vehicles_with_id_lookup_scoped(
         let Some(veh_map) = cache.cache.get(&VehicleResource) else {
             return Vec::new();
         };
-        let scope_ctx = tenant.unwrap_or(&narayani_core::TenantContext::SuperAdmin);
-        let scoped_indices = vri.indices_for_tenant(scope_ctx);
 
-        // Pass 1: indexed scan over pre-projected VehicleReadIndex
-        for &idx in scoped_indices.iter() {
+        // Pass 1: O(1) indexed lookup when querying by vehicle_number/id, with scoped fallback
+        // only when no plate query or query is too short/non-ASCII for trigram indexing.
+        let candidate_indices_cow: std::borrow::Cow<'_, [usize]> = match q_number_raw {
+            None => vri.indices_for_tenant(scope_ctx),
+            Some(q_raw) => {
+                if let Some(tri_hits) = vri.candidate_indices_for_plate_trigram(&query_norm_num) {
+                    let mut cands: Vec<usize> = Vec::with_capacity(tri_hits.len() + 16);
+                    cands.extend_from_slice(tri_hits);
+                    let q_raw_lower = q_raw.to_ascii_lowercase();
+                    if let Some(idxs) = vri.by_vehicle_id.get(&q_raw_lower) {
+                        cands.extend_from_slice(idxs);
+                    }
+                    if !query_norm_num.is_empty() {
+                        if let Some(idxs) = vri.by_plate_norm.get(&query_norm_num) {
+                            cands.extend_from_slice(idxs);
+                        }
+                    }
+                    if let Some(ref exp) = expansion {
+                        if let Some(ref qc) = exp.query_canonical_norm {
+                            if let Some(idxs) = vri.by_plate_norm.get(qc) {
+                                cands.extend_from_slice(idxs);
+                            }
+                        }
+                        for did in &exp.matched_db_ids {
+                            if let Some(&idx) = vri.by_db_id.get(did) {
+                                cands.push(idx);
+                            }
+                        }
+                        for vid in &exp.matched_vehicle_ids {
+                            let vl = narayani_core::normalize_ascii_digits(vid.trim())
+                                .to_ascii_lowercase();
+                            if let Some(idxs) = vri.by_vehicle_id.get(&vl) {
+                                cands.extend_from_slice(idxs);
+                            }
+                        }
+                        for norm in &exp.matched_norm_numbers {
+                            if let Some(idxs) = vri.by_plate_norm.get(norm) {
+                                cands.extend_from_slice(idxs);
+                            }
+                        }
+                        for canon in &exp.matched_canonical_norms {
+                            if let Some(idxs) = vri.by_plate_norm.get(canon) {
+                                cands.extend_from_slice(idxs);
+                            }
+                        }
+                    }
+                    let (lat_dids, lat_vids, lat_plates) =
+                        latest_plate_index.collect_matching_keys_for_query(|latest| {
+                            pv_matches_number_str(latest, q_raw, &query_norm_num, query_parsed)
+                        });
+                    for did in lat_dids {
+                        if let Some(&idx) = vri.by_db_id.get(&did) {
+                            cands.push(idx);
+                        }
+                        let did_str = did.to_string();
+                        if let Some(idxs) = vri.by_vehicle_id.get(&did_str) {
+                            cands.extend_from_slice(idxs);
+                        }
+                    }
+                    for vl in lat_vids {
+                        if let Some(idxs) = vri.by_vehicle_id.get(&vl) {
+                            cands.extend_from_slice(idxs);
+                        }
+                    }
+                    for p in lat_plates {
+                        if let Some(idxs) = vri.by_plate_norm.get(&p) {
+                            cands.extend_from_slice(idxs);
+                        }
+                    }
+                    cands.sort_unstable();
+                    cands.dedup();
+                    std::borrow::Cow::Owned(cands)
+                } else {
+                    vri.indices_for_tenant(scope_ctx)
+                }
+            }
+        };
+
+        for &idx in candidate_indices_cow.iter() {
             let pv = &vri.vehicles[idx];
+            if q_number_raw.is_some() && !vri.allows_vehicle(pv, scope_ctx) {
+                continue;
+            }
             if !pv_matches_tqms_precheck(pv, params) {
                 continue;
             }
@@ -1665,6 +1757,11 @@ fn get_or_build_tqms_hist_aliases(cache: &crate::cache::Cache) -> Arc<TqmsHistAl
     built
 }
 
+type VehicleCategoryBaseCacheKey = (u64, String, u64, usize);
+static VEHICLE_CATEGORY_BASE_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<HashMap<VehicleCategoryBaseCacheKey, Arc<VehicleTypeBaseLookups>>>,
+> = std::sync::OnceLock::new();
+
 fn build_vehicle_type_lookups(
     cache: &crate::cache::Cache,
     tenant: Option<&narayani_core::TenantContext>,
@@ -1678,6 +1775,130 @@ fn build_vehicle_type_lookups(
         ) {
             tqms_by_type_name.entry(vt.to_ascii_lowercase()).or_insert(vtid);
         }
+    }
+
+    if cache.is_vehicles_index_fresh() {
+        let cat_len = cache
+            .cache
+            .get(&ResourceName::VehicleCategoryResource)
+            .map_or(0, |m| m.len());
+        let tenant_key = tenant
+            .filter(|ctx| !ctx.is_unrestricted_all_branches())
+            .and_then(|ctx| ctx.sangh_branch())
+            .unwrap_or("")
+            .to_string();
+        let cat_key: VehicleCategoryBaseCacheKey = (
+            cache.instance_id(),
+            tenant_key,
+            cache.resource_version(ResourceName::VehicleCategoryResource),
+            cat_len,
+        );
+        let cat_lock =
+            VEHICLE_CATEGORY_BASE_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+        let cat_base = if let Some(hit) = cat_lock.read().ok().and_then(|g| g.get(&cat_key).cloned()) {
+            hit
+        } else {
+            let mut by_type_name: HashMap<String, Value> = HashMap::new();
+            let mut category_by_type_name: HashMap<String, (Option<Value>, Option<String>)> =
+                HashMap::new();
+            let mut cats_vec = match tenant {
+                Some(ctx) => cache
+                    .read_all_scoped(ResourceName::VehicleCategoryResource, ctx)
+                    .unwrap_or_default(),
+                None => cache
+                    .read_all(ResourceName::VehicleCategoryResource)
+                    .unwrap_or_default(),
+            };
+            if cats_vec.is_empty() && tenant.is_some() {
+                cats_vec = cache
+                    .read_all(ResourceName::VehicleCategoryResource)
+                    .unwrap_or_default();
+            }
+            cats_vec.sort_by_key(|c| c.id.unwrap_or(i32::MAX));
+            for cat in cats_vec {
+                let Some(inner) = cat.inner_content.as_ref() else {
+                    continue;
+                };
+                let cat_id = cat
+                    .id
+                    .map(|id| json!(id))
+                    .or_else(|| inner.get("id").cloned().filter(|v| !v.is_null()));
+                let cat_name = inner
+                    .get("category_name")
+                    .or_else(|| inner.get("categoryName"))
+                    .or_else(|| inner.get("category"))
+                    .or_else(|| inner.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+
+                let Some(arr) = inner
+                    .get("vehicle_types")
+                    .or_else(|| inner.get("vehicleTypes"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+
+                for vt_val in arr {
+                    if let Some(vt_str) = vt_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let key = vt_str.to_ascii_lowercase();
+                        category_by_type_name
+                            .entry(key)
+                            .or_insert_with(|| (cat_id.clone(), cat_name.clone()));
+                    } else if let Some(vt_obj) = vt_val.as_object() {
+                        if let Some(vt_str) = vt_obj
+                            .get("name")
+                            .or_else(|| vt_obj.get("title"))
+                            .or_else(|| vt_obj.get("vehicleType"))
+                            .or_else(|| vt_obj.get("VehicleType"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let key = vt_str.to_ascii_lowercase();
+                            if let Some(vtid) = extract_valid_vehicle_type_id(vt_val) {
+                                by_type_name.entry(key.clone()).or_insert(vtid);
+                            }
+                            category_by_type_name
+                                .entry(key)
+                                .or_insert_with(|| (cat_id.clone(), cat_name.clone()));
+                        }
+                    }
+                }
+            }
+            let built = Arc::new(VehicleTypeBaseLookups {
+                by_type_name,
+                category_by_type_name,
+            });
+            if let Ok(mut guard) = cat_lock.write() {
+                if guard.len() >= 32 {
+                    guard.clear();
+                }
+                guard.insert(cat_key, Arc::clone(&built));
+            }
+            built
+        };
+
+        let derived = cache.derived();
+        let mut by_type_name = HashMap::new();
+        derived
+            .vehicle_read_index
+            .fill_type_ids_for_tenant(tenant, &mut by_type_name);
+        for (k, v) in &cat_base.by_type_name {
+            by_type_name.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        let base = Arc::new(VehicleTypeBaseLookups {
+            by_type_name,
+            category_by_type_name: cat_base.category_by_type_name.clone(),
+        });
+        return VehicleTypeLookups {
+            tqms_by_type_name,
+            base,
+            category_lookup: Arc::clone(&derived.category_lookup),
+            tenant_branch: tenant.and_then(|ctx| ctx.sangh_branch().map(String::from)),
+        };
     }
 
     let veh_len = cache
@@ -1975,6 +2196,103 @@ fn build_valid_bill_index(
     built
 }
 
+fn lookup_valid_bill_stats_from_report_index(
+    report_index: &narayani_storage::ReportIndex,
+    tenant: Option<&narayani_core::TenantContext>,
+    item: &Value,
+    expanded_vids: &HashSet<String>,
+    expanded_norms: &HashSet<String>,
+) -> Option<(i32, usize)> {
+    let mut best: Option<(i32, usize)> = None;
+    let mut consider_stat = |max_id: i32, cnt: usize| {
+        if cnt == 0 {
+            return;
+        }
+        match best {
+            Some((prev_id, prev_cnt)) => {
+                best = Some((prev_id.max(max_id), prev_cnt.max(cnt)));
+            }
+            None => best = Some((max_id, cnt)),
+        }
+    };
+    let allows_receipt = |r: &narayani_storage::ProjectedReceipt| -> bool {
+        if r.is_ignored || r.receipt_id <= 0 {
+            return false;
+        }
+        match tenant {
+            None => true,
+            Some(ctx) => {
+                ctx.is_unrestricted_all_branches()
+                    || (!r.sangh_branch.is_empty() && ctx.allows_branch_list(&r.sangh_branch))
+            }
+        }
+    };
+    let eval_vid = |vid: &str| -> (i32, usize) {
+        let vid_norm = narayani_core::normalize_ascii_digits(vid.trim()).to_ascii_lowercase();
+        let Some(ids) = report_index.by_vehicle_id.get(vid_norm.as_str()) else {
+            return (0, 0);
+        };
+        let mut max_id = 0i32;
+        let mut cnt = 0usize;
+        for &id in ids {
+            if let Some(r) = report_index.receipts.get(&id) {
+                if allows_receipt(r) && r.vehicle_id == vid {
+                    max_id = max_id.max(r.receipt_id);
+                    cnt += 1;
+                }
+            }
+        }
+        (max_id, cnt)
+    };
+    let eval_plate = |plate: &str| -> (i32, usize) {
+        let mut max_id = 0i32;
+        let mut cnt = 0usize;
+        let mut seen_ids: Vec<i32> = Vec::new();
+        for map in [&report_index.by_vehicle_norm, &report_index.by_canonical_plate] {
+            if let Some(ids) = map.get(plate) {
+                for &id in ids {
+                    if seen_ids.contains(&id) {
+                        continue;
+                    }
+                    if let Some(r) = report_index.receipts.get(&id) {
+                        if allows_receipt(r)
+                            && (r.vehicle_number_norm == plate || r.canonical_plate == plate)
+                        {
+                            seen_ids.push(id);
+                            max_id = max_id.max(r.receipt_id);
+                            cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (max_id, cnt)
+    };
+
+    if let Some(vid) = extract_vehicle_id_str(item) {
+        let (mid, cnt) = eval_vid(&vid);
+        consider_stat(mid, cnt);
+    }
+    let norm = extract_vehicle_norm_num(item);
+    if !norm.is_empty() {
+        let (mid, cnt) = eval_plate(&norm);
+        consider_stat(mid, cnt);
+    }
+    if let Some(canon) = extract_canonical_norm_num(item) {
+        let (mid, cnt) = eval_plate(&canon);
+        consider_stat(mid, cnt);
+    }
+    for vid in expanded_vids {
+        let (mid, cnt) = eval_vid(vid);
+        consider_stat(mid, cnt);
+    }
+    for p in expanded_norms {
+        let (mid, cnt) = eval_plate(p);
+        consider_stat(mid, cnt);
+    }
+    best
+}
+
 fn lookup_valid_bill_stats(
     index: &ValidBillIndex,
     item: &Value,
@@ -2198,53 +2516,91 @@ fn merge_and_annotate_vehicle_results_scoped(
         }
     }
 
-    let tqms_hist = get_or_build_tqms_hist_aliases(cache);
-    let hist_vid_aliases = &tqms_hist.hist_vid_aliases;
-    let hist_norm_aliases = &tqms_hist.hist_norm_aliases;
     let derived = cache.derived();
     let latest_plate_index = resolve_latest_plate_index_from_cache(cache, &derived, tenant);
+    let hist_dirty = cache.is_history_dirty();
+    let tqms_hist_fallback = if hist_dirty {
+        Some(get_or_build_tqms_hist_aliases(cache))
+    } else {
+        None
+    };
     if !tqms_ids.is_empty() || !tqms_norms.is_empty() {
-        let snap_ids: Vec<String> = tqms_ids.iter().cloned().collect();
-        let snap_norms: Vec<String> = tqms_norms.iter().cloned().collect();
-        for id in &snap_ids {
-            if let Some(s) = hist_vid_aliases.get(id) {
-                tqms_ids.extend(s.iter().cloned());
+        if let Some(ref tqms_hist) = tqms_hist_fallback {
+            let snap_ids: Vec<String> = tqms_ids.iter().cloned().collect();
+            let snap_norms: Vec<String> = tqms_norms.iter().cloned().collect();
+            for id in &snap_ids {
+                if let Some(s) = tqms_hist.hist_vid_aliases.get(id) {
+                    tqms_ids.extend(s.iter().cloned());
+                }
+                if let Some(s) = tqms_hist.hist_norm_aliases.get(id) {
+                    tqms_norms.extend(s.iter().cloned());
+                }
             }
-            if let Some(s) = hist_norm_aliases.get(id) {
-                tqms_norms.extend(s.iter().cloned());
+            for n in &snap_norms {
+                if let Some(s) = tqms_hist.hist_vid_aliases.get(n) {
+                    tqms_ids.extend(s.iter().cloned());
+                }
+                if let Some(s) = tqms_hist.hist_norm_aliases.get(n) {
+                    tqms_norms.extend(s.iter().cloned());
+                }
             }
-        }
-        for n in &snap_norms {
-            if let Some(s) = hist_vid_aliases.get(n) {
-                tqms_ids.extend(s.iter().cloned());
-            }
-            if let Some(s) = hist_norm_aliases.get(n) {
-                tqms_norms.extend(s.iter().cloned());
-            }
+        } else {
+            let snap_ids: Vec<String> = tqms_ids.iter().cloned().collect();
+            let snap_norms: Vec<String> = tqms_norms.iter().cloned().collect();
+            let vid_refs: Vec<&str> = snap_ids.iter().map(String::as_str).collect();
+            let norm_refs: Vec<&str> = snap_norms.iter().map(String::as_str).collect();
+            derived.history_search_index.collect_direct_aliases_into(
+                &vid_refs,
+                &norm_refs,
+                &mut tqms_ids,
+                &mut tqms_norms,
+            );
         }
     }
     if !cache_ids.is_empty() || !cache_norms.is_empty() {
-        let snap_ids: Vec<String> = cache_ids.iter().cloned().collect();
-        let snap_norms: Vec<String> = cache_norms.iter().cloned().collect();
-        for id in &snap_ids {
-            if let Some(s) = hist_vid_aliases.get(id) {
-                cache_ids.extend(s.iter().cloned());
+        if let Some(ref tqms_hist) = tqms_hist_fallback {
+            let snap_ids: Vec<String> = cache_ids.iter().cloned().collect();
+            let snap_norms: Vec<String> = cache_norms.iter().cloned().collect();
+            for id in &snap_ids {
+                if let Some(s) = tqms_hist.hist_vid_aliases.get(id) {
+                    cache_ids.extend(s.iter().cloned());
+                }
+                if let Some(s) = tqms_hist.hist_norm_aliases.get(id) {
+                    cache_norms.extend(s.iter().cloned());
+                }
             }
-            if let Some(s) = hist_norm_aliases.get(id) {
-                cache_norms.extend(s.iter().cloned());
+            for n in &snap_norms {
+                if let Some(s) = tqms_hist.hist_vid_aliases.get(n) {
+                    cache_ids.extend(s.iter().cloned());
+                }
+                if let Some(s) = tqms_hist.hist_norm_aliases.get(n) {
+                    cache_norms.extend(s.iter().cloned());
+                }
             }
-        }
-        for n in &snap_norms {
-            if let Some(s) = hist_vid_aliases.get(n) {
-                cache_ids.extend(s.iter().cloned());
-            }
-            if let Some(s) = hist_norm_aliases.get(n) {
-                cache_norms.extend(s.iter().cloned());
-            }
+        } else {
+            let snap_ids: Vec<String> = cache_ids.iter().cloned().collect();
+            let snap_norms: Vec<String> = cache_norms.iter().cloned().collect();
+            let vid_refs: Vec<&str> = snap_ids.iter().map(String::as_str).collect();
+            let norm_refs: Vec<&str> = snap_norms.iter().map(String::as_str).collect();
+            derived.history_search_index.collect_direct_aliases_into(
+                &vid_refs,
+                &norm_refs,
+                &mut cache_ids,
+                &mut cache_norms,
+            );
         }
     }
 
-    let valid_bill_index = build_valid_bill_index(cache, tenant);
+    let bill_map_len = cache
+        .cache
+        .get(&ResourceName::BillResource)
+        .map_or(0, |m| m.len());
+    let use_report_index_bills = cache.report_index.receipts.len() == bill_map_len;
+    let valid_bill_index_fallback = if use_report_index_bills {
+        None
+    } else {
+        Some(build_valid_bill_index(cache, tenant))
+    };
     let type_lookups = build_vehicle_type_lookups(cache, tenant, &tqms_items);
     let tqms_live_ok = tqms_err.is_none();
 
@@ -2261,23 +2617,44 @@ fn merge_and_annotate_vehicle_results_scoped(
 
         let mut exp_vids = HashSet::new();
         let mut exp_norms = HashSet::new();
-        if let Some(ref vid) = vid_opt {
-            if let Some(s) = hist_vid_aliases.get(vid) {
-                exp_vids.extend(s.iter().cloned());
+        if let Some(ref tqms_hist) = tqms_hist_fallback {
+            if let Some(ref vid) = vid_opt {
+                if let Some(s) = tqms_hist.hist_vid_aliases.get(vid) {
+                    exp_vids.extend(s.iter().cloned());
+                }
+                if let Some(s) = tqms_hist.hist_norm_aliases.get(vid) {
+                    exp_norms.extend(s.iter().cloned());
+                }
             }
-            if let Some(s) = hist_norm_aliases.get(vid) {
-                exp_norms.extend(s.iter().cloned());
+            if !norm.is_empty() {
+                if let Some(s) = tqms_hist.hist_vid_aliases.get(&norm) {
+                    exp_vids.extend(s.iter().cloned());
+                }
+                if let Some(s) = tqms_hist.hist_norm_aliases.get(&norm) {
+                    exp_norms.extend(s.iter().cloned());
+                }
             }
+        } else {
+            let vid_slice: Vec<&str> = vid_opt.as_deref().into_iter().collect();
+            let norm_slice: Vec<&str> = (!norm.is_empty()).then_some(norm.as_str()).into_iter().collect();
+            derived.history_search_index.collect_direct_aliases_into(
+                &vid_slice,
+                &norm_slice,
+                &mut exp_vids,
+                &mut exp_norms,
+            );
         }
-        if !norm.is_empty() {
-            if let Some(s) = hist_vid_aliases.get(&norm) {
-                exp_vids.extend(s.iter().cloned());
-            }
-            if let Some(s) = hist_norm_aliases.get(&norm) {
-                exp_norms.extend(s.iter().cloned());
-            }
-        }
-        let bill_stats = lookup_valid_bill_stats(&valid_bill_index, &item, &exp_vids, &exp_norms);
+        let bill_stats = if let Some(ref vbi) = valid_bill_index_fallback {
+            lookup_valid_bill_stats(vbi, &item, &exp_vids, &exp_norms)
+        } else {
+            lookup_valid_bill_stats_from_report_index(
+                &cache.report_index,
+                tenant,
+                &item,
+                &exp_vids,
+                &exp_norms,
+            )
+        };
         let (has_valid_bill, valid_bill_id, valid_bill_count) = match bill_stats {
             Some((bid, cnt)) => (true, Some(bid.to_string()), cnt),
             None => (false, None, 0usize),
@@ -2602,7 +2979,16 @@ pub async fn search_vehicles(
             ensure_tqms_vehicles_in_cache_and_db(&s_data, &tqms_items).await;
         }
         Err(ref err) => {
-            eprintln!("[TQMS] search_vehicles failed: {err:#}");
+            let msg = format!("{err:#}");
+            if msg.contains("TQMS_BASE_URL") {
+                static LOGGED_MISSING_TQMS_URL: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_MISSING_TQMS_URL.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[TQMS] search_vehicles failed: {msg}");
+                }
+            } else {
+                eprintln!("[TQMS] search_vehicles failed: {msg}");
+            }
         }
     }
 

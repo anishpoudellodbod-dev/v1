@@ -4059,7 +4059,7 @@ pub(crate) async fn ensure_member_number_for_bill(
                 && cur.0 <= prev.0.saturating_add(2)
                 && cur.6 <= prev.6.saturating_add(1)
         });
-        let hist_lookup = get_or_build_history_alias_lookup(&cache);
+        let hist_lookup = get_history_alias_view(&cache);
         let code_reg = get_or_build_tenant_code_registry(&cache);
 
         let raw_branch = extract_sangh_branch_from_resource(bill).unwrap_or_default();
@@ -4275,7 +4275,7 @@ pub(crate) async fn ensure_all_billed_member_numbers_assigned(s_data: &ServerDat
             return;
         }
 
-        let hist_lookup = get_or_build_history_alias_lookup(&cache);
+        let hist_lookup = get_history_alias_view(&cache);
         let code_reg = get_or_build_tenant_code_registry(&cache);
 
         let mut pending_existing: Vec<PendingExistingRegister> = Vec::new();
@@ -4586,6 +4586,57 @@ pub(crate) async fn ensure_all_billed_member_numbers_assigned(s_data: &ServerDat
     s_data.cache.write().await.member_number_backfill_epoch = Some(plan.epoch);
 }
 
+enum HistoryAliasView {
+    Indexed(Arc<narayani_vehicle_history::VehicleHistorySearchIndex>),
+    Built(Arc<HistoryAliasLookup>),
+}
+
+impl HistoryAliasView {
+    fn candidate_keys(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> Vec<String> {
+        match self {
+            Self::Indexed(idx) => idx.candidate_keys_for_lookup(db_id, vid, plates),
+            Self::Built(b) => b.candidate_keys(db_id, vid, plates),
+        }
+    }
+
+    fn primary_canonical_key(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> String {
+        match self {
+            Self::Indexed(idx) => idx.primary_canonical_key_for_lookup(db_id, vid, plates),
+            Self::Built(b) => b.primary_canonical_key(db_id, vid, plates),
+        }
+    }
+
+    fn all_vids_and_plates_for(
+        &self,
+        db_id: Option<i32>,
+        vid: Option<&str>,
+        plates: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
+        match self {
+            Self::Indexed(idx) => idx.all_vids_and_plates_for_lookup(db_id, vid, plates),
+            Self::Built(b) => b.all_vids_and_plates_for(db_id, vid, plates),
+        }
+    }
+}
+
+fn get_history_alias_view(cache: &crate::cache::Cache) -> HistoryAliasView {
+    if !cache.is_history_dirty() {
+        HistoryAliasView::Indexed(Arc::clone(&cache.derived().history_search_index))
+    } else {
+        HistoryAliasView::Built(get_or_build_history_alias_lookup(cache))
+    }
+}
+
 type HistoryAliasCacheKey = (u64, u64, usize);
 static HISTORY_ALIAS_CACHE: OnceLock<RwLock<HashMap<HistoryAliasCacheKey, Arc<HistoryAliasLookup>>>> =
     OnceLock::new();
@@ -4645,7 +4696,7 @@ pub(crate) struct PreparedStaticData {
     derived: Arc<narayani_storage::DerivedReadIndexes>,
     pub(crate) valid_bill_cache_plates: ValidBillCachePlateIndex,
     code_registry: TenantCodeRegistry,
-    history_alias: Arc<HistoryAliasLookup>,
+    history_alias: HistoryAliasView,
 }
 
 type MaterializedMembersCacheKey = (u64, String, String, (i32, i32, i32), usize, String, usize, String);
@@ -5113,7 +5164,7 @@ impl PreparedStaticIndexes {
         let valid_bill_cache_plates =
             build_valid_bill_cache_plate_index(cache, tenant_ctx, &history_refs_borrowed);
         let code_registry = TenantCodeRegistry::build(cache);
-        let history_alias = get_or_build_history_alias_lookup(cache);
+        let history_alias = get_history_alias_view(cache);
         let static_data = Arc::new(PreparedStaticData {
             vehicle_fallback_vid,
             vehicle_fallback_plate,
@@ -5219,17 +5270,24 @@ pub(crate) async fn materialize_member_rows(
     let search_plate = search_raw
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
-    let search_expansion = if search_raw.is_some() {
+    let search_expansion = if let Some(raw) = search_raw {
         let cache = s_data.cache.read().await;
-        let history_borrowed = cache
-            .read_all(ResourceName::VehicleHistoryResource)
-            .unwrap_or_default();
-        search_raw.map(|raw| {
-            narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+        if !cache.is_history_dirty() {
+            Some(
+                cache
+                    .derived()
+                    .history_search_for_tenant(&ctx.tenant_ctx)
+                    .expand_query(raw),
+            )
+        } else {
+            let history_borrowed = cache
+                .read_all(ResourceName::VehicleHistoryResource)
+                .unwrap_or_default();
+            Some(narayani_vehicle_history::VehicleSearchExpansion::from_histories(
                 history_borrowed.into_iter(),
                 raw,
-            )
-        })
+            ))
+        }
     } else {
         None
     };
@@ -5982,13 +6040,20 @@ pub async fn vehicles_list_handler(
     let history_alias = &prepared.history_alias;
 
     let search_expansion = search_raw.map(|raw| {
-        let history_refs_for_lookup: Vec<&DatabaseResource> = cache
-            .read_all(ResourceName::VehicleHistoryResource)
-            .unwrap_or_default();
-        narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-            history_refs_for_lookup.into_iter(),
-            raw,
-        )
+        if !cache.is_history_dirty() {
+            cache
+                .derived()
+                .history_search_for_tenant(&tenant_ctx)
+                .expand_query(raw)
+        } else {
+            let history_refs_for_lookup: Vec<&DatabaseResource> = cache
+                .read_all(ResourceName::VehicleHistoryResource)
+                .unwrap_or_default();
+            narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+                history_refs_for_lookup.into_iter(),
+                raw,
+            )
+        }
     });
 
     #[derive(Clone)]

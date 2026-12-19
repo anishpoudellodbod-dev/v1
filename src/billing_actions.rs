@@ -716,17 +716,30 @@ pub(crate) async fn assign_server_bill_receipt_number(
 
         if !had_cached_seq {
             if let Some(bills_map) = cache.cache.get(&ResourceName::BillResource) {
-                for bill in bills_map.values() {
+                let use_tenant_index = !tenant_slug.is_empty()
+                    && cache.report_index.receipts.len() == bills_map.len();
+                let mut check_bill = |bill: &DatabaseResource| {
                     let Some(b_inner) = bill.inner_content.as_ref() else {
-                        continue;
+                        return;
                     };
-                    if normalize_bill_counter_tenant_slug(bill) != tenant_slug {
-                        continue;
+                    let raw_rcp = b_inner
+                        .get("receiptNumber")
+                        .or_else(|| b_inner.get("billNumber"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let Some(seq) = parse_receipt_seq_for_branch(raw_rcp, &branch_code_display) else {
+                        return;
+                    };
+                    if seq <= floor_seq {
+                        return;
+                    }
+                    if !use_tenant_index && normalize_bill_counter_tenant_slug(bill) != tenant_slug {
+                        return;
                     }
                     let (b_code, b_branch_match) =
                         resolve_bill_branch_code_from_cache(&cache, &tenant_slug, b_inner);
                     if !b_code.eq_ignore_ascii_case(&branch_code_display) {
-                        continue;
+                        return;
                     }
                     let b_entity = resolve_bill_billing_entity_id_from_cache(
                         &cache,
@@ -735,17 +748,26 @@ pub(crate) async fn assign_server_bill_receipt_number(
                         b_branch_match.as_ref(),
                     );
                     if !b_entity.eq_ignore_ascii_case(&billing_entity_id) {
-                        continue;
+                        return;
                     }
-                    let raw_rcp = b_inner
-                        .get("receiptNumber")
-                        .or_else(|| b_inner.get("billNumber"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if let Some(seq) = parse_receipt_seq_for_branch(raw_rcp, &branch_code_display) {
-                        if seq > floor_seq {
-                            floor_seq = seq;
+                    floor_seq = seq;
+                };
+
+                if use_tenant_index {
+                    if let Some(bill_ids) = cache
+                        .report_index
+                        .by_sangh_branch_slug
+                        .get(tenant_slug.as_str())
+                    {
+                        for &bid in bill_ids {
+                            if let Some(bill) = bills_map.get(&bid) {
+                                check_bill(bill);
+                            }
                         }
+                    }
+                } else {
+                    for bill in bills_map.values() {
+                        check_bill(bill);
                     }
                 }
             }
@@ -1784,6 +1806,57 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
         };
         if indexed_hit.is_some() {
             indexed_hit
+        } else if cache.is_vehicles_index_fresh() {
+            let derived = cache.derived();
+            let vri = &derived.vehicle_read_index;
+            let m = cache.cache.get(&ResourceName::VehicleResource);
+            m.and_then(|m| {
+                let mut cand_idxs: Vec<usize> = Vec::new();
+                if let Some(vid) = vid_opt {
+                    let vid_lower = narayani_core::normalize_ascii_digits(vid).to_ascii_lowercase();
+                    if let Some(idxs) = vri.by_vehicle_id.get(&vid_lower) {
+                        cand_idxs.extend_from_slice(idxs);
+                    }
+                }
+                if let Some(vn) = vnorm_opt {
+                    let n = normalize_vehicle_number(vn);
+                    if !n.is_empty() {
+                        if let Some(idxs) = vri.by_plate_norm.get(&n) {
+                            cand_idxs.extend_from_slice(idxs);
+                        }
+                    }
+                    if let Some(c) = crate::vehicle_number::canonical_normalized_key(vn) {
+                        if let Some(idxs) = vri.by_plate_norm.get(&c) {
+                            cand_idxs.extend_from_slice(idxs);
+                        }
+                    }
+                }
+                cand_idxs.sort_unstable();
+                cand_idxs.dedup();
+                let cands: Vec<&DatabaseResource> = cand_idxs
+                    .into_iter()
+                    .filter_map(|idx| m.get(&vri.vehicles[idx].db_id))
+                    .collect();
+                if let Some(expected) = req_branch.map(str::trim).filter(|s| !s.is_empty()) {
+                    let branch_specific = find_matching_vehicle(
+                        cands.iter().copied().filter(|res| {
+                            res.sangh_branch.as_deref().is_some_and(|b| {
+                                narayani_core::sangh_branch_list_matches(b, expected)
+                            }) || res
+                                .inner_content
+                                .as_ref()
+                                .is_some_and(|inner| vehicle_has_sangh_branch(inner, expected))
+                        }),
+                        v_id,
+                        v_norm,
+                        true,
+                    );
+                    if branch_specific.is_some() {
+                        return branch_specific;
+                    }
+                }
+                find_matching_vehicle(cands, v_id, v_norm, true)
+            })
         } else {
             cache.cache.get(&ResourceName::VehicleResource).and_then(|m| {
                 if let Some(expected) = req_branch.map(str::trim).filter(|s| !s.is_empty()) {
