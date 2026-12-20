@@ -14,5 +14,7 @@ haproxy-billingtestapi.cfg
 code_deploy.log.*
 .env.*
 backend.md
-Dockerfile
-docker-compose.yml
+./Dockerfile
+./docker-compose.yml
+/docker/
+/scripts/
