@@ -13,6 +13,8 @@ logrotate-billing-narayani.conf
 haproxy-billingtestapi.cfg
 code_deploy.log.*
 .env.*
-./backend.md
+backend.md
 ./Dockerfile
 ./docker-compose.yml
+/docker/
+/scripts/
