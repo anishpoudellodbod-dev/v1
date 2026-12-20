@@ -2670,14 +2670,39 @@ pub fn extract_vehicle_sangh_branches(vehicle_inner: &Value) -> Vec<String> {
     branches
 }
 
-/// Returns true if `expected_branch` matches at least one extracted `SanghBranch` entry
+/// Collects all unique non-empty `SanghBranch` / `sanghBranch` strings from `Owners` / `owners` only.
+pub fn extract_owner_sangh_branches(vehicle_inner: &Value) -> Vec<String> {
+    let mut branches = Vec::new();
+    if let Some(owners) = vehicle_inner
+        .get("Owners")
+        .or_else(|| vehicle_inner.get("owners"))
+        .and_then(Value::as_array)
+    {
+        for owner in owners {
+            collect_branch_values(owner.get("SanghBranch"), &mut branches);
+            collect_branch_values(owner.get("sanghBranch"), &mut branches);
+        }
+    }
+    branches
+}
+
+/// Returns true if `expected_branch` matches at least one authoritative `SanghBranch` entry
 /// (including comma-separated values like `"Loadboard sthaniya, Lumbini sangh, ..."`).
+/// When non-empty `Owners[*].SanghBranch` values exist on the vehicle, requires at least one
+/// owner `SanghBranch` to match (ignoring stale top-level stamps); otherwise falls back to
+/// top-level `SanghBranch` / `sanghBranch`.
 pub fn vehicle_has_sangh_branch(vehicle_inner: &Value, expected_branch: &str) -> bool {
     let target = expected_branch.trim();
     if target.is_empty() {
         return false;
     }
-    extract_vehicle_sangh_branches(vehicle_inner)
+    let owner_branches = extract_owner_sangh_branches(vehicle_inner);
+    let candidate_branches = if !owner_branches.is_empty() {
+        owner_branches
+    } else {
+        extract_vehicle_sangh_branches(vehicle_inner)
+    };
+    candidate_branches
         .iter()
         .any(|b| branch_matches(b, target))
 }
@@ -2699,13 +2724,22 @@ pub fn vehicle_has_explicit_sangh_branch_field(vehicle_inner: &Value) -> bool {
 }
 
 /// Validates that `requested_branch` exists on the vehicle's `SanghBranch`/`sanghBranch`.
+/// When non-empty `Owners[*].SanghBranch` values exist on the vehicle, requires at least one
+/// owner `SanghBranch` to match `requested_branch` rather than trusting a stale top-level stamp;
+/// falls back to top-level `SanghBranch`/`sanghBranch` only when owner branches are absent.
 pub fn validate_vehicle_sangh_branch(
     vehicle_inner: &Value,
     requested_branch: Option<&str>,
 ) -> Result<Option<String>, String> {
     let available = extract_vehicle_sangh_branches(vehicle_inner);
+    let owner_branches = extract_owner_sangh_branches(vehicle_inner);
 
     if let Some(req_trimmed) = requested_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        if !owner_branches.is_empty()
+            && !owner_branches.iter().any(|b| branch_matches(b, req_trimmed))
+        {
+            return Err("branch unavailable".to_string());
+        }
         if let Some(matched) = available
             .into_iter()
             .find(|b| branch_matches(b, req_trimmed))
@@ -2732,6 +2766,10 @@ pub fn find_matching_vehicle_sangh_branch(
 ) -> Option<String> {
     let target = requested_branch.trim();
     if target.is_empty() {
+        return None;
+    }
+    let owner_branches = extract_owner_sangh_branches(vehicle_inner);
+    if !owner_branches.is_empty() && !owner_branches.iter().any(|b| branch_matches(b, target)) {
         return None;
     }
     extract_vehicle_sangh_branches(vehicle_inner)
@@ -5883,6 +5921,68 @@ mod tests {
         assert_eq!(f_p2[1].periods.len(), 1); // Membership Renewal still unpaid
         assert_eq!(f_p2[3].periods.len(), 12); // Bus Permit Fee still 12 months unpaid
         assert!(f_p2[4].periods.is_empty()); // Bus Welfare Fee paid
+    }
+
+    #[test]
+    fn test_owner_sangh_branch_precedence_over_stale_top_level_stamp() {
+        let stale_top_vehicle = serde_json::json!({
+            "SanghBranch": "Tenant A",
+            "Owners": [
+                { "Name": "Owner B", "SanghBranch": "Tenant B" }
+            ]
+        });
+
+        assert_eq!(
+            extract_vehicle_sangh_branches(&stale_top_vehicle),
+            vec!["Tenant A".to_string(), "Tenant B".to_string()]
+        );
+        assert_eq!(
+            extract_owner_sangh_branches(&stale_top_vehicle),
+            vec!["Tenant B".to_string()]
+        );
+        assert!(!vehicle_has_sangh_branch(&stale_top_vehicle, "Tenant A"));
+        assert!(vehicle_has_sangh_branch(&stale_top_vehicle, "Tenant B"));
+        assert_eq!(
+            validate_vehicle_sangh_branch(&stale_top_vehicle, Some("Tenant A")),
+            Err("branch unavailable".to_string())
+        );
+        assert_eq!(
+            validate_vehicle_sangh_branch(&stale_top_vehicle, Some("tenant b")),
+            Ok(Some("Tenant B".to_string()))
+        );
+        assert_eq!(
+            find_matching_vehicle_sangh_branch(&stale_top_vehicle, "Tenant A"),
+            None
+        );
+        assert_eq!(
+            find_matching_vehicle_sangh_branch(&stale_top_vehicle, "Tenant B"),
+            Some("Tenant B".to_string())
+        );
+
+        // Multiple owners across branches: matching any owner branch passes; unmatched rejects.
+        let multi_owner = serde_json::json!({
+            "SanghBranch": "Stale Root",
+            "owners": [
+                { "Name": "One", "sanghBranch": "Tenant A, Tenant B" },
+                { "Name": "Two", "SanghBranch": "Tenant C" }
+            ]
+        });
+        assert!(!vehicle_has_sangh_branch(&multi_owner, "Stale Root"));
+        assert!(vehicle_has_sangh_branch(&multi_owner, "Tenant B"));
+        assert!(vehicle_has_sangh_branch(&multi_owner, "Tenant C"));
+        assert!(!vehicle_has_sangh_branch(&multi_owner, "Tenant D"));
+
+        // Falls back to top-level when Owners[*].SanghBranch is absent/empty.
+        let top_only = serde_json::json!({
+            "SanghBranch": "Tenant A",
+            "Owners": [{ "Name": "Owner Without Branch" }]
+        });
+        assert!(extract_owner_sangh_branches(&top_only).is_empty());
+        assert!(vehicle_has_sangh_branch(&top_only, "Tenant A"));
+        assert_eq!(
+            validate_vehicle_sangh_branch(&top_only, Some("Tenant A")),
+            Ok(Some("Tenant A".to_string()))
+        );
     }
 }
 

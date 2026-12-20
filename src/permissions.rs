@@ -1702,8 +1702,7 @@ pub async fn get_my_role_permission(
         caller.role_name,
         perm_ver
     );
-    let etag = crate::http_cache::json_value_etag(&etag_key, &payload);
-    crate::http_cache::json_response_with_etag(&req, &etag, &effective)
+    crate::http_cache::json_value_response_with_etag(&req, &etag_key, &payload)
 }
 
 /// `GET /api/v1/permissions` — lists all configured v1.0 role policies (optionally filtered by `?tenantId=`).

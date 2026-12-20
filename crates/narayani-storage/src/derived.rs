@@ -460,6 +460,31 @@ pub fn json_matches_path(value: &Value, path: &[&str], query_lower: &str) -> boo
     }
 }
 
+/// Returns `true` only for exact placeholder / non-registered labels (trimmed,
+/// case-insensitive equality — NEVER substring matching, so real owner names like
+/// `"Luitel Brothers Dhuwani"` or `"Mothers Transport"` remain valid).
+pub fn is_placeholder_other_owner(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(trimmed, "अन्य" | "गैर दर्ता" | "दर्ता नभएको") {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "other"
+            | "others"
+            | "non-registered"
+            | "non registered"
+            | "unregistered"
+            | "unknown"
+            | "n/a"
+            | "na"
+            | "none"
+    )
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectedVehicle {
     pub db_id: i32,
@@ -500,6 +525,8 @@ pub struct ProjectedVehicle {
     pub is_displaced: bool,
     pub is_blacklisted: bool,
     pub has_valid_plate: bool,
+    pub has_tqms_registration: bool,
+    pub is_placeholder_other: bool,
     pub vehicle_uid: Option<String>,
     pub is_merged: bool,
     pub raw_vehicle_id_exact: Option<String>,
@@ -687,8 +714,13 @@ impl ProjectedVehicle {
     pub fn from_resource(res: &DatabaseResource) -> Option<Self> {
         let inner = res.inner_content.as_ref().filter(|v| !v.is_null())?;
         let db_id = res.id.unwrap_or(0);
-        let vehicle_id = extract_string_or_int(inner.get("VehicleId"))
-            .or_else(|| extract_string_or_int(inner.get("vehicleId")))
+        let explicit_vehicle_id = extract_string_or_int(inner.get("VehicleId"))
+            .or_else(|| extract_string_or_int(inner.get("vehicleId")));
+        let has_real_tqms_vid = explicit_vehicle_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s != "0");
+        let vehicle_id = explicit_vehicle_id
             .unwrap_or_else(|| if db_id > 0 { db_id.to_string() } else { String::new() });
         let vehicle_id_lower = normalize_ascii_digits(vehicle_id.trim()).to_ascii_lowercase();
 
@@ -842,15 +874,29 @@ impl ProjectedVehicle {
         let reg_obj = inner
             .get("Registration")
             .or_else(|| inner.get("registration"));
-        let status = reg_obj
+        let explicit_reg_status = reg_obj
             .and_then(|r| r.get("Status").or_else(|| r.get("status")))
-            .or_else(|| inner.get("status"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        let explicit_top_status = inner
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_explicit_status = explicit_reg_status.is_some() || explicit_top_status.is_some();
+        let status = explicit_reg_status
+            .or(explicit_top_status)
             .unwrap_or("ACTIVE")
             .to_string();
         let status_lower = status.to_ascii_lowercase();
+        let status_is_unregistered = matches!(
+            status.trim().to_ascii_uppercase().as_str(),
+            "UNREGISTERED" | "NON_REGISTERED" | "NON-REGISTERED" | "DEREGISTERED"
+        );
+        let has_tqms_registration = has_explicit_status
+            && !status_is_unregistered
+            && (explicit_reg_status.is_some() || has_real_tqms_vid);
 
         let raw_reg_date = reg_obj
             .and_then(|r| {
@@ -1135,6 +1181,14 @@ impl ProjectedVehicle {
         let is_blacklisted = pv_is_blacklisted(inner);
         let has_valid_plate =
             !vehicle_number.is_empty() && narayani_plate::parse_vehicle_number(&vehicle_number).is_some();
+        let owners_all_placeholder = projected_owners.is_empty()
+            || projected_owners
+                .iter()
+                .all(|o| is_placeholder_other_owner(&o.name));
+        let branch_is_placeholder = sangh_branch_opt
+            .as_deref()
+            .is_none_or(is_placeholder_other_owner);
+        let is_placeholder_other = owners_all_placeholder || branch_is_placeholder;
         let vehicle_uid = inner
             .get("vehicleUid")
             .or_else(|| inner.get("vehicle_uid"))
@@ -1197,6 +1251,8 @@ impl ProjectedVehicle {
             is_displaced,
             is_blacklisted,
             has_valid_plate,
+            has_tqms_registration,
+            is_placeholder_other,
             vehicle_uid,
             is_merged,
             raw_vehicle_id_exact,
@@ -1226,6 +1282,13 @@ impl ProjectedVehicle {
     pub fn matches_expansion(&self, exp: &VehicleSearchExpansion) -> bool {
         if exp.query_raw.is_empty() {
             return false;
+        }
+        if self
+            .vehicle_uid
+            .as_deref()
+            .is_some_and(|uid| exp.matches_uid(uid))
+        {
+            return true;
         }
         let db_opt = (self.db_id > 0).then_some(self.db_id);
         let mut vid_match_candidates = exp.matches_identifiers(
@@ -2265,5 +2328,198 @@ impl DerivedReadIndexes {
     ) -> (String, String) {
         self.category_lookup
             .resolve_canonical_vehicle_types(tenant_slug, raw_tqms_type)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use narayani_core::ResourceName;
+    use serde_json::json;
+
+    fn make_vehicle(id: i32, inner: Value, sangh_branch: Option<&str>) -> DatabaseResource {
+        DatabaseResource {
+            id: Some(id),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(inner),
+            external_content: None,
+            sangh_branch: sangh_branch.map(String::from),
+        }
+    }
+
+    #[test]
+    fn test_is_placeholder_other_owner_exact_only() {
+        for real_name in [
+            "Luitel Brothers Dhuwani",
+            "Mothers Transport",
+            "Other Transport Pvt Ltd",
+            "Brotherhood Cargo",
+            "Another Logistics",
+            "Unknowns Trading",
+            "अन्य यातायात",
+        ] {
+            assert!(
+                !is_placeholder_other_owner(real_name),
+                "real owner should NOT be placeholder: {real_name}"
+            );
+        }
+
+        for placeholder in [
+            "",
+            "   ",
+            "other",
+            "Other",
+            "OTHERS",
+            "  others  ",
+            "non-registered",
+            "Non Registered",
+            "unregistered",
+            "unknown",
+            "n/a",
+            "NA",
+            "none",
+            "अन्य",
+            " अन्य ",
+            "गैर दर्ता",
+            "दर्ता नभएको",
+        ] {
+            assert!(
+                is_placeholder_other_owner(placeholder),
+                "placeholder should be flagged: {placeholder:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_projected_vehicle_tqms_registration_and_placeholder_flags() {
+        let valid = make_vehicle(
+            1,
+            json!({
+                "VehicleId": "1001",
+                "VehicleNumber": "BA-01-PA-1234",
+                "Registration": { "Status": "ACTIVE" },
+                "Owners": [{ "Name": "Luitel Brothers Dhuwani", "Phone": "9800000001", "SanghBranch": "Tenant A" }]
+            }),
+            Some("Tenant A"),
+        );
+        let pv_valid = ProjectedVehicle::from_resource(&valid).expect("projected");
+        assert!(pv_valid.has_tqms_registration);
+        assert!(!pv_valid.is_placeholder_other);
+
+        let mothers = make_vehicle(
+            2,
+            json!({
+                "VehicleId": "1002",
+                "VehicleNumber": "NA-02-KHA-5678",
+                "status": "ACTIVE",
+                "Owners": [{ "Name": "Mothers Transport", "SanghBranch": "Tenant A" }]
+            }),
+            Some("Tenant A"),
+        );
+        let pv_mothers = ProjectedVehicle::from_resource(&mothers).expect("projected");
+        assert!(pv_mothers.has_tqms_registration);
+        assert!(!pv_mothers.is_placeholder_other);
+
+        // Neither Registration.Status nor explicit status -> has_tqms_registration == false
+        let no_status = make_vehicle(
+            3,
+            json!({
+                "VehicleId": "1003",
+                "VehicleNumber": "BA-01-PA-9999",
+                "Owners": [{ "Name": "Real Owner", "SanghBranch": "Tenant A" }]
+            }),
+            Some("Tenant A"),
+        );
+        assert!(!ProjectedVehicle::from_resource(&no_status).unwrap().has_tqms_registration);
+
+        // Explicit status without Registration.Status and without real VehicleId -> false
+        let synthetic_id = make_vehicle(
+            4,
+            json!({
+                "VehicleNumber": "BA-01-PA-4444",
+                "status": "ACTIVE",
+                "Owners": [{ "Name": "Real Owner", "SanghBranch": "Tenant A" }]
+            }),
+            Some("Tenant A"),
+        );
+        assert!(!ProjectedVehicle::from_resource(&synthetic_id).unwrap().has_tqms_registration);
+
+        // UNREGISTERED / NON_REGISTERED / DEREGISTERED -> false
+        for st in ["UNREGISTERED", "NON_REGISTERED", "DEREGISTERED"] {
+            let v = make_vehicle(
+                5,
+                json!({
+                    "VehicleId": "1005",
+                    "VehicleNumber": "BA-01-PA-5555",
+                    "Registration": { "Status": st },
+                    "Owners": [{ "Name": "Real Owner", "SanghBranch": "Tenant A" }]
+                }),
+                Some("Tenant A"),
+            );
+            assert!(
+                !ProjectedVehicle::from_resource(&v).unwrap().has_tqms_registration,
+                "status {st} should set has_tqms_registration=false"
+            );
+        }
+
+        // Placeholder owner or missing/placeholder branch or empty owners -> is_placeholder_other == true
+        let others_owner = make_vehicle(
+            6,
+            json!({
+                "VehicleId": "1006",
+                "VehicleNumber": "BA-01-PA-6666",
+                "Registration": { "Status": "ACTIVE" },
+                "Owners": [{ "Name": "Others", "SanghBranch": "Tenant A" }]
+            }),
+            Some("Tenant A"),
+        );
+        assert!(ProjectedVehicle::from_resource(&others_owner).unwrap().is_placeholder_other);
+
+        let nepali_owner = make_vehicle(
+            7,
+            json!({
+                "VehicleId": "1007",
+                "VehicleNumber": "BA-01-PA-7777",
+                "Registration": { "Status": "ACTIVE" },
+                "Owners": [{ "Name": "गैर दर्ता", "SanghBranch": "Tenant A" }]
+            }),
+            Some("Tenant A"),
+        );
+        assert!(ProjectedVehicle::from_resource(&nepali_owner).unwrap().is_placeholder_other);
+
+        let empty_owners = make_vehicle(
+            8,
+            json!({
+                "VehicleId": "1008",
+                "VehicleNumber": "BA-01-PA-8888",
+                "Registration": { "Status": "ACTIVE" }
+            }),
+            Some("Tenant A"),
+        );
+        assert!(ProjectedVehicle::from_resource(&empty_owners).unwrap().is_placeholder_other);
+
+        let missing_branch = make_vehicle(
+            9,
+            json!({
+                "VehicleId": "1009",
+                "VehicleNumber": "BA-01-PA-1111",
+                "Registration": { "Status": "ACTIVE" },
+                "Owners": [{ "Name": "Real Owner" }]
+            }),
+            None,
+        );
+        assert!(ProjectedVehicle::from_resource(&missing_branch).unwrap().is_placeholder_other);
+
+        let placeholder_branch = make_vehicle(
+            10,
+            json!({
+                "VehicleId": "1010",
+                "VehicleNumber": "BA-01-PA-2222",
+                "Registration": { "Status": "ACTIVE" },
+                "Owners": [{ "Name": "Real Owner", "SanghBranch": "Other" }]
+            }),
+            Some("Other"),
+        );
+        assert!(ProjectedVehicle::from_resource(&placeholder_branch).unwrap().is_placeholder_other);
     }
 }

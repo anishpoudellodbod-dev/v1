@@ -496,10 +496,9 @@ async fn read_uncached_resource_from_db(
         } else {
             serde_json::to_value(&db_resources).unwrap_or_else(|_| serde_json::json!([]))
         };
-        let etag = crate::http_cache::json_value_etag(resource_label, &payload);
-        let resp = crate::http_cache::json_response_with_cache_control(
+        let resp = crate::http_cache::json_value_response_with_cache_control(
             req,
-            &etag,
+            resource_label,
             read_all_cache_control(resource_name),
             &payload,
         );
@@ -2634,6 +2633,39 @@ async fn write_inner(
             }
         }
     } else if resource_name == ResourceName::VehicleResource {
+        let mut explicit_owner_branches: Vec<String> = Vec::new();
+        if let Some(inner) = db_resource.inner_content.as_ref() {
+            for owners_key in ["Owners", "owners"] {
+                if let Some(arr) = inner.get(owners_key).and_then(serde_json::Value::as_array) {
+                    for owner in arr {
+                        for bk in [
+                            "SanghBranch",
+                            "sanghBranch",
+                            "sangh_branch",
+                            "SthaniyaBranch",
+                            "sthaniyaBranch",
+                        ] {
+                            if let Some(s) = owner.get(bk).and_then(serde_json::Value::as_str) {
+                                explicit_owner_branches.extend(narayani_core::split_sangh_branches(s));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(owner) = inner.get("Owner").or_else(|| inner.get("owner")) {
+                for bk in [
+                    "SanghBranch",
+                    "sanghBranch",
+                    "sangh_branch",
+                    "SthaniyaBranch",
+                    "sthaniyaBranch",
+                ] {
+                    if let Some(s) = owner.get(bk).and_then(serde_json::Value::as_str) {
+                        explicit_owner_branches.extend(narayani_core::split_sangh_branches(s));
+                    }
+                }
+            }
+        }
         let mut candidate_branches = db_resource
             .inner_content
             .as_ref()
@@ -2642,6 +2674,43 @@ async fn write_inner(
         if candidate_branches.is_empty() {
             if let Some(sb) = db_resource.sangh_branch.as_deref() {
                 candidate_branches = narayani_core::split_sangh_branches(sb);
+            }
+        }
+        if !tenant_ctx.is_unrestricted_all_branches() {
+            let conflicting_owner_only = !explicit_owner_branches.is_empty()
+                && !explicit_owner_branches
+                    .iter()
+                    .any(|b| tenant_ctx.allows_branch(Some(b)));
+            let conflicting_candidate = !candidate_branches.is_empty()
+                && !candidate_branches
+                    .iter()
+                    .any(|b| tenant_ctx.allows_branch(Some(b)));
+            if conflicting_owner_only || conflicting_candidate {
+                let req_b = if conflicting_owner_only {
+                    explicit_owner_branches.first().cloned()
+                } else {
+                    candidate_branches.first().cloned()
+                };
+                let msg = format!(
+                    "Vehicle SanghBranch ({}) conflicts with active tenant scope",
+                    req_b.as_deref().unwrap_or("")
+                );
+                let body = crate::permissions::build_tenant_denied_body(
+                    &msg,
+                    Some(crate::permissions::canonical_resource_name(resource_name)),
+                    Some(crate::permissions::action::CREATE),
+                    req_b,
+                    Vec::new(),
+                    false,
+                );
+                return (
+                    crate::permissions::forbidden_response(body),
+                    None,
+                    Some(msg),
+                    None,
+                    false,
+                    audit_required,
+                );
             }
         }
         let allowed_multi: Vec<String> = if candidate_branches.len() > 1 {
@@ -2905,6 +2974,73 @@ async fn write_inner(
             }
         }
         if resource_name == ResourceName::BillResource {
+            if let Some(ref inner) = db_resource.inner_content {
+                let bill_type = inner
+                    .get("billType")
+                    .or_else(|| inner.get("billingType"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let is_general = bill_type.eq_ignore_ascii_case("GENERAL");
+                let (cand_vid, cand_vnum) =
+                    narayani_billing::lodbod::extract_bill_vehicle_identity(inner);
+                let requested_branch = narayani_billing::lodbod::extract_bill_sangh_branch(inner)
+                    .or_else(|| {
+                        db_resource
+                            .sangh_branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+                let enforce_tenant_vehicle = !is_general
+                    && (!cand_vid.is_empty() || !cand_vnum.is_empty())
+                    && (!tenant_ctx.is_unrestricted_all_branches() || requested_branch.is_some());
+                if enforce_tenant_vehicle {
+                    crate::views::ensure_cache_buckets_loaded(
+                        &s_data,
+                        &[ResourceName::VehicleResource],
+                    )
+                    .await;
+                    let eff_branch = requested_branch
+                        .as_deref()
+                        .or_else(|| tenant_ctx.sangh_branch());
+                    let validation_failed = {
+                        let cache = s_data.cache.read().await;
+                        crate::billing_actions::resolve_and_validate_cached_vehicle_branch(
+                            &cache,
+                            &cand_vid,
+                            &cand_vnum,
+                            eff_branch,
+                        )
+                        .is_err()
+                    };
+                    if validation_failed {
+                        let branch_label = eff_branch.unwrap_or("active tenant");
+                        let veh_label = if !cand_vnum.is_empty() {
+                            cand_vnum.as_str()
+                        } else {
+                            cand_vid.as_str()
+                        };
+                        let msg = format!(
+                            "Vehicle '{veh_label}' is not registered in the active tenant vehicle list ({branch_label})"
+                        );
+                        return (
+                            HttpResponse::BadRequest().json(serde_json::json!({
+                                "success": false,
+                                "code": "VEHICLE_NOT_IN_TENANT_LIST",
+                                "error": "BRANCH_UNAVAILABLE",
+                                "message": msg,
+                            })),
+                            None,
+                            Some(msg),
+                            None,
+                            false,
+                            audit_required,
+                        );
+                    }
+                }
+            }
             crate::billing_actions::normalize_bill_payment_method_on_resource(&mut db_resource);
             crate::billing_actions::stamp_bill_creator_from_request(req, &s_data, &mut db_resource)
                 .await;
@@ -9338,6 +9474,31 @@ mod tests {
             )
             .await;
 
+        {
+            let mut cache = s_data.cache.write().await;
+            for (db_id, vid, vnum) in [(9001, 777, "BA-01-KHA-0777"), (9002, 778, "BA-01-KHA-0778")]
+            {
+                cache.write(
+                    ResourceName::VehicleResource,
+                    db_id,
+                    DatabaseResource {
+                        id: Some(db_id),
+                        resource_name: Some(ResourceName::VehicleResource),
+                        inner_content: Some(serde_json::json!({
+                            "VehicleId": vid,
+                            "VehicleNumber": vnum,
+                            "SanghBranch": tenant,
+                            "sanghBranch": tenant,
+                            "Registration": { "Status": "ACTIVE" },
+                        })),
+                        external_content: None,
+                        sangh_branch: Some(tenant.to_string()),
+                    },
+                );
+            }
+            cache.mark_fully_loaded(ResourceName::VehicleResource);
+        }
+
         let admin_tok = crate::auth::create_jwt_with_tenant_context(
             "admin@narayani.test",
             &crate::roles::Roles::Admin,
@@ -9412,6 +9573,155 @@ mod tests {
         assert_eq!(
             j_cash.inner_content.as_ref().unwrap()["paymentMethod"],
             "CASH"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_issue3_block_out_of_tenant_bill_and_conflicting_vehicle_owner_branch() {
+        use actix_web::{test as web_test, App};
+        let tenant = "Loadboard sthaniya";
+        let other_tenant = "Alpha Sangh";
+        let (s_data, _db_state) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(
+                crate::access::test_helpers::MockDbState::default(),
+            )
+            .await;
+
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                ResourceName::VehicleResource,
+                9101,
+                DatabaseResource {
+                    id: Some(9101),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 888,
+                        "VehicleNumber": "BA-02-KHA-0888",
+                        "SanghBranch": other_tenant,
+                        "Owners": [{ "Name": "Other Owner", "SanghBranch": other_tenant }],
+                        "Registration": { "Status": "ACTIVE" },
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(other_tenant.to_string()),
+                },
+            );
+            cache.mark_fully_loaded(ResourceName::VehicleResource);
+        }
+
+        let admin_tok = crate::auth::create_jwt_with_tenant_context(
+            "admin@narayani.test",
+            &crate::roles::Roles::Admin,
+            Some(1),
+            None,
+            Some(tenant.to_string()),
+            Some(tenant.to_string()),
+        )
+        .unwrap();
+
+        let app = web_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1")
+                    .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                        crate::roles::Roles::User,
+                        crate::roles::Roles::Admin,
+                    ]))
+                    .service(
+                        web::resource("/create/{resource_name}").route(web::post().to(write)),
+                    ),
+            ),
+        )
+        .await;
+
+        // 1. Out-of-tenant vehicle bill rejected with 400 VEHICLE_NOT_IN_TENANT_LIST
+        let r_bad_bill = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/create/BillResource")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(serde_json::json!({
+                    "inner_content": {
+                        "billingDate": "2026-12-18",
+                        "fiscalYear": "2083/84",
+                        "total": 1000,
+                        "sanghBranch": tenant,
+                        "vehicle": { "id": "888", "vehicleNumber": "BA-02-KHA-0888" }
+                    },
+                    "sanghBranch": tenant
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_bad_bill.status(), actix_web::http::StatusCode::BAD_REQUEST);
+        let j_bad_bill: serde_json::Value = web_test::read_body_json(r_bad_bill).await;
+        assert_eq!(j_bad_bill["code"], "VEHICLE_NOT_IN_TENANT_LIST");
+
+        // 2. Unregistered vehicle bill rejected with 400 VEHICLE_NOT_IN_TENANT_LIST
+        let r_missing_bill = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/create/BillResource")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(serde_json::json!({
+                    "inner_content": {
+                        "billingDate": "2026-12-18",
+                        "fiscalYear": "2083/84",
+                        "total": 1000,
+                        "sanghBranch": tenant,
+                        "vehicle": { "id": "999999", "vehicleNumber": "ZZ-99-XX-9999" }
+                    },
+                    "sanghBranch": tenant
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            r_missing_bill.status(),
+            actix_web::http::StatusCode::BAD_REQUEST
+        );
+
+        // 3. GENERAL bill without vehicle succeeds
+        let r_gen = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/create/BillResource")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(serde_json::json!({
+                    "inner_content": {
+                        "billType": "GENERAL",
+                        "billingDate": "2026-12-18",
+                        "fiscalYear": "2083/84",
+                        "total": 500,
+                        "customerName": "Walk-in",
+                        "sanghBranch": tenant
+                    },
+                    "sanghBranch": tenant
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_gen.status(), actix_web::http::StatusCode::OK);
+
+        // 4. VehicleResource with conflicting Owners[*].SanghBranch is rejected (403) even when top-level matches or is missing
+        let r_conflict_veh = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/api/v1/create/VehicleResource")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(serde_json::json!({
+                    "inner_content": {
+                        "VehicleId": 889,
+                        "VehicleNumber": "BA-02-KHA-0889",
+                        "Owners": [{ "Name": "Other Owner", "SanghBranch": other_tenant }],
+                        "Registration": { "Status": "ACTIVE" }
+                    }
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            r_conflict_veh.status(),
+            actix_web::http::StatusCode::FORBIDDEN
         );
     }
 }

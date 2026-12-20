@@ -337,13 +337,19 @@ fn resolve_report_caller(
 
 fn export_result_to_response(res: Result<ExportOutput, ExportError>) -> HttpResponse {
     match res {
-        Ok(out) => HttpResponse::Ok()
-            .insert_header((header::CONTENT_TYPE, out.content_type))
-            .insert_header((
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}\"", out.filename),
-            ))
-            .body(out.bytes),
+        Ok(out) => {
+            let mut builder = HttpResponse::Ok();
+            builder
+                .insert_header((header::CONTENT_TYPE, out.content_type))
+                .insert_header((
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{}\"", out.filename),
+                ));
+            if out.filename.ends_with(".xlsx") || out.filename.ends_with(".pdf") {
+                builder.insert_header((header::CONTENT_ENCODING, "identity"));
+            }
+            builder.body(out.bytes)
+        }
         Err(ExportError::PdfNotImplemented) => HttpResponse::NotImplemented().json(
             serde_json::json!({
                 "success": false,
@@ -429,7 +435,7 @@ pub async fn get_filter_options_handler(
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-    let etag_tag = format!("reports/filter-options/v3|{tenant_ctx:?}");
+    let etag_tag = format!("reports/filter-options/v4|{tenant_ctx:?}");
     let etag = report_etag(&cache, &caller, &etag_tag, &req);
     let instance_id = cache.instance_id();
     if crate::http_cache::if_none_match_matches(&req, &etag) {
@@ -555,7 +561,7 @@ pub async fn get_fee_head_wise_handler(
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
     let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-    let etag = report_etag(&cache, &caller, "reports/fee-head-wise/v3", &req);
+    let etag = report_etag(&cache, &caller, "reports/fee-head-wise/v4", &req);
     let instance_id = cache.instance_id();
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
@@ -760,10 +766,7 @@ async fn run_mahasang_with_active_context<T>(
         .filter(|s| !s.is_empty())
         .is_none_or(|s| s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("paid"));
 
-    let active_buckets = if status_allows_active_scope
-        && !explicit_all_fy
-        && !(filter_req.fiscal_year.is_none() && has_explicit_dates)
-    {
+    let active_buckets = if status_allows_active_scope && !explicit_all_fy && !has_explicit_dates {
         let dash_query = crate::dashboard_statistics::DashboardQuery {
             fiscal_year: filter_req.fiscal_year.clone(),
             ..Default::default()
@@ -829,7 +832,7 @@ pub async fn post_mahasang_handler(
         let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
         let body_json = serde_json::to_string(&filter_req).unwrap_or_default();
         let body_etag = crate::http_cache::make_etag(&[
-            "reports/mahasang/post/v3",
+            "reports/mahasang/post/v4",
             tenant_ctx.sangh_branch().unwrap_or(""),
             &body_json,
         ]);
@@ -877,7 +880,7 @@ pub async fn get_mahasang_handler(
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
         let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-        let etag_tag = format!("reports/mahasang/v4|{tenant_ctx:?}");
+        let etag_tag = format!("reports/mahasang/v5|{tenant_ctx:?}");
         let etag = report_etag(&cache, &caller, &etag_tag, &req);
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(

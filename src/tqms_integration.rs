@@ -843,9 +843,19 @@ fn search_cache_vehicles_with_id_lookup_scoped(
                     let Some(exact_vid) = extract_vehicle_id_str(inner) else {
                         continue;
                     };
-                    if !target_vehicle_ids.contains(&exact_vid)
-                        || !vehicle_matches_non_number_filters(inner, params)
-                    {
+                    let status_missing = inner
+                        .pointer("/Registration/Status")
+                        .or_else(|| inner.get("status"))
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty());
+                    let paired_filter_ok = if status_missing && params.status.is_some() {
+                        let mut p_no_status = params.clone();
+                        p_no_status.status = None;
+                        vehicle_matches_non_number_filters(inner, &p_no_status)
+                    } else {
+                        vehicle_matches_non_number_filters(inner, params)
+                    };
+                    if !target_vehicle_ids.contains(&exact_vid) || !paired_filter_ok {
                         continue;
                     }
                     if let Some(cid) = res.id {
@@ -922,9 +932,19 @@ fn search_cache_vehicles_with_id_lookup_scoped(
                 let Some(vid) = extract_vehicle_id_str(inner) else {
                     continue;
                 };
-                if !target_vehicle_ids.contains(&vid)
-                    || !vehicle_matches_non_number_filters(inner, params)
-                {
+                let status_missing = inner
+                    .pointer("/Registration/Status")
+                    .or_else(|| inner.get("status"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty());
+                let paired_filter_ok = if status_missing && params.status.is_some() {
+                    let mut p_no_status = params.clone();
+                    p_no_status.status = None;
+                    vehicle_matches_non_number_filters(inner, &p_no_status)
+                } else {
+                    vehicle_matches_non_number_filters(inner, params)
+                };
+                if !target_vehicle_ids.contains(&vid) || !paired_filter_ok {
                     continue;
                 }
                 if let Some(cid) = res.id {
@@ -1176,9 +1196,28 @@ fn is_vehicle_protected_for_sync(
     false
 }
 
+fn json_eq_ignoring_synced_at(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(ma), Value::Object(mb)) => {
+            let count_a = ma.keys().filter(|k| k.as_str() != "syncedAt").count();
+            let count_b = mb.keys().filter(|k| k.as_str() != "syncedAt").count();
+            if count_a != count_b {
+                return false;
+            }
+            ma.iter().all(|(k, va)| {
+                if k == "syncedAt" {
+                    return true;
+                }
+                mb.get(k).is_some_and(|vb| va == vb)
+            })
+        }
+        _ => a == b,
+    }
+}
+
 fn tqms_snapshot_meaningfully_changed(existing_inner: &Value, tqms_clean: &Value) -> bool {
     if let Some(prev_snap) = existing_inner.get("tqmsSnapshot") {
-        prev_snap != tqms_clean
+        !json_eq_ignoring_synced_at(prev_snap, tqms_clean)
     } else {
         has_vehicle_number_changed(existing_inner, tqms_clean)
             || !crate::vehicle_reconciliation::compare_profiles(
@@ -1332,10 +1371,6 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
                                 &billed_plates,
                             );
                             if is_protected {
-                                let tqms_plate_changed = existing_inner
-                                    .get("tqmsSnapshot")
-                                    .map(|prev_snap| has_vehicle_number_changed(prev_snap, &raw_snapshot))
-                                    .unwrap_or_else(|| has_vehicle_number_changed(existing_inner, &raw_snapshot));
                                 if tqms_snapshot_meaningfully_changed(existing_inner, &raw_snapshot) {
                                     let updated_inner = crate::vehicle_reconciliation::apply_tqms_snapshot_only(
                                         existing_inner,
@@ -1346,7 +1381,9 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
                                         existing_inner.clone(),
                                         updated_inner,
                                         true,
-                                        tqms_plate_changed,
+                                        // Never emit a bogus Sync history node carrying the old plate
+                                        // when only updating tqmsSnapshot on a protected vehicle.
+                                        false,
                                     ));
                                 }
                             } else {
@@ -1482,10 +1519,6 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
                     &billed_plates_db,
                 );
                 if is_protected {
-                    let tqms_plate_changed = existing_inner
-                        .get("tqmsSnapshot")
-                        .map(|prev_snap| has_vehicle_number_changed(prev_snap, &raw_snapshot))
-                        .unwrap_or_else(|| has_vehicle_number_changed(&existing_inner, &raw_snapshot));
                     if tqms_snapshot_meaningfully_changed(&existing_inner, &raw_snapshot) {
                         let updated_inner = crate::vehicle_reconciliation::apply_tqms_snapshot_only(
                             &existing_inner,
@@ -1497,19 +1530,6 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
                                 .db
                                 .update_resource(VehicleResource, db_id, &existing_db_res)
                                 .await;
-                        }
-                        if tqms_plate_changed {
-                            let _ = crate::vehicle_history::record_vehicle_change(
-                                s_data,
-                                crate::vehicle_history::VehicleChangeType::Sync,
-                                existing_db_res.id,
-                                Some(&existing_inner),
-                                Some(&updated_inner),
-                                Some("tqms_sync".to_string()),
-                                Some("Updated TQMS snapshot without overwriting confirmed billing profile".to_string()),
-                                None,
-                            )
-                            .await;
                         }
                     }
                 } else {
@@ -2434,6 +2454,173 @@ fn scope_vehicle_sangh_branches_for_tenant(
     }
 }
 
+fn find_tenant_cached_sangh_branch(
+    cache: &crate::cache::Cache,
+    item: &Value,
+    tenant: &narayani_core::TenantContext,
+) -> Option<String> {
+    if tenant.is_unrestricted_all_branches() {
+        return None;
+    }
+    let derived = cache.derived();
+    let vri = &derived.vehicle_read_index;
+    let fallback_tenant_branch = || {
+        tenant
+            .sangh_branch()
+            .and_then(narayani_core::primary_sangh_branch)
+    };
+    let check_slots = |slots: &[usize]| -> Option<String> {
+        for &slot in slots {
+            if let Some(pv) = vri.vehicles.get(slot) {
+                if !pv.is_merged && vri.allows_vehicle(pv, tenant) {
+                    let sb = pv.sangh_branch.trim();
+                    if !sb.is_empty() {
+                        return Some(sb.to_string());
+                    }
+                    if let Some(tb) = fallback_tenant_branch() {
+                        return Some(tb);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    if vri.built {
+        if let Some(vid) = extract_vehicle_id_str(item) {
+            let vid_lower = vid.to_ascii_lowercase();
+            if let Some(slots) = vri.by_vehicle_id.get(&vid_lower) {
+                if let Some(b) = check_slots(slots) {
+                    return Some(b);
+                }
+            }
+        }
+        if let Some(uid) = item
+            .get("vehicleUid")
+            .or_else(|| item.get("vehicle_uid"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let uid_lower = uid.to_ascii_lowercase();
+            if let Some(slots) = vri.by_uid.get(uid).or_else(|| vri.by_uid.get(&uid_lower)) {
+                if let Some(b) = check_slots(slots) {
+                    return Some(b);
+                }
+            }
+        }
+        let norm = extract_vehicle_norm_num(item);
+        if !norm.is_empty() {
+            let norm_lower = norm.to_ascii_lowercase();
+            let norm_alnum = narayani_core::normalize_vehicle_search(&norm);
+            for key in [norm.as_str(), norm_lower.as_str(), norm_alnum.as_str()] {
+                if let Some(slots) = vri
+                    .by_plate_norm
+                    .get(key)
+                    .or_else(|| vri.by_plate_alnum.get(key))
+                {
+                    if let Some(b) = check_slots(slots) {
+                        return Some(b);
+                    }
+                }
+            }
+        }
+        if let Some(canon) = extract_canonical_norm_num(item) {
+            let canon_lower = canon.to_ascii_lowercase();
+            let canon_alnum = narayani_core::normalize_vehicle_search(&canon);
+            for key in [canon.as_str(), canon_lower.as_str(), canon_alnum.as_str()] {
+                if let Some(slots) = vri
+                    .by_plate_norm
+                    .get(key)
+                    .or_else(|| vri.by_plate_alnum.get(key))
+                {
+                    if let Some(b) = check_slots(slots) {
+                        return Some(b);
+                    }
+                }
+            }
+        }
+    } else if let Ok(vehicles) = cache.read_all_scoped(VehicleResource, tenant) {
+        let vid = extract_vehicle_id_str(item);
+        let norm = extract_vehicle_norm_num(item);
+        let canon = extract_canonical_norm_num(item);
+        for res in vehicles {
+            let Some(inner) = res.inner_content.as_ref() else {
+                continue;
+            };
+            if crate::vehicle_reconciliation::is_merged_vehicle(inner) {
+                continue;
+            }
+            let vid_match = vid
+                .as_deref()
+                .is_some_and(|v| extract_vehicle_id_str(inner).as_deref() == Some(v));
+            let plate_match = (!norm.is_empty() && extract_vehicle_norm_num(inner) == norm)
+                || (canon.is_some() && extract_canonical_norm_num(inner) == canon);
+            if vid_match || plate_match {
+                return res
+                    .sangh_branch
+                    .clone()
+                    .or_else(|| narayani_core::extract_sangh_branch_from_resource(res))
+                    .or_else(fallback_tenant_branch);
+            }
+        }
+    }
+
+    // Also match via tenant-scoped VehicleHistoryResource chain (handles plate rename A -> B)
+    let raw_plate = extract_raw_vehicle_num(item).unwrap_or("");
+    if !raw_plate.trim().is_empty() {
+        let hist_idx = derived.history_search_for_tenant(tenant);
+        let exp = hist_idx.expand_query(raw_plate);
+        let has_exp_matches = !exp.matched_db_ids.is_empty()
+            || !exp.matched_vehicle_ids.is_empty()
+            || !exp.matched_vehicle_uids.is_empty()
+            || !exp.matched_norm_numbers.is_empty()
+            || !exp.matched_canonical_norms.is_empty();
+        if has_exp_matches {
+            if vri.built {
+                for &slot in vri.indices_for_tenant(tenant).iter() {
+                    if let Some(pv) = vri.vehicles.get(slot) {
+                        if !pv.is_merged && pv.matches_expansion(&exp) {
+                            let sb = pv.sangh_branch.trim();
+                            return if !sb.is_empty() {
+                                Some(sb.to_string())
+                            } else {
+                                fallback_tenant_branch()
+                            };
+                        }
+                    }
+                }
+            } else if let Ok(vehicles) = cache.read_all_scoped(VehicleResource, tenant) {
+                for res in vehicles {
+                    if let Some(inner) = res.inner_content.as_ref() {
+                        if !crate::vehicle_reconciliation::is_merged_vehicle(inner)
+                            && exp.matches_vehicle_inner(res.id, inner)
+                        {
+                            return res
+                                .sangh_branch
+                                .clone()
+                                .or_else(|| narayani_core::extract_sangh_branch_from_resource(res))
+                                .or_else(fallback_tenant_branch);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn tqms_item_belongs_to_tenant(
+    cache: &crate::cache::Cache,
+    item: &Value,
+    tenant: &narayani_core::TenantContext,
+) -> bool {
+    tenant.is_unrestricted_all_branches()
+        || tenant.allows_value(item)
+        || find_tenant_cached_sangh_branch(cache, item, tenant).is_some()
+}
+
 fn merge_and_annotate_vehicle_results_scoped(
     cache: &crate::cache::Cache,
     params: &VehicleSearchParameters,
@@ -2458,7 +2645,7 @@ fn merge_and_annotate_vehicle_results_scoped(
 
     if let Some(ctx) = tenant {
         if !ctx.is_unrestricted_all_branches() {
-            tqms_items.retain(|item| ctx.allows_value(item));
+            tqms_items.retain(|item| tqms_item_belongs_to_tenant(cache, item, ctx));
         }
     }
 
@@ -2708,8 +2895,35 @@ fn merge_and_annotate_vehicle_results_scoped(
             .or_else(|| canon_opt.as_ref().and_then(|c| tqms_type_id_by_norm.get(c)));
         annotate_vehicle_type_and_category(&mut item, &type_lookups, peer_tid);
 
+        let matched_tenant_branch = tenant.and_then(|ctx| {
+            if ctx.is_unrestricted_all_branches() {
+                None
+            } else {
+                find_tenant_cached_sangh_branch(cache, &item, ctx)
+            }
+        });
         if let Some(ctx) = tenant {
             scope_vehicle_sangh_branches_for_tenant(&mut item, ctx);
+        }
+        if let Some(ctx) = tenant {
+            if !ctx.is_unrestricted_all_branches() {
+                let has_top_branch = item
+                    .get("sanghBranch")
+                    .or_else(|| item.get("SanghBranch"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_top_branch {
+                    let fallback_branch = matched_tenant_branch.or_else(|| {
+                        ctx.sangh_branch()
+                            .and_then(narayani_core::primary_sangh_branch)
+                    });
+                    if let (Some(branch), Value::Object(ref mut map)) = (fallback_branch, &mut item)
+                    {
+                        map.insert("SanghBranch".to_string(), Value::String(branch.clone()));
+                        map.insert("sanghBranch".to_string(), Value::String(branch));
+                    }
+                }
+            }
         }
 
         let is_confirmed_or_billed = has_valid_bill
@@ -2796,10 +3010,10 @@ fn merge_and_annotate_vehicle_results_scoped(
     let dedup_cache_results = |items: Vec<Value>| -> Vec<Value> {
         let score = |item: &Value| {
             (
-                item.get("is_in_tqms").and_then(Value::as_bool).unwrap_or(false),
                 item.get("has_valid_bill")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                item.get("is_in_tqms").and_then(Value::as_bool).unwrap_or(false),
                 item.get("valid_bill_count")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
@@ -2877,8 +3091,35 @@ fn merge_and_annotate_vehicle_results_scoped(
             .or_else(|| canon_opt.as_ref().and_then(|c| cache_type_id_by_norm.get(c)));
         annotate_vehicle_type_and_category(&mut item, &type_lookups, peer_tid);
 
+        let matched_tenant_branch = tenant.and_then(|ctx| {
+            if ctx.is_unrestricted_all_branches() {
+                None
+            } else {
+                find_tenant_cached_sangh_branch(cache, &item, ctx)
+            }
+        });
         if let Some(ctx) = tenant {
             scope_vehicle_sangh_branches_for_tenant(&mut item, ctx);
+        }
+        if let Some(ctx) = tenant {
+            if !ctx.is_unrestricted_all_branches() {
+                let has_top_branch = item
+                    .get("sanghBranch")
+                    .or_else(|| item.get("SanghBranch"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_top_branch {
+                    let fallback_branch = matched_tenant_branch.or_else(|| {
+                        ctx.sangh_branch()
+                            .and_then(narayani_core::primary_sangh_branch)
+                    });
+                    if let (Some(branch), Value::Object(ref mut map)) = (fallback_branch, &mut item)
+                    {
+                        map.insert("SanghBranch".to_string(), Value::String(branch.clone()));
+                        map.insert("sanghBranch".to_string(), Value::String(branch));
+                    }
+                }
+            }
         }
 
         let peer_cache = vid_opt
@@ -2886,42 +3127,73 @@ fn merge_and_annotate_vehicle_results_scoped(
             .and_then(|vid| cache_peer_by_vid.get(vid))
             .or_else(|| cache_peer_by_norm.get(&norm))
             .or_else(|| canon_opt.as_ref().and_then(|c| cache_peer_by_norm.get(c)));
-        let (matched_cache_id, matched_uid, tqms_hint) = if let Some((cid, c_item)) = peer_cache {
-            let synthetic_res = DatabaseResource {
-                id: *cid,
-                resource_name: Some(VehicleResource),
-                inner_content: Some(c_item.clone()),
-                external_content: None,
-                sangh_branch: c_item
-                    .get("sanghBranch")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            };
-            let uid = crate::vehicle_reconciliation::extract_or_derive_vehicle_uid(&synthetic_res, None);
-            let confirmed_prof = crate::vehicle_reconciliation::extract_confirmed_profile(c_item);
-            let hint = if !crate::vehicle_reconciliation::compare_profiles(&confirmed_prof, &item)
-                .diffs
-                .is_empty()
-            {
-                "DIFF_DETECTED"
+        let (matched_cache_id, matched_uid, tqms_hint, confirmed_plate_diff) =
+            if let Some((cid, c_item)) = peer_cache {
+                let synthetic_res = DatabaseResource {
+                    id: *cid,
+                    resource_name: Some(VehicleResource),
+                    inner_content: Some(c_item.clone()),
+                    external_content: None,
+                    sangh_branch: c_item
+                        .get("sanghBranch")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                };
+                let uid =
+                    crate::vehicle_reconciliation::extract_or_derive_vehicle_uid(&synthetic_res, None);
+                let confirmed_prof =
+                    crate::vehicle_reconciliation::extract_confirmed_profile(c_item);
+                let confirmed_plate = extract_raw_vehicle_num(&confirmed_prof)
+                    .or_else(|| extract_raw_vehicle_num(c_item))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let live_plate = extract_raw_vehicle_num(&item)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let plate_diff = match (confirmed_plate, live_plate) {
+                    (Some(cp), Some(lp)) if !is_same_canonical_or_normalized_plate(&cp, lp) => {
+                        Some(cp)
+                    }
+                    _ => None,
+                };
+                let hint = if plate_diff.is_some()
+                    || !crate::vehicle_reconciliation::compare_profiles(&confirmed_prof, &item)
+                        .diffs
+                        .is_empty()
+                {
+                    "DIFF_DETECTED"
+                } else {
+                    "MATCHED"
+                };
+                (*cid, Some(uid), hint, plate_diff)
+            } else if in_billing {
+                (None, None, "MATCHED", None)
             } else {
-                "MATCHED"
+                (None, None, "NEW", None)
             };
-            (*cid, Some(uid), hint)
-        } else if in_billing {
-            (None, None, "MATCHED")
-        } else {
-            (None, None, "NEW")
-        };
 
-        crate::vehicle_history::apply_latest_vehicle_number_to_vehicle_value(
-            &mut item,
-            None,
-            false,
-            &latest_plate_index,
-        );
-
+        // Preserve live TQMS plate (e.g. updated VehicleNumber) instead of overwriting it
+        // with a stale VehicleHistory/confirmed plate; expose confirmedVehicleNumber on diff.
+        let raw_live_plate_opt = extract_raw_vehicle_num(&item)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if let Value::Object(ref mut map) = item {
+            if let Some(raw_live_plate) = raw_live_plate_opt {
+                let norm_display = narayani_core::normalize_vehicle_number(&raw_live_plate)
+                    .unwrap_or_else(|| raw_live_plate.clone());
+                map.insert("VehicleNumber".to_string(), Value::String(raw_live_plate));
+                map.insert(
+                    "NormalizedVehicleNumber".to_string(),
+                    Value::String(norm_display),
+                );
+            }
+            if let Some(cp) = confirmed_plate_diff {
+                map.insert("confirmedVehicleNumber".to_string(), Value::String(cp.clone()));
+                map.entry("previousVehicleNumber".to_string())
+                    .or_insert_with(|| Value::String(cp));
+            }
             map.insert("reconciliationHint".to_string(), Value::String(tqms_hint.to_string()));
             if let Some(cid) = matched_cache_id {
                 map.insert("matchedCacheId".to_string(), Value::Number(cid.into()));
@@ -2999,31 +3271,13 @@ pub async fn search_vehicles(
         });
     }
 
-    let tqms_result = s_data.tqms_client.search_vehicles(params.clone()).await;
-    match tqms_result {
-        Ok(ref val) => {
-            let tqms_items = extract_tqms_vehicle_items(val);
-            ensure_tqms_vehicles_in_cache_and_db(&s_data, &tqms_items).await;
-        }
-        Err(ref err) => {
-            let msg = format!("{err:#}");
-            if msg.contains("TQMS_BASE_URL") {
-                static LOGGED_MISSING_TQMS_URL: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !LOGGED_MISSING_TQMS_URL.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!("[TQMS] search_vehicles failed: {msg}");
-                }
-            } else {
-                eprintln!("[TQMS] search_vehicles failed: {msg}");
-            }
-        }
-    }
-
+    // Cold-load BillResource, VehicleHistoryResource, and VehicleCategoryResource BEFORE
+    // running ensure_tqms_vehicles_in_cache_and_db so billed/confirmed vehicles are protected.
     let cold_tables: Vec<crate::resource::ResourceName> = {
         let cache_r = s_data.cache.read().await;
         [
-            crate::resource::ResourceName::VehicleHistoryResource,
             crate::resource::ResourceName::BillResource,
+            crate::resource::ResourceName::VehicleHistoryResource,
             crate::resource::ResourceName::VehicleCategoryResource,
         ]
         .into_iter()
@@ -3042,6 +3296,59 @@ pub async fn search_vehicles(
                 }
             }
             cache_w.mark_fully_loaded(res_name);
+        }
+    }
+
+    // Live TQMS may label the same tenant vehicles with a different branch display name
+    // (e.g. "Narayani Sangh Hetauda" vs "lodbod-sthaniya"). Query TQMS without forcing
+    // the local slug on plate searches, and retry once without sanghBranch on empty owner
+    // searches; then strictly filter results against tenant_ctx + cached tenant vehicles.
+    let mut tqms_query_params = params.clone();
+    let has_vehicle_number = tqms_query_params
+        .vehicle_number
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_owner_name = tqms_query_params
+        .owner_name
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let had_branch_filter = tqms_query_params.sangh_branch.is_some();
+    if had_branch_filter && has_vehicle_number {
+        tqms_query_params.sangh_branch = None;
+    }
+
+    let mut tqms_result = s_data.tqms_client.search_vehicles(tqms_query_params).await;
+    if had_branch_filter && !has_vehicle_number && has_owner_name {
+        let is_empty_ok = tqms_result
+            .as_ref()
+            .is_ok_and(|val| extract_tqms_vehicle_items(val).is_empty());
+        if is_empty_ok {
+            let mut retry_params = params.clone();
+            retry_params.sangh_branch = None;
+            tqms_result = s_data.tqms_client.search_vehicles(retry_params).await;
+        }
+    }
+
+    match tqms_result {
+        Ok(ref val) => {
+            let mut tqms_items = extract_tqms_vehicle_items(val);
+            if !tenant_ctx.is_unrestricted_all_branches() && !tqms_items.is_empty() {
+                let cache_r = s_data.cache.read().await;
+                tqms_items.retain(|item| tqms_item_belongs_to_tenant(&cache_r, item, &tenant_ctx));
+            }
+            ensure_tqms_vehicles_in_cache_and_db(&s_data, &tqms_items).await;
+        }
+        Err(ref err) => {
+            let msg = format!("{err:#}");
+            if msg.contains("TQMS_BASE_URL") {
+                static LOGGED_MISSING_TQMS_URL: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_MISSING_TQMS_URL.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[TQMS] search_vehicles failed: {msg}");
+                }
+            } else {
+                eprintln!("[TQMS] search_vehicles failed: {msg}");
+            }
         }
     }
 
@@ -4894,11 +5201,9 @@ pub async fn get_vehicle_details(
                 .map(|e| e.payload.clone())
         };
         if let Some(res) = cached {
-            let etag =
-                crate::http_cache::json_value_etag(&format!("tqms/details/{}/{}", k.1, k.2), &res);
-            return crate::http_cache::json_response_with_cache_control(
+            return crate::http_cache::json_value_response_with_cache_control(
                 &req,
-                &etag,
+                &format!("tqms/details/{}/{}", k.1, k.2),
                 "private, max-age=60",
                 &res,
             );
@@ -4947,11 +5252,9 @@ pub async fn get_vehicle_details(
                 .await;
             }
 
-            let etag =
-                crate::http_cache::json_value_etag(&format!("tqms/details/{normalized}"), &res);
-            crate::http_cache::json_response_with_cache_control(
+            crate::http_cache::json_value_response_with_cache_control(
                 &req,
-                &etag,
+                &format!("tqms/details/{normalized}"),
                 "private, max-age=60",
                 &res,
             )
@@ -4986,13 +5289,9 @@ pub async fn get_vehicle_documents(
                 .map(|e| e.payload.clone())
         };
         if let Some(res) = cached {
-            let etag = crate::http_cache::json_value_etag(
-                &format!("tqms/documents/{}/{}", k.1, k.2),
-                &res,
-            );
-            return crate::http_cache::json_response_with_cache_control(
+            return crate::http_cache::json_value_response_with_cache_control(
                 &req,
-                &etag,
+                &format!("tqms/documents/{}/{}", k.1, k.2),
                 "private, max-age=60",
                 &res,
             );
@@ -5062,11 +5361,9 @@ pub async fn get_vehicle_documents(
                 }
             }
 
-            let etag =
-                crate::http_cache::json_value_etag(&format!("tqms/documents/{normalized}"), &res);
-            crate::http_cache::json_response_with_cache_control(
+            crate::http_cache::json_value_response_with_cache_control(
                 &req,
-                &etag,
+                &format!("tqms/documents/{normalized}"),
                 "private, max-age=60",
                 &res,
             )
@@ -8580,7 +8877,9 @@ mod tests {
             assert_eq!(cache_items.len(), 1, "query={q}");
             assert_eq!(cache_items[0]["VehicleNumber"], "Province-3-01-KHA-1000");
             assert_eq!(tqms_items.len(), 1, "query={q}");
-            assert_eq!(tqms_items[0]["VehicleNumber"], "Province-3-01-KHA-1000");
+            // Issue 6: live TQMS plate is preserved instead of overwritten by stale history plate.
+            assert_eq!(tqms_items[0]["VehicleNumber"], "OLD-TQMS-100");
+            assert_eq!(tqms_items[0]["reconciliationHint"], "MATCHED");
         }
 
         // Stored VehicleResource in cache remains unmutated
@@ -9443,5 +9742,242 @@ mod tests {
         assert_eq!(get_all_resp.status(), StatusCode::OK);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue6_live_tqms_plate_preserved_and_synced_at_ignored() {
+        let prev = json!({
+            "VehicleId": 774322,
+            "VehicleNumber": "State-2-I-KK-4322",
+            "syncedAt": "2026-12-01T00:00:00Z"
+        });
+        let fresh = json!({
+            "VehicleId": 774322,
+            "VehicleNumber": "State-2-I-KK-4322",
+            "syncedAt": "2026-12-20T09:00:00Z"
+        });
+        let existing_with_snap = json!({
+            "VehicleId": 774322,
+            "VehicleNumber": "NA-1-KA-4322",
+            "tqmsSnapshot": prev
+        });
+        assert!(
+            !tqms_snapshot_meaningfully_changed(&existing_with_snap, &fresh),
+            "volatile syncedAt difference alone must not trigger snapshot rewrite"
+        );
+
+        let (s_data, _db_state) =
+            create_mock_server_data_with_db(Vec::new(), Cache::default()).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                VehicleResource,
+                9101,
+                DatabaseResource {
+                    id: Some(9101),
+                    resource_name: Some(VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 774322,
+                        "VehicleNumber": "NA-1-KA-4322",
+                        "NormalizedVehicleNumber": "NA-1-KA-4322",
+                        "SanghBranch": "TestBranch",
+                        "sanghBranch": "TestBranch",
+                        "Registration": { "Status": "ACTIVE" },
+                        "confirmedProfile": {
+                            "VehicleId": 774322,
+                            "VehicleNumber": "NA-1-KA-4322"
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("TestBranch".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillResource,
+                9201,
+                DatabaseResource {
+                    id: Some(9201),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 774322,
+                        "VehicleNumber": "NA-1-KA-4322",
+                        "sanghBranch": "TestBranch",
+                        "status": "PAID",
+                        "totalAmount": 1200
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("TestBranch".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleHistoryResource,
+                9301,
+                DatabaseResource {
+                    id: Some(9301),
+                    resource_name: Some(ResourceName::VehicleHistoryResource),
+                    inner_content: Some(json!({
+                        "vehicleId": 774322,
+                        "vehicleDbId": 9101,
+                        "oldVehicleNumber": "OLD-4322",
+                        "newVehicleNumber": "NA-1-KA-4322",
+                        "changeType": "VEHICLE_NUMBER_CHANGE",
+                        "sanghBranch": "TestBranch",
+                        "createdAt": "2026-12-10T00:00:00Z"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("TestBranch".to_string()),
+                },
+            );
+            cache.mark_fully_loaded(VehicleResource);
+            cache.mark_fully_loaded(ResourceName::BillResource);
+            cache.mark_fully_loaded(ResourceName::VehicleHistoryResource);
+        }
+
+        let live_tqms = json!({
+            "Code": 200,
+            "Data": {
+                "Data": [{
+                    "VehicleId": 774322,
+                    "VehicleNumber": "State-2-I-KK-4322",
+                    "SanghBranch": "TestBranch",
+                    "Registration": { "Status": "ACTIVE" }
+                }]
+            }
+        });
+        let params = VehicleSearchParameters {
+            page: None,
+            page_size: None,
+            vehicle_number: Some("State-2-I-KK-4322".to_string()),
+            owner_name: None,
+            sangh_branch: None,
+            status: None,
+        };
+        let cache = s_data.cache.read().await;
+        let tenant = narayani_core::TenantContext::Tenant("TestBranch".to_string());
+        let merged = merge_and_annotate_vehicle_results_scoped(&cache, &params, Ok(live_tqms), Some(&tenant))
+            .expect("merge succeeds");
+        let tqms_arr = merged["Data"]["tqms_results"].as_array().expect("tqms_results");
+        assert_eq!(tqms_arr.len(), 1);
+        assert_eq!(tqms_arr[0]["VehicleNumber"], "State-2-I-KK-4322");
+        assert_eq!(tqms_arr[0]["confirmedVehicleNumber"], "NA-1-KA-4322");
+        assert_eq!(tqms_arr[0]["reconciliationHint"], "DIFF_DETECTED");
+
+        let cache_arr = merged["Data"]["cache_results"].as_array().expect("cache_results");
+        assert_eq!(cache_arr.len(), 1);
+        assert_eq!(cache_arr[0]["VehicleNumber"], "NA-1-KA-4322");
+    }
+
+    #[tokio::test]
+    async fn test_tqms_search_matches_cached_tenant_vehicle_with_different_tqms_branch_and_blocks_foreign() {
+        let (s_data, _db_state) =
+            create_mock_server_data_with_db(Vec::new(), Cache::default()).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.write(
+                VehicleResource,
+                3064,
+                DatabaseResource {
+                    id: Some(3064),
+                    resource_name: Some(VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 3064,
+                        "VehicleNumber": "NA-8-KHA-2100",
+                        "NormalizedVehicleNumber": "NA-8-KHA-2100",
+                        "SanghBranch": "lodbod-sthaniya",
+                        "sanghBranch": "lodbod-sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Shree Sampurna", "SanghBranch": "lodbod-sthaniya" }],
+                        "confirmedProfile": {
+                            "VehicleId": 3064,
+                            "VehicleNumber": "NA-8-KHA-2100"
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("lodbod-sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                VehicleResource,
+                9102,
+                DatabaseResource {
+                    id: Some(9102),
+                    resource_name: Some(VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 775500,
+                        "VehicleNumber": "OLD-5500",
+                        "NormalizedVehicleNumber": "OLD-5500",
+                        "SanghBranch": "lodbod-sthaniya",
+                        "sanghBranch": "lodbod-sthaniya",
+                        "Registration": { "Status": "ACTIVE" },
+                        "confirmedProfile": {
+                            "VehicleId": 775500,
+                            "VehicleNumber": "OLD-5500"
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("lodbod-sthaniya".to_string()),
+                },
+            );
+            cache.mark_fully_loaded(VehicleResource);
+            cache.mark_fully_loaded(ResourceName::BillResource);
+            cache.mark_fully_loaded(ResourceName::VehicleHistoryResource);
+        }
+
+        let live_tqms = json!({
+            "Code": 200,
+            "Data": {
+                "Data": [
+                    {
+                        "VehicleId": 3064,
+                        "VehicleNumber": "NA-8-KHA-2100",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Shree Sampurna", "SanghBranch": "Narayani Sangh Hetauda" }]
+                    },
+                    {
+                        "VehicleId": 775500,
+                        "VehicleNumber": "NEW-5500",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Renamed Owner", "SanghBranch": "Narayani Sangh Hetauda" }]
+                    },
+                    {
+                        "VehicleId": 39521,
+                        "VehicleNumber": "State-1-F-EI-4322",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Foreign Owner", "SanghBranch": "Other Sangh" }]
+                    }
+                ]
+            }
+        });
+        let params = VehicleSearchParameters {
+            page: None,
+            page_size: None,
+            vehicle_number: Some("2100".to_string()),
+            owner_name: None,
+            sangh_branch: Some("lodbod-sthaniya".to_string()),
+            status: None,
+        };
+        let cache = s_data.cache.read().await;
+        let tenant = narayani_core::TenantContext::Tenant("lodbod-sthaniya".to_string());
+        let merged =
+            merge_and_annotate_vehicle_results_scoped(&cache, &params, Ok(live_tqms), Some(&tenant))
+                .expect("merge succeeds");
+        let tqms_arr = merged["Data"]["tqms_results"].as_array().expect("tqms_results");
+        assert_eq!(tqms_arr.len(), 2, "must include cached tenant matches and exclude foreign");
+        assert_eq!(tqms_arr[0]["VehicleId"], 3064);
+        assert_eq!(tqms_arr[0]["VehicleNumber"], "NA-8-KHA-2100");
+        assert_eq!(tqms_arr[0]["sanghBranch"], "lodbod-sthaniya");
+        assert!(
+            tqms_arr[0].get("confirmedVehicleNumber").is_none(),
+            "same plate must not report a plate diff"
+        );
+        assert_eq!(tqms_arr[1]["VehicleId"], 775500);
+        assert_eq!(tqms_arr[1]["VehicleNumber"], "NEW-5500");
+        assert_eq!(tqms_arr[1]["confirmedVehicleNumber"], "OLD-5500");
+        assert_eq!(tqms_arr[1]["sanghBranch"], "lodbod-sthaniya");
+        assert_eq!(tqms_arr[1]["reconciliationHint"], "DIFF_DETECTED");
+        assert!(
+            !tqms_arr.iter().any(|v| v["VehicleId"] == 39521),
+            "foreign TQMS vehicle must be excluded"
+        );
     }
 }

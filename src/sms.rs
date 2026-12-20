@@ -548,8 +548,12 @@ pub async fn list_sms_templates(
         "sms/templates/v{settings_ver}/{}",
         tenant_ctx.sangh_branch().unwrap_or("")
     );
-    let etag = crate::http_cache::json_value_etag(&etag_prefix, &payload);
-    crate::http_cache::json_response_with_cache_control(&req, &etag, "private, max-age=120", &payload)
+    crate::http_cache::json_value_response_with_cache_control(
+        &req,
+        &etag_prefix,
+        "private, max-age=120",
+        &payload,
+    )
 }
 
 /// GET /api/v1/sms/templates/{template_id} — Returns a generated SMS template by ID or alias.

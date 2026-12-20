@@ -1,5 +1,5 @@
 use super::common::{
-    matches_payment_method_filter, matches_status_filter, paginate_slice,
+    candidate_branch_lower, matches_payment_method_filter, matches_status_filter, paginate_slice,
     resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
@@ -170,7 +170,9 @@ fn build_vehicle_category_page_with_users(
     let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
         .then_some(caller.tenant_sangh_branch.as_deref())
         .flatten();
-    let cand_ids = index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), None, None, None);
+    let cand_branch = candidate_branch_lower(caller, eff_branch.as_deref(), index);
+    let cand_ids =
+        index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), cand_branch, None, None);
     let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
         Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
         None => Box::new(index.receipts.values()),

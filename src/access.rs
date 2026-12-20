@@ -1917,8 +1917,7 @@ pub async fn get_my_selectable_branches(
             tenant_ctx.sangh_branch().map(|b| Value::String(b.to_string())).unwrap_or(Value::Null)
         },
     });
-    let etag = crate::http_cache::json_value_etag("access/branches", &payload);
-    crate::http_cache::json_response_with_etag(&req, &etag, &payload)
+    crate::http_cache::json_value_response_with_etag(&req, "access/branches", &payload)
 }
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {

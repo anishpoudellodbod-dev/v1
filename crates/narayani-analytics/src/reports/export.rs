@@ -203,10 +203,11 @@ pub fn export_fee_head_wise(
         "सवारी नं.".to_string(),
         "धनीको नाम".to_string(),
     ];
-    for fh in &data.visible_fee_heads {
-        headers.push(fh.name.clone());
+    for (idx, fh) in data.visible_fee_heads.iter().enumerate() {
+        headers.push(format!("{}. {}", idx + 1, fh.name));
     }
     headers.push("जम्मा रकम".to_string());
+    headers.push("कैफियत".to_string());
 
     let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
     let mut table_rows: Vec<Vec<String>> = data
@@ -226,6 +227,12 @@ pub fn export_fee_head_wise(
                 row.push(format!("{amt:.2}"));
             }
             row.push(format!("{:.2}", r.total_amount));
+            let remarks = if !r.note.trim().is_empty() {
+                r.note.clone()
+            } else {
+                r.branch_name.clone()
+            };
+            row.push(remarks);
             row
         })
         .collect();
@@ -242,6 +249,7 @@ pub fn export_fee_head_wise(
         footer.push(format!("{amt:.2}"));
     }
     footer.push(format!("{:.2}", data.all_totals.total));
+    footer.push(String::new());
     table_rows.push(footer);
 
     export_report_bytes(fmt, "fee-head-wise-report", &header_refs, &table_rows)
@@ -433,4 +441,108 @@ pub fn export_member_transactions(
         String::new(),
     ]);
     export_report_bytes(fmt, "member-transactions", &headers, &table_rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::common::PaginationMeta;
+    use super::super::fee_head_wise::{FeeHeadColumnDto, FeeHeadWiseRow, FeeHeadWiseTotals};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn export_fee_head_wise_numbers_headers_and_adds_remarks_column() {
+        let mut row1_amounts = BTreeMap::new();
+        row1_amounts.insert("10".to_string(), 1000.0);
+        row1_amounts.insert("11".to_string(), 200.0);
+        let mut row2_amounts = BTreeMap::new();
+        row2_amounts.insert("10".to_string(), 500.0);
+        let mut all_amounts = BTreeMap::new();
+        all_amounts.insert("10".to_string(), 1500.0);
+        all_amounts.insert("11".to_string(), 200.0);
+
+        let data = FeeHeadWiseResponse {
+            configured_fee_heads: vec![],
+            visible_fee_heads: vec![
+                FeeHeadColumnDto {
+                    id: "10".into(),
+                    name: "सदस्यता नविकरण".into(),
+                    display_order: 1,
+                },
+                FeeHeadColumnDto {
+                    id: "11".into(),
+                    name: "बीमा शुल्क".into(),
+                    display_order: 2,
+                },
+            ],
+            rows: vec![
+                FeeHeadWiseRow {
+                    receipt_id: "1".into(),
+                    receipt_number: "MAIN.1".into(),
+                    billing_date: "2026-07-20".into(),
+                    vehicle_number: "BA-1-PA-1001".into(),
+                    current_vehicle_number: "BA-1-PA-1001".into(),
+                    vehicle_type: "Truck".into(),
+                    billing_category: "ट्रक".into(),
+                    tqms_vehicle_type: "Truck".into(),
+                    customer_name: "Ram".into(),
+                    operator_name: String::new(),
+                    phone: String::new(),
+                    address: String::new(),
+                    note: "छुट टिप्पणी".into(),
+                    branch_id: "1".into(),
+                    branch_name: "Main Branch".into(),
+                    total_amount: 1200.0,
+                    amounts: row1_amounts,
+                },
+                FeeHeadWiseRow {
+                    receipt_id: "2".into(),
+                    receipt_number: "CIT.2".into(),
+                    billing_date: "2026-07-21".into(),
+                    vehicle_number: "BA-1-PA-1002".into(),
+                    current_vehicle_number: "BA-1-PA-1002".into(),
+                    vehicle_type: "Truck".into(),
+                    billing_category: "ट्रक".into(),
+                    tqms_vehicle_type: "Truck".into(),
+                    customer_name: "Shyam".into(),
+                    operator_name: String::new(),
+                    phone: String::new(),
+                    address: String::new(),
+                    note: "   ".into(),
+                    branch_id: "3".into(),
+                    branch_name: "चितवन".into(),
+                    total_amount: 500.0,
+                    amounts: row2_amounts,
+                },
+            ],
+            page_totals: FeeHeadWiseTotals {
+                amounts: all_amounts.clone(),
+                total: 1700.0,
+            },
+            all_totals: FeeHeadWiseTotals {
+                amounts: all_amounts,
+                total: 1700.0,
+            },
+            pagination: PaginationMeta {
+                page: 1,
+                page_size: 15,
+                total: 2,
+                total_pages: 1,
+            },
+        };
+
+        let csv_out = export_fee_head_wise(ExportFormat::Csv, &data).unwrap();
+        let csv_text = String::from_utf8(csv_out.bytes).unwrap();
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("1. सदस्यता नविकरण"));
+        assert!(lines[0].contains("2. बीमा शुल्क"));
+        assert!(lines[0].ends_with("जम्मा रकम,कैफियत"));
+        assert!(lines[1].ends_with("1200.00,छुट टिप्पणी"));
+        assert!(lines[2].ends_with("500.00,चितवन"));
+        assert!(lines[3].ends_with("1700.00,"));
+
+        let xlsx_out = export_fee_head_wise(ExportFormat::Xlsx, &data).unwrap();
+        assert!(xlsx_out.bytes.starts_with(b"PK"));
+    }
 }

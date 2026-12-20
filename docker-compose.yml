@@ -1,53 +1,70 @@
+x-backend-common: &backend-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: v1-backend:latest
+  restart: unless-stopped
+  stop_grace_period: 30s
+  mem_limit: 8g
+  memswap_limit: 8g
+  deploy:
+    resources:
+      limits:
+        memory: 8G
+      reservations:
+        memory: 256M
+  env_file:
+    - path: .env.docker
+      required: false
+  environment:
+    PROXY_PORT: ${PROXY_PORT:-5001}
+    BACKEND_PORT: ${BACKEND_PORT:-5002}
+    APP_HOST: 127.0.0.1
+    APP_PORT: ${BACKEND_PORT:-5002}
+    ACTIX_WORKERS: ${ACTIX_WORKERS:-8}
+    DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-32}
+    PDF_WORKER_THREADS: ${PDF_WORKER_THREADS:-4}
+    DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-changeme}@${POSTGRES_HOST:-postgres}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-billing_db}}
+    JWT_USER_SECRET: ${JWT_USER_SECRET:-change-me-user-secret}
+    JWT_ADMIN_SECRET: ${JWT_ADMIN_SECRET:-change-me-admin-secret}
+    JWT_OPERATOR_SECRET: ${JWT_OPERATOR_SECRET:-change-me-operator-secret}
+    JWT_SUPER_ADMIN_SECRET: ${JWT_SUPER_ADMIN_SECRET:-change-me-super-admin-secret}
+    SUPER_ADMIN_EMAIL: ${SUPER_ADMIN_EMAIL:-superadmin@narayanisangh.com}
+    SUPER_ADMIN_PASSWORD: ${SUPER_ADMIN_PASSWORD:-SuperAdmin@123}
+    TQMS_BASE_URL: ${TQMS_BASE_URL:-https://tqms.bitspanda.com/}
+    TQMS_SEARCH_TIMEOUT_SECS: ${TQMS_SEARCH_TIMEOUT_SECS:-15}
+    LODBOD_BASE_URL: ${LODBOD_BASE_URL:-}
+    LODBOD_SERVICE_TOKEN: ${LODBOD_SERVICE_TOKEN:-}
+    LODBOD_WEBHOOK_SERVICE_TOKEN: ${LODBOD_WEBHOOK_SERVICE_TOKEN:-}
+    ECHO_LODBOD_BILL_WEBHOOK: ${ECHO_LODBOD_BILL_WEBHOOK:-true}
+    UPLOAD_DIR: /app/uploads
+    MAX_UPLOAD_SIZE_BYTES: ${MAX_UPLOAD_SIZE_BYTES:-10485760}
+    PUBLIC_FILES_BASE_PATH: ${PUBLIC_FILES_BASE_PATH:-/files}
+    ACTION_LOG_FILE: /app/logs/action_logs.ndjson
+    RUST_BACKTRACE: ${RUST_BACKTRACE:-0}
+  volumes:
+    - backend_keys:/app/keys
+    - backend_uploads:/app/uploads
+    - backend_logs:/app/logs
+  networks:
+    default:
+    postgres_net:
+    billing_app_net:
+      aliases:
+        - billing-backend
+
 services:
-  backend:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: narayani-billing-backend
-    restart: unless-stopped
-    mem_limit: 1g
-    memswap_limit: 1g
-    deploy:
-      resources:
-        limits:
-          memory: 1G
-        reservations:
-          memory: 256M
+  backend_blue:
+    <<: *backend-common
+    container_name: narayani-billing-backend-blue
     ports:
-      - "127.0.0.1:${APP_PORT:-5001}:${APP_PORT:-5001}"
-    env_file:
-      - path: .env.docker
-        required: false
-    environment:
-      APP_HOST: 0.0.0.0
-      APP_PORT: ${APP_PORT:-5001}
-      ACTIX_WORKERS: ${ACTIX_WORKERS:-2}
-      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-8}
-      PDF_WORKER_THREADS: ${PDF_WORKER_THREADS:-2}
-      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-changeme}@${POSTGRES_HOST:-postgres}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-billing_db}}
-      JWT_USER_SECRET: ${JWT_USER_SECRET:-change-me-user-secret}
-      JWT_ADMIN_SECRET: ${JWT_ADMIN_SECRET:-change-me-admin-secret}
-      JWT_OPERATOR_SECRET: ${JWT_OPERATOR_SECRET:-change-me-operator-secret}
-      JWT_SUPER_ADMIN_SECRET: ${JWT_SUPER_ADMIN_SECRET:-change-me-super-admin-secret}
-      SUPER_ADMIN_EMAIL: ${SUPER_ADMIN_EMAIL:-superadmin@narayanisangh.com}
-      SUPER_ADMIN_PASSWORD: ${SUPER_ADMIN_PASSWORD:-SuperAdmin@123}
-      TQMS_BASE_URL: ${TQMS_BASE_URL:-https://tqms.bitspanda.com/}
-      TQMS_SEARCH_TIMEOUT_SECS: ${TQMS_SEARCH_TIMEOUT_SECS:-15}
-      LODBOD_BASE_URL: ${LODBOD_BASE_URL:-}
-      LODBOD_SERVICE_TOKEN: ${LODBOD_SERVICE_TOKEN:-}
-      LODBOD_WEBHOOK_SERVICE_TOKEN: ${LODBOD_WEBHOOK_SERVICE_TOKEN:-}
-      ECHO_LODBOD_BILL_WEBHOOK: ${ECHO_LODBOD_BILL_WEBHOOK:-true}
-      UPLOAD_DIR: /app/uploads
-      MAX_UPLOAD_SIZE_BYTES: ${MAX_UPLOAD_SIZE_BYTES:-10485760}
-      PUBLIC_FILES_BASE_PATH: ${PUBLIC_FILES_BASE_PATH:-/files}
-      ACTION_LOG_FILE: /app/logs/action_logs.ndjson
-      RUST_BACKTRACE: ${RUST_BACKTRACE:-0}
-    volumes:
-      - backend_keys:/app/keys
-      - backend_uploads:/app/uploads
-      - backend_logs:/app/logs
-    networks:
-      - postgres_net
+      - "127.0.0.1:${BLUE_PORT:-5001}:${PROXY_PORT:-5001}"
+
+  backend_green:
+    <<: *backend-common
+    container_name: narayani-billing-backend-green
+    ports:
+      - "127.0.0.1:${GREEN_PORT:-5011}:${PROXY_PORT:-5001}"
 
 volumes:
   backend_keys:
@@ -57,4 +74,7 @@ volumes:
 networks:
   postgres_net:
     external: true
-    name: ${DOCKER_POSTGRES_NETWORK:-postgres-network}
+    name: ${DOCKER_POSTGRES_NETWORK:-postgres-internal}
+  billing_app_net:
+    external: true
+    name: ${DOCKER_FRONTEND_BACKEND_NETWORK:-billing-frontend-backend}

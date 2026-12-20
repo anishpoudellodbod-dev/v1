@@ -551,6 +551,7 @@ async fn persist_batch_to_db(sink: &ActionLogDbSink, batch: &[ActionLogEntry]) {
                     "AsyncActionLogger batch DB persist failed ({:?}), retrying individually",
                     err
                 );
+                let mut created: Vec<(i32, DatabaseResource)> = Vec::with_capacity(chunk_vec.len());
                 for mut res in chunk_vec {
                     match sink
                         .db
@@ -560,16 +561,21 @@ async fn persist_batch_to_db(sink: &ActionLogDbSink, batch: &[ActionLogEntry]) {
                         Ok(id) => {
                             res.id = Some(id);
                             res.resource_name = Some(ResourceName::ActionLogsResource);
-                            if let Some(ref cache_lock) = sink.cache {
-                                let mut cache = cache_lock.write().await;
-                                cache.write(ResourceName::ActionLogsResource, id, res);
-                            }
+                            created.push((id, res));
                         }
                         Err(item_err) => {
                             eprintln!(
                                 "AsyncActionLogger single DB persist failed: {:?}",
                                 item_err
                             );
+                        }
+                    }
+                }
+                if !created.is_empty() {
+                    if let Some(ref cache_lock) = sink.cache {
+                        let mut cache = cache_lock.write().await;
+                        for (id, res) in created {
+                            cache.write(ResourceName::ActionLogsResource, id, res);
                         }
                     }
                 }

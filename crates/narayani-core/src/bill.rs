@@ -17,6 +17,15 @@ fn s_trimmed_non_empty(v: Option<&Value>) -> Option<&str> {
 
 /// Returns true if a BillResource inner_content represents an ignored/voided/cancelled bill.
 pub fn is_bill_ignored(inner: &Value) -> bool {
+    if inner
+        .get("isIgnored")
+        .or_else(|| inner.get("is_ignored"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+
     if let Some(status) = inner.get("status").and_then(Value::as_str) {
         let s = status.trim();
         if s.eq_ignore_ascii_case("DELETED")
@@ -77,6 +86,20 @@ pub fn resolve_bill_status(inner: &Value) -> BillStatusInfo {
                 is_unpaid: false,
             };
         }
+    }
+
+    if inner
+        .get("isIgnored")
+        .or_else(|| inner.get("is_ignored"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return BillStatusInfo {
+            status: explicit.map(|s| s.to_ascii_uppercase()).unwrap_or_else(|| "CANCELLED".to_string()),
+            is_paid: false,
+            is_ignored: true,
+            is_unpaid: false,
+        };
     }
 
     if let Some(history) = inner.get("auditHistory").and_then(Value::as_array) {

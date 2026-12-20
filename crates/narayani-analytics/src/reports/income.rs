@@ -1,7 +1,7 @@
 use super::common::{
-    format_owner_operator_lines, matches_payment_method_filter, matches_status_filter,
-    paginate_slice, resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter,
-    PaginationMeta,
+    candidate_branch_lower, format_owner_operator_lines, matches_payment_method_filter,
+    matches_status_filter, paginate_slice, resolve_receipt_display_vehicle_number, round2,
+    DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
@@ -138,7 +138,9 @@ pub(crate) fn filter_and_sort_income<'a>(
     let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
         .then_some(caller.tenant_sangh_branch.as_deref())
         .flatten();
-    let cand_ids = index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), None, None, None);
+    let cand_branch = candidate_branch_lower(caller, eff_branch.as_deref(), index);
+    let cand_ids =
+        index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), cand_branch, None, None);
     let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
         Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
         None => Box::new(index.receipts.values()),

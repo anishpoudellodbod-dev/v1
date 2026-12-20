@@ -96,6 +96,10 @@ pub struct ProjectedReceipt {
     pub items: Vec<ProjectedReceiptItem>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeeHeadDef {
@@ -103,6 +107,10 @@ pub struct FeeHeadDef {
     pub name: String,
     pub display_order: i32,
     pub fiscal_year_canonical: String,
+    #[serde(default)]
+    pub sangh_branch: String,
+    #[serde(default = "default_true")]
+    pub is_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1212,21 +1220,26 @@ impl ReportIndex {
             });
         }
 
-        let mut seen_fh_global: HashSet<(String, String)> = HashSet::new();
-        for rule in billing_rules {
+        let billing_rules_vec: Vec<&DatabaseResource> = billing_rules.into_iter().collect();
+        let mut seen_fh_global: HashSet<(String, String, String)> = HashSet::new();
+        let mut pass1_fh_meta: HashMap<(String, String), (String, bool)> = HashMap::new();
+        let mut pass1_in_all: HashSet<(String, String)> = HashSet::new();
+
+        // Pass 1: process explicit FEE_HEAD records first so edited names always win
+        // over stale feeHead strings embedded in legacy BILLING_RULE records.
+        for rule in &billing_rules_vec {
             let Some(inner) = rule.inner_content.as_ref() else {
                 continue;
             };
             let rtype = s_opt(inner.get("resourceType"));
+            if !rtype.eq_ignore_ascii_case("FEE_HEAD") {
+                continue;
+            }
             let fh_id = extract_string_or_int(inner.get("feeHeadId"))
                 .or_else(|| {
-                    if rtype.eq_ignore_ascii_case("FEE_HEAD") {
-                        rule.id
-                            .map(|x| x.to_string())
-                            .or_else(|| extract_string_or_int(inner.get("id")))
-                    } else {
-                        None
-                    }
+                    rule.id
+                        .map(|x| x.to_string())
+                        .or_else(|| extract_string_or_int(inner.get("id")))
                 })
                 .unwrap_or_default();
             let fh_name = s_opt(inner.get("feeHead"))
@@ -1254,14 +1267,22 @@ impl ReportIndex {
             } else {
                 canonical_fiscal_year_short(&fy_config.display_for(&raw_fy))
             };
-            if !seen_fh_global.insert((fy_canon.clone(), fh_id.clone())) {
+            let sangh_branch = extract_sangh_branch_from_resource(rule).unwrap_or_default();
+            let tenant_slug = normalize_tenant_slug(&sangh_branch);
+            let is_active = !s_opt(inner.get("status")).eq_ignore_ascii_case("INACTIVE");
+            if !seen_fh_global.insert((tenant_slug.clone(), fy_canon.clone(), fh_id.clone())) {
                 continue;
             }
+            pass1_fh_meta
+                .entry((tenant_slug.clone(), fh_id.clone()))
+                .or_insert_with(|| (fh_name.clone(), is_active));
             let def = FeeHeadDef {
-                id: fh_id,
+                id: fh_id.clone(),
                 name: fh_name,
                 display_order,
                 fiscal_year_canonical: fy_canon.clone(),
+                sangh_branch,
+                is_active,
             };
             if !fy_canon.is_empty() {
                 self.fee_heads_by_fy
@@ -1269,7 +1290,82 @@ impl ReportIndex {
                     .or_default()
                     .push(def.clone());
             }
+            pass1_in_all.insert((tenant_slug, fh_id));
             self.all_fee_heads.push(def);
+        }
+
+        // Pass 2: fill missing fee head IDs from legacy BILLING_RULE records.
+        for rule in &billing_rules_vec {
+            let Some(inner) = rule.inner_content.as_ref() else {
+                continue;
+            };
+            let rtype = s_opt(inner.get("resourceType"));
+            if rtype.eq_ignore_ascii_case("FEE_HEAD") {
+                continue;
+            }
+            let fh_id = extract_string_or_int(inner.get("feeHeadId")).unwrap_or_default();
+            let raw_fh_name = s_opt(inner.get("feeHead"))
+                .if_empty_then(|| s_opt(inner.get("feeHead").and_then(|v| v.get("name"))))
+                .if_empty_then(|| s_opt(inner.get("title")))
+                .if_empty_then(|| s_opt(inner.get("name")));
+            if fh_id.is_empty() {
+                continue;
+            }
+            let raw_fy = extract_string_or_int(inner.get("fiscalYear"))
+                .or_else(|| extract_string_or_int(inner.get("fiscalYearId")))
+                .unwrap_or_default();
+            let fy_canon = if raw_fy.is_empty() {
+                String::new()
+            } else {
+                canonical_fiscal_year_short(&fy_config.display_for(&raw_fy))
+            };
+            let sangh_branch = extract_sangh_branch_from_resource(rule).unwrap_or_default();
+            let tenant_slug = normalize_tenant_slug(&sangh_branch);
+            let pair_key = (tenant_slug.clone(), fh_id.clone());
+            let (fh_name, is_active) = if let Some((edited_name, edited_active)) =
+                pass1_fh_meta.get(&pair_key)
+            {
+                (edited_name.clone(), *edited_active)
+            } else {
+                (
+                    raw_fh_name,
+                    !s_opt(inner.get("status")).eq_ignore_ascii_case("INACTIVE"),
+                )
+            };
+            if fh_name.is_empty() {
+                continue;
+            }
+            let display_order = i32_opt(
+                inner
+                    .get("displayOrder")
+                    .or_else(|| inner.get("order"))
+                    .or_else(|| inner.get("sortOrder")),
+            );
+            let display_order = if display_order == 0 {
+                fh_id.parse::<i32>().unwrap_or_else(|_| rule.id.unwrap_or(9999))
+            } else {
+                display_order
+            };
+            if !seen_fh_global.insert((tenant_slug, fy_canon.clone(), fh_id)) {
+                continue;
+            }
+            let def = FeeHeadDef {
+                id: pair_key.1.clone(),
+                name: fh_name,
+                display_order,
+                fiscal_year_canonical: fy_canon.clone(),
+                sangh_branch,
+                is_active,
+            };
+            if !fy_canon.is_empty() {
+                self.fee_heads_by_fy
+                    .entry(fy_canon.into_boxed_str())
+                    .or_default()
+                    .push(def.clone());
+            }
+            if !pass1_in_all.contains(&pair_key) {
+                self.all_fee_heads.push(def);
+            }
         }
 
         for list in self.fee_heads_by_fy.values_mut() {
@@ -1511,5 +1607,103 @@ mod tests {
         println!(
             "[PERF][narayani-storage] candidate_ids_vec iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
         );
+    }
+
+    #[test]
+    fn rebuild_dimensions_prefers_edited_fee_head_over_stale_billing_rule() {
+        let fy = FiscalYearConfig::from_settings(&[]);
+        // Deliberately place stale BILLING_RULE BEFORE edited FEE_HEAD
+        let stale_rule = DatabaseResource {
+            id: Some(200),
+            resource_name: Some(ResourceName::BillingRuleResource),
+            inner_content: Some(json!({
+                "resourceType": "BILLING_RULE",
+                "feeHeadId": "116",
+                "feeHead": { "id": 116, "name": "पुरानो शुल्क" },
+                "fiscalYear": "2083/84",
+                "status": "ACTIVE",
+                "sanghBranch": "Loadboard sthaniya"
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        };
+        let edited_fh = DatabaseResource {
+            id: Some(116),
+            resource_name: Some(ResourceName::BillingRuleResource),
+            inner_content: Some(json!({
+                "resourceType": "FEE_HEAD",
+                "feeHeadId": "116",
+                "name": "सदस्यता नविकरण शुल्क",
+                "fiscalYear": "2083/84",
+                "status": "ACTIVE",
+                "sanghBranch": "Loadboard sthaniya"
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        };
+        let inactive_fh = DatabaseResource {
+            id: Some(117),
+            resource_name: Some(ResourceName::BillingRuleResource),
+            inner_content: Some(json!({
+                "resourceType": "FEE_HEAD",
+                "feeHeadId": "117",
+                "name": "बन्द शुल्क",
+                "fiscalYear": null,
+                "status": "INACTIVE",
+                "sanghBranch": "Loadboard sthaniya"
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        };
+        let other_fy_stale_rule = DatabaseResource {
+            id: Some(201),
+            resource_name: Some(ResourceName::BillingRuleResource),
+            inner_content: Some(json!({
+                "resourceType": "BILLING_RULE",
+                "feeHeadId": "116",
+                "feeHead": "अर्को पुरानो नाम",
+                "fiscalYear": "2082/83",
+                "status": "ACTIVE",
+                "sanghBranch": "Loadboard sthaniya"
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        };
+        let legacy_only_rule = DatabaseResource {
+            id: Some(202),
+            resource_name: Some(ResourceName::BillingRuleResource),
+            inner_content: Some(json!({
+                "resourceType": "BILLING_RULE",
+                "feeHeadId": "118",
+                "feeHead": "लेगेसी शुल्क",
+                "fiscalYear": "2083/84",
+                "status": "ACTIVE",
+                "sanghBranch": "Loadboard sthaniya"
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".into()),
+        };
+        let mut idx = ReportIndex::new();
+        idx.rebuild_dimensions(
+            std::iter::empty(),
+            std::iter::empty(),
+            [&stale_rule, &other_fy_stale_rule, &legacy_only_rule, &edited_fh, &inactive_fh],
+            std::iter::empty(),
+            &fy,
+        );
+        let fy83 = idx.fee_heads_by_fy.get("2083/84").unwrap();
+        let h116 = fy83.iter().find(|h| h.id == "116").unwrap();
+        assert_eq!(h116.name, "सदस्यता नविकरण शुल्क");
+        assert!(h116.is_active);
+        assert_eq!(h116.sangh_branch, "Loadboard sthaniya");
+        assert!(fy83.iter().any(|h| h.id == "118" && h.name == "लेगेसी शुल्क"));
+
+        let fy82 = idx.fee_heads_by_fy.get("2082/83").unwrap();
+        let h116_82 = fy82.iter().find(|h| h.id == "116").unwrap();
+        assert_eq!(h116_82.name, "सदस्यता नविकरण शुल्क");
+
+        let h117 = idx.all_fee_heads.iter().find(|h| h.id == "117").unwrap();
+        assert!(!h117.is_active);
+        assert_eq!(idx.all_fee_heads.iter().filter(|h| h.id == "116").count(), 1);
     }
 }

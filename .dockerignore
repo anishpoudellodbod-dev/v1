@@ -1,6 +1,5 @@
 /target
 /.git
-/.env
 /.env.*
 !/.env.docker.example
 /*.pem

@@ -1,3 +1,4 @@
+use super::common::fee_head_matches_caller;
 use super::rbac::CallerBranchContext;
 use narayani_core::{extract_string_or_int, normalize_key, DatabaseResource};
 use narayani_date::canonical_fiscal_year_short;
@@ -194,20 +195,33 @@ pub fn compute_filter_options(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let is_mahasang = query.report_type.as_deref().is_some_and(|rt| {
+        let t = rt.trim();
+        t.eq_ignore_ascii_case("mahasang") || t.eq_ignore_ascii_case("mahasangh")
+    });
+
     let fee_heads: Vec<FeeHeadOption> = if let Some(fid) = configured_fee_head_id {
         let mut resolved_label = fy_req
             .as_deref()
             .and_then(|fy| index.fee_heads_by_fy.get(fy))
             .and_then(|list| {
                 list.iter()
-                    .find(|fh| fh.id.trim() == fid && !fh.name.trim().is_empty())
+                    .find(|fh| {
+                        fee_head_matches_caller(fh, caller)
+                            && fh.id.trim() == fid
+                            && !fh.name.trim().is_empty()
+                    })
                     .map(|fh| fh.name.trim().to_string())
             })
             .or_else(|| {
                 index
                     .all_fee_heads
                     .iter()
-                    .find(|fh| fh.id.trim() == fid && !fh.name.trim().is_empty())
+                    .find(|fh| {
+                        fee_head_matches_caller(fh, caller)
+                            && fh.id.trim() == fid
+                            && !fh.name.trim().is_empty()
+                    })
                     .map(|fh| fh.name.trim().to_string())
             })
             .or_else(|| {
@@ -230,11 +244,20 @@ pub fn compute_filter_options(
             label: resolved_label,
         }]
     } else {
+        let inactive_fh_ids: HashSet<&str> = index
+            .all_fee_heads
+            .iter()
+            .filter(|fh| !fh.is_active && fee_head_matches_caller(fh, caller) && !fh.id.is_empty())
+            .map(|fh| fh.id.as_str())
+            .collect();
         let mut fh_map: HashMap<String, String> = HashMap::new();
         let mut seen_labels: HashSet<String> = HashSet::new();
         let mut add_fh = |id: &str, label: &str| {
             let tid = id.trim();
             let tlab = label.trim();
+            if !tid.is_empty() && inactive_fh_ids.contains(tid) {
+                return;
+            }
             let key = if !tid.is_empty() {
                 tid.to_string()
             } else {
@@ -252,7 +275,9 @@ pub fn compute_filter_options(
         if let Some(ref fy) = fy_req {
             if let Some(list) = index.fee_heads_by_fy.get(fy.as_str()) {
                 for fh in list {
-                    add_fh(&fh.id, &fh.name);
+                    if fh.is_active && fee_head_matches_caller(fh, caller) {
+                        add_fh(&fh.id, &fh.name);
+                    }
                 }
             }
             if let Some(receipt_ids) = index.by_fiscal_year.get(fy.as_str()) {
@@ -269,7 +294,9 @@ pub fn compute_filter_options(
             }
         } else {
             for fh in &index.all_fee_heads {
-                add_fh(&fh.id, &fh.name);
+                if fh.is_active && fee_head_matches_caller(fh, caller) {
+                    add_fh(&fh.id, &fh.name);
+                }
             }
             for r in index.receipts.values() {
                 if !caller.matches_receipt(r, None) {
@@ -286,7 +313,25 @@ pub fn compute_filter_options(
             .map(|(value, label)| FeeHeadOption { value, label })
             .collect();
         list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.value.cmp(&b.value)));
-        list
+        if is_mahasang {
+            let renewal: Vec<FeeHeadOption> = list
+                .iter()
+                .filter(|opt| {
+                    let norm = normalize_key(&opt.label);
+                    norm.contains("सदस्यता नविकरण")
+                        || norm.contains("सदस्यता नवीकरण")
+                        || norm.contains("membership renewal")
+                })
+                .cloned()
+                .collect();
+            if !renewal.is_empty() {
+                renewal
+            } else {
+                list
+            }
+        } else {
+            list
+        }
     };
 
     // 3. users (scoped by effective branch; deduplicated name vs email alias)
@@ -527,5 +572,158 @@ pub fn compute_filter_options(
         vehicle_types,
         vehicle_type_groups,
         default_vehicle_types,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use narayani_core::ResourceName;
+    use narayani_date::FiscalYearConfig;
+    use serde_json::json;
+
+    #[test]
+    fn mahasang_filter_options_selects_membership_renewal_or_falls_back_to_active_heads() {
+        let fy = FiscalYearConfig::from_settings(&[]);
+        let mut idx = ReportIndex::new();
+        let rules = vec![
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "10",
+                    "name": "सदस्यता नविकरण शुल्क",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(11),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "11",
+                    "name": "जरिवाना शुल्क",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(12),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "12",
+                    "name": "Membership Renewal Fee",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Tenant B"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant B".into()),
+            },
+            DatabaseResource {
+                id: Some(13),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "13",
+                    "name": "अन्य शुल्क",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Tenant C"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant C".into()),
+            },
+            DatabaseResource {
+                id: Some(14),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "14",
+                    "name": "बन्द शुल्क",
+                    "fiscalYear": "2083/84",
+                    "status": "INACTIVE",
+                    "sanghBranch": "Tenant C"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant C".into()),
+            },
+        ];
+        idx.rebuild_dimensions(
+            std::iter::empty(),
+            std::iter::empty(),
+            rules.iter(),
+            std::iter::empty(),
+            &fy,
+        );
+
+        let settings = AppSettings::default();
+        let caller_a = CallerBranchContext {
+            is_admin: true,
+            tenant_sangh_branch: Some("Tenant A".into()),
+            ..Default::default()
+        };
+        let resp_a = compute_filter_options(
+            &FilterOptionsQuery {
+                report_type: Some("mahasang".into()),
+                ..Default::default()
+            },
+            &caller_a,
+            &idx,
+            &[],
+            &[],
+            &settings,
+        );
+        assert_eq!(resp_a.fee_heads.len(), 1);
+        assert_eq!(resp_a.fee_heads[0].value, "10");
+        assert_eq!(resp_a.fee_heads[0].label, "सदस्यता नविकरण शुल्क");
+
+        let caller_b = CallerBranchContext {
+            is_admin: true,
+            tenant_sangh_branch: Some("Tenant B".into()),
+            ..Default::default()
+        };
+        let resp_b = compute_filter_options(
+            &FilterOptionsQuery {
+                report_type: Some("mahasang".into()),
+                ..Default::default()
+            },
+            &caller_b,
+            &idx,
+            &[],
+            &[],
+            &settings,
+        );
+        assert_eq!(resp_b.fee_heads.len(), 1);
+        assert_eq!(resp_b.fee_heads[0].value, "12");
+
+        // No Membership Renewal in Tenant C -> falls back to active fee heads only
+        let caller_c = CallerBranchContext {
+            is_admin: true,
+            tenant_sangh_branch: Some("Tenant C".into()),
+            ..Default::default()
+        };
+        let resp_c = compute_filter_options(
+            &FilterOptionsQuery {
+                report_type: Some("mahasang".into()),
+                ..Default::default()
+            },
+            &caller_c,
+            &idx,
+            &[],
+            &[],
+            &settings,
+        );
+        assert_eq!(resp_c.fee_heads.len(), 1);
+        assert_eq!(resp_c.fee_heads[0].value, "13");
     }
 }

@@ -1,8 +1,11 @@
+use super::rbac::CallerBranchContext;
 use chrono::NaiveDate;
+use narayani_core::{normalize_key, sangh_branch_list_matches};
 use narayani_date::parse_naive_date_converting_bs_to_ad;
-use narayani_storage::ProjectedReceipt;
+use narayani_storage::{FeeHeadDef, ProjectedReceipt, ProjectedReceiptItem, ReportIndex};
 use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DateBasis {
@@ -260,4 +263,77 @@ pub fn sanitize_csv_cell(raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+pub(crate) fn fee_head_matches_caller(fh: &FeeHeadDef, caller: &CallerBranchContext) -> bool {
+    if caller.is_super_admin || caller.all_branches {
+        return true;
+    }
+    if let Some(allowed_tenant) = caller.tenant_sangh_branch.as_deref() {
+        !fh.sangh_branch.trim().is_empty()
+            && sangh_branch_list_matches(allowed_tenant, &fh.sangh_branch)
+    } else {
+        !caller.is_admin && fh.sangh_branch.trim().is_empty()
+    }
+}
+
+pub(crate) fn candidate_branch_lower<'a>(
+    caller: &CallerBranchContext,
+    eff_branch: Option<&'a str>,
+    index: &'a ReportIndex,
+) -> Option<&'a str> {
+    let bl = eff_branch.map(str::trim).filter(|s| !s.is_empty())?;
+    if !caller.is_admin
+        && caller.assigned_branch_id.is_some()
+        && caller.assigned_branch_lower.is_none()
+    {
+        return None;
+    }
+    if index.by_branch_lower.contains_key(bl) || index.branches_by_name_lower.contains_key(bl) {
+        Some(bl)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn item_matches_fee_head(
+    item: &ProjectedReceiptItem,
+    fh: &str,
+    fh_norm: &str,
+    resolved_names_by_id: &HashMap<&str, Vec<String>>,
+) -> bool {
+    if !item.fee_head_id.is_empty() && item.fee_head_id == fh {
+        return true;
+    }
+    if !item.fee_title_norm.is_empty() && item.fee_title_norm == fh_norm {
+        return true;
+    }
+    if !item.fee_head_id.is_empty() {
+        if let Some(names) = resolved_names_by_id.get(item.fee_head_id.as_str()) {
+            if names.iter().any(|n| n == fh_norm) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn build_resolved_fee_head_names<'a>(
+    heads: impl IntoIterator<Item = &'a FeeHeadDef>,
+) -> HashMap<&'a str, Vec<String>> {
+    let mut map: HashMap<&'a str, Vec<String>> = HashMap::new();
+    for fh in heads {
+        if fh.id.is_empty() {
+            continue;
+        }
+        let norm = normalize_key(&fh.name);
+        if norm.is_empty() {
+            continue;
+        }
+        let entry = map.entry(fh.id.as_str()).or_default();
+        if !entry.contains(&norm) {
+            entry.push(norm);
+        }
+    }
+    map
 }

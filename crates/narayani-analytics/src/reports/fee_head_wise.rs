@@ -1,13 +1,14 @@
 use super::common::{
-    matches_payment_method_filter, matches_status_filter, paginate_slice,
-    resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter, PaginationMeta,
+    build_resolved_fee_head_names, candidate_branch_lower, fee_head_matches_caller,
+    is_receipt_cancelled_status, item_matches_fee_head, matches_payment_method_filter,
+    matches_status_filter, paginate_slice, resolve_receipt_display_vehicle_number, round2,
+    DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
-use super::income::receipt_matches_fee_head;
 use super::rbac::CallerBranchContext;
 use narayani_core::{normalize_key, DatabaseResource};
-use narayani_date::canonical_fiscal_year_short;
-use narayani_storage::{ProjectedReceipt, ReportIndex};
+use narayani_date::{ad_date_str_to_bs_ymd, canonical_fiscal_year_short};
+use narayani_storage::{FeeHeadDef, ProjectedReceipt, ProjectedReceiptItem, ReportIndex};
 use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -19,6 +20,8 @@ pub struct FeeHeadWiseQuery {
     pub branch: Option<String>,
     pub user: Option<String>,
     pub fee_head: Option<String>,
+    #[serde(default, rename = "billType")]
+    pub bill_type: Option<String>,
     #[serde(default)]
     pub payment_method: Option<String>,
     #[serde(default)]
@@ -57,6 +60,10 @@ pub struct FeeHeadWiseRow {
     pub phone: String,
     pub address: String,
     pub note: String,
+    #[serde(default)]
+    pub branch_id: String,
+    #[serde(default)]
+    pub branch_name: String,
     pub total_amount: f64,
     pub amounts: BTreeMap<String, f64>,
 }
@@ -98,6 +105,22 @@ pub fn compute_fee_head_wise_report_with_latest_plates(
     compute_fee_head_wise_core(query, caller, index, extra_users, latest_plates, true)
 }
 
+fn resolve_fee_head_item_key<'a>(
+    item: &'a ProjectedReceiptItem,
+    known_by_norm_name: &'a HashMap<String, String>,
+) -> &'a str {
+    if !item.fee_head_id.is_empty() {
+        item.fee_head_id.as_str()
+    } else if !item.fee_title_norm.is_empty() {
+        known_by_norm_name
+            .get(item.fee_title_norm.as_str())
+            .map(String::as_str)
+            .unwrap_or(item.fee_title_norm.as_str())
+    } else {
+        ""
+    }
+}
+
 fn compute_fee_head_wise_core(
     query: &FeeHeadWiseQuery,
     caller: &CallerBranchContext,
@@ -114,31 +137,136 @@ fn compute_fee_head_wise_core(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(canonical_fiscal_year_short);
+    let fy_from_shrawan1 = query
+        .date_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(ad_date_str_to_bs_ymd)
+        .and_then(|(by, bm, bd)| {
+            (bm == 4 && bd == 1)
+                .then(|| canonical_fiscal_year_short(&format!("{by}/{:02}", (by + 1) % 100)))
+        });
+    let target_fy_for_heads = fy_canon.clone().or(fy_from_shrawan1);
 
-    let mut configured_map: HashMap<String, FeeHeadColumnDto> = HashMap::new();
-    let src_heads = match fy_canon.as_deref() {
-        Some(fy) => index
-            .fee_heads_by_fy
-            .get(fy)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-        None => index.all_fee_heads.as_slice(),
-    };
-    for fh in src_heads {
-        configured_map
-            .entry(fh.id.clone())
-            .or_insert_with(|| FeeHeadColumnDto {
-                id: fh.id.clone(),
-                name: fh.name.clone(),
-                display_order: fh.display_order,
-            });
+    let tenant_all_heads: Vec<&FeeHeadDef> = index
+        .all_fee_heads
+        .iter()
+        .filter(|fh| fee_head_matches_caller(fh, caller))
+        .collect();
+
+    let mut known_by_id: HashMap<&str, &FeeHeadDef> = HashMap::new();
+    for &fh in &tenant_all_heads {
+        if fh.id.is_empty() {
+            continue;
+        }
+        let replace = match known_by_id.get(fh.id.as_str()) {
+            None => true,
+            Some(prev) => {
+                (fh.fiscal_year_canonical > prev.fiscal_year_canonical)
+                    || (fh.fiscal_year_canonical == prev.fiscal_year_canonical
+                        && fh.is_active
+                        && !prev.is_active)
+            }
+        };
+        if replace {
+            known_by_id.insert(fh.id.as_str(), fh);
+        }
     }
-    let mut configured_fee_heads: Vec<FeeHeadColumnDto> = configured_map.into_values().collect();
+    if let Some(fy) = target_fy_for_heads.as_deref() {
+        if let Some(list) = index.fee_heads_by_fy.get(fy) {
+            for fh in list {
+                if fee_head_matches_caller(fh, caller) && !fh.id.is_empty() {
+                    known_by_id.insert(fh.id.as_str(), fh);
+                }
+            }
+        }
+    }
+
+    let mut configured_map: HashMap<String, (FeeHeadColumnDto, &str)> = HashMap::new();
+    match target_fy_for_heads.as_deref() {
+        Some(fy) => {
+            if let Some(list) = index.fee_heads_by_fy.get(fy) {
+                for fh in list {
+                    if fee_head_matches_caller(fh, caller) && fh.is_active {
+                        configured_map
+                            .entry(fh.id.clone())
+                            .or_insert_with(|| {
+                                (
+                                    FeeHeadColumnDto {
+                                        id: fh.id.clone(),
+                                        name: fh.name.clone(),
+                                        display_order: fh.display_order,
+                                    },
+                                    fh.fiscal_year_canonical.as_str(),
+                                )
+                            });
+                    }
+                }
+            }
+            for &fh in &tenant_all_heads {
+                if fh.is_active && fh.fiscal_year_canonical.is_empty() {
+                    configured_map
+                        .entry(fh.id.clone())
+                        .or_insert_with(|| {
+                            (
+                                FeeHeadColumnDto {
+                                    id: fh.id.clone(),
+                                    name: fh.name.clone(),
+                                    display_order: fh.display_order,
+                                },
+                                fh.fiscal_year_canonical.as_str(),
+                            )
+                        });
+                }
+            }
+        }
+        None => {
+            for &fh in &tenant_all_heads {
+                if !fh.is_active {
+                    continue;
+                }
+                let replace = configured_map
+                    .get(&fh.id)
+                    .is_none_or(|(_, prev_fy)| fh.fiscal_year_canonical.as_str() > *prev_fy);
+                if replace {
+                    configured_map.insert(
+                        fh.id.clone(),
+                        (
+                            FeeHeadColumnDto {
+                                id: fh.id.clone(),
+                                name: fh.name.clone(),
+                                display_order: fh.display_order,
+                            },
+                            fh.fiscal_year_canonical.as_str(),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    let mut configured_fee_heads: Vec<FeeHeadColumnDto> =
+        configured_map.into_values().map(|(dto, _)| dto).collect();
     configured_fee_heads.sort_by(|a, b| {
         a.display_order
             .cmp(&b.display_order)
             .then_with(|| a.name.cmp(&b.name))
     });
+
+    let mut known_by_norm_name: HashMap<String, String> = HashMap::new();
+    for fh in &configured_fee_heads {
+        let nk = normalize_key(&fh.name);
+        if !nk.is_empty() {
+            known_by_norm_name.entry(nk).or_insert_with(|| fh.id.clone());
+        }
+    }
+    for &fh in known_by_id.values() {
+        let nk = normalize_key(&fh.name);
+        if !nk.is_empty() {
+            known_by_norm_name.entry(nk).or_insert_with(|| fh.id.clone());
+        }
+    }
+    let resolved_names_by_id = build_resolved_fee_head_names(tenant_all_heads.iter().copied());
 
     let dr = DateRangeFilter::parse(query.date_from.as_deref(), query.date_to.as_deref());
     if dr.invalid_range {
@@ -159,13 +287,27 @@ fn compute_fee_head_wise_core(
 
     let basis = DateBasis::from_opt(query.date_basis.as_deref());
     let eff_branch = caller.effective_branch_lower(query.branch.as_deref());
+    let bill_type_filter = query
+        .bill_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(|s| s.to_ascii_uppercase());
+    let fh_filter = query
+        .fee_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let fh_filter_norm = fh_filter.map(normalize_key);
     let user_match: Option<UserFilterAliases> =
         build_user_filter_aliases(query.user.as_deref(), index, extra_users);
 
     let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
         .then_some(caller.tenant_sangh_branch.as_deref())
         .flatten();
-    let cand_ids = index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), None, None, None);
+    let cand_branch = candidate_branch_lower(caller, eff_branch.as_deref(), index);
+    let cand_ids =
+        index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), cand_branch, None, None);
     let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
         Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
         None => Box::new(index.receipts.values()),
@@ -173,11 +315,20 @@ fn compute_fee_head_wise_core(
 
     let mut matched: Vec<&ProjectedReceipt> = iter_receipts
         .filter(|r| {
+            // Unconditionally exclude cancelled and audit-ignored bills from rows and totals
+            if is_receipt_cancelled_status(&r.status) || r.is_ignored {
+                return false;
+            }
             if !matches_status_filter(r, query.status.as_deref(), true) {
                 return false;
             }
             if !matches_payment_method_filter(r, query.payment_method.as_deref()) {
                 return false;
+            }
+            if let Some(ref bt) = bill_type_filter {
+                if !r.billing_type.trim().eq_ignore_ascii_case(bt) {
+                    return false;
+                }
             }
             if let Some(ref fy) = fy_canon {
                 if r.fiscal_year_canonical != *fy {
@@ -192,8 +343,14 @@ fn compute_fee_head_wise_core(
                     return false;
                 }
             }
-            if !receipt_matches_fee_head(r, query.fee_head.as_deref()) {
-                return false;
+            if let (Some(fh), Some(ref fhn)) = (fh_filter, &fh_filter_norm) {
+                if !r
+                    .items
+                    .iter()
+                    .any(|i| item_matches_fee_head(i, fh, fhn, &resolved_names_by_id))
+                {
+                    return false;
+                }
             }
             dr.matches_receipt(r, basis, false)
         })
@@ -220,25 +377,34 @@ fn compute_fee_head_wise_core(
 
     for r in &matched {
         for item in &r.items {
-            let key = if !item.fee_head_id.is_empty() {
-                item.fee_head_id.as_str()
-            } else {
-                item.fee_title_norm.as_str()
-            };
+            let key = resolve_fee_head_item_key(item, &known_by_norm_name);
             if key.is_empty() {
                 continue;
             }
             if !cfg_ids.contains_key(key) {
                 let idx = configured_fee_heads.len();
                 let owned_key = key.to_string();
-                configured_fee_heads.push(FeeHeadColumnDto {
-                    id: owned_key.clone(),
-                    name: if !item.fee_title.is_empty() {
+                let (col_name, col_order) = if let Some(def) = known_by_id.get(key) {
+                    let name = if !def.name.is_empty() {
+                        def.name.clone()
+                    } else if !item.fee_title.is_empty() {
                         item.fee_title.clone()
                     } else {
                         owned_key.clone()
-                    },
-                    display_order: 10_000 + idx as i32,
+                    };
+                    (name, def.display_order)
+                } else {
+                    let name = if !item.fee_title.is_empty() {
+                        item.fee_title.clone()
+                    } else {
+                        owned_key.clone()
+                    };
+                    (name, 10_000 + idx as i32)
+                };
+                configured_fee_heads.push(FeeHeadColumnDto {
+                    id: owned_key.clone(),
+                    name: col_name,
+                    display_order: col_order,
                 });
                 cfg_ids.insert(owned_key, idx);
             }
@@ -249,19 +415,13 @@ fn compute_fee_head_wise_core(
                 all_amounts.insert(key.to_string(), item_val);
             }
         }
-        all_total += if r.is_paid { round2(r.total_amount) } else { 0.0 };
+        let net_excl_vat = round2((r.total_amount - r.vat_amount).max(0.0));
+        all_total += if r.is_paid { net_excl_vat } else { 0.0 };
     }
 
     for v in all_amounts.values_mut() {
         *v = round2(*v);
     }
-
-    let fh_filter = query
-        .fee_head
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
-    let fh_filter_norm = fh_filter.map(normalize_key);
 
     let visible_fee_heads: Vec<FeeHeadColumnDto> = configured_fee_heads
         .iter()
@@ -297,11 +457,7 @@ fn compute_fee_head_wise_core(
     for &r in page_slice {
         let mut row_amounts: BTreeMap<String, f64> = BTreeMap::new();
         for item in &r.items {
-            let key = if !item.fee_head_id.is_empty() {
-                item.fee_head_id.as_str()
-            } else {
-                item.fee_title_norm.as_str()
-            };
+            let key = resolve_fee_head_item_key(item, &known_by_norm_name);
             if key.is_empty() {
                 continue;
             }
@@ -315,7 +471,8 @@ fn compute_fee_head_wise_core(
         for v in row_amounts.values_mut() {
             *v = round2(*v);
         }
-        let r_total = if r.is_paid { round2(r.total_amount) } else { 0.0 };
+        let net_excl_vat = round2((r.total_amount - r.vat_amount).max(0.0));
+        let r_total = if r.is_paid { net_excl_vat } else { 0.0 };
         let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
         let billing_category = index
             .resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
@@ -333,6 +490,8 @@ fn compute_fee_head_wise_core(
             phone: r.customer_phone.clone(),
             address: r.address.clone(),
             note: r.note.clone(),
+            branch_id: r.branch_id.clone(),
+            branch_name: r.branch_name.clone(),
             total_amount: r_total,
             amounts: row_amounts,
         });
@@ -401,4 +560,229 @@ pub fn compute_fee_head_wise_unpaginated_with_latest_plates(
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> FeeHeadWiseResponse {
     compute_fee_head_wise_core(query, caller, index, extra_users, latest_plates, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use narayani_core::ResourceName;
+    use narayani_date::FiscalYearConfig;
+    use serde_json::json;
+
+    #[test]
+    fn fee_head_wise_excludes_vat_cancelled_ignored_and_scopes_edited_heads() {
+        let mut fy = FiscalYearConfig::from_settings(&[]);
+        let mut idx = ReportIndex::new();
+        let rules = vec![
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "10",
+                    "name": "सदस्यता नविकरण",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "displayOrder": 1,
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(11),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "11",
+                    "name": "बीमा शुल्क",
+                    "fiscalYear": null,
+                    "status": "ACTIVE",
+                    "displayOrder": 2,
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(12),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "12",
+                    "name": "निष्क्रिय शुल्क",
+                    "fiscalYear": "2083/84",
+                    "status": "INACTIVE",
+                    "displayOrder": 3,
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(13),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "13",
+                    "name": "अर्को टेनेन्ट शुल्क",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "displayOrder": 4,
+                    "sanghBranch": "Tenant B"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant B".into()),
+            },
+        ];
+        idx.rebuild_dimensions(
+            std::iter::empty(),
+            std::iter::empty(),
+            rules.iter(),
+            std::iter::empty(),
+            &fy,
+        );
+
+        let bills = vec![
+            // Valid MEMBERSHIP bill with VAT=130, total=1130 -> net excl VAT = 1000, stale title on id="10"
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "A.1",
+                    "billingType": "MEMBERSHIP",
+                    "status": "PAID",
+                    "billingDate": "2026-07-20",
+                    "fiscalYear": "2083/84",
+                    "branch": { "id": "3", "name": "चितवन" },
+                    "vehicle": { "id": "1", "vehicleNumber": "BA-1-PA-1001" },
+                    "vatAmount": 130.0,
+                    "total": 1130.0,
+                    "items": [{ "feeHeadId": "10", "title": "पुरानो सदस्यता", "amount": 1000.0 }],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            // Valid GENERAL bill with empty feeHeadId matching edited "बीमा शुल्क"
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "A.2",
+                    "billingType": "GENERAL",
+                    "status": "PAID",
+                    "billingDate": "2026-07-21",
+                    "fiscalYear": "2083/84",
+                    "branch": { "id": "3", "name": "चितवन" },
+                    "vehicle": { "id": "2", "vehicleNumber": "BA-1-PA-1002" },
+                    "vatAmount": 26.0,
+                    "total": 226.0,
+                    "items": [{ "feeHeadId": "", "title": "बीमा शुल्क", "amount": 200.0 }],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            // CANCELLED bill -> MUST be excluded even with status=all or status=CANCELLED
+            DatabaseResource {
+                id: Some(3),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "A.3",
+                    "billingType": "MEMBERSHIP",
+                    "status": "CANCELLED",
+                    "billingDate": "2026-07-22",
+                    "fiscalYear": "2083/84",
+                    "branch": { "id": "3", "name": "चितवन" },
+                    "total": 5000.0,
+                    "items": [{ "feeHeadId": "10", "title": "सदस्यता नविकरण", "amount": 5000.0 }],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            // Audit-ignored bill -> MUST be excluded even with status=all
+            DatabaseResource {
+                id: Some(4),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "A.4",
+                    "billingType": "MEMBERSHIP",
+                    "status": "PAID",
+                    "isIgnored": true,
+                    "billingDate": "2026-07-23",
+                    "fiscalYear": "2083/84",
+                    "branch": { "id": "3", "name": "चितवन" },
+                    "total": 7000.0,
+                    "items": [{ "feeHeadId": "10", "title": "सदस्यता नविकरण", "amount": 7000.0 }],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        ];
+        for b in &bills {
+            idx.upsert_bill(b, &mut fy);
+        }
+
+        let tenant_a_admin = CallerBranchContext {
+            is_admin: true,
+            is_super_admin: false,
+            all_branches: false,
+            tenant_sangh_branch: Some("Tenant A".into()),
+            ..Default::default()
+        };
+
+        // status=all still excludes CANCELLED & isIgnored; Shrawan 1 dateFrom selects FY 2083/84 + null-FY active heads
+        let resp = compute_fee_head_wise_report(
+            &FeeHeadWiseQuery {
+                date_from: Some("2083-04-01".into()),
+                status: Some("all".into()),
+                ..Default::default()
+            },
+            &tenant_a_admin,
+            &idx,
+            &[],
+        );
+        assert_eq!(resp.rows.len(), 2);
+        assert_eq!(resp.page_totals.total, 1200.0);
+        assert_eq!(resp.all_totals.total, 1200.0);
+        assert_eq!(resp.configured_fee_heads.len(), 2);
+        assert!(resp.configured_fee_heads.iter().any(|h| h.id == "10" && h.name == "सदस्यता नविकरण"));
+        assert!(resp.configured_fee_heads.iter().any(|h| h.id == "11" && h.name == "बीमा शुल्क"));
+        assert!(!resp.configured_fee_heads.iter().any(|h| h.id == "12"));
+        assert!(!resp.configured_fee_heads.iter().any(|h| h.id == "13"));
+        assert_eq!(resp.all_totals.amounts.get("10"), Some(&1000.0));
+        assert_eq!(resp.all_totals.amounts.get("11"), Some(&200.0));
+        assert!(!resp.all_totals.amounts.contains_key("बीमा शुल्क"));
+
+        let r1 = resp.rows.iter().find(|r| r.receipt_id == "1").unwrap();
+        assert_eq!(r1.total_amount, 1000.0);
+        assert_eq!(r1.branch_id, "3");
+        assert_eq!(r1.branch_name, "चितवन");
+        let r1_json = serde_json::to_value(r1).unwrap();
+        assert_eq!(r1_json["branchId"], "3");
+        assert_eq!(r1_json["branchName"], "चितवन");
+
+        // status=CANCELLED returns empty
+        let cancelled_resp = compute_fee_head_wise_report(
+            &FeeHeadWiseQuery {
+                status: Some("CANCELLED".into()),
+                ..Default::default()
+            },
+            &tenant_a_admin,
+            &idx,
+            &[],
+        );
+        assert!(cancelled_resp.rows.is_empty());
+        assert_eq!(cancelled_resp.all_totals.total, 0.0);
+
+        // billType deserialization & filtering
+        let q: FeeHeadWiseQuery = serde_json::from_value(json!({ "billType": "GENERAL" })).unwrap();
+        let gen_resp = compute_fee_head_wise_report(&q, &tenant_a_admin, &idx, &[]);
+        assert_eq!(gen_resp.rows.len(), 1);
+        assert_eq!(gen_resp.rows[0].receipt_id, "2");
+        assert_eq!(gen_resp.all_totals.total, 200.0);
+    }
 }

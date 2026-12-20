@@ -599,6 +599,7 @@ async fn persist_audit_batch_to_db(sink: &AuditTrailDbSink, batch: &[AuditTrailE
                     "AsyncAuditTrailLogger batch DB persist failed ({:?}), retrying individually",
                     err
                 );
+                let mut created: Vec<(i32, DatabaseResource)> = Vec::with_capacity(chunk_vec.len());
                 for mut res in chunk_vec {
                     match sink
                         .db
@@ -608,10 +609,7 @@ async fn persist_audit_batch_to_db(sink: &AuditTrailDbSink, batch: &[AuditTrailE
                         Ok(id) => {
                             res.id = Some(id);
                             res.resource_name = Some(ResourceName::AuditTrailResource);
-                            if let Some(ref cache_lock) = sink.cache {
-                                let mut cache = cache_lock.write().await;
-                                cache.write(ResourceName::AuditTrailResource, id, res);
-                            }
+                            created.push((id, res));
                         }
                         Err(item_err) => {
                             eprintln!(
@@ -622,10 +620,11 @@ async fn persist_audit_batch_to_db(sink: &AuditTrailDbSink, batch: &[AuditTrailE
                     }
                 }
                 if let Some(ref cache_lock) = sink.cache {
-                    cache_lock
-                        .write()
-                        .await
-                        .mark_fully_loaded(ResourceName::AuditTrailResource);
+                    let mut cache = cache_lock.write().await;
+                    for (id, res) in created {
+                        cache.write(ResourceName::AuditTrailResource, id, res);
+                    }
+                    cache.mark_fully_loaded(ResourceName::AuditTrailResource);
                 }
             }
         }

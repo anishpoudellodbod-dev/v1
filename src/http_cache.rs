@@ -62,6 +62,34 @@ pub fn if_none_match_matches(req: &HttpRequest, etag: &str) -> bool {
     })
 }
 
+/// Serializes `value` once, hashes the bytes into a weak ETag, and serves with `Cache-Control`
+/// (or returns `304 Not Modified` when `If-None-Match` matches).
+pub fn json_value_response_with_cache_control(
+    req: &HttpRequest,
+    prefix: &str,
+    cache_control: &str,
+    value: &Value,
+) -> HttpResponse {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    let mut h = FNV_OFFSET_BASIS;
+    h = fnv1a_update(h, prefix.as_bytes());
+    h = fnv1a_update(h, &[0x1f]);
+    h = fnv1a_update(h, &bytes);
+    let etag = format!("W/\"{h:016x}\"");
+    bytes_response_with_cache_control(req, &etag, cache_control, Bytes::from(bytes))
+}
+
+/// Serializes `value` once, hashes the bytes into a weak ETag, and serves with
+/// `Cache-Control: private, no-cache` (or returns `304 Not Modified` when `If-None-Match` matches).
+#[inline]
+pub fn json_value_response_with_etag(
+    req: &HttpRequest,
+    prefix: &str,
+    value: &Value,
+) -> HttpResponse {
+    json_value_response_with_cache_control(req, prefix, "private, no-cache", value)
+}
+
 /// Serializes `body` as JSON with `ETag` and custom `Cache-Control`,
 /// or returns `304 Not Modified` when `If-None-Match` matches.
 pub fn json_response_with_cache_control<T: Serialize>(
@@ -540,5 +568,24 @@ mod tests {
         }));
         assert!(!is_non_null_tombstone(&json_null));
         assert!(is_non_null_tombstone(&valid));
+    }
+
+    #[test]
+    fn json_value_response_with_etag_matches_precomputed_tag() {
+        let val = serde_json::json!({ "ok": true, "items": [1, 2, 3] });
+        let expected_tag = json_value_etag("prefix/v1", &val);
+        let req_miss = actix_test::TestRequest::get().to_http_request();
+        let resp = json_value_response_with_etag(&req_miss, "prefix/v1", &val);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(expected_tag.as_str())
+        );
+
+        let req_hit = actix_test::TestRequest::get()
+            .insert_header((header::IF_NONE_MATCH, expected_tag.as_str()))
+            .to_http_request();
+        let resp_304 = json_value_response_with_etag(&req_hit, "prefix/v1", &val);
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
     }
 }

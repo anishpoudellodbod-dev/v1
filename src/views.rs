@@ -216,13 +216,17 @@ fn matches_requested_branch_opt(
     target_branch_name: &str,
     filter_lower: Option<&str>,
 ) -> bool {
-    let Some(f) = filter_lower else {
+    let Some(f) = filter_lower.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    if target_branch.is_some_and(|b| b.trim().eq_ignore_ascii_case(f)) {
+    if target_branch.is_some_and(|b| {
+        let bt = b.trim();
+        !bt.is_empty() && narayani_core::sangh_branch_list_matches(bt, f)
+    }) {
         return true;
     }
-    !target_branch_name.is_empty() && target_branch_name.trim().eq_ignore_ascii_case(f)
+    let bn = target_branch_name.trim();
+    !bn.is_empty() && narayani_core::sangh_branch_list_matches(bn, f)
 }
 
 fn s_map_field(map: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
@@ -1960,7 +1964,7 @@ pub async fn bills_list_handler(
             ResourceName::PermissionResource,
         ]);
         let etag = make_etag(&[
-            "bills/list/v5",
+            "bills/list/v6",
             &ver_fp,
             &cache.user_version().to_string(),
             &format!("{tenant_ctx:?}"),
@@ -2036,21 +2040,130 @@ pub async fn bills_list_handler(
 
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(tenant_ctx.sangh_branch());
+    let vri = &derived.vehicle_read_index;
+    let hist_search_idx = derived.history_search_for_tenant(&tenant_ctx);
 
-    let search_raw = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let search_raw_owned = q
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(narayani_core::normalize_ascii_digits);
+    let search_raw = search_raw_owned.as_deref();
     let search_lower = search_raw.map(str::to_ascii_lowercase);
     let search_norm = search_raw.map(normalize_key);
     let search_plate = search_raw
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
     let search_expansion = search_raw.map(|raw| {
-        let history_refs: Vec<&DatabaseResource> = cache
-            .read_all(ResourceName::VehicleHistoryResource)
-            .unwrap_or_default();
-        narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-            history_refs.into_iter(),
-            raw,
-        )
+        let mut exp = if !cache.is_history_dirty() {
+            hist_search_idx.expand_query(raw)
+        } else {
+            let history_refs: Vec<&DatabaseResource> = cache
+                .read_all_scoped(ResourceName::VehicleHistoryResource, &tenant_ctx)
+                .unwrap_or_default();
+            narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+                history_refs.into_iter(),
+                raw,
+            )
+        };
+        let q_lower = raw.to_ascii_lowercase();
+        let q_plate = normalize_vehicle_search(raw);
+        let allow_partial = q_plate.len() >= 3;
+        let tenant_indices = vri.indices_for_tenant(&tenant_ctx);
+        for &idx in tenant_indices.iter() {
+            let pv = &vri.vehicles[idx];
+            if pv.is_merged {
+                continue;
+            }
+            let alias_hit = derived.vehicle_aliases.resolve(
+                (!pv.vehicle_id.is_empty()).then_some(pv.vehicle_id.as_str()),
+                (!pv.vehicle_number.is_empty()).then_some(pv.vehicle_number.as_str()),
+            );
+            let mut hit = (!pv.vehicle_id.is_empty() && pv.vehicle_id_lower == q_lower)
+                || pv
+                    .vehicle_uid
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(raw))
+                || (!q_plate.is_empty() && pv.search_plate == q_plate)
+                || (allow_partial
+                    && (pv.search_plate.contains(&q_plate)
+                        || pv.current_vehicle_number.as_deref().is_some_and(|c| {
+                            normalize_vehicle_search(c).contains(&q_plate)
+                        })
+                        || pv
+                            .extra_plates_norm
+                            .iter()
+                            .any(|p| normalize_vehicle_search(p).contains(&q_plate))
+                        || alias_hit.as_ref().is_some_and(|r| {
+                            normalize_vehicle_search(&r.target.vehicle_number)
+                                .contains(&q_plate)
+                                || r.target
+                                    .previous_vehicle_numbers
+                                    .iter()
+                                    .any(|p| normalize_vehicle_search(p).contains(&q_plate))
+                        })))
+                || pv.matches_expansion(&exp);
+            if !hit {
+                continue;
+            }
+            if !pv.vehicle_id.is_empty() {
+                exp.matched_vehicle_ids.insert(pv.vehicle_id.clone());
+            }
+            for evid in &pv.extra_vehicle_ids {
+                if !evid.is_empty() {
+                    exp.matched_vehicle_ids.insert(evid.clone());
+                }
+            }
+            if let Some(ref uid) = pv.vehicle_uid {
+                if !uid.is_empty() {
+                    exp.matched_vehicle_uids.insert(uid.clone());
+                }
+            }
+            for pl in std::iter::once(pv.vehicle_number.as_str())
+                .chain(pv.current_vehicle_number.as_deref())
+                .chain(pv.extra_plates_norm.iter().map(String::as_str))
+            {
+                if let Some(n) = narayani_core::normalize_vehicle_number(pl) {
+                    exp.matched_norm_numbers.insert(n);
+                }
+                if let Some(c) = crate::vehicle_number::canonical_normalized_key(pl) {
+                    exp.matched_canonical_norms.insert(c);
+                }
+            }
+            if let Some(ref r) = alias_hit {
+                if !r.target.vehicle_id.is_empty() {
+                    exp.matched_vehicle_ids.insert(r.target.vehicle_id.clone());
+                }
+                for pl in std::iter::once(r.target.vehicle_number.as_str())
+                    .chain(r.target.previous_vehicle_numbers.iter().map(String::as_str))
+                {
+                    if let Some(n) = narayani_core::normalize_vehicle_number(pl) {
+                        exp.matched_norm_numbers.insert(n);
+                    }
+                    if let Some(c) = crate::vehicle_number::canonical_normalized_key(pl) {
+                        exp.matched_canonical_norms.insert(c);
+                    }
+                }
+            }
+            if !cache.is_history_dirty() {
+                let (hv, hn, hdb, ruid, _) = hist_search_idx.collect_identities(
+                    pv.vehicle_uid.as_deref(),
+                    (!pv.vehicle_id.is_empty()).then_some(pv.vehicle_id.as_str()),
+                    (!pv.vehicle_number.is_empty()).then_some(pv.vehicle_number.as_str()),
+                );
+                exp.matched_vehicle_ids.extend(hv);
+                exp.matched_norm_numbers.extend(hn);
+                exp.matched_db_ids.extend(hdb);
+                if let Some(u) = ruid {
+                    exp.matched_vehicle_uids.insert(u);
+                }
+            }
+            // Silence unused warning in case future checks modify hit logic.
+            hit = true;
+            let _ = hit;
+        }
+        exp
     });
 
     let include_filter_options = q.include_filter_options.unwrap_or(true);
@@ -2162,11 +2275,18 @@ pub async fn bills_list_handler(
             }
             if !hit {
                 hit = search_expansion.as_ref().is_some_and(|exp| {
-                    exp.matches_identifiers(
+                    exp.matches_identifiers_with_uid(
                         None,
                         (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
                         (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
-                    )
+                        (!r.vehicle_uid.is_empty()).then_some(r.vehicle_uid.as_str()),
+                    ) || r.extra_vehicle_ids.iter().any(|evid| {
+                        !evid.trim().is_empty()
+                            && exp.matches_identifiers(None, Some(evid.as_str()), None)
+                    }) || r.extra_plates_norm.iter().any(|ep| {
+                        !ep.trim().is_empty()
+                            && exp.matches_identifiers(None, None, Some(ep.as_str()))
+                    })
                 });
             }
             if !hit {
@@ -2232,6 +2352,47 @@ pub async fn bills_list_handler(
                     (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
                 )
                 .unwrap_or(display_vehicle_number.as_str());
+            let mut linked_seen: HashSet<String> = HashSet::new();
+            let mut linked_vehicle_numbers: Vec<String> = Vec::new();
+            let mut push_linked = |plate: &str| {
+                let t = plate.trim();
+                if t.is_empty() {
+                    return;
+                }
+                let k = normalize_vehicle_search(t);
+                let dedup_key = if k.is_empty() {
+                    t.to_ascii_lowercase()
+                } else {
+                    k
+                };
+                if linked_seen.insert(dedup_key) {
+                    linked_vehicle_numbers.push(t.to_string());
+                }
+            };
+            push_linked(&display_vehicle_number);
+            push_linked(current_plate);
+            for ep in &r.extra_plates_norm {
+                push_linked(ep);
+            }
+            if !cache.is_history_dirty() {
+                let (_, hist_plates, _, _, _) = hist_search_idx.collect_identities(
+                    (!r.vehicle_uid.is_empty()).then_some(r.vehicle_uid.as_str()),
+                    (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
+                    (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
+                );
+                for hp in hist_plates {
+                    push_linked(&hp);
+                }
+            }
+            if let Some(alias_res) = derived.vehicle_aliases.resolve(
+                (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
+                (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
+            ) {
+                push_linked(&alias_res.target.vehicle_number);
+                for pp in &alias_res.target.previous_vehicle_numbers {
+                    push_linked(pp);
+                }
+            }
             let (billing_cat, tqms_vt) = derived
                 .resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &r.vehicle_type);
             json!({
@@ -2239,8 +2400,10 @@ pub async fn bills_list_handler(
                 "receiptNumber": r.receipt_number,
                 "billingType": r.billing_type,
                 "vehicleId": r.vehicle_id,
+                "vehicleUid": r.vehicle_uid,
                 "vehicleNumber": display_vehicle_number,
                 "currentVehicleNumber": current_plate,
+                "linkedVehicleNumbers": linked_vehicle_numbers,
                 "vehicleType": r.vehicle_type,
                 "billingCategory": billing_cat,
                 "tqmsVehicleType": tqms_vt,
@@ -4542,6 +4705,8 @@ pub(crate) async fn ensure_all_billed_member_numbers_assigned(s_data: &ServerDat
             .then_with(|| a.vehicle_key.cmp(&b.vehicle_key))
     });
 
+    let mut db_assigned: Vec<(String, String, String, String, i32, String)> = Vec::new();
+    let mut db_fallbacks: Vec<PendingMemberNumberAssign> = Vec::new();
     for item in pending_assign {
         match s_data
             .db
@@ -4558,32 +4723,44 @@ pub(crate) async fn ensure_all_billed_member_numbers_assigned(s_data: &ServerDat
                 let seq = parse_structured_member_number(&num)
                     .map(|(_, _, s)| s)
                     .unwrap_or(0);
-                s_data.cache.write().await.record_member_number_assignment(
-                    &item.tenant_slug,
-                    &item.vehicle_key,
-                    &item.sangh_code,
-                    &item.branch_code,
+                db_assigned.push((
+                    item.tenant_slug,
+                    item.vehicle_key,
+                    item.sangh_code,
+                    item.branch_code,
                     seq,
                     num,
-                );
+                ));
             }
             Err(_) => {
-                let _ = s_data
-                    .cache
-                    .write()
-                    .await
-                    .assign_member_number_in_memory_for_candidates(
-                        &item.tenant_slug,
-                        &item.candidate_keys,
-                        &item.vehicle_key,
-                        &item.sangh_code,
-                        &item.branch_code,
-                    );
+                db_fallbacks.push(item);
             }
         }
     }
 
-    s_data.cache.write().await.member_number_backfill_epoch = Some(plan.epoch);
+    {
+        let mut cache_w = s_data.cache.write().await;
+        for (tenant_slug, vehicle_key, sangh_code, branch_code, seq, num) in db_assigned {
+            cache_w.record_member_number_assignment(
+                &tenant_slug,
+                &vehicle_key,
+                &sangh_code,
+                &branch_code,
+                seq,
+                num,
+            );
+        }
+        for item in db_fallbacks {
+            let _ = cache_w.assign_member_number_in_memory_for_candidates(
+                &item.tenant_slug,
+                &item.candidate_keys,
+                &item.vehicle_key,
+                &item.sangh_code,
+                &item.branch_code,
+            );
+        }
+        cache_w.member_number_backfill_epoch = Some(plan.epoch);
+    }
 }
 
 enum HistoryAliasView {
@@ -5826,6 +6003,9 @@ pub(crate) async fn materialize_member_rows(
         });
 
         let mut assigned_in_batch: HashMap<(String, String), String> = HashMap::new();
+        let mut db_assigned: Vec<(String, String, String, String, i32, String)> = Vec::new();
+        let mut pending_mem_assign: Vec<(usize, (String, String), PendingMemberNumberAssign)> =
+            Vec::new();
         for item in pending_assign {
             let batch_key = (item.tenant_slug.clone(), item.vehicle_key.clone());
             let cached_before_db = idx
@@ -5834,12 +6014,16 @@ pub(crate) async fn materialize_member_rows(
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&batch_key)
                 .cloned();
-            let assigned = if let Some(prev) = assigned_in_batch.get(&batch_key) {
-                prev.clone()
+            if let Some(prev) = assigned_in_batch.get(&batch_key) {
+                if let Some(row) = rows.get_mut(item.row_idx) {
+                    row.member_number = prev.clone();
+                }
             } else if let Some(prev) = cached_before_db {
-                prev
+                if let Some(row) = rows.get_mut(item.row_idx) {
+                    row.member_number = prev;
+                }
             } else {
-                let res_num = match s_data
+                match s_data
                     .db
                     .get_or_assign_member_number_for_candidates(
                         &item.tenant_slug,
@@ -5854,37 +6038,58 @@ pub(crate) async fn materialize_member_rows(
                         let seq = parse_structured_member_number(&num)
                             .map(|(_, _, s)| s)
                             .unwrap_or(0);
-                        s_data.cache.write().await.record_member_number_assignment(
-                            &item.tenant_slug,
-                            &item.vehicle_key,
-                            &item.sangh_code,
-                            &item.branch_code,
+                        db_assigned.push((
+                            item.tenant_slug.clone(),
+                            item.vehicle_key.clone(),
+                            item.sangh_code.clone(),
+                            item.branch_code.clone(),
                             seq,
                             num.clone(),
-                        );
-                        num
+                        ));
+                        idx.existing_assignments
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(batch_key.clone(), num.clone());
+                        assigned_in_batch.insert(batch_key, num.clone());
+                        if let Some(row) = rows.get_mut(item.row_idx) {
+                            row.member_number = num;
+                        }
                     }
-                    Err(_) => s_data
-                        .cache
-                        .write()
-                        .await
-                        .assign_member_number_in_memory_for_candidates(
-                            &item.tenant_slug,
-                            &item.candidate_keys,
-                            &item.vehicle_key,
-                            &item.sangh_code,
-                            &item.branch_code,
-                        ),
-                };
+                    Err(_) => {
+                        let row_idx = item.row_idx;
+                        pending_mem_assign.push((row_idx, batch_key, item));
+                    }
+                }
+            }
+        }
+        if !db_assigned.is_empty() || !pending_mem_assign.is_empty() {
+            let mut cache_w = s_data.cache.write().await;
+            for (tenant_slug, vehicle_key, sangh_code, branch_code, seq, num) in db_assigned {
+                cache_w.record_member_number_assignment(
+                    &tenant_slug,
+                    &vehicle_key,
+                    &sangh_code,
+                    &branch_code,
+                    seq,
+                    num,
+                );
+            }
+            for (row_idx, batch_key, item) in pending_mem_assign {
+                let res_num = cache_w.assign_member_number_in_memory_for_candidates(
+                    &item.tenant_slug,
+                    &item.candidate_keys,
+                    &item.vehicle_key,
+                    &item.sangh_code,
+                    &item.branch_code,
+                );
                 idx.existing_assignments
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(batch_key.clone(), res_num.clone());
                 assigned_in_batch.insert(batch_key, res_num.clone());
-                res_num
-            };
-            if let Some(row) = rows.get_mut(item.row_idx) {
-                row.member_number = assigned;
+                if let Some(row) = rows.get_mut(row_idx) {
+                    row.member_number = res_num;
+                }
             }
         }
     }
@@ -5951,6 +6156,8 @@ pub struct VehiclesListQuery {
     pub sangh_branch: Option<String>,
     pub search: Option<String>,
     pub fields: Option<String>,
+    #[serde(default, alias = "include_unregistered")]
+    pub include_unregistered: Option<bool>,
 }
 
 pub async fn vehicles_list_handler(
@@ -5997,7 +6204,7 @@ pub async fn vehicles_list_handler(
     ]);
     let assign_fp = cache.member_number_assignments.len().to_string();
     let vlist_etag = make_etag(&[
-        "vehicles/list/v6",
+        "vehicles/list/v7",
         &ver_fp,
         &assign_fp,
         &format!("{tenant_ctx:?}"),
@@ -6244,10 +6451,22 @@ pub async fn vehicles_list_handler(
             .unwrap_or_else(|| pv.member_number.clone())
     };
 
+    let include_unregistered = q.include_unregistered.unwrap_or(false);
     let tenant_indices = vri.indices_for_tenant(&tenant_ctx);
     let mut matching: Vec<VehicleListItem> = Vec::with_capacity(tenant_indices.len());
     for &idx in tenant_indices.iter() {
         let pv = &vri.vehicles[idx];
+        if !include_unregistered
+            && (pv.is_merged
+                || pv.is_placeholder_other
+                || !pv.has_tqms_registration
+                || matches!(
+                    pv.status.as_str(),
+                    "DEREGISTERED" | "UNREGISTERED" | "NON_REGISTERED"
+                ))
+        {
+            continue;
+        }
         if let Some(sf) = status_filter {
             if !pv.status.eq_ignore_ascii_case(sf) {
                 continue;
@@ -6617,7 +6836,7 @@ pub async fn vehicles_owners_handler(
         ResourceName::VehicleHistoryResource,
     ]);
     let owners_etag = make_etag(&[
-        "vehicles/owners/v2",
+        "vehicles/owners/v3",
         &ver_fp,
         &format!("{tenant_ctx:?}"),
         &qfp,
@@ -6654,13 +6873,17 @@ pub async fn vehicles_owners_handler(
         .map(normalize_vehicle_search)
         .filter(|s| !s.is_empty());
     let search_expansion = search_raw.map(|raw| {
-        let history_refs: Vec<&DatabaseResource> = cache
-            .read_all(ResourceName::VehicleHistoryResource)
-            .unwrap_or_default();
-        narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-            history_refs.into_iter(),
-            raw,
-        )
+        if !cache.is_history_dirty() {
+            derived.history_search_for_tenant(&tenant_ctx).expand_query(raw)
+        } else {
+            let history_refs: Vec<&DatabaseResource> = cache
+                .read_all_scoped(ResourceName::VehicleHistoryResource, &tenant_ctx)
+                .unwrap_or_default();
+            narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+                history_refs.into_iter(),
+                raw,
+            )
+        }
     });
 
     let mut groups: HashMap<String, OwnerGroupBuilder> = HashMap::new();
@@ -6669,7 +6892,37 @@ pub async fn vehicles_owners_handler(
     let tenant_indices = vri.indices_for_tenant(&tenant_ctx);
     for &idx in tenant_indices.iter() {
         let pv = &vri.vehicles[idx];
-        if !matches_requested_branch_opt(
+        if pv.is_merged
+            || pv.is_placeholder_other
+            || !pv.has_tqms_registration
+            || matches!(
+                pv.status.as_str(),
+                "DEREGISTERED" | "UNREGISTERED" | "NON_REGISTERED"
+            )
+        {
+            continue;
+        }
+        let has_owner_branches = pv.owners.iter().any(|o| !o.sangh_branch.trim().is_empty());
+        if has_owner_branches {
+            let any_owner_in_tenant = tenant_ctx.is_unrestricted_all_branches()
+                || pv.owners.iter().any(|o| {
+                    !o.sangh_branch.trim().is_empty()
+                        && tenant_ctx.allows_branch(Some(&o.sangh_branch))
+                });
+            let any_owner_matches_filter = pv.owners.iter().any(|o| {
+                !o.sangh_branch.trim().is_empty()
+                    && (tenant_ctx.is_unrestricted_all_branches()
+                        || tenant_ctx.allows_branch(Some(&o.sangh_branch)))
+                    && matches_requested_branch_opt(
+                        Some(&o.sangh_branch),
+                        &o.sangh_branch,
+                        branch_filter.as_deref(),
+                    )
+            });
+            if !any_owner_in_tenant || !any_owner_matches_filter {
+                continue;
+            }
+        } else if !matches_requested_branch_opt(
             pv.sangh_branch_opt.as_deref(),
             &pv.branch,
             branch_filter.as_deref(),
@@ -6685,6 +6938,22 @@ pub async fn vehicles_owners_handler(
         let vehicle_dedup_key = (pv.vehicle_id.clone(), display_vehicle_number.clone());
 
         for o in &pv.owners {
+            if narayani_storage::derived::is_placeholder_other_owner(&o.name) {
+                continue;
+            }
+            if has_owner_branches {
+                if o.sangh_branch.trim().is_empty()
+                    || (!tenant_ctx.is_unrestricted_all_branches()
+                        && !tenant_ctx.allows_branch(Some(&o.sangh_branch)))
+                    || !matches_requested_branch_opt(
+                        Some(&o.sangh_branch),
+                        &o.sangh_branch,
+                        branch_filter.as_deref(),
+                    )
+                {
+                    continue;
+                }
+            }
             let builder = groups
                 .entry(o.owner_key.clone())
                 .or_insert_with(|| OwnerGroupBuilder {
@@ -13132,6 +13401,7 @@ mod tests {
                     "VehicleNumber": "GA-2-KHA-501",
                     "VehicleType": "Truck",
                     "sanghBranch": "Beta Sangh",
+                    "Registration": { "Status": "ACTIVE" },
                     "Owners": [{ "Name": "Bikram Owner", "Phone": "9811111501", "SanghBranch": "Beta Sangh" }],
                     "metadata": { "isDisplaced": true, "tags": ["displaced"] }
                 })),
@@ -13150,6 +13420,7 @@ mod tests {
                     "VehicleNumber": "GA-2-KHA-502",
                     "VehicleType": "Bus",
                     "sanghBranch": "Beta Sangh",
+                    "Registration": { "Status": "ACTIVE" },
                     "Owners": [{ "Name": "Sarita Owner", "Phone": "9811111502", "SanghBranch": "Beta Sangh" }]
                 })),
                 external_content: Some(json!({ "createdTime": "2026-02-10T00:00:00Z" })),
@@ -13167,6 +13438,7 @@ mod tests {
                     "VehicleNumber": "GA-2-KHA-503",
                     "VehicleType": "Truck",
                     "sanghBranch": "Beta Sangh",
+                    "Registration": { "Status": "ACTIVE" },
                     "isBlacklisted": true,
                     "Owners": [{ "Name": "Unbilled Owner", "Phone": "9811111503", "SanghBranch": "Beta Sangh" }]
                 })),
@@ -13410,6 +13682,7 @@ mod tests {
                         "VehicleNumber": "Province-4-01-KHA-9501",
                         "VehicleType": "Truck",
                         "sanghBranch": "Beta Sangh",
+                        "Registration": { "Status": "ACTIVE" },
                         "Owners": [{ "Name": "Bikram Owner Updated", "Phone": "9811111501", "SanghBranch": "Beta Sangh" }],
                         "metadata": { "isDisplaced": true, "tags": ["displaced"] }
                     },
@@ -14834,7 +15107,7 @@ mod tests {
         let full_resp = actix_test::call_service(
             &app,
             actix_test::TestRequest::get()
-                .uri("/api/v1/vehicles/list?page=1&pageSize=25")
+                .uri("/api/v1/vehicles/list?page=1&pageSize=25&includeUnregistered=true")
                 .insert_header(("Authorization", format!("Bearer {admin_tok}")))
                 .to_request(),
         )
@@ -14845,7 +15118,7 @@ mod tests {
         let compact_resp = actix_test::call_service(
             &app,
             actix_test::TestRequest::get()
-                .uri("/api/v1/vehicles/list?page=1&pageSize=25&fields=compact")
+                .uri("/api/v1/vehicles/list?page=1&pageSize=25&fields=compact&includeUnregistered=true")
                 .insert_header(("Authorization", format!("Bearer {admin_tok}")))
                 .to_request(),
         )
@@ -15120,5 +15393,326 @@ mod tests {
                 json!(expected_rule_name)
             );
         }
+    }
+
+    #[actix_web::test]
+    async fn test_issues_3_4_5_owners_vehicles_and_linked_bills_search() {
+        let tenant_a = "Loadboard sthaniya";
+        let tenant_b = "Beta Sangh";
+        let (s_data, _db_state) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(
+                crate::access::test_helpers::MockDbState::default(),
+            )
+            .await;
+
+        {
+            let mut cache = s_data.cache.write().await;
+            // Real owners with substring "Others"/"Brothers" must be KEPT
+            cache.write(
+                ResourceName::VehicleResource,
+                5001,
+                DatabaseResource {
+                    id: Some(5001),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 5001,
+                        "VehicleNumber": "State-2-I-KK-2222",
+                        "vehicleUid": "VUID-5001",
+                        "SanghBranch": tenant_a,
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Luitel Brothers Dhuwani", "Phone": "9800001111", "SanghBranch": tenant_a }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant_a.to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                5002,
+                DatabaseResource {
+                    id: Some(5002),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 5002,
+                        "VehicleNumber": "NA-1-KA-3333",
+                        "SanghBranch": tenant_a,
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Mothers Transport", "Phone": "9800002222", "SanghBranch": tenant_a }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant_a.to_string()),
+                },
+            );
+            // Placeholder "Others" & "अन्य" & unregistered must be EXCLUDED by default
+            cache.write(
+                ResourceName::VehicleResource,
+                5003,
+                DatabaseResource {
+                    id: Some(5003),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 5003,
+                        "VehicleNumber": "NA-1-KA-4444",
+                        "SanghBranch": tenant_a,
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Others", "SanghBranch": tenant_a }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant_a.to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                5004,
+                DatabaseResource {
+                    id: Some(5004),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 5004,
+                        "VehicleNumber": "NA-1-KA-5555",
+                        "SanghBranch": tenant_a,
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "अन्य", "SanghBranch": tenant_a }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant_a.to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::VehicleResource,
+                5005,
+                DatabaseResource {
+                    id: Some(5005),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleNumber": "NA-1-KA-6666",
+                        "SanghBranch": tenant_a,
+                        "Owners": [{ "Name": "No Reg Owner", "SanghBranch": tenant_a }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant_a.to_string()),
+                },
+            );
+            // Vehicle with stale top-level tenant_a but owner exclusively in tenant_b
+            cache.write(
+                ResourceName::VehicleResource,
+                5006,
+                DatabaseResource {
+                    id: Some(5006),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 5006,
+                        "VehicleNumber": "NA-1-KA-7777",
+                        "SanghBranch": tenant_a,
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Beta Only Owner", "SanghBranch": tenant_b }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant_a.to_string()),
+                },
+            );
+            // History linking old plate NA-1-KA-1111 -> State-2-I-KK-2222 for 5001
+            cache.write(
+                ResourceName::VehicleHistoryResource,
+                6001,
+                DatabaseResource {
+                    id: Some(6001),
+                    resource_name: Some(ResourceName::VehicleHistoryResource),
+                    inner_content: Some(json!({
+                        "vehicleId": 5001,
+                        "vehicleDbId": 5001,
+                        "vehicleUid": "VUID-5001",
+                        "oldVehicleNumber": "NA-1-KA-1111",
+                        "newVehicleNumber": "State-2-I-KK-2222",
+                        "changeType": "VEHICLE_NUMBER_CHANGE",
+                        "sanghBranch": tenant_a,
+                        "createdAt": "2026-12-10T00:00:00Z"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant_a.to_string()),
+                },
+            );
+            // Bill recorded under old plate NA-1-KA-1111
+            cache.write(
+                ResourceName::BillResource,
+                7001,
+                DatabaseResource {
+                    id: Some(7001),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": "REC-7001",
+                        "billingType": "MEMBERSHIP",
+                        "status": "PAID",
+                        "fiscalYear": "2083/84",
+                        "billingDate": "2026-12-01",
+                        "paymentDate": "2026-12-01",
+                        "sanghBranch": tenant_a,
+                        "vehicleId": "5001",
+                        "vehicleUid": "VUID-5001",
+                        "vehicleNumber": "NA-1-KA-1111",
+                        "totalAmount": 1000
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant_a.to_string()),
+                },
+            );
+            for rn in [
+                ResourceName::SettingResource,
+                ResourceName::BillResource,
+                ResourceName::VehicleResource,
+                ResourceName::MemberResource,
+                ResourceName::VehicleHistoryResource,
+                ResourceName::VehicleCategoryResource,
+                ResourceName::BranchResource,
+                ResourceName::BillingRuleResource,
+                ResourceName::PermissionResource,
+            ] {
+                cache.mark_fully_loaded(rn);
+            }
+        }
+
+        let token_a = crate::auth::create_jwt_with_tenant_context(
+            "admin-a@narayani.test",
+            &crate::roles::Roles::Admin,
+            Some(1),
+            None,
+            Some(tenant_a.to_string()),
+            Some(tenant_a.to_string()),
+        )
+        .unwrap();
+        let token_b = crate::auth::create_jwt_with_tenant_context(
+            "admin-b@narayani.test",
+            &crate::roles::Roles::Admin,
+            Some(2),
+            None,
+            Some(tenant_b.to_string()),
+            Some(tenant_b.to_string()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1")
+                    .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                        crate::roles::Roles::Admin,
+                    ]))
+                    .route("/vehicles/list", web::get().to(vehicles_list_handler))
+                    .route("/vehicles/owners", web::get().to(vehicles_owners_handler))
+                    .route("/bills/list", web::get().to(bills_list_handler)),
+            ),
+        )
+        .await;
+
+        // Issue 4: vehicles/list excludes Others / अन्य / unregistered, keeps Brothers / Mothers
+        let vl_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/vehicles/list?page=1&pageSize=25")
+                .insert_header(("Authorization", format!("Bearer {token_a}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(vl_resp.status(), StatusCode::OK);
+        let vl_json: Value = actix_test::read_body_json(vl_resp).await;
+        let owner_names: Vec<&str> = vl_json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["ownerName"].as_str())
+            .collect();
+        assert!(owner_names.contains(&"Luitel Brothers Dhuwani"));
+        assert!(owner_names.contains(&"Mothers Transport"));
+        assert!(!owner_names.contains(&"Others"));
+        assert!(!owner_names.contains(&"अन्य"));
+        assert!(!owner_names.contains(&"No Reg Owner"));
+
+        // includeUnregistered=true includes vehicle 5005
+        let vl_all_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/vehicles/list?page=1&pageSize=25&includeUnregistered=true")
+                .insert_header(("Authorization", format!("Bearer {token_a}")))
+                .to_request(),
+        )
+        .await;
+        let vl_all_json: Value = actix_test::read_body_json(vl_all_resp).await;
+        let all_owners: Vec<&str> = vl_all_json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["ownerName"].as_str())
+            .collect();
+        assert!(all_owners.contains(&"No Reg Owner"));
+
+        // Issue 3: owners directory uses slug matching and respects Owners[*].SanghBranch
+        let ow_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/vehicles/owners?branch=loadboard-sthaniya&page=1&pageSize=25")
+                .insert_header(("Authorization", format!("Bearer {token_a}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(ow_resp.status(), StatusCode::OK);
+        let ow_json: Value = actix_test::read_body_json(ow_resp).await;
+        let dir_names: Vec<&str> = ow_json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert!(dir_names.contains(&"Luitel Brothers Dhuwani"));
+        assert!(dir_names.contains(&"Mothers Transport"));
+        assert!(!dir_names.contains(&"Beta Only Owner"));
+        assert!(!dir_names.contains(&"Others"));
+
+        // Issue 5: bills/list finds bill 7001 by old plate, new plate, partial digits, and Devanagari digits
+        for query in [
+            "NA-1-KA-1111",
+            "State-2-I-KK-2222",
+            "2222",
+            "११११",
+        ] {
+            let encoded: String = query
+                .as_bytes()
+                .iter()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        (*b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect();
+            let bl_resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri(&format!("/api/v1/bills/list?fiscalYear=2083/84&search={encoded}"))
+                    .insert_header(("Authorization", format!("Bearer {token_a}")))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(bl_resp.status(), StatusCode::OK);
+            let bl_json: Value = actix_test::read_body_json(bl_resp).await;
+            let rows = bl_json["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "expected bill 7001 for search '{query}'");
+            assert_eq!(rows[0]["receiptNumber"], "REC-7001");
+            assert_eq!(rows[0]["vehicleUid"], "VUID-5001");
+            let linked = rows[0]["linkedVehicleNumbers"].as_array().unwrap();
+            assert!(linked.len() >= 2, "expected linkedVehicleNumbers for '{query}': {linked:?}");
+        }
+
+        // Cross-tenant isolation: tenant_b sees 0 bills searching tenant_a's plate
+        let bl_b = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/list?fiscalYear=2083/84&search=State-2-I-KK-2222")
+                .insert_header(("Authorization", format!("Bearer {token_b}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(bl_b.status(), StatusCode::OK);
+        let bl_b_json: Value = actix_test::read_body_json(bl_b).await;
+        assert_eq!(bl_b_json["rows"].as_array().unwrap().len(), 0);
     }
 }

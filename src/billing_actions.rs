@@ -1158,9 +1158,13 @@ async fn resolve_single_vehicle_billing_details(
                 let id_ok = vehicle_inner_matches_id(inner, q_id, q_id_i64, q_id_u64);
                 let num_ok = vehicle_inner_matches_number(inner, q_norm, true);
                 if id_ok && num_ok {
-                    let this_branch_ok = res.sangh_branch.as_deref().is_some_and(|b| {
-                        narayani_core::sangh_branch_list_matches(b, requested_branch)
-                    }) || vehicle_has_sangh_branch(inner, requested_branch);
+                    let this_branch_ok = if !narayani_billing::lodbod::extract_owner_sangh_branches(inner).is_empty() {
+                        vehicle_has_sangh_branch(inner, requested_branch)
+                    } else {
+                        res.sangh_branch.as_deref().is_some_and(|b| {
+                            narayani_core::sangh_branch_list_matches(b, requested_branch)
+                        }) || vehicle_has_sangh_branch(inner, requested_branch)
+                    };
                     if matched_cached.is_none() || (!matched_branch_ok && this_branch_ok) {
                         matched_cached = Some(res);
                         matched_branch_ok = this_branch_ok;
@@ -1781,7 +1785,7 @@ fn record_reconciliation_and_idempotency(
     recon_result
 }
 
-fn resolve_and_validate_cached_vehicle_branch<'a>(
+pub(crate) fn resolve_and_validate_cached_vehicle_branch<'a>(
     cache: &'a crate::cache::Cache,
     v_id: &str,
     v_norm: &str,
@@ -1790,17 +1794,24 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
     let matched_vehicle = if !v_id.is_empty() || !v_norm.is_empty() {
         let vid_opt = (!v_id.trim().is_empty()).then_some(v_id.trim());
         let vnorm_opt = (!v_norm.trim().is_empty()).then_some(v_norm.trim());
+        let matches_expected_branch = |res: &DatabaseResource, expected: &str| -> bool {
+            if let Some(inner) = res.inner_content.as_ref() {
+                if !narayani_billing::lodbod::extract_vehicle_sangh_branches(inner).is_empty() {
+                    return vehicle_has_sangh_branch(inner, expected);
+                }
+            }
+            res.sangh_branch
+                .as_deref()
+                .is_some_and(|b| narayani_core::sangh_branch_list_matches(b, expected))
+                || res
+                    .inner_content
+                    .as_ref()
+                    .is_some_and(|inner| vehicle_has_sangh_branch(inner, expected))
+        };
         let indexed_hit = if let Some(expected) = req_branch.map(str::trim).filter(|s| !s.is_empty()) {
             cache
                 .find_vehicle_indexed(Some(expected), vid_opt, vnorm_opt)
-                .filter(|res| {
-                    res.sangh_branch.as_deref().is_some_and(|b| {
-                        narayani_core::sangh_branch_list_matches(b, expected)
-                    }) || res
-                        .inner_content
-                        .as_ref()
-                        .is_some_and(|inner| vehicle_has_sangh_branch(inner, expected))
-                })
+                .filter(|res| matches_expected_branch(res, expected))
         } else {
             None
         };
@@ -1859,14 +1870,10 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
                     .collect();
                 if let Some(expected) = req_branch.map(str::trim).filter(|s| !s.is_empty()) {
                     let branch_specific = find_matching_vehicle(
-                        cands.iter().copied().filter(|res| {
-                            res.sangh_branch.as_deref().is_some_and(|b| {
-                                narayani_core::sangh_branch_list_matches(b, expected)
-                            }) || res
-                                .inner_content
-                                .as_ref()
-                                .is_some_and(|inner| vehicle_has_sangh_branch(inner, expected))
-                        }),
+                        cands
+                            .iter()
+                            .copied()
+                            .filter(|res| matches_expected_branch(res, expected)),
                         v_id,
                         v_norm,
                         true,
@@ -1881,14 +1888,8 @@ fn resolve_and_validate_cached_vehicle_branch<'a>(
             cache.cache.get(&ResourceName::VehicleResource).and_then(|m| {
                 if let Some(expected) = req_branch.map(str::trim).filter(|s| !s.is_empty()) {
                     let branch_specific = find_matching_vehicle(
-                        m.values().filter(|res| {
-                            res.sangh_branch.as_deref().is_some_and(|b| {
-                                narayani_core::sangh_branch_list_matches(b, expected)
-                            }) || res
-                                .inner_content
-                                .as_ref()
-                                .is_some_and(|inner| vehicle_has_sangh_branch(inner, expected))
-                        }),
+                        m.values()
+                            .filter(|res| matches_expected_branch(res, expected)),
                         v_id,
                         v_norm,
                         true,

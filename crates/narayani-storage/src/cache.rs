@@ -154,6 +154,17 @@ impl Default for &Cache {
     }
 }
 
+#[inline]
+fn is_bill_vehicle_number_field(field_name: &str) -> bool {
+    let trimmed = field_name.trim();
+    let leaf = trimmed
+        .strip_prefix("vehicle.")
+        .or_else(|| trimmed.strip_prefix("Vehicle."))
+        .unwrap_or(trimmed);
+    narayani_vehicle_history::is_vehicle_number_search_field(leaf)
+        || leaf.eq_ignore_ascii_case("currentVehicleNumber")
+}
+
 impl Cache {
     pub fn new() -> Self {
         Self::default()
@@ -769,8 +780,11 @@ impl Cache {
                 .map(|(&id, _)| id)
                 .collect()
         } else {
-            let is_vehicle_number_search = resource_name == ResourceName::VehicleResource
+            let is_vehicle_search = resource_name == ResourceName::VehicleResource
                 && narayani_vehicle_history::is_vehicle_number_search_field(field_name);
+            let is_bill_vehicle_search = resource_name == ResourceName::BillResource
+                && is_bill_vehicle_number_field(field_name);
+            let is_vehicle_number_search = is_vehicle_search || is_bill_vehicle_search;
             let effective_query: std::borrow::Cow<'_, str> =
                 if is_vehicle_number_search && !search_query.is_ascii() {
                     std::borrow::Cow::Owned(narayani_core::normalize_ascii_digits(search_query))
@@ -780,14 +794,23 @@ impl Cache {
             let query_lower = effective_query.to_lowercase();
             let path: Vec<&str> = field_name.split('.').collect();
             let vehicle_expansion = if is_vehicle_number_search {
-                let histories = self.cache.get(&ResourceName::VehicleHistoryResource);
-                Some(narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-                    histories
-                        .into_iter()
-                        .flat_map(|m| m.values())
-                        .filter(|h| ctx.allows_resource(h)),
-                    effective_query.as_ref(),
-                ))
+                if !self.history_dirty {
+                    let derived = self.derived.load();
+                    Some(
+                        derived
+                            .history_search_for_tenant(ctx)
+                            .expand_query(effective_query.as_ref()),
+                    )
+                } else {
+                    let histories = self.cache.get(&ResourceName::VehicleHistoryResource);
+                    Some(narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+                        histories
+                            .into_iter()
+                            .flat_map(|m| m.values())
+                            .filter(|h| ctx.allows_resource(h)),
+                        effective_query.as_ref(),
+                    ))
+                }
             } else {
                 None
             };
@@ -797,9 +820,13 @@ impl Cache {
                 .filter(|(_, res)| {
                     res.inner_content.as_ref().is_some_and(|inner| {
                         Self::matches_path(inner, &path, &query_lower)
-                            || vehicle_expansion
-                                .as_ref()
-                                .is_some_and(|exp| exp.matches_vehicle_inner(res.id, inner))
+                            || vehicle_expansion.as_ref().is_some_and(|exp| {
+                                if is_bill_vehicle_search {
+                                    exp.matches_bill_inner(inner)
+                                } else {
+                                    exp.matches_vehicle_inner(res.id, inner)
+                                }
+                            })
                     })
                 })
                 .map(|(&id, _)| id)
@@ -1208,8 +1235,11 @@ impl Cache {
             return Box::new(items);
         }
 
-        let is_vehicle_number_search = *resource_name == ResourceName::VehicleResource
+        let is_vehicle_search = *resource_name == ResourceName::VehicleResource
             && narayani_vehicle_history::is_vehicle_number_search_field(field_name);
+        let is_bill_vehicle_search = *resource_name == ResourceName::BillResource
+            && is_bill_vehicle_number_field(field_name);
+        let is_vehicle_number_search = is_vehicle_search || is_bill_vehicle_search;
         let effective_query: std::borrow::Cow<'_, str> =
             if is_vehicle_number_search && !search_query.is_ascii() {
                 std::borrow::Cow::Owned(narayani_core::normalize_ascii_digits(search_query))
@@ -1220,14 +1250,23 @@ impl Cache {
         let query_lower = effective_query.to_lowercase();
         let path: Vec<&'b str> = field_name.split('.').collect();
         let vehicle_expansion = if is_vehicle_number_search {
-            let histories = self.cache.get(&ResourceName::VehicleHistoryResource);
-            Some(narayani_vehicle_history::VehicleSearchExpansion::from_histories(
-                histories
-                    .into_iter()
-                    .flat_map(|m| m.values())
-                    .filter(|h| tenant.is_none_or(|ctx| ctx.allows_resource(h))),
-                effective_query.as_ref(),
-            ))
+            if let (Some(ctx), false) = (tenant, self.history_dirty) {
+                let derived = self.derived.load();
+                Some(
+                    derived
+                        .history_search_for_tenant(ctx)
+                        .expand_query(effective_query.as_ref()),
+                )
+            } else {
+                let histories = self.cache.get(&ResourceName::VehicleHistoryResource);
+                Some(narayani_vehicle_history::VehicleSearchExpansion::from_histories(
+                    histories
+                        .into_iter()
+                        .flat_map(|m| m.values())
+                        .filter(|h| tenant.is_none_or(|ctx| ctx.allows_resource(h))),
+                    effective_query.as_ref(),
+                ))
+            }
         } else {
             None
         };
@@ -1235,9 +1274,13 @@ impl Cache {
         Box::new(items.filter(move |resource| {
             resource.inner_content.as_ref().is_some_and(|inner| {
                 Self::matches_path(inner, &path, &query_lower)
-                    || vehicle_expansion
-                        .as_ref()
-                        .is_some_and(|exp| exp.matches_vehicle_inner(resource.id, inner))
+                    || vehicle_expansion.as_ref().is_some_and(|exp| {
+                        if is_bill_vehicle_search {
+                            exp.matches_bill_inner(inner)
+                        } else {
+                            exp.matches_vehicle_inner(resource.id, inner)
+                        }
+                    })
             })
         }))
     }
@@ -4000,13 +4043,15 @@ mod tests {
         );
         assert_eq!(owner_count, 0);
 
+        // Issue 5.6: BillResource VehicleNumber search now normalizes Nepali digits and expands
+        // via VehicleSearchExpansion (while non-plate fields like Owners.Name stay untouched).
         let (_, bill_count) = cache.search_innercontent(
             ResourceName::BillResource,
             "VehicleNumber",
             "६२३६",
             10,
         );
-        assert_eq!(bill_count, 0);
+        assert_eq!(bill_count, 1);
     }
 
     #[test]
@@ -4603,5 +4648,106 @@ mod tests {
             clean_tenants.get("loadboard-sthaniya").map(String::as_str),
             Some("2083/2084")
         );
+    }
+
+    #[test]
+    fn test_bill_vehicle_number_search_expansion_and_no_bill_id_collision() {
+        let mut cache = Cache::new();
+        let mut chain =
+            narayani_vehicle_history::VehicleHistoryChain::new("VHIST-BILL-42".to_string());
+        let old_s = serde_json::json!({ "VehicleId": "5001", "VehicleNumber": "LU-1-KHA-4322" });
+        let new_s = serde_json::json!({ "VehicleId": "5001", "VehicleNumber": "State-2-I-KK-9876" });
+        chain.prepend_node(
+            narayani_vehicle_history::VehicleChangeType::VehicleNumberChange,
+            Some(42),
+            Some(&old_s),
+            Some(&new_s),
+            None,
+            None,
+        );
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            10,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::VehicleHistoryResource),
+                inner_content: Some(chain.to_json_value()),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        );
+        // Old-plate bill linked to history chain
+        cache.write(
+            ResourceName::BillResource,
+            101,
+            DatabaseResource {
+                id: Some(101),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "vehicle": { "id": "5001", "vehicleNumber": "LU-1-KHA-4322" }
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        );
+        // Unrelated bill whose DB id == vehicle db_id (42) MUST NOT match
+        cache.write(
+            ResourceName::BillResource,
+            42,
+            DatabaseResource {
+                id: Some(42),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "id": 42,
+                    "vehicle": { "id": "7777", "vehicleNumber": "ME-1-PA-0001" }
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        );
+        // Same old plate in Tenant B must stay tenant-isolated
+        cache.write(
+            ResourceName::BillResource,
+            202,
+            DatabaseResource {
+                id: Some(202),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "vehicle": { "id": "5001", "vehicleNumber": "LU-1-KHA-4322" }
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant B".into()),
+            },
+        );
+
+        let tenant_a = TenantContext::tenant("Tenant A");
+        for q in ["State-2-I-KK-9876", "9876", "९८७६", "4322", "४३२२"] {
+            let ids = cache.search_matching_ids_scoped(
+                ResourceName::BillResource,
+                "vehicleNumber",
+                q,
+                &tenant_a,
+            );
+            assert_eq!(ids, vec![101], "search_matching_ids_scoped dirty for {q}");
+            let (rows, total) = cache.search_innercontent_scoped(
+                ResourceName::BillResource,
+                "vehicle.vehicleNumber",
+                q,
+                10,
+                &tenant_a,
+            );
+            assert_eq!(total, 1, "search_innercontent_scoped dirty total for {q}");
+            assert_eq!(rows[0].id, Some(101));
+        }
+
+        // Also test clean derived index path
+        cache.rebuild_derived_indexes();
+        let ids_clean = cache.search_matching_ids_scoped(
+            ResourceName::BillResource,
+            "VehicleNumber",
+            "९८७६",
+            &tenant_a,
+        );
+        assert_eq!(ids_clean, vec![101]);
     }
 }

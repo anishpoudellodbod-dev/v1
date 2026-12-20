@@ -1,18 +1,19 @@
 use super::common::{
-    matches_payment_method_filter, matches_status_filter, paginate, round2, DateBasis,
-    DateRangeFilter, PaginationMeta,
+    build_resolved_fee_head_names, candidate_branch_lower, fee_head_matches_caller,
+    is_receipt_cancelled_status, item_matches_fee_head, matches_payment_method_filter,
+    matches_status_filter, paginate, round2, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
-use super::income::receipt_matches_fee_head;
 use super::rbac::CallerBranchContext;
 use chrono::NaiveDate;
 use narayani_core::{
-    normalize_key, normalize_vehicle_number, normalize_vehicle_search, TenantContext,
+    normalize_key, normalize_vehicle_number, normalize_vehicle_search, sangh_branch_list_matches,
+    TenantContext,
 };
 use narayani_date::canonical_fiscal_year_short;
 use narayani_plate::canonical_normalized_key;
 use narayani_settings::AppSettings;
-use narayani_storage::ReportIndex;
+use narayani_storage::{FeeHeadDef, ReportIndex};
 use narayani_vehicle_history::{
     pick_preferred_display_vehicle_number, VehicleAliasMap, VehicleHistoryLatestNumberIndex,
 };
@@ -60,6 +61,10 @@ pub struct MahasangRow {
     pub owner_phone: String,
     pub note: String,
     pub receipt_number: String,
+    #[serde(default)]
+    pub branch_id: String,
+    #[serde(default)]
+    pub branch_name: String,
     pub membership_income: f64,
     pub other_income: f64,
     pub total: f64,
@@ -233,8 +238,16 @@ pub fn build_mahasang_rows_with_context(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(canonical_fiscal_year_short);
+    let has_explicit_dates = req
+        .date_from
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || req
+            .date_to
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
     let effective_fy = fy_canon.or_else(|| {
-        if !explicit_all_fy && req.date_from.is_none() && req.date_to.is_none() {
+        if !explicit_all_fy && !has_explicit_dates {
             ctx.effective_fiscal_year.clone()
         } else {
             None
@@ -280,6 +293,35 @@ pub fn build_mahasang_rows_with_context(
         ctx.extra_users.unwrap_or(&[]),
     );
 
+    let req_status_is_cancelled = req
+        .status
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED") || s.eq_ignore_ascii_case("CANCELED"));
+    let fee_head_filter = req
+        .fee_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let fee_head_filter_norm = fee_head_filter.map(normalize_key);
+    let scoped_fee_heads: Vec<&FeeHeadDef> = if fee_head_filter.is_some() {
+        index
+            .all_fee_heads
+            .iter()
+            .filter(|fh| {
+                if let Some(branch) = ctx.tenant.and_then(|t| t.sangh_branch()) {
+                    !fh.sangh_branch.trim().is_empty()
+                        && sangh_branch_list_matches(branch, &fh.sangh_branch)
+                } else {
+                    fee_head_matches_caller(fh, caller)
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let resolved_fh_names = build_resolved_fee_head_names(scoped_fee_heads.iter().copied());
+
     let candidate_tenant = ctx
         .tenant
         .and_then(|t| t.sangh_branch())
@@ -288,24 +330,33 @@ pub fn build_mahasang_rows_with_context(
                 .then_some(caller.tenant_sangh_branch.as_deref())
                 .flatten()
         });
-    let cand_ids = index.candidate_ids_vec(candidate_tenant, effective_fy.as_deref(), None, None, None);
+    let cand_branch = candidate_branch_lower(caller, eff_branch.as_deref(), index);
+    let cand_ids =
+        index.candidate_ids_vec(candidate_tenant, effective_fy.as_deref(), cand_branch, None, None);
     let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<narayani_storage::ProjectedReceipt>>> =
         match &cand_ids {
             Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
             None => Box::new(index.receipts.values()),
         };
 
-    let active_sets = match (
-        ctx.active_db_ids_ref.or(ctx.active_db_ids.as_ref()),
-        ctx.active_vehicle_ids_ref.or(ctx.active_vehicle_ids.as_ref()),
-        ctx.active_plates_ref.or(ctx.active_plates.as_ref()),
-    ) {
-        (Some(a_db), Some(a_vids), Some(a_plates)) => Some((a_db, a_vids, a_plates)),
-        _ => None,
+    let active_sets = if has_explicit_dates {
+        None
+    } else {
+        match (
+            ctx.active_db_ids_ref.or(ctx.active_db_ids.as_ref()),
+            ctx.active_vehicle_ids_ref.or(ctx.active_vehicle_ids.as_ref()),
+            ctx.active_plates_ref.or(ctx.active_plates.as_ref()),
+        ) {
+            (Some(a_db), Some(a_vids), Some(a_plates)) => Some((a_db, a_vids, a_plates)),
+            _ => None,
+        }
     };
 
     let mut candidates: Vec<FilteredMahasangReceipt<'_>> = Vec::new();
     for r in iter_receipts {
+        if !req_status_is_cancelled && (r.is_ignored || is_receipt_cancelled_status(&r.status)) {
+            continue;
+        }
         if !matches_status_filter(r, req.status.as_deref(), true) {
             continue;
         }
@@ -330,9 +381,30 @@ pub fn build_mahasang_rows_with_context(
                 continue;
             }
         }
-        if !receipt_matches_fee_head(r, req.fee_head.as_deref()) {
-            continue;
-        }
+        let paid_total = if let (Some(fh), Some(ref fh_norm)) =
+            (fee_head_filter, &fee_head_filter_norm)
+        {
+            let mut matched_any = false;
+            let mut matched_sum = 0.0f64;
+            for item in &r.items {
+                if item_matches_fee_head(item, fh, fh_norm, &resolved_fh_names) {
+                    matched_any = true;
+                    matched_sum += item.amount;
+                }
+            }
+            if !matched_any {
+                continue;
+            }
+            if r.is_paid {
+                round2(matched_sum)
+            } else {
+                0.0
+            }
+        } else if r.is_paid {
+            round2(r.total_amount)
+        } else {
+            0.0
+        };
         // Spec: dateBasis == billingDate evaluates validity period interval overlap!
         if !dr.matches_receipt(r, basis, true) {
             continue;
@@ -438,7 +510,6 @@ pub fn build_mahasang_rows_with_context(
             }
         }
 
-        let paid_total = if r.is_paid { round2(r.total_amount) } else { 0.0 };
         let is_general = r.billing_type.eq_ignore_ascii_case("GENERAL");
         let membership_income = if !is_general { paid_total } else { 0.0 };
         let other_income = if is_general { paid_total } else { 0.0 };
@@ -497,7 +568,10 @@ pub fn build_mahasang_rows_with_context(
             identity_keys.push(format!("rcpt:{}", r.receipt_id));
         }
 
-        let first_date = r.billing_date.or(r.payment_date).or(r.period_start);
+        let first_date = match basis {
+            DateBasis::PaymentDate => r.payment_date.or(r.billing_date).or(r.period_start),
+            DateBasis::BillingDate => r.billing_date.or(r.period_start).or(r.payment_date),
+        };
         candidates.push(FilteredMahasangReceipt {
             r,
             target_db_id,
@@ -643,9 +717,26 @@ pub fn build_mahasang_rows_with_context(
 
         let latest_cand = &candidates[latest_cand_idx];
         let latest_r = latest_cand.r;
-        let first_receipt_number = first_bill_cand_idx
-            .map(|idx| candidates[idx].r.receipt_number.clone())
-            .unwrap_or_else(|| latest_r.receipt_number.clone());
+        let first_cand = first_bill_cand_idx
+            .map(|idx| &candidates[idx])
+            .unwrap_or(latest_cand);
+        let first_r = first_cand.r;
+        let first_receipt_number = first_r.receipt_number.clone();
+        let first_billing_date = if !first_r.billing_date_str.is_empty() {
+            first_r.billing_date_str.clone()
+        } else {
+            latest_r.billing_date_str.clone()
+        };
+        let rep_branch_id = if !first_r.branch_id.is_empty() {
+            first_r.branch_id.clone()
+        } else {
+            latest_r.branch_id.clone()
+        };
+        let rep_branch_name = if !first_r.branch_name.is_empty() {
+            first_r.branch_name.clone()
+        } else {
+            latest_r.branch_name.clone()
+        };
 
         let final_vehicle_number = latest_history_plate
             .map(|(_, hp)| hp.to_string())
@@ -747,12 +838,14 @@ pub fn build_mahasang_rows_with_context(
                 owner_phone: final_owner_phone,
                 note: final_note,
                 receipt_number: first_receipt_number,
+                branch_id: rep_branch_id,
+                branch_name: rep_branch_name,
                 membership_income,
                 other_income,
                 total,
                 period_months,
                 payment_method: latest_r.payment_method.clone(),
-                billing_date: latest_r.billing_date_str.clone(),
+                billing_date: first_billing_date,
                 period_start: earliest_start_str,
                 period_end: latest_r.period_end_str.clone(),
                 status: latest_r.status.clone(),
@@ -878,5 +971,245 @@ pub fn compute_mahasang_report_with_context(
         summary,
         rows,
         pagination,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use narayani_core::{DatabaseResource, ResourceName};
+    use narayani_date::FiscalYearConfig;
+    use serde_json::json;
+
+    #[test]
+    fn mahasang_fee_head_sum_excludes_cancelled_ignored_respects_date_basis_and_bypasses_active_buckets_on_dates() {
+        let mut fy = FiscalYearConfig::from_settings(&[]);
+        let mut idx = ReportIndex::new();
+        let rules = vec![
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "10",
+                    "name": "सदस्यता नविकरण",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(20),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "20",
+                    "name": "जरिवाना",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        ];
+        idx.rebuild_dimensions(
+            std::iter::empty(),
+            std::iter::empty(),
+            rules.iter(),
+            std::iter::empty(),
+            &fy,
+        );
+
+        let bills = vec![
+            // Cancelled bill with earliest date -> MUST NOT become first receipt_number or enter sums
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "CANCEL.1",
+                    "billingType": "MEMBERSHIP",
+                    "status": "CANCELLED",
+                    "paymentDate": "2026-07-01",
+                    "billingDate": "2026-07-01",
+                    "periodStart": "2026-07-01",
+                    "periodEnd": "2026-07-31",
+                    "fiscalYear": "2082/83",
+                    "branch": { "id": "3", "name": "चितवन" },
+                    "vehicle": { "id": "V1", "vehicleNumber": "BA-1-PA-1111", "vehicleType": "Truck" },
+                    "total": 9999.0,
+                    "items": [{ "feeHeadId": "10", "title": "सदस्यता नविकरण", "amount": 9999.0 }],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            // Audit-ignored bill -> MUST NOT enter component
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "IGN.2",
+                    "billingType": "MEMBERSHIP",
+                    "status": "PAID",
+                    "isIgnored": true,
+                    "paymentDate": "2026-07-02",
+                    "billingDate": "2026-07-02",
+                    "periodStart": "2026-07-02",
+                    "periodEnd": "2026-07-31",
+                    "fiscalYear": "2082/83",
+                    "branch": { "id": "3", "name": "चितवन" },
+                    "vehicle": { "id": "V1", "vehicleNumber": "BA-1-PA-1111", "vehicleType": "Truck" },
+                    "total": 5000.0,
+                    "items": [{ "feeHeadId": "10", "title": "सदस्यता नविकरण", "amount": 5000.0 }],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            // Valid bill A: earlier billingDate (2026-07-10), later paymentDate (2026-07-25)
+            // Contains feeHead 10 (stale title) = 1000 and feeHead 20 = 300, total = 1300
+            DatabaseResource {
+                id: Some(3),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "R.B_FIRST",
+                    "billingType": "MEMBERSHIP",
+                    "status": "PAID",
+                    "paymentDate": "2026-07-25",
+                    "billingDate": "2026-07-10",
+                    "periodStart": "2026-07-10",
+                    "periodEnd": "2026-08-10",
+                    "fiscalYear": "2082/83",
+                    "branch": { "id": "3", "name": "चितवन" },
+                    "vehicle": { "id": "V1", "vehicleNumber": "BA-1-PA-1111", "vehicleType": "Truck" },
+                    "total": 1300.0,
+                    "items": [
+                        { "feeHeadId": "10", "title": "पुरानो नाम", "amount": 1000.0 },
+                        { "feeHeadId": "20", "title": "जरिवाना", "amount": 300.0 }
+                    ],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            // Valid bill B: later billingDate (2026-07-20), earlier paymentDate (2026-07-15)
+            // Contains feeHead 10 = 500 (GENERAL), total = 700
+            DatabaseResource {
+                id: Some(4),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "R.P_FIRST",
+                    "billingType": "GENERAL",
+                    "status": "PAID",
+                    "paymentDate": "2026-07-15",
+                    "billingDate": "2026-07-20",
+                    "periodStart": "2026-07-20",
+                    "periodEnd": "2026-09-20",
+                    "fiscalYear": "2082/83",
+                    "branch": { "id": "4", "name": "हेटौडा" },
+                    "vehicle": { "id": "V1", "vehicleNumber": "BA-1-PA-1111", "vehicleType": "Truck" },
+                    "total": 700.0,
+                    "items": [
+                        { "feeHeadId": "10", "title": "सदस्यता नविकरण", "amount": 500.0 },
+                        { "feeHeadId": "20", "title": "जरिवाना", "amount": 200.0 }
+                    ],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        ];
+        for b in &bills {
+            idx.upsert_bill(b, &mut fy);
+        }
+
+        let caller = CallerBranchContext {
+            is_admin: true,
+            tenant_sangh_branch: Some("Tenant A".into()),
+            ..Default::default()
+        };
+        let aliases = VehicleAliasMap::default();
+        let settings = AppSettings::default();
+
+        // Active buckets exclude V1, effective_fiscal_year locks to 2083/84 —
+        // explicit dateFrom/dateTo MUST bypass both so V1's 2082/83 bills are returned!
+        let ctx = MahasangActiveContext {
+            active_db_ids: Some(HashSet::new()),
+            active_vehicle_ids: Some(HashSet::new()),
+            active_plates: Some(HashSet::new()),
+            effective_fiscal_year: Some("2083/84".into()),
+            ..Default::default()
+        };
+
+        // 1. Filtered by edited fee head name, dateBasis=paymentDate, status=all
+        let resp_pay = compute_mahasang_report_with_context(
+            &MahasangReportRequest {
+                fee_head: Some("सदस्यता नविकरण".into()),
+                date_basis: Some("paymentDate".into()),
+                date_from: Some("2026-07-01".into()),
+                date_to: Some("2026-07-31".into()),
+                status: Some("all".into()),
+                ..Default::default()
+            },
+            &caller,
+            &idx,
+            &aliases,
+            &settings,
+            &ctx,
+        );
+        assert_eq!(resp_pay.summary.total_bills, 2);
+        assert_eq!(resp_pay.summary.total_membership, 1000.0);
+        assert_eq!(resp_pay.summary.total_other, 500.0);
+        let row = &resp_pay.rows[0];
+        assert_eq!(row.total, 1500.0);
+        assert_eq!(row.receipt_number, "R.P_FIRST");
+        assert_eq!(row.billing_date, "2026-07-20");
+        assert_eq!(row.branch_id, "4");
+        assert_eq!(row.branch_name, "हेटौडा");
+        let row_json = serde_json::to_value(row).unwrap();
+        assert_eq!(row_json["branchId"], "4");
+        assert_eq!(row_json["branchName"], "हेटौडा");
+
+        // 2. Same query with dateBasis=billingDate -> earliest bill flips to R.B_FIRST
+        let resp_bill = compute_mahasang_report_with_context(
+            &MahasangReportRequest {
+                fee_head: Some("10".into()),
+                date_basis: Some("billingDate".into()),
+                date_from: Some("2026-07-01".into()),
+                date_to: Some("2026-07-31".into()),
+                ..Default::default()
+            },
+            &caller,
+            &idx,
+            &aliases,
+            &settings,
+            &ctx,
+        );
+        assert_eq!(resp_bill.rows.len(), 1);
+        assert_eq!(resp_bill.rows[0].receipt_number, "R.B_FIRST");
+        assert_eq!(resp_bill.rows[0].billing_date, "2026-07-10");
+        assert_eq!(resp_bill.rows[0].branch_id, "3");
+        assert_eq!(resp_bill.rows[0].branch_name, "चितवन");
+        assert_eq!(resp_bill.rows[0].total, 1500.0);
+
+        // 3. No fee_head filter -> full bill total (1300 + 700 = 2000)
+        let resp_all = compute_mahasang_report_with_context(
+            &MahasangReportRequest {
+                date_from: Some("2026-07-01".into()),
+                date_to: Some("2026-07-31".into()),
+                ..Default::default()
+            },
+            &caller,
+            &idx,
+            &aliases,
+            &settings,
+            &ctx,
+        );
+        assert_eq!(resp_all.summary.total_membership, 1300.0);
+        assert_eq!(resp_all.summary.total_other, 700.0);
+        assert_eq!(resp_all.rows[0].total, 2000.0);
     }
 }
