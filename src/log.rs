@@ -854,16 +854,20 @@ impl AsyncActionLogger {
 
     /// Queries newest-first action logs directly under the read lock, cloning only up to `limit`
     /// matching entries rather than duplicating the entire 50k in-memory log vector.
-    pub fn query(
+    /// Queries newest-first action logs directly under the read lock, returning `(slice, total_matching)`
+    /// so paginated callers can emit `X-Total-Count` without cloning the entire store.
+    pub fn query_paged(
         &self,
         resource_filter: Option<&str>,
         parsed_action: Option<Option<ResourceActionKind>>,
         user_filter: Option<&str>,
+        offset: usize,
         limit: Option<usize>,
-    ) -> Vec<ActionLogEntry> {
+    ) -> (Vec<ActionLogEntry>, usize) {
         let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
         let cap = limit.unwrap_or_else(|| guard.len().min(500));
-        let mut out = Vec::with_capacity(cap);
+        let mut out = Vec::with_capacity(cap.min(500));
+        let mut total = 0usize;
         for entry in guard.iter().rev() {
             if let Some(res_q) = resource_filter {
                 if !entry
@@ -890,14 +894,23 @@ impl AsyncActionLogger {
                     continue;
                 }
             }
-            out.push(entry.clone());
-            if let Some(lim) = limit {
-                if out.len() >= lim {
-                    break;
-                }
+            if total >= offset && limit.is_none_or(|lim| out.len() < lim) {
+                out.push(entry.clone());
             }
+            total += 1;
         }
-        out
+        (out, total)
+    }
+
+    pub fn query(
+        &self,
+        resource_filter: Option<&str>,
+        parsed_action: Option<Option<ResourceActionKind>>,
+        user_filter: Option<&str>,
+        limit: Option<usize>,
+    ) -> Vec<ActionLogEntry> {
+        self.query_paged(resource_filter, parsed_action, user_filter, 0, limit)
+            .0
     }
 
     pub fn store_summary(&self) -> (usize, Option<String>) {
@@ -1200,10 +1213,13 @@ pub struct ActionLogQuery {
     pub action: Option<String>,
     pub user: Option<String>,
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
+const DEFAULT_ACTION_LOG_LIMIT: usize = 100;
+
 /// `GET /api/v1/logs/actions` — returns action & login audit logs (newest first), optionally
-/// filtered by `resource`, `action`, `user`, and `limit`.
+/// filtered by `resource`, `action`, `user`, `offset`, and `limit`, with `X-Total-Count`.
 pub async fn get_action_logs_handler(query: web::Query<ActionLogQuery>) -> HttpResponse {
     let q = query.into_inner();
     let parsed_action = match q.action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1220,23 +1236,50 @@ pub async fn get_action_logs_handler(query: web::Query<ActionLogQuery>) -> HttpR
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let user_filter = q.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(DEFAULT_ACTION_LOG_LIMIT).min(5000);
 
-    let results = get_async_action_logger().query(
+    let (results, total) = get_async_action_logger().query_paged(
         resource_filter,
         parsed_action,
         user_filter,
-        q.limit,
+        offset,
+        Some(limit),
     );
 
-    HttpResponse::Ok().json(results)
+    HttpResponse::Ok()
+        .insert_header(("X-Total-Count", total.to_string()))
+        .json(results)
 }
 
-/// `GET /api/v1/logs/actions/{resource_name}` — returns action logs for a specific resource.
-pub async fn get_action_logs_by_resource_handler(path: web::Path<String>) -> HttpResponse {
+/// `GET /api/v1/logs/actions/{resource_name}` — returns paginated action logs for a specific resource.
+pub async fn get_action_logs_by_resource_handler(
+    path: web::Path<String>,
+    query: web::Query<ActionLogQuery>,
+) -> HttpResponse {
     let resource_name = path.into_inner();
     let trimmed = resource_name.trim();
-    let logs = get_async_action_logger().query(Some(trimmed), None, None, None);
-    HttpResponse::Ok().json(logs)
+    let q = query.into_inner();
+    let parsed_action = match q.action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match ResourceActionKind::from_str_case_insensitive(raw) {
+            Some(kind) => Some(Some(kind)),
+            None => Some(None),
+        },
+        None => None,
+    };
+    let user_filter = q.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(DEFAULT_ACTION_LOG_LIMIT).min(5000);
+    let (logs, total) = get_async_action_logger().query_paged(
+        Some(trimmed),
+        parsed_action,
+        user_filter,
+        offset,
+        Some(limit),
+    );
+    HttpResponse::Ok()
+        .insert_header(("X-Total-Count", total.to_string()))
+        .json(logs)
 }
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {

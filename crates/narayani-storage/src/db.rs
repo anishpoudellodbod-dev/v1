@@ -1188,6 +1188,59 @@ impl Database {
         Ok(out)
     }
 
+    /// Computes `(today_events, unique_actors)` across matching audit trail rows in PostgreSQL.
+    pub async fn query_audit_today_and_actors(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+        branch: Option<&str>,
+        since_iso: &str,
+    ) -> Result<(i64, i64), DbError> {
+        let mut clauses: Vec<String> = vec!["inner_content IS NOT NULL".to_string()];
+        let mut strings: Vec<String> = Vec::new();
+        let mut next_param = |s: String| -> usize {
+            strings.push(s);
+            strings.len()
+        };
+
+        if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = next_param(b.to_ascii_lowercase());
+            clauses.push(format!(
+                "lower(COALESCE(inner_content->'actor'->>'branch', '')) = ${p}"
+            ));
+        }
+        if let Some(f) = from.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = next_param(f.to_string());
+            clauses.push(format!(
+                "COALESCE(inner_content->>'timestamp', '') >= ${p}"
+            ));
+        }
+        if let Some(t) = to.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = next_param(t.to_string());
+            clauses.push(format!(
+                "COALESCE(inner_content->>'timestamp', '') <= ${p}"
+            ));
+        }
+        let p_since = next_param(since_iso.to_string());
+        let sql = format!(
+            "SELECT \
+                COUNT(*) FILTER (WHERE COALESCE(inner_content->>'timestamp', '') >= ${p_since})::BIGINT, \
+                COUNT(DISTINCT NULLIF(LOWER(COALESCE(NULLIF(BTRIM(inner_content->'actor'->>'email'), ''), \
+                    CASE WHEN inner_content->'actor'->>'userId' IS NOT NULL THEN 'user:' || (inner_content->'actor'->>'userId') ELSE '' END)), ''))::BIGINT \
+             FROM audittrailresource \
+             WHERE {};",
+            clauses.join(" AND ")
+        );
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = strings
+            .iter()
+            .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let res = conn.client().query_one(&sql[..], &refs).await;
+        let row = conn.finish(res).await?;
+        Ok((row.get::<usize, i64>(0), row.get::<usize, i64>(1)))
+    }
+
     pub async fn count_and_latest_audit_trail(&self) -> Result<(usize, Option<String>), DbError> {
         let sql = "SELECT COUNT(*)::BIGINT, MAX(inner_content->>'timestamp') \
                    FROM audittrailresource \

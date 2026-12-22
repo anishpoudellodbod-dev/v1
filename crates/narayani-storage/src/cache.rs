@@ -2666,6 +2666,9 @@ impl Cache {
     }
 
     /// O(1) indexed `VehicleHistoryResource` lookup by branch slug + db_id / vehicle_id / plate.
+    /// Item 9: When `vid` is `Some(B)`, never match an existing chain via `history_by_plate_index`
+    /// if that chain belongs to a DIFFERENT non-empty `VehicleId` `A` whose current plate differs
+    /// from `plate_or_norm`.
     pub fn find_vehicle_history_indexed(
         &self,
         branch_hint: Option<&str>,
@@ -2678,6 +2681,56 @@ impl Cache {
             .unwrap_or_default();
         let v_clean = vid.map(str::trim).filter(|s| !s.is_empty());
         let p_norm = plate_or_norm.and_then(Self::normalize_vehicle_number);
+        let p_canon = plate_or_norm.and_then(narayani_plate::canonical_normalized_key);
+
+        let plate_chain_compatible = |res: &DatabaseResource| -> bool {
+            let Some(req_vid) = v_clean else {
+                return true;
+            };
+            let Some(inner) = res.inner_content.as_ref() else {
+                return true;
+            };
+            let req_vid_norm = narayani_core::normalize_ascii_digits(req_vid);
+            let (_, chain_vids, _) =
+                narayani_vehicle_history::extract_all_identifiers_from_history(inner);
+            let cur_vid = inner
+                .get("currentVehicleId")
+                .or_else(|| inner.get("CurrentVehicleId"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .map(|s| narayani_core::normalize_ascii_digits(s.trim()))
+                .filter(|s| !s.is_empty());
+            let has_different_vid = cur_vid
+                .as_deref()
+                .is_some_and(|cv| !cv.eq_ignore_ascii_case(&req_vid_norm))
+                || chain_vids.iter().any(|cv| {
+                    let cvn = narayani_core::normalize_ascii_digits(cv.trim());
+                    !cvn.is_empty() && !cvn.eq_ignore_ascii_case(&req_vid_norm)
+                });
+            if !has_different_vid {
+                return true;
+            }
+            // Allow matching only if the chain explicitly already contains req_vid,
+            // or if the chain's current plate still matches the requested plate.
+            if chain_vids.iter().any(|cv| {
+                narayani_core::normalize_ascii_digits(cv.trim()).eq_ignore_ascii_case(&req_vid_norm)
+            }) {
+                return true;
+            }
+            let cur_plate = narayani_vehicle_history::extract_current_vehicle_number_field(inner);
+            match (cur_plate.as_deref(), p_norm.as_deref()) {
+                (Some(cp), Some(pn)) => {
+                    let cp_norm = Self::normalize_vehicle_number(cp);
+                    let cp_canon = narayani_plate::canonical_normalized_key(cp);
+                    cp_norm.as_deref() == Some(pn)
+                        || (cp_canon.is_some() && cp_canon == p_canon)
+                }
+                _ => false,
+            }
+        };
 
         if !branch_key.is_empty() {
             for bk in [branch_key.as_str(), ""] {
@@ -2698,7 +2751,9 @@ impl Cache {
                 if let Some(ref norm) = p_norm {
                     if let Some(&hid) = self.history_by_plate_index.get(&(bk.to_string(), norm.clone())) {
                         if let Some(res) = self.read_ref(ResourceName::VehicleHistoryResource, hid) {
-                            return Some(res);
+                            if plate_chain_compatible(res) {
+                                return Some(res);
+                            }
                         }
                     }
                 }
@@ -2723,7 +2778,9 @@ impl Cache {
         if let Some(ref norm) = p_norm {
             if let Some(&hid) = self.history_by_plate_any.get(norm) {
                 if let Some(res) = self.read_ref(ResourceName::VehicleHistoryResource, hid) {
-                    return Some(res);
+                    if plate_chain_compatible(res) {
+                        return Some(res);
+                    }
                 }
             }
         }
@@ -4024,15 +4081,16 @@ mod tests {
         assert_eq!(alias_count, 1);
         assert_eq!(alias_matches[0].id, Some(11));
 
-        // Stored Nepali digits must NOT be normalized/supported when searching with ASCII digits
+        // Item 7: narayani-plate now canonicalizes Devanagari digits/letters, so BA-०१-PA-९९९९
+        // matches ASCII BA-01-PA-9999 via canonical_normalized_key.
         let (nepali_stored_hits, nepali_stored_count) = cache.search_innercontent(
             ResourceName::VehicleResource,
             "VehicleNumber",
             "BA-01-PA-9999",
             10,
         );
-        assert_eq!(nepali_stored_count, 0);
-        assert!(nepali_stored_hits.is_empty());
+        assert_eq!(nepali_stored_count, 1);
+        assert_eq!(nepali_stored_hits[0].id, Some(12));
 
         // Non-vehicle-number field and non-VehicleResource remain untouched
         let (_, owner_count) = cache.search_innercontent(

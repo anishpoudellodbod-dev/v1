@@ -1,5 +1,5 @@
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use narayani_date::{ad_date_str_to_bs_ymd, CompactDateTable};
+use narayani_date::{ad_date_str_to_bs_ymd, compute_bs_fiscal_year_range, CompactDateTable};
 
 /// Nepal Standard Time (`Asia/Kathmandu`, `UTC+05:45`).
 pub fn kathmandu_offset() -> FixedOffset {
@@ -259,24 +259,72 @@ pub fn format_ad_or_bs_to_bs_nepali(raw: &str) -> Option<String> {
     None
 }
 
-/// Resolve a BS month `periodId` like `"2083-07"` into `(start_bs_np, end_bs_np)`.
-pub fn format_bs_period_id_range(period_id: &str) -> Option<(String, String)> {
+enum BsPeriodIdKind {
+    FiscalYear(i32),
+    Month(i32, u32),
+}
+
+fn parse_bs_period_id_kind(period_id: &str) -> Option<BsPeriodIdKind> {
     let norm = narayani_core::normalize_ascii_digits(period_id.trim()).replace('/', "-");
     let mut parts = norm.split('-');
-    let y: i32 = parts.next()?.parse().ok()?;
-    let m: u32 = parts.next()?.parse().ok()?;
-    if y < 2000 || !(1..=12).contains(&m) {
+    let y_str = parts.next()?.trim();
+    let second_str = parts.next()?.trim();
+    if parts.next().is_some() {
         return None;
     }
-    let table = CompactDateTable::shared();
-    let last_day = (29..=32)
-        .rev()
-        .find(|&d| table.lookup_bs_to_ad(y, m, d).is_some())
-        .unwrap_or(30);
-    Some((
-        to_nepali_digits(&format!("{y:04}/{m:02}/01")),
-        to_nepali_digits(&format!("{y:04}/{m:02}/{last_day:02}")),
-    ))
+    let y: i32 = y_str.parse().ok()?;
+    if y < 2000 || second_str.is_empty() || !second_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let second_num: u32 = second_str.parse().ok()?;
+
+    let next_year = y + 1;
+    let is_fy = (second_str.len() == 4 && second_num == next_year as u32)
+        || (second_str.len() == 3 && second_num == (next_year % 1000) as u32)
+        || (second_str.len() == 2
+            && second_num == (next_year % 100) as u32
+            && !(1..=12).contains(&second_num));
+    if is_fy {
+        return Some(BsPeriodIdKind::FiscalYear(y));
+    }
+    if (1..=12).contains(&second_num) {
+        return Some(BsPeriodIdKind::Month(y, second_num));
+    }
+    None
+}
+
+/// Returns `true` when `period_id` represents a BS fiscal year string such as
+/// `"2083/84"`, `"2083-84"`, `"2083/2084"`, or `"२०८३/८४"`.
+pub(crate) fn is_fiscal_year_period_id(period_id: &str) -> bool {
+    matches!(
+        parse_bs_period_id_kind(period_id),
+        Some(BsPeriodIdKind::FiscalYear(_))
+    )
+}
+
+/// Resolve a BS month `periodId` (like `"2083-07"` or `"2083/07"`) or a BS fiscal year
+/// string (like `"2083/84"`, `"2083-84"`, `"2083/2084"`, or `"२०८३/८४"`) into `(start_bs_np, end_bs_np)`.
+pub fn format_bs_period_id_range(period_id: &str) -> Option<(String, String)> {
+    match parse_bs_period_id_kind(period_id)? {
+        BsPeriodIdKind::FiscalYear(y) => {
+            let range = compute_bs_fiscal_year_range(y, 4, 1, None);
+            Some((
+                to_nepali_digits(&range.start_bs.replace('-', "/")),
+                to_nepali_digits(&range.end_bs.replace('-', "/")),
+            ))
+        }
+        BsPeriodIdKind::Month(y, m) => {
+            let table = CompactDateTable::shared();
+            let last_day = (29..=32)
+                .rev()
+                .find(|&d| table.lookup_bs_to_ad(y, m, d).is_some())
+                .unwrap_or(30);
+            Some((
+                to_nepali_digits(&format!("{y:04}/{m:02}/01")),
+                to_nepali_digits(&format!("{y:04}/{m:02}/{last_day:02}")),
+            ))
+        }
+    }
 }
 
 fn parse_kathmandu_local_datetime(raw: &str) -> Option<DateTime<FixedOffset>> {
@@ -348,4 +396,40 @@ pub fn format_kathmandu_time_12h_dt(dt: DateTime<Utc>) -> String {
 pub fn format_kathmandu_time_24h_np_dt(dt: DateTime<Utc>) -> String {
     let ascii = dt.with_timezone(&kathmandu_offset()).format("%H:%M:%S").to_string();
     to_nepali_digits(&ascii)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_bs_period_id_range_supports_fiscal_year_and_month() {
+        let fy_short = format_bs_period_id_range("2083/84").expect("2083/84 FY range");
+        assert_eq!(
+            fy_short,
+            ("२०८३/०४/०१".to_string(), "२०८४/०३/३२".to_string())
+        );
+        assert_eq!(format_bs_period_id_range("2083-84"), Some(fy_short.clone()));
+        assert_eq!(format_bs_period_id_range("2083/2084"), Some(fy_short.clone()));
+        assert_eq!(format_bs_period_id_range("2083-2084"), Some(fy_short.clone()));
+        assert_eq!(format_bs_period_id_range("२०८३/८४"), Some(fy_short));
+
+        assert_eq!(
+            format_bs_period_id_range("2083-07"),
+            Some(("२०८३/०७/०१".to_string(), "२०८३/०७/३०".to_string()))
+        );
+        assert_eq!(
+            format_bs_period_id_range("2083/07"),
+            Some(("२०८३/०७/०१".to_string(), "२०८३/०७/३०".to_string()))
+        );
+
+        assert!(is_fiscal_year_period_id("2083/84"));
+        assert!(is_fiscal_year_period_id("२०८३-८४"));
+        assert!(!is_fiscal_year_period_id("2083-07"));
+        assert!(!is_fiscal_year_period_id("2083-04-01"));
+
+        assert_eq!(format_bs_period_id_range("2083/85"), None);
+        assert_eq!(format_bs_period_id_range("2083-13"), None);
+        assert_eq!(format_bs_period_id_range("2083-04-01"), None);
+    }
 }

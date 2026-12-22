@@ -1436,25 +1436,31 @@ async fn update_inner(
         );
     }
 
-    if resource_name == ResourceName::MemberResource
+    if (resource_name == ResourceName::MemberResource
         && db_resource
             .inner_content
             .as_ref()
-            .is_some_and(crate::dashboard_statistics::is_member_displaced)
+            .is_some_and(crate::dashboard_statistics::is_member_displaced))
+        || (resource_name == ResourceName::VehicleResource
+            && db_resource
+                .inner_content
+                .as_ref()
+                .is_some_and(crate::dashboard_statistics::is_vehicle_displaced))
     {
         let displaced_enabled = {
             let cache = s_data.cache.read().await;
-            crate::settings::is_displaced_tagging_enabled_in_cache(&cache)
+            crate::settings::is_displaced_tagging_enabled_for_tenant_in_cache(&cache, &tenant_ctx)
         };
         if !displaced_enabled {
+            let res_label = resource_name.to_string();
             let body = crate::permissions::build_feature_denied_body(
-                "Displaced member tagging is disabled in SettingResource.",
-                "MemberResource",
+                "Displaced tagging is disabled in SettingResource.",
+                &res_label,
                 "enabling displaced tagging in SettingResource",
             );
             return (
                 crate::permissions::forbidden_response(body),
-                Some("Displaced MemberResource update rejected".to_string()),
+                Some(format!("Displaced {res_label} update rejected")),
                 None,
                 None,
                 false,
@@ -2076,7 +2082,11 @@ async fn update_inner(
     }
 
     if resource_name == ResourceName::VehicleResource {
-        if let Err(err) = crate::vehicle_history::record_vehicle_change(
+        let explicit_branch = updated_resource
+            .sangh_branch
+            .as_deref()
+            .or_else(|| tenant_ctx.sangh_branch());
+        if let Err(err) = crate::vehicle_history::record_vehicle_change_scoped(
             &s_data,
             crate::vehicle_history::VehicleChangeType::Update,
             Some(id),
@@ -2085,6 +2095,7 @@ async fn update_inner(
             actor_email,
             None,
             None,
+            explicit_branch,
         )
         .await
         {
@@ -2490,26 +2501,32 @@ async fn write_inner(
         );
     }
 
-    if resource_name == ResourceName::MemberResource
+    if (resource_name == ResourceName::MemberResource
         && db_resource
             .inner_content
             .as_ref()
-            .is_some_and(crate::dashboard_statistics::is_member_displaced)
+            .is_some_and(crate::dashboard_statistics::is_member_displaced))
+        || (resource_name == ResourceName::VehicleResource
+            && db_resource
+                .inner_content
+                .as_ref()
+                .is_some_and(crate::dashboard_statistics::is_vehicle_displaced))
     {
         let displaced_enabled = {
             let cache = s_data.cache.read().await;
-            crate::settings::is_displaced_tagging_enabled_in_cache(&cache)
+            crate::settings::is_displaced_tagging_enabled_for_tenant_in_cache(&cache, &tenant_ctx)
         };
         if !displaced_enabled {
+            let res_label = resource_name.to_string();
             let body = crate::permissions::build_feature_denied_body(
-                "Displaced member tagging is disabled in SettingResource.",
-                "MemberResource",
+                "Displaced tagging is disabled in SettingResource.",
+                &res_label,
                 "enabling displaced tagging in SettingResource",
             );
             return (
                 crate::permissions::forbidden_response(body),
                 None,
-                Some("Displaced MemberResource create rejected".to_string()),
+                Some(format!("Displaced {res_label} create rejected")),
                 None,
                 false,
                 audit_required,
@@ -2974,6 +2991,22 @@ async fn write_inner(
             }
         }
         if resource_name == ResourceName::BillResource {
+            if let Err(msg) = crate::billing_actions::validate_bill_payload_non_empty(
+                db_resource.inner_content.as_ref(),
+            ) {
+                return (
+                    HttpResponse::BadRequest().json(serde_json::json!({
+                        "success": false,
+                        "code": "INVALID_BILL_PAYLOAD",
+                        "message": msg,
+                    })),
+                    None,
+                    Some(msg),
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
             if let Some(ref inner) = db_resource.inner_content {
                 let bill_type = inner
                     .get("billType")
@@ -3039,6 +3072,70 @@ async fn write_inner(
                             audit_required,
                         );
                     }
+                }
+                // New 3b: Enforce blacklist gate on POST /api/v1/create/BillResource
+                let gate_err = {
+                    let cache = s_data.cache.read().await;
+                    crate::vehicle_reconciliation::check_vehicle_gate_for_bill(
+                        &cache,
+                        &tenant_ctx,
+                        inner,
+                    )
+                    .err()
+                };
+                if let Some(crate::vehicle_reconciliation::CreateBillVehicleGateError::Blacklisted {
+                    reason,
+                    matched_via,
+                }) = gate_err
+                {
+                    let msg = format!(
+                        "Cannot create bill for a blacklisted vehicle (matched via {}{})",
+                        matched_via,
+                        reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default()
+                    );
+                    return (
+                        HttpResponse::Conflict().json(serde_json::json!({
+                            "success": false,
+                            "code": "VEHICLE_BLACKLISTED",
+                            "message": msg,
+                            "matchedVia": matched_via,
+                            "reason": reason,
+                        })),
+                        None,
+                        Some(msg),
+                        None,
+                        false,
+                        audit_required,
+                    );
+                }
+                // New 1: Hard-block periodic/validity-extending overlap on POST /api/v1/create/BillResource
+                let overlap_opt = {
+                    let cache = s_data.cache.read().await;
+                    let empty_set = std::collections::HashSet::new();
+                    let bills = cache.read_all(ResourceName::BillResource).unwrap_or_default();
+                    crate::billing_actions::check_periodic_validity_overlap(
+                        inner,
+                        bills,
+                        &empty_set,
+                        &empty_set,
+                    )
+                };
+                if let Some(overlap) = overlap_opt {
+                    let msg = overlap.message.clone();
+                    return (
+                        HttpResponse::Conflict().json(serde_json::json!({
+                            "success": false,
+                            "code": "VALIDITY_PERIOD_OVERLAP",
+                            "message": msg,
+                            "existingValidUntil": overlap.existing_valid_until,
+                            "requestedPeriodEnd": overlap.requested_period_end,
+                        })),
+                        None,
+                        Some(msg),
+                        None,
+                        false,
+                        audit_required,
+                    );
                 }
             }
             crate::billing_actions::normalize_bill_payment_method_on_resource(&mut db_resource);

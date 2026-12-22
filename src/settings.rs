@@ -83,6 +83,16 @@ pub fn is_displaced_tagging_enabled_in_cache(cache: &Cache) -> bool {
         .unwrap_or(true)
 }
 
+pub fn is_displaced_tagging_enabled_for_tenant_in_cache(
+    cache: &Cache,
+    tenant_ctx: &narayani_core::TenantContext,
+) -> bool {
+    cache
+        .read_all_scoped(ResourceName::SettingResource, tenant_ctx)
+        .map(|s| is_displaced_tagging_enabled_in_resources(s))
+        .unwrap_or(true)
+}
+
 // =========================================================================
 // HTTP Handlers & Routes (/api/v1/settings)
 // =========================================================================

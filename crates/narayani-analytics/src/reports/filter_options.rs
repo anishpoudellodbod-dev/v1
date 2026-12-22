@@ -314,18 +314,85 @@ pub fn compute_filter_options(
             .collect();
         list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.value.cmp(&b.value)));
         if is_mahasang {
+            let normalize_renewal_variant = |label: &str| -> String {
+                normalize_key(label)
+                    .chars()
+                    .map(|c| match c {
+                        'ू' => 'ु',
+                        'ी' => 'ि',
+                        'श' | 'ष' => 'स',
+                        _ => c,
+                    })
+                    .collect()
+            };
+            let is_renewal_label = |label: &str| {
+                let norm = normalize_renewal_variant(label);
+                norm.contains("सदस्यता नविकरण") || norm.contains("membership renewal")
+            };
+            let dedup_renewal = |items: Vec<FeeHeadOption>| -> Vec<FeeHeadOption> {
+                // Prefer entries with a numeric/non-empty ID over label-only/empty-ID variants.
+                let mut by_key: HashMap<String, FeeHeadOption> = HashMap::new();
+                for opt in items {
+                    let key = normalize_renewal_variant(&opt.label);
+                    let opt_has_id = opt.value.trim() != opt.label.trim()
+                        && !opt.value.trim().is_empty()
+                        && normalize_key(&opt.value) != normalize_key(&opt.label);
+                    let replace = match by_key.get(&key) {
+                        None => true,
+                        Some(existing) => {
+                            let existing_has_id = existing.value.trim() != existing.label.trim()
+                                && !existing.value.trim().is_empty()
+                                && normalize_key(&existing.value) != normalize_key(&existing.label);
+                            opt_has_id && !existing_has_id
+                        }
+                    };
+                    if replace {
+                        by_key.insert(key, opt);
+                    }
+                }
+                let mut out: Vec<FeeHeadOption> = by_key.into_values().collect();
+                out.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.value.cmp(&b.value)));
+                out
+            };
             let renewal: Vec<FeeHeadOption> = list
                 .iter()
-                .filter(|opt| {
-                    let norm = normalize_key(&opt.label);
-                    norm.contains("सदस्यता नविकरण")
-                        || norm.contains("सदस्यता नवीकरण")
-                        || norm.contains("membership renewal")
-                })
+                .filter(|opt| is_renewal_label(&opt.label))
                 .cloned()
                 .collect();
             if !renewal.is_empty() {
-                renewal
+                dedup_renewal(renewal)
+            } else if fy_req.is_some() {
+                let mut cross_fy_map: HashMap<String, String> = HashMap::new();
+                let mut cross_fy_labels: HashSet<String> = HashSet::new();
+                for fh in &index.all_fee_heads {
+                    if fh.is_active && fee_head_matches_caller(fh, caller) && is_renewal_label(&fh.name)
+                    {
+                        let tid = fh.id.trim();
+                        let tlab = fh.name.trim();
+                        let norm_lab = normalize_renewal_variant(tlab);
+                        let key = if !tid.is_empty() {
+                            tid.to_string()
+                        } else {
+                            norm_lab.clone()
+                        };
+                        if !key.is_empty()
+                            && !norm_lab.is_empty()
+                            && !cross_fy_map.contains_key(&key)
+                            && cross_fy_labels.insert(norm_lab)
+                        {
+                            cross_fy_map.insert(key, tlab.to_string());
+                        }
+                    }
+                }
+                let cross_fy_renewal: Vec<FeeHeadOption> = cross_fy_map
+                    .into_iter()
+                    .map(|(value, label)| FeeHeadOption { value, label })
+                    .collect();
+                if !cross_fy_renewal.is_empty() {
+                    dedup_renewal(cross_fy_renewal)
+                } else {
+                    list
+                }
             } else {
                 list
             }
@@ -725,5 +792,84 @@ mod tests {
         );
         assert_eq!(resp_c.fee_heads.len(), 1);
         assert_eq!(resp_c.fee_heads[0].value, "13");
+
+        // Switching fiscalYear to a year without its own renewal head still keeps the
+        // cross-FY Membership Renewal option for the 2-mode mahasang dropdown
+        let resp_a_other_fy = compute_filter_options(
+            &FilterOptionsQuery {
+                fiscal_year: Some("2084/85".into()),
+                report_type: Some("mahasang".into()),
+                ..Default::default()
+            },
+            &caller_a,
+            &idx,
+            &[],
+            &[],
+            &settings,
+        );
+        assert_eq!(resp_a_other_fy.fee_heads.len(), 1);
+        assert_eq!(resp_a_other_fy.fee_heads[0].value, "10");
+        assert_eq!(resp_a_other_fy.fee_heads[0].label, "सदस्यता नविकरण शुल्क");
+    }
+
+    #[test]
+    fn test_mahasang_deduplicates_spelling_variant_renewal_fee_heads() {
+        let mut idx = ReportIndex::default();
+        let mut fy = FiscalYearConfig::default();
+        let rule = DatabaseResource {
+            id: Some(4),
+            resource_name: Some(ResourceName::BillingRuleResource),
+            inner_content: Some(json!({
+                "resourceType": "FEE_HEAD",
+                "feeHeadId": "4",
+                "name": "सदस्यता नविकरण शूल्क",
+                "fiscalYear": "2083/84",
+                "status": "ACTIVE",
+                "sanghBranch": "lodbod-sthaniya"
+            })),
+            external_content: None,
+            sangh_branch: Some("lodbod-sthaniya".into()),
+        };
+        let bill = DatabaseResource {
+            id: Some(1),
+            resource_name: Some(ResourceName::BillResource),
+            inner_content: Some(json!({
+                "fiscalYear": "2083/84",
+                "status": "PAID",
+                "billingDate": "2026-10-01",
+                "total": 500.0,
+                "sanghBranch": "lodbod-sthaniya",
+                "items": [{ "title": "सदस्यता नविकरण शुल्क", "amount": 500.0 }]
+            })),
+            external_content: None,
+            sangh_branch: Some("lodbod-sthaniya".into()),
+        };
+        idx.rebuild_dimensions(
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::once(&rule),
+            std::iter::empty(),
+            &fy,
+        );
+        idx.upsert_bill(&bill, &mut fy);
+        let caller = CallerBranchContext {
+            is_admin: true,
+            tenant_sangh_branch: Some("lodbod-sthaniya".into()),
+            ..Default::default()
+        };
+        let resp = compute_filter_options(
+            &FilterOptionsQuery {
+                fiscal_year: Some("2083/84".into()),
+                report_type: Some("mahasang".into()),
+                ..Default::default()
+            },
+            &caller,
+            &idx,
+            &[],
+            &[],
+            &AppSettings::default(),
+        );
+        assert_eq!(resp.fee_heads.len(), 1, "got {:?}", resp.fee_heads);
+        assert_eq!(resp.fee_heads[0].value, "4");
     }
 }

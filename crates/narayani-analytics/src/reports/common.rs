@@ -277,15 +277,45 @@ pub(crate) fn fee_head_matches_caller(fh: &FeeHeadDef, caller: &CallerBranchCont
     }
 }
 
+pub(crate) fn fee_head_matches_caller_or_shared(
+    fh: &FeeHeadDef,
+    caller: &CallerBranchContext,
+    tenant_branch: Option<&str>,
+) -> bool {
+    if fh.sangh_branch.trim().is_empty() {
+        return true;
+    }
+    if let Some(branch) = tenant_branch {
+        sangh_branch_list_matches(branch, &fh.sangh_branch)
+    } else {
+        fee_head_matches_caller(fh, caller)
+    }
+}
+
 pub(crate) fn candidate_branch_lower<'a>(
     caller: &CallerBranchContext,
     eff_branch: Option<&'a str>,
     index: &'a ReportIndex,
 ) -> Option<&'a str> {
     let bl = eff_branch.map(str::trim).filter(|s| !s.is_empty())?;
+    // Do not pre-prune by branch name when a non-admin caller has an assigned branch_id
+    // (receipts may match by branch_id even when branch_name is empty or renamed), or when
+    // the caller has allowed_branch_ids or passed a branch ID.
     if !caller.is_admin
-        && caller.assigned_branch_id.is_some()
-        && caller.assigned_branch_lower.is_none()
+        && caller
+            .assigned_branch_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    if !caller.is_super_admin && !caller.allowed_branch_ids.is_empty() {
+        return None;
+    }
+    if index
+        .branches_by_id
+        .keys()
+        .any(|id| id.eq_ignore_ascii_case(bl))
     {
         return None;
     }
@@ -302,20 +332,56 @@ pub(crate) fn item_matches_fee_head(
     fh_norm: &str,
     resolved_names_by_id: &HashMap<&str, Vec<String>>,
 ) -> bool {
+    item_matches_fee_head_cross_fy(item, fh, fh_norm, &[], resolved_names_by_id)
+}
+
+pub(crate) fn item_matches_fee_head_cross_fy(
+    item: &ProjectedReceiptItem,
+    fh: &str,
+    fh_norm: &str,
+    target_labels: &[String],
+    resolved_names_by_id: &HashMap<&str, Vec<String>>,
+) -> bool {
     if !item.fee_head_id.is_empty() && item.fee_head_id == fh {
         return true;
     }
-    if !item.fee_title_norm.is_empty() && item.fee_title_norm == fh_norm {
+    if !item.fee_title_norm.is_empty()
+        && (item.fee_title_norm == fh_norm
+            || target_labels.iter().any(|l| l == &item.fee_title_norm))
+    {
         return true;
     }
     if !item.fee_head_id.is_empty() {
         if let Some(names) = resolved_names_by_id.get(item.fee_head_id.as_str()) {
-            if names.iter().any(|n| n == fh_norm) {
+            if names
+                .iter()
+                .any(|n| n == fh_norm || target_labels.iter().any(|l| l == n))
+            {
                 return true;
             }
         }
     }
     false
+}
+
+pub(crate) fn resolve_fee_head_target_labels<'a>(
+    heads: impl IntoIterator<Item = &'a FeeHeadDef>,
+    fh: &str,
+    fh_norm: &str,
+) -> Vec<String> {
+    let mut labels = Vec::new();
+    for def in heads {
+        let norm = normalize_key(&def.name);
+        if norm.is_empty() {
+            continue;
+        }
+        let id_match = !def.id.is_empty() && def.id == fh;
+        let name_match = !fh_norm.is_empty() && norm == fh_norm;
+        if (id_match || name_match) && !labels.contains(&norm) {
+            labels.push(norm);
+        }
+    }
+    labels
 }
 
 pub(crate) fn build_resolved_fee_head_names<'a>(

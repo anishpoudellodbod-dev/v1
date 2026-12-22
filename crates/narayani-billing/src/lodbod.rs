@@ -584,9 +584,13 @@ pub fn vehicle_inner_matches_number(
         return false;
     }
 
+    let q_canon = narayani_plate::canonical_normalized_key(q_norm);
     for num_key in ["VehicleNumber", "vehicleNumber"] {
         if let Some(vnum) = inner.get(num_key).and_then(Value::as_str) {
-            if eq_normalized_vehicle_number(vnum, q_norm) {
+            if eq_normalized_vehicle_number(vnum, q_norm)
+                || (q_canon.is_some()
+                    && narayani_plate::canonical_normalized_key(vnum) == q_canon)
+            {
                 return true;
             }
         }
@@ -595,7 +599,10 @@ pub fn vehicle_inner_matches_number(
     if check_normalized_field {
         for norm_key in ["NormalizedVehicleNumber", "normalizedVehicleNumber"] {
             if let Some(vnorm) = inner.get(norm_key).and_then(Value::as_str) {
-                if eq_normalized_vehicle_number(vnorm, q_norm) {
+                if eq_normalized_vehicle_number(vnorm, q_norm)
+                    || (q_canon.is_some()
+                        && narayani_plate::canonical_normalized_key(vnorm) == q_canon)
+                {
                     return true;
                 }
             }
@@ -663,6 +670,11 @@ where
 
 /// Checks whether a vehicle's JSON inner content indicates it is blacklisted.
 pub fn is_vehicle_blacklisted(inner: &Value) -> bool {
+    if let Some(op_meta) = inner.get("operationalMetadata") {
+        if op_meta.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
     if let Some(meta) = inner.get("metadata") {
         if meta.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
             return true;
@@ -3094,10 +3106,21 @@ pub fn is_same_bill_date_vehicle_payment(candidate: &Value, existing: &Value) ->
     let (cand_vid, cand_vnum) = extract_bill_vehicle_identity(candidate);
     let (exist_vid, exist_vnum) = extract_bill_vehicle_identity(existing);
 
-    let same_vehicle = (!cand_vid.is_empty()
-        && !exist_vid.is_empty()
-        && cand_vid.eq_ignore_ascii_case(&exist_vid))
-        || (!cand_vnum.is_empty() && !exist_vnum.is_empty() && cand_vnum == exist_vnum);
+    // Item 9: When BOTH bills carry non-empty VehicleIds and they differ, treat them as distinct vehicles.
+    let both_have_vid = !cand_vid.is_empty() && !exist_vid.is_empty();
+    let cand_canon = extract_bill_vehicle_raw_number(candidate)
+        .and_then(|s| narayani_plate::canonical_normalized_key(&s))
+        .or_else(|| narayani_plate::canonical_normalized_key(&cand_vnum));
+    let exist_canon = extract_bill_vehicle_raw_number(existing)
+        .and_then(|s| narayani_plate::canonical_normalized_key(&s))
+        .or_else(|| narayani_plate::canonical_normalized_key(&exist_vnum));
+    let plate_matches = (!cand_vnum.is_empty() && !exist_vnum.is_empty() && cand_vnum == exist_vnum)
+        || (cand_canon.is_some() && cand_canon == exist_canon);
+    let same_vehicle = if both_have_vid {
+        cand_vid.eq_ignore_ascii_case(&exist_vid)
+    } else {
+        plate_matches
+    };
 
     if !same_vehicle {
         return false;
@@ -4895,15 +4918,22 @@ where
         all_vids.insert(narayani_core::normalize_ascii_digits(&cand_vid).to_ascii_lowercase());
     }
 
+    let mut verified_hist_plates: HashSet<String> = HashSet::new();
     let mut all_plates: HashSet<String> = HashSet::new();
     for p in history_norm_plates {
         let ascii = narayani_core::normalize_ascii_digits(p.trim());
         let norm = normalize_vehicle_number(&ascii);
         if !norm.is_empty() {
-            all_plates.insert(norm);
+            all_plates.insert(norm.clone());
+            if norm != cand_vnorm_ascii {
+                verified_hist_plates.insert(norm);
+            }
         }
         if let Some(canon) = extract_canonical_plate_from_raw(&ascii) {
-            all_plates.insert(canon);
+            all_plates.insert(canon.clone());
+            if cand_canon.as_deref() != Some(canon.as_str()) {
+                verified_hist_plates.insert(canon);
+            }
         }
     }
     if !cand_vnorm_ascii.is_empty() {
@@ -4951,9 +4981,22 @@ where
             .and_then(|s| extract_canonical_plate_from_raw(&s))
             .or_else(|| extract_canonical_plate_from_raw(&e_vnorm_ascii));
 
-        let same_vehicle = (!e_vid_lc.is_empty() && all_vids.contains(&e_vid_lc))
-            || (!e_vnorm_ascii.is_empty() && all_plates.contains(&e_vnorm_ascii))
-            || e_canon.as_ref().is_some_and(|c| all_plates.contains(c));
+        // Item 9: When both candidate and existing bill have non-empty VehicleIds and they differ,
+        // do NOT collide solely on a reused current plate; still allow matching a distinct prior plate
+        // explicitly linked by this vehicle's own VehicleHistoryResource chain.
+        let cand_vid_lc = narayani_core::normalize_ascii_digits(&cand_vid).to_ascii_lowercase();
+        let matched_verified_hist_plate = (!e_vnorm_ascii.is_empty()
+            && verified_hist_plates.contains(&e_vnorm_ascii))
+            || e_canon
+                .as_ref()
+                .is_some_and(|c| verified_hist_plates.contains(c));
+        let same_vehicle = if !cand_vid_lc.is_empty() && !e_vid_lc.is_empty() {
+            cand_vid_lc == e_vid_lc || all_vids.contains(&e_vid_lc) || matched_verified_hist_plate
+        } else {
+            (!e_vid_lc.is_empty() && all_vids.contains(&e_vid_lc))
+                || (!e_vnorm_ascii.is_empty() && all_plates.contains(&e_vnorm_ascii))
+                || e_canon.as_ref().is_some_and(|c| all_plates.contains(c))
+        };
         if !same_vehicle {
             continue;
         }

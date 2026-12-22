@@ -1,14 +1,14 @@
 use super::common::{
-    build_resolved_fee_head_names, candidate_branch_lower, fee_head_matches_caller,
-    is_receipt_cancelled_status, item_matches_fee_head, matches_payment_method_filter,
-    matches_status_filter, paginate, round2, DateBasis, DateRangeFilter, PaginationMeta,
+    build_resolved_fee_head_names, candidate_branch_lower, fee_head_matches_caller_or_shared,
+    is_receipt_cancelled_status, item_matches_fee_head_cross_fy, matches_payment_method_filter,
+    matches_status_filter, paginate, resolve_fee_head_target_labels, round2, DateBasis,
+    DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
 use chrono::NaiveDate;
 use narayani_core::{
-    normalize_key, normalize_vehicle_number, normalize_vehicle_search, sangh_branch_list_matches,
-    TenantContext,
+    normalize_key, normalize_vehicle_number, normalize_vehicle_search, TenantContext,
 };
 use narayani_date::canonical_fiscal_year_short;
 use narayani_plate::canonical_normalized_key;
@@ -32,6 +32,9 @@ pub struct MahasangReportRequest {
     pub payment_method: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default, rename = "billType")]
+    pub bill_type: Option<String>,
+    #[serde(default)]
     pub vehicle_types: Option<Vec<String>>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
@@ -71,6 +74,10 @@ pub struct MahasangRow {
     pub period_months: i32,
     pub payment_method: String,
     pub billing_date: String,
+    #[serde(default)]
+    pub payment_date: String,
+    #[serde(default)]
+    pub created_at: String,
     pub period_start: String,
     pub period_end: String,
     pub status: String,
@@ -298,29 +305,36 @@ pub fn build_mahasang_rows_with_context(
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED") || s.eq_ignore_ascii_case("CANCELED"));
+    let bill_type_filter = req
+        .bill_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(|s| s.to_ascii_uppercase());
     let fee_head_filter = req
         .fee_head
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     let fee_head_filter_norm = fee_head_filter.map(normalize_key);
+    let caller_tenant = ctx.tenant.and_then(|t| t.sangh_branch());
     let scoped_fee_heads: Vec<&FeeHeadDef> = if fee_head_filter.is_some() {
         index
             .all_fee_heads
             .iter()
-            .filter(|fh| {
-                if let Some(branch) = ctx.tenant.and_then(|t| t.sangh_branch()) {
-                    !fh.sangh_branch.trim().is_empty()
-                        && sangh_branch_list_matches(branch, &fh.sangh_branch)
-                } else {
-                    fee_head_matches_caller(fh, caller)
-                }
-            })
+            .chain(index.fee_heads_by_fy.values().flat_map(|v| v.iter()))
+            .filter(|fh| fee_head_matches_caller_or_shared(fh, caller, caller_tenant))
             .collect()
     } else {
         Vec::new()
     };
     let resolved_fh_names = build_resolved_fee_head_names(scoped_fee_heads.iter().copied());
+    let fee_head_target_labels = match (fee_head_filter, fee_head_filter_norm.as_deref()) {
+        (Some(fh), Some(fh_norm)) => {
+            resolve_fee_head_target_labels(scoped_fee_heads.iter().copied(), fh, fh_norm)
+        }
+        _ => Vec::new(),
+    };
 
     let candidate_tenant = ctx
         .tenant
@@ -363,6 +377,11 @@ pub fn build_mahasang_rows_with_context(
         if !matches_payment_method_filter(r, req.payment_method.as_deref()) {
             continue;
         }
+        if let Some(ref bt) = bill_type_filter {
+            if !r.billing_type.trim().eq_ignore_ascii_case(bt) {
+                continue;
+            }
+        }
         if let Some(ref fy) = effective_fy {
             if r.fiscal_year_canonical != *fy {
                 continue;
@@ -387,7 +406,13 @@ pub fn build_mahasang_rows_with_context(
             let mut matched_any = false;
             let mut matched_sum = 0.0f64;
             for item in &r.items {
-                if item_matches_fee_head(item, fh, fh_norm, &resolved_fh_names) {
+                if item_matches_fee_head_cross_fy(
+                    item,
+                    fh,
+                    fh_norm,
+                    &fee_head_target_labels,
+                    &resolved_fh_names,
+                ) {
                     matched_any = true;
                     matched_sum += item.amount;
                 }
@@ -727,6 +752,16 @@ pub fn build_mahasang_rows_with_context(
         } else {
             latest_r.billing_date_str.clone()
         };
+        let first_payment_date = if !first_r.payment_date_str.is_empty() {
+            first_r.payment_date_str.clone()
+        } else {
+            latest_r.payment_date_str.clone()
+        };
+        let first_created_at = if !first_r.created_at.is_empty() {
+            first_r.created_at.clone()
+        } else {
+            latest_r.created_at.clone()
+        };
         let rep_branch_id = if !first_r.branch_id.is_empty() {
             first_r.branch_id.clone()
         } else {
@@ -846,6 +881,8 @@ pub fn build_mahasang_rows_with_context(
                 period_months,
                 payment_method: latest_r.payment_method.clone(),
                 billing_date: first_billing_date,
+                payment_date: first_payment_date,
+                created_at: first_created_at,
                 period_start: earliest_start_str,
                 period_end: latest_r.period_end_str.clone(),
                 status: latest_r.status.clone(),
@@ -1211,5 +1248,231 @@ mod tests {
         assert_eq!(resp_all.summary.total_membership, 1300.0);
         assert_eq!(resp_all.summary.total_other, 700.0);
         assert_eq!(resp_all.rows[0].total, 2000.0);
+    }
+
+    #[test]
+    fn mahasang_supports_bill_type_empty_vehicle_types_cross_fy_fee_head_branch_id_and_payment_dates() {
+        let mut fy = FiscalYearConfig::from_settings(&[]);
+        let mut idx = ReportIndex::new();
+        let branches = vec![DatabaseResource {
+            id: Some(7),
+            resource_name: Some(ResourceName::BranchResource),
+            inner_content: Some(json!({
+                "id": "7",
+                "name": "नयाँ नाम शाखा",
+                "sanghBranch": "Tenant A"
+            })),
+            external_content: None,
+            sangh_branch: Some("Tenant A".into()),
+        }];
+        let rules = vec![
+            // FY 2082/83 head with EMPTY sangh_branch
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "10",
+                    "name": "सदस्यता नविकरण",
+                    "fiscalYear": "2082/83",
+                    "status": "ACTIVE",
+                    "sanghBranch": ""
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+            // FY 2083/84 head with DIFFERENT ID but same normalized label
+            DatabaseResource {
+                id: Some(42),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "42",
+                    "name": "सदस्यता नविकरण",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        ];
+        idx.rebuild_dimensions(
+            branches.iter(),
+            std::iter::empty(),
+            rules.iter(),
+            std::iter::empty(),
+            &fy,
+        );
+
+        let bills = vec![
+            // FY 2082/83 MEMBERSHIP bill, branch_id=7 with EMPTY branch_name, type=Bus
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "R-MEM-1",
+                    "billingType": "MEMBERSHIP",
+                    "status": "PAID",
+                    "paidAt": "2026-07-10T08:15:00Z",
+                    "billingDate": "2026-07-09",
+                    "periodStart": "2026-07-09",
+                    "periodEnd": "2026-08-09",
+                    "fiscalYear": "2082/83",
+                    "branch": { "id": "7", "name": "" },
+                    "vehicle": { "id": "V1", "vehicleNumber": "BA-1-KA-1111", "vehicleType": "Bus" },
+                    "total": 1200.0,
+                    "items": [{ "feeHeadId": "10", "title": "पुरानो शीर्षक", "amount": 1000.0 }],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: Some(json!({ "createdTime": "2026-07-10T08:15:00Z" })),
+                sangh_branch: Some("Tenant A".into()),
+            },
+            // FY 2083/84 GENERAL bill, different feeHeadId=42 (same label), branch_id=7 renamed branch_name, type=Car
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "R-GEN-2",
+                    "billingType": "GENERAL",
+                    "status": "PAID",
+                    "paidAt": "2026-08-12T09:30:00Z",
+                    "billingDate": "2026-08-11",
+                    "periodStart": "2026-08-11",
+                    "periodEnd": "2026-09-11",
+                    "fiscalYear": "2083/84",
+                    "branch": { "id": "7", "name": "पुरानो शाखा नाम" },
+                    "vehicle": { "id": "V2", "vehicleNumber": "BA-2-KHA-2222", "vehicleType": "Car" },
+                    "total": 700.0,
+                    "items": [{ "feeHeadId": "42", "title": "पुरानो शीर्षक २", "amount": 500.0 }],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: Some(json!({ "createdTime": "2026-08-12T09:30:00Z" })),
+                sangh_branch: Some("Tenant A".into()),
+            },
+        ];
+        for b in &bills {
+            idx.upsert_bill(b, &mut fy);
+        }
+
+        let mut settings = AppSettings::default();
+        // Configure a tenant default that would exclude both Bus and Car if accidentally applied!
+        settings.reports.mahasang.default_vehicle_types = vec!["Truck".to_string()];
+
+        let staff_caller = CallerBranchContext {
+            is_admin: false,
+            tenant_sangh_branch: Some("Tenant A".into()),
+            assigned_branch_id: Some("7".into()),
+            assigned_branch_name: Some("नयाँ नाम शाखा".into()),
+            assigned_branch_lower: Some(normalize_key("नयाँ नाम शाखा")),
+            ..Default::default()
+        };
+        let aliases = VehicleAliasMap::default();
+
+        // Verify serde deserialization of explicit empty vehicleTypes and billType
+        let parsed: MahasangReportRequest = serde_json::from_value(json!({
+            "vehicleTypes": [],
+            "billType": "GENERAL",
+            "feeHead": "10",
+            "fiscalYear": "all"
+        }))
+        .unwrap();
+        assert_eq!(parsed.vehicle_types, Some(vec![]));
+        assert_eq!(parsed.bill_type.as_deref(), Some("GENERAL"));
+
+        // 1. Explicit vehicleTypes=[] MUST bypass tenant default ["Truck"];
+        //    feeHead="10" (empty sangh_branch in 2082/83) MUST match feeHeadId="42" in 2083/84;
+        //    branch_id="7" MUST NOT be pruned even with empty/renamed branch_name.
+        let ctx = MahasangActiveContext {
+            tenant: Some(&TenantContext::tenant("Tenant A")),
+            ..Default::default()
+        };
+        let resp_all_types = compute_mahasang_report_with_context(
+            &MahasangReportRequest {
+                fiscal_year: Some("all".into()),
+                fee_head: Some("10".into()),
+                vehicle_types: Some(vec![]),
+                ..Default::default()
+            },
+            &staff_caller,
+            &idx,
+            &aliases,
+            &settings,
+            &ctx,
+        );
+        assert_eq!(resp_all_types.summary.total_bills, 2);
+        assert_eq!(resp_all_types.summary.total_membership, 1000.0);
+        assert_eq!(resp_all_types.summary.total_other, 500.0);
+        let r1 = resp_all_types
+            .rows
+            .iter()
+            .find(|r| r.receipt_number == "R-MEM-1")
+            .unwrap();
+        assert_eq!(r1.payment_date, "2026-07-10");
+        assert_eq!(r1.created_at, "2026-07-10T08:15:00Z");
+        let r1_json = serde_json::to_value(r1).unwrap();
+        assert_eq!(r1_json["paymentDate"], "2026-07-10");
+        assert_eq!(r1_json["createdAt"], "2026-07-10T08:15:00Z");
+
+        // 2. billType=GENERAL returns only R-GEN-2
+        let resp_gen = compute_mahasang_report_with_context(
+            &parsed,
+            &staff_caller,
+            &idx,
+            &aliases,
+            &settings,
+            &ctx,
+        );
+        assert_eq!(resp_gen.summary.total_bills, 1);
+        assert_eq!(resp_gen.rows[0].receipt_number, "R-GEN-2");
+        assert_eq!(resp_gen.rows[0].total, 500.0);
+        assert_eq!(resp_gen.rows[0].payment_date, "2026-08-12");
+
+        // 3. billType=MEMBERSHIP returns only R-MEM-1; billType=all ignores filter
+        let resp_mem = compute_mahasang_report_with_context(
+            &MahasangReportRequest {
+                fiscal_year: Some("all".into()),
+                bill_type: Some("membership".into()),
+                vehicle_types: Some(vec![]),
+                ..Default::default()
+            },
+            &staff_caller,
+            &idx,
+            &aliases,
+            &settings,
+            &ctx,
+        );
+        assert_eq!(resp_mem.summary.total_bills, 1);
+        assert_eq!(resp_mem.rows[0].receipt_number, "R-MEM-1");
+
+        let resp_bt_all = compute_mahasang_report_with_context(
+            &MahasangReportRequest {
+                fiscal_year: Some("all".into()),
+                bill_type: Some("all".into()),
+                vehicle_types: Some(vec![]),
+                ..Default::default()
+            },
+            &staff_caller,
+            &idx,
+            &aliases,
+            &settings,
+            &ctx,
+        );
+        assert_eq!(resp_bt_all.summary.total_bills, 2);
+
+        // 4. vehicleTypes=None still falls back to tenant default ["Truck"] -> 0 rows
+        let resp_default_vt = compute_mahasang_report_with_context(
+            &MahasangReportRequest {
+                fiscal_year: Some("all".into()),
+                vehicle_types: None,
+                ..Default::default()
+            },
+            &staff_caller,
+            &idx,
+            &aliases,
+            &settings,
+            &ctx,
+        );
+        assert_eq!(resp_default_vt.summary.total_bills, 0);
     }
 }

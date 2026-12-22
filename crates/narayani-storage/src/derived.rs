@@ -639,6 +639,11 @@ fn pv_normalize_date_display(raw: &str) -> String {
 }
 
 fn pv_is_blacklisted(inner: &Value) -> bool {
+    if let Some(op_meta) = inner.get("operationalMetadata") {
+        if op_meta.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
     if let Some(meta) = inner.get("metadata") {
         if meta.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
             return true;
@@ -670,6 +675,16 @@ fn pv_is_displaced(inner: &Value) -> bool {
         || inner.get("is_displaced").and_then(Value::as_bool) == Some(true)
     {
         return true;
+    }
+    if let Some(op_meta) = inner.get("operationalMetadata") {
+        if op_meta
+            .get("isDisplaced")
+            .or_else(|| op_meta.get("is_displaced"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
     }
     if let Some(meta) = inner.get("metadata") {
         if meta
@@ -2265,11 +2280,18 @@ impl DerivedReadIndexes {
         &self,
         tenant_slug: Option<&str>,
     ) -> &VehicleHistoryLatestNumberIndex {
-        if let Some(slug) = tenant_slug.map(normalize_tenant_slug).filter(|s| !s.is_empty()) {
-            return self
-                .history_latest_by_tenant
-                .get(&slug)
-                .unwrap_or(&self.history_latest_unscoped);
+        if let Some(raw) = tenant_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            let tokens = split_sangh_branches(raw);
+            if tokens.len() > 1 {
+                return &self.history_latest_number;
+            }
+            let slug = normalize_tenant_slug(tokens.first().map(String::as_str).unwrap_or(raw));
+            if !slug.is_empty() {
+                return self
+                    .history_latest_by_tenant
+                    .get(&slug)
+                    .unwrap_or(&self.history_latest_unscoped);
+            }
         }
         &self.history_latest_number
     }

@@ -566,6 +566,7 @@ pub fn extract_bill_inferred_fiscal_year(inner: &Value) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct FiscalYearConfig {
     default_fiscal_year: Option<String>,
+    default_fy_from_list: bool,
     fallback_fiscal_year: Option<String>,
     billing_rule_fiscal_year: Option<String>,
     /// Start month in Nepali BS calendar (default `4` = Shrawan).
@@ -586,6 +587,7 @@ impl Default for FiscalYearConfig {
     fn default() -> Self {
         Self {
             default_fiscal_year: None,
+            default_fy_from_list: false,
             fallback_fiscal_year: None,
             billing_rule_fiscal_year: None,
             start_month: 4,
@@ -968,8 +970,19 @@ impl FiscalYearConfig {
                                 && parse_fiscal_year_start(display_val)
                                     .is_none_or(|y| y >= DEFAULT_FISCAL_YEAR_START));
 
-                        if allow_as_default && self.default_fiscal_year.is_none() {
+                        let is_higher_year = parse_fiscal_year_start(display_val)
+                            .zip(
+                                self.default_fiscal_year
+                                    .as_deref()
+                                    .and_then(parse_fiscal_year_start),
+                            )
+                            .is_some_and(|(cand, cur)| cand > cur);
+                        if allow_as_default
+                            && (self.default_fiscal_year.is_none()
+                                || (self.default_fy_from_list && is_higher_year))
+                        {
                             self.default_fiscal_year = Some(display_val.to_string());
+                            self.default_fy_from_list = true;
                         }
 
                         let gid = self.register_group(display_val, &tokens);
@@ -1643,5 +1656,26 @@ mod tests {
         let cfg_combo = FiscalYearConfig::from_settings(&[&legacy_mgmt, &structured_ba]);
         assert_eq!(cfg_combo.default_or_fallback(), "2083/2084");
         assert_eq!(cfg_combo.display_for("15f21721-50e8-41af-9596-9d8cdb8d6a16"), "2082/83");
+    }
+
+    #[test]
+    fn test_multiple_is_current_fiscal_years_pick_latest_start_year() {
+        let setting = narayani_core::DatabaseResource {
+            id: Some(2),
+            resource_name: Some(narayani_core::ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "key": "fiscal-year-management",
+                "fiscalYears": [
+                    { "id": "fy-81", "code": "2081/82", "name": "2081/82", "isCurrent": false, "status": "INACTIVE" },
+                    { "id": "fy-82", "code": "2082/83", "name": "2082/83", "isCurrent": true, "status": "ACTIVE" },
+                    { "id": "fy-84", "code": "2084/85", "name": "2084/85", "isCurrent": false, "status": "INACTIVE" },
+                    { "id": "fy-83", "code": "2083/84", "name": "2083/84", "isCurrent": true, "status": "ACTIVE" }
+                ]
+            })),
+            external_content: None,
+            sangh_branch: Some("lodbod-sthaniya".into()),
+        };
+        let cfg = FiscalYearConfig::from_settings(&[&setting]);
+        assert_eq!(cfg.default_or_fallback(), "2083/84");
     }
 }

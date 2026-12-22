@@ -697,6 +697,8 @@ struct CanonicalOwnerTuple {
     name_norm: String,
     phone_norm: String,
     address_norm: String,
+    email_norm: String,
+    citizenship_norm: String,
 }
 
 #[derive(Debug, Clone)]
@@ -704,13 +706,63 @@ struct ExtractedOwnerDisplay {
     name: String,
     phone: String,
     address: String,
+    email: String,
+    citizenship: String,
     tuple: CanonicalOwnerTuple,
 }
 
-fn classify_owner_role_group(raw_type: &str) -> String {
+fn classify_owner_role_group(owner_obj: &Value, index: usize, total: usize) -> String {
+    let raw_type = owner_obj
+        .get("Type")
+        .or_else(|| owner_obj.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let low = raw_type.trim().to_ascii_lowercase();
+    let is_sawari_dhani = owner_obj
+        .get("IsSawariDhani")
+        .or_else(|| owner_obj.get("isSawariDhani"))
+        .or_else(|| owner_obj.get("isPaperOwner"))
+        .or_else(|| owner_obj.get("IsPaperOwner"))
+        .and_then(Value::as_bool);
+    let is_sanchalak = owner_obj
+        .get("IsSanchalak")
+        .or_else(|| owner_obj.get("isSanchalak"))
+        .and_then(Value::as_bool);
+
+    // Explicit boolean role flags take precedence when unambiguous.
+    if is_sawari_dhani == Some(true) && is_sanchalak != Some(true) {
+        return if total == 1 && !low.contains("paper") && !low.contains("sawari") {
+            "DHANI".to_string()
+        } else {
+            "PAPER".to_string()
+        };
+    }
+    if is_sanchalak == Some(true) && is_sawari_dhani != Some(true) {
+        return "SANCHALAK".to_string();
+    }
+
+    // Explicit textual Type markers.
+    if low.contains("paper") || low.contains("sawari") {
+        return "PAPER".to_string();
+    }
     if low.contains("sanchalak") || low.contains("operator") || low.contains("driver") {
-        "SANCHALAK".to_string()
+        return "SANCHALAK".to_string();
+    }
+    if low.contains("main") {
+        return "DHANI".to_string();
+    }
+    if low.contains("dhani") {
+        return if total >= 2 && index >= 1 {
+            "PAPER".to_string()
+        } else {
+            "DHANI".to_string()
+        };
+    }
+
+    // Positional fallback matching lodbod.rs:763-812 & frontend resolveTqmsVehicleOwners:
+    // single owner -> DHANI; multi-owner -> [0]=DHANI/Main/Sanchalak, [1+]=PAPER/SawariDhani.
+    if total >= 2 && index >= 1 {
+        "PAPER".to_string()
     } else {
         "DHANI".to_string()
     }
@@ -723,7 +775,8 @@ fn extract_canonical_owners(profile: &Value) -> Vec<ExtractedOwnerDisplay> {
         .and_then(Value::as_array);
     let mut out = Vec::new();
     if let Some(arr) = arr_opt {
-        for o in arr {
+        let total = arr.len();
+        for (idx, o) in arr.iter().enumerate() {
             let name = o
                 .get("Name")
                 .or_else(|| o.get("name"))
@@ -745,25 +798,42 @@ fn extract_canonical_owners(profile: &Value) -> Vec<ExtractedOwnerDisplay> {
                 .map(str::trim)
                 .unwrap_or("")
                 .to_string();
-            let raw_type = o
-                .get("Type")
-                .or_else(|| o.get("type"))
+            let email = o
+                .get("Email")
+                .or_else(|| o.get("email"))
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let citizenship = o
+                .get("CitizenshipNumber")
+                .or_else(|| o.get("citizenshipNumber"))
+                .or_else(|| o.get("CitizenshipNo"))
+                .or_else(|| o.get("citizenshipNo"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
             let owner_id = extract_string_or_int(o.get("OwnerId").or_else(|| o.get("ownerId")))
                 .unwrap_or_default();
             // Intentionally ignore SanghBranch inside Owners[] (Multi-Sangh exclusion rule §5.2)
             out.push(ExtractedOwnerDisplay {
                 tuple: CanonicalOwnerTuple {
-                    role_group: classify_owner_role_group(raw_type),
+                    role_group: classify_owner_role_group(o, idx, total),
                     owner_id: normalize_ascii_digits(&owner_id),
                     name_norm: normalize_ws_lower(&name),
                     phone_norm: normalize_phone_10(&phone),
                     address_norm: normalize_ws_lower(&address),
+                    email_norm: email.trim().to_ascii_lowercase(),
+                    citizenship_norm: normalize_ascii_digits(&citizenship)
+                        .trim()
+                        .to_ascii_lowercase(),
                 },
                 name,
                 phone,
                 address,
+                email,
+                citizenship,
             });
         }
     } else if let Some(name) = profile
@@ -784,6 +854,19 @@ fn extract_canonical_owners(profile: &Value) -> Vec<ExtractedOwnerDisplay> {
             .map(str::trim)
             .unwrap_or("")
             .to_string();
+        let email = profile
+            .get("email")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let citizenship = profile
+            .get("citizenshipNumber")
+            .or_else(|| profile.get("CitizenshipNumber"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
         out.push(ExtractedOwnerDisplay {
             tuple: CanonicalOwnerTuple {
                 role_group: "DHANI".to_string(),
@@ -791,10 +874,16 @@ fn extract_canonical_owners(profile: &Value) -> Vec<ExtractedOwnerDisplay> {
                 name_norm: normalize_ws_lower(name),
                 phone_norm: normalize_phone_10(&phone),
                 address_norm: normalize_ws_lower(&address),
+                email_norm: email.trim().to_ascii_lowercase(),
+                citizenship_norm: normalize_ascii_digits(&citizenship)
+                    .trim()
+                    .to_ascii_lowercase(),
             },
             name: name.to_string(),
             phone,
             address,
+            email,
+            citizenship,
         });
     }
     out
@@ -843,13 +932,22 @@ pub fn compute_vehicle_fingerprint(profile: &Value) -> String {
                 "name": o.name_norm,
                 "phone": o.phone_norm,
                 "address": o.address_norm,
+                "email": o.email_norm,
+                "citizenship": o.citizenship_norm,
             })
         })
         .collect();
+    let vehicle_type_id = extract_string_or_int(
+        profile
+            .get("VehicleTypeId")
+            .or_else(|| profile.get("vehicleTypeId")),
+    )
+    .unwrap_or_default();
     let canonical_doc = json!({
         "canonicalPlate": canonical_plate,
         "vehicleId": vehicle_id,
         "vehicleType": vehicle_type,
+        "vehicleTypeId": vehicle_type_id,
         "registrationStatus": reg_status,
         "owners": owners_json,
     });
@@ -947,13 +1045,26 @@ pub fn compare_profiles(confirmed: &Value, tqms: &Value) -> ProfileDiffResult {
 
     let c_vtype = extract_vehicle_type_str(confirmed);
     let t_vtype = extract_vehicle_type_str(tqms);
-    if !t_vtype.is_empty() && normalize_ws_lower(&c_vtype) != normalize_ws_lower(&t_vtype) {
+    let c_vtype_id = extract_string_or_int(
+        confirmed
+            .get("VehicleTypeId")
+            .or_else(|| confirmed.get("vehicleTypeId")),
+    )
+    .unwrap_or_default();
+    let t_vtype_id = extract_string_or_int(
+        tqms.get("VehicleTypeId")
+            .or_else(|| tqms.get("vehicleTypeId")),
+    )
+    .unwrap_or_default();
+    if (!t_vtype.is_empty() && normalize_ws_lower(&c_vtype) != normalize_ws_lower(&t_vtype))
+        || (!t_vtype_id.is_empty() && !c_vtype_id.is_empty() && c_vtype_id != t_vtype_id)
+    {
         requires_vehicle_decision = true;
         diffs.push(ReconciliationDiffItem {
             key: "vehicleType".to_string(),
             label: "सवारी प्रकार".to_string(),
-            billing_value: Value::String(c_vtype),
-            tqms_value: Value::String(t_vtype),
+            billing_value: Value::String(if c_vtype.is_empty() { c_vtype_id } else { c_vtype }),
+            tqms_value: Value::String(if t_vtype.is_empty() { t_vtype_id } else { t_vtype }),
             is_changed: true,
             category: "vehicle".to_string(),
         });
@@ -1035,20 +1146,42 @@ pub fn compare_profiles(confirmed: &Value, tqms: &Value) -> ProfileDiffResult {
             });
         }
 
-        // Catch ownerId changes even if name/phone/address strings happen to match
+        let (c_p_name, c_p_phone, _) = summarize_owners_by_role(&c_owners, "PAPER");
+        let (t_p_name, t_p_phone, _) = summarize_owners_by_role(&t_owners, "PAPER");
+        if normalize_ws_lower(&c_p_name) != normalize_ws_lower(&t_p_name)
+            || normalize_phone_10(&c_p_phone) != normalize_phone_10(&t_p_phone)
+        {
+            requires_owner_decision = true;
+            diffs.push(ReconciliationDiffItem {
+                key: "paperOwner".to_string(),
+                label: "सवारी धनी (कागजात)".to_string(),
+                billing_value: Value::String(c_p_name),
+                tqms_value: Value::String(t_p_name),
+                is_changed: true,
+                category: "owner".to_string(),
+            });
+        }
+
+        // Catch ownerId / email / citizenship changes even if name/phone/address strings match
         if !requires_owner_decision {
+            let summarize_meta = |owners: &[ExtractedOwnerDisplay]| {
+                owners
+                    .iter()
+                    .map(|o| {
+                        json!({
+                            "ownerId": o.tuple.owner_id,
+                            "email": o.email,
+                            "citizenshipNumber": o.citizenship,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
             requires_owner_decision = true;
             diffs.push(ReconciliationDiffItem {
                 key: "ownerIdentity".to_string(),
                 label: "धनी पहिचान".to_string(),
-                billing_value: json!(c_owners
-                    .iter()
-                    .map(|o| &o.tuple.owner_id)
-                    .collect::<Vec<_>>()),
-                tqms_value: json!(t_owners
-                    .iter()
-                    .map(|o| &o.tuple.owner_id)
-                    .collect::<Vec<_>>()),
+                billing_value: json!(summarize_meta(&c_owners)),
+                tqms_value: json!(summarize_meta(&t_owners)),
                 is_changed: true,
                 category: "owner".to_string(),
             });
@@ -1136,7 +1269,17 @@ pub struct SimilarVehicleCandidate {
     pub owner_name: String,
     pub phone: String,
     pub is_blacklisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blacklisted_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vehicle_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub score: i32,
     pub match_reason: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1198,7 +1341,38 @@ fn collect_vehicle_alias_sets(
     tqms_vid: Option<&str>,
     plate: Option<&str>,
 ) -> (HashSet<String>, HashSet<String>, HashSet<i32>, Option<String>) {
-    if !cache.is_history_dirty() {
+    collect_vehicle_alias_sets_inner(cache, tenant_ctx, vehicle_uid, tqms_vid, plate, false)
+}
+
+fn collect_vehicle_alias_sets_for_blacklist(
+    cache: &crate::cache::Cache,
+    tenant_ctx: &narayani_core::TenantContext,
+    vehicle_uid: Option<&str>,
+    tqms_vid: Option<&str>,
+    plate: Option<&str>,
+) -> (HashSet<String>, HashSet<String>, HashSet<i32>, Option<String>) {
+    collect_vehicle_alias_sets_inner(cache, tenant_ctx, vehicle_uid, tqms_vid, plate, true)
+}
+
+fn collect_vehicle_alias_sets_inner(
+    cache: &crate::cache::Cache,
+    tenant_ctx: &narayani_core::TenantContext,
+    vehicle_uid: Option<&str>,
+    tqms_vid: Option<&str>,
+    plate: Option<&str>,
+    include_reused_historical_plates: bool,
+) -> (HashSet<String>, HashSet<String>, HashSet<i32>, Option<String>) {
+    let req_vid_norm = tqms_vid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_ascii_digits(s).to_ascii_lowercase());
+    let req_plate_canon = plate
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(canonical_plate_key)
+        .filter(|s| !s.is_empty());
+
+    if !cache.is_history_dirty() && (include_reused_historical_plates || req_vid_norm.is_none()) {
         let (vids, canon_plates, db_ids, resolved_uid, _) = cache
             .derived()
             .history_search_for_tenant(tenant_ctx)
@@ -1214,17 +1388,16 @@ fn collect_vehicle_alias_sets(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    if let Some(v) = tqms_vid.map(str::trim).filter(|s| !s.is_empty()) {
-        vids.insert(normalize_ascii_digits(v).to_ascii_lowercase());
+    if let Some(ref v) = req_vid_norm {
+        vids.insert(v.clone());
     }
-    if let Some(p) = plate.map(str::trim).filter(|s| !s.is_empty()) {
-        let c = canonical_plate_key(p);
-        if !c.is_empty() {
-            canon_plates.insert(c);
-        }
+    if let Some(ref c) = req_plate_canon {
+        canon_plates.insert(c.clone());
     }
 
-    // Scan history chains for matching vehicleUid, vid, or canonical plate
+    // Scan history chains for matching vehicleUid, vid, or canonical plate.
+    // Item 9: When `req_vid_norm` is `Some(B)` and `include_reused_historical_plates` is false,
+    // do NOT expand through historical plates of a DIFFERENT `VehicleId: A` whose current plate != P.
     if let Ok(histories) = cache.read_all_scoped(ResourceName::VehicleHistoryResource, tenant_ctx) {
         for h in histories {
             let Some(inner) = h.inner_content.as_ref() else {
@@ -1238,15 +1411,20 @@ fn collect_vehicle_alias_sets(
             let mut h_vids: HashSet<String> = HashSet::new();
             let mut h_plates: HashSet<String> = HashSet::new();
             let mut h_db_ids: HashSet<i32> = HashSet::new();
+            let cur_vid_norm = extract_string_or_int(inner.get("currentVehicleId"))
+                .map(|s| normalize_ascii_digits(s.trim()).to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let cur_plate_canon = inner
+                .get("currentVehicleNumber")
+                .and_then(Value::as_str)
+                .map(canonical_plate_key)
+                .filter(|s| !s.is_empty());
 
-            if let Some(cvid) = extract_string_or_int(inner.get("currentVehicleId")) {
-                h_vids.insert(normalize_ascii_digits(&cvid).to_ascii_lowercase());
+            if let Some(ref cvid) = cur_vid_norm {
+                h_vids.insert(cvid.clone());
             }
-            if let Some(cp) = inner.get("currentVehicleNumber").and_then(Value::as_str) {
-                let c = canonical_plate_key(cp);
-                if !c.is_empty() {
-                    h_plates.insert(c);
-                }
+            if let Some(ref cp) = cur_plate_canon {
+                h_plates.insert(cp.clone());
             }
             if let Some(cdb) = inner.get("currentDbId").and_then(Value::as_i64) {
                 h_db_ids.insert(cdb as i32);
@@ -1283,6 +1461,21 @@ fn collect_vehicle_alias_sets(
             let vid_hit = h_vids.iter().any(|v| vids.contains(v));
             let plate_hit = h_plates.iter().any(|p| canon_plates.contains(p));
             if uid_hit || vid_hit || plate_hit {
+                if !include_reused_historical_plates && !uid_hit && !vid_hit {
+                    if let Some(ref rv) = req_vid_norm {
+                        let chain_has_other_vid = !h_vids.is_empty() && !h_vids.contains(rv);
+                        let moved_to_other_plate = match (cur_plate_canon.as_deref(), req_plate_canon.as_deref()) {
+                            (Some(cp), Some(rp)) => cp != rp,
+                            _ => false,
+                        };
+                        if chain_has_other_vid && moved_to_other_plate {
+                            continue;
+                        }
+                        if chain_has_other_vid {
+                            continue;
+                        }
+                    }
+                }
                 if resolved_uid.is_none() {
                     resolved_uid = h_uid.map(String::from);
                 }
@@ -1455,6 +1648,42 @@ fn resolve_matched_vehicle<'a>(
         }
     }
 
+    let tenant_slug_match = tenant_slug_from_ctx(tenant_ctx);
+    let candidate_compatible = |r: &DatabaseResource, score: i32| -> bool {
+        let Some(inner) = r.inner_content.as_ref() else {
+            return false;
+        };
+        if is_merged_vehicle(inner) {
+            return false;
+        }
+        // Item 9: When caller supplied non-empty VehicleId(s) (`vids`) and candidate has a DIFFERENT
+        // non-empty VehicleId, never match via fallback plate/db_id (score < 90).
+        if score < 90 && !vids.is_empty() {
+            if let Some(r_vid) = extract_tqms_vehicle_id(inner).map(|v| v.to_ascii_lowercase()) {
+                if !r_vid.is_empty() && !vids.contains(&r_vid) {
+                    return false;
+                }
+            }
+        }
+        // Consult vehicle_distinct_links before any fallback candidate match.
+        if score < 100 {
+            let c_uid = extract_or_derive_vehicle_uid(r, None);
+            let req_vid_first = vids.iter().next().map(String::as_str);
+            let req_plate_first = canon_plates.iter().next().map(String::as_str);
+            if is_pair_marked_distinct(
+                cache,
+                &tenant_slug_match,
+                r,
+                &c_uid,
+                req_vid_first,
+                req_plate_first,
+            ) {
+                return false;
+            }
+        }
+        true
+    };
+
     let mut candidates: Vec<(i32, &DatabaseResource)> = if cache.is_vehicles_index_fresh() {
         let mut best_by_idx: HashMap<usize, i32> = HashMap::new();
         let derived = cache.derived();
@@ -1503,7 +1732,7 @@ fn resolve_matched_vehicle<'a>(
                     continue;
                 }
                 if let Some(r) = bucket.get(&pv.db_id) {
-                    if r.inner_content.as_ref().is_some_and(|i| !is_merged_vehicle(i)) {
+                    if candidate_compatible(r, score) {
                         out.push((score, r));
                     }
                 }
@@ -1544,7 +1773,7 @@ fn resolve_matched_vehicle<'a>(
             } else {
                 0
             };
-            if score > 0 {
+            if score > 0 && candidate_compatible(r, score) {
                 out.push((score, r));
             }
         }
@@ -1738,14 +1967,28 @@ fn check_vehicle_and_alias_blacklist(
             if !has_bl_tag {
                 continue;
             }
+            let (h_db_ids, h_vids, h_norms, h_canons) =
+                narayani_vehicle_history::extract_all_identifiers_and_canon_from_history(inner);
+            let _ = h_db_ids;
             let uid_hit = target_uid.is_some()
                 && inner.get("vehicleUid").and_then(Value::as_str) == target_uid;
-            let vid_hit = extract_string_or_int(inner.get("currentVehicleId"))
-                .is_some_and(|v| vids.contains(&normalize_ascii_digits(&v).to_ascii_lowercase()));
+            let vid_hit = h_vids
+                .iter()
+                .any(|v| vids.contains(&normalize_ascii_digits(v).to_ascii_lowercase()))
+                || extract_string_or_int(inner.get("currentVehicleId"))
+                    .is_some_and(|v| vids.contains(&normalize_ascii_digits(&v).to_ascii_lowercase()));
             let plate_hit = inner
                 .get("currentVehicleNumber")
                 .and_then(Value::as_str)
-                .is_some_and(|p| canon_plates.contains(&canonical_plate_key(p)));
+                .is_some_and(|p| canon_plates.contains(&canonical_plate_key(p)))
+                || h_norms.iter().any(|p| {
+                    let c = canonical_plate_key(p);
+                    !c.is_empty() && canon_plates.contains(&c)
+                })
+                || h_canons.iter().any(|c| {
+                    let ck = canonical_plate_key(c);
+                    !ck.is_empty() && canon_plates.contains(&ck)
+                });
             if uid_hit || vid_hit || plate_hit {
                 return BlacklistStatus {
                     is_blacklisted: true,
@@ -1920,8 +2163,44 @@ fn find_similar_candidates(
         let is_bl = op
             .get("isBlacklisted")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || crate::billing_actions::is_vehicle_blacklisted(inner);
+        let blacklisted_reason = inner
+            .pointer("/operationalMetadata/blacklistedReason")
+            .or_else(|| inner.pointer("/metadata/blacklistedReason"))
+            .or_else(|| inner.get("blacklistedReason"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let vehicle_type = {
+            let vt = extract_vehicle_type_str(&c_profile);
+            if vt.is_empty() {
+                let vt2 = extract_vehicle_type_str(inner);
+                (!vt2.is_empty()).then_some(vt2)
+            } else {
+                Some(vt)
+            }
+        };
+        let branch = narayani_core::extract_sangh_branch_from_resource(r);
         let (owner_name, phone, _) = summarize_owners_by_role(&c_owners, "DHANI");
+        let mut reasons: Vec<String> = Vec::new();
+        let mut score = 0i32;
+        if tail_hit {
+            reasons.push("TRAILING_4_DIGITS".to_string());
+            score += 40;
+        }
+        if lev_hit {
+            reasons.push("PLATE_SIMILAR".to_string());
+            score += 35;
+        }
+        if owner_signal && !t_owners.is_empty() {
+            reasons.push("OWNER_MATCH".to_string());
+            score += 25;
+        }
+        if is_bl {
+            reasons.push("BLACKLISTED".to_string());
+        }
         let match_reason = match (tail_hit, lev_hit) {
             (true, true) => "TRAILING_4_DIGITS_AND_PLATE_SIMILAR".to_string(),
             (true, false) => "TRAILING_4_DIGITS_AND_OWNER_SIGNAL".to_string(),
@@ -1936,7 +2215,12 @@ fn find_similar_candidates(
             owner_name,
             phone,
             is_blacklisted: is_bl,
+            blacklisted_reason,
+            vehicle_type,
+            branch,
+            score,
             match_reason,
+            reasons,
         });
     }
     out
@@ -1948,7 +2232,18 @@ fn build_billing_vehicle_dto(res: &DatabaseResource, uid: &str) -> Value {
     let op = extract_operational_metadata(inner);
     let owners = extract_canonical_owners(&confirmed);
     let (dhani_name, dhani_phone, dhani_addr) = summarize_owners_by_role(&owners, "DHANI");
-    let (sanch_name, _, _) = summarize_owners_by_role(&owners, "SANCHALAK");
+    let (sanch_name, sanch_phone, _) = summarize_owners_by_role(&owners, "SANCHALAK");
+    let (paper_name, _, _) = summarize_owners_by_role(&owners, "PAPER");
+    let display_owner = if !dhani_name.is_empty() {
+        dhani_name
+    } else {
+        sanch_name.clone()
+    };
+    let display_phone = if !dhani_phone.is_empty() {
+        dhani_phone
+    } else {
+        sanch_phone
+    };
     let db_id_str = res.id.map(|i| i.to_string()).unwrap_or_default();
 
     json!({
@@ -1960,9 +2255,10 @@ fn build_billing_vehicle_dto(res: &DatabaseResource, uid: &str) -> Value {
         "vehicleNumber": extract_raw_plate(&confirmed).or_else(|| extract_raw_plate(inner)).unwrap_or_default(),
         "vehicleType": extract_vehicle_type_str(&confirmed),
         "tqmsVehicleTypeId": confirmed.get("VehicleTypeId").or_else(|| inner.get("VehicleTypeId")).cloned().unwrap_or(Value::Null),
-        "ownerName": dhani_name,
+        "ownerName": display_owner,
         "operatorName": if sanch_name.is_empty() { Value::Null } else { Value::String(sanch_name) },
-        "phone": dhani_phone,
+        "paperOwner": if paper_name.is_empty() { Value::Null } else { Value::String(paper_name) },
+        "phone": display_phone,
         "smsPhone": op.get("smsPhone").cloned().unwrap_or(Value::Null),
         "ownerAddress": dhani_addr,
         "branch": narayani_core::extract_sangh_branch_from_resource(res),
@@ -1977,13 +2273,27 @@ fn build_billing_vehicle_dto(res: &DatabaseResource, uid: &str) -> Value {
 fn build_tqms_vehicle_dto(tqms: &Value) -> Value {
     let owners = extract_canonical_owners(tqms);
     let (dhani_name, dhani_phone, dhani_addr) = summarize_owners_by_role(&owners, "DHANI");
+    let (sanch_name, sanch_phone, _) = summarize_owners_by_role(&owners, "SANCHALAK");
+    let (paper_name, _, _) = summarize_owners_by_role(&owners, "PAPER");
+    let display_owner = if !dhani_name.is_empty() {
+        dhani_name
+    } else {
+        sanch_name.clone()
+    };
+    let display_phone = if !dhani_phone.is_empty() {
+        dhani_phone
+    } else {
+        sanch_phone
+    };
     json!({
         "tqmsVehicleId": extract_tqms_vehicle_id(tqms),
         "vehicleNumber": extract_raw_plate(tqms).unwrap_or_default(),
         "vehicleType": extract_vehicle_type_str(tqms),
         "tqmsVehicleTypeId": tqms.get("VehicleTypeId").or_else(|| tqms.get("vehicleTypeId")).cloned().unwrap_or(Value::Null),
-        "ownerName": dhani_name,
-        "phone": dhani_phone,
+        "ownerName": display_owner,
+        "operatorName": if sanch_name.is_empty() { Value::Null } else { Value::String(sanch_name) },
+        "paperOwner": if paper_name.is_empty() { Value::Null } else { Value::String(paper_name) },
+        "phone": display_phone,
         "ownerAddress": dhani_addr,
         "branch": narayani_core::extract_sangh_branch_from_value(tqms),
         "resourceContent": tqms,
@@ -2174,13 +2484,24 @@ pub fn evaluate_reconciliation_from_cache(
         }
     }
 
+    let (bl_vids, bl_plates, _, _) = collect_vehicle_alias_sets_for_blacklist(
+        cache,
+        tenant_ctx,
+        effective_uid.as_deref(),
+        req_vid.as_deref(),
+        req_plate.as_deref(),
+    );
+    let mut check_vids = all_vids.clone();
+    check_vids.extend(bl_vids);
+    let mut check_plates = all_plates.clone();
+    check_plates.extend(bl_plates);
     let blacklist = check_vehicle_and_alias_blacklist(
         cache,
         tenant_ctx,
         matched_vehicle,
         effective_uid.as_deref(),
-        &all_vids,
-        &all_plates,
+        &check_vids,
+        &check_plates,
     );
 
     // Collect receipts & has_billing_history from RAM cache
@@ -2987,16 +3308,17 @@ pub async fn commit_vehicle_reconciliation(
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            if owner_change_type.is_none() {
-                rstate.insert(
-                    "deferredTqmsFingerprint".to_string(),
-                    Value::String(tqms_fp.clone()),
-                );
-                rstate.insert("deferredAt".to_string(), Value::String(now_iso.clone()));
-                if let Some(ref a) = actor_email {
-                    rstate.insert("deferredBy".to_string(), Value::String(a.clone()));
-                }
-            } else {
+            // Always record deferredTqmsFingerprint on KEEP_BILLING so owner_change_type.is_some()
+            // does not loop RECONCILIATION_REQUIRED on subsequent evaluations.
+            rstate.insert(
+                "deferredTqmsFingerprint".to_string(),
+                Value::String(tqms_fp.clone()),
+            );
+            rstate.insert("deferredAt".to_string(), Value::String(now_iso.clone()));
+            if let Some(ref a) = actor_email {
+                rstate.insert("deferredBy".to_string(), Value::String(a.clone()));
+            }
+            if owner_change_type.is_some() {
                 rstate.insert(
                     "lastReconciledTqmsFingerprint".to_string(),
                     Value::String(tqms_fp.clone()),
@@ -3014,7 +3336,12 @@ pub async fn commit_vehicle_reconciliation(
             am.insert("reconciliationState".to_string(), Value::Object(rstate));
         }
     } else {
-        // UPDATE_TQMS: merge non-branch vehicle fields + optional Owners while keeping SanghBranch & operationalMetadata intact
+        // UPDATE_TQMS: merge non-branch vehicle fields + Owners (whenever owner_change_type is set or owner diffs exist)
+        // while keeping SanghBranch & operationalMetadata intact
+        let vtype_changed = diff_res.diffs.iter().any(|d| d.key == "vehicleType");
+        let should_update_owners = owner_change_type.is_some()
+            || diff_res.requires_owner_decision
+            || diff_res.diffs.iter().any(|d| d.category == "owner");
         let merge_target_vals = |map: &mut Map<String, Value>| {
             if let Some(plate) = extract_raw_plate(&tqms_snap) {
                 map.insert("VehicleNumber".to_string(), Value::String(plate.clone()));
@@ -3034,7 +3361,11 @@ pub async fn commit_vehicle_reconciliation(
                     map.insert(key.to_string(), v.clone());
                 }
             }
-            if owner_change_type.is_some() {
+            if vtype_changed {
+                map.remove("vehicleCategoryId");
+                map.remove("vehicleCategoryName");
+            }
+            if should_update_owners {
                 if let Some(owners) = tqms_snap.get("Owners").or_else(|| tqms_snap.get("owners")) {
                     map.insert("Owners".to_string(), owners.clone());
                 }
@@ -3322,22 +3653,33 @@ pub async fn link_vehicle_identity(
     });
     let mut after_inner = initialize_confirmed_vehicle_inner(&before_inner, Some(existing_id), Some(&tqms_snap));
     let mut new_confirmed = extract_confirmed_profile(&after_inner);
-    if let Some(nc) = new_confirmed.as_object_mut() {
-        nc.insert("VehicleId".to_string(), Value::String(new_vid.clone()));
-        nc.insert("VehicleNumber".to_string(), Value::String(new_plate.clone()));
-        nc.insert(
+    let sync_link_fields = |map: &mut Map<String, Value>| {
+        map.insert("VehicleId".to_string(), Value::String(new_vid.clone()));
+        map.insert("VehicleNumber".to_string(), Value::String(new_plate.clone()));
+        map.insert(
             "NormalizedVehicleNumber".to_string(),
             Value::String(new_norm.clone()),
         );
+        if let Some(owners) = tqms_snap.get("Owners").or_else(|| tqms_snap.get("owners")) {
+            if owners.is_array() {
+                map.insert("Owners".to_string(), owners.clone());
+            }
+        }
+        for key in ["VehicleType", "VehicleTypeId", "Registration"] {
+            if let Some(v) = tqms_snap.get(key).filter(|v| !v.is_null()) {
+                map.insert(key.to_string(), v.clone());
+            }
+        }
+    };
+    if let Some(nc) = new_confirmed.as_object_mut() {
+        sync_link_fields(nc);
     }
     if let Some(am) = after_inner.as_object_mut() {
+        sync_link_fields(am);
         am.insert("vehicleUid".to_string(), Value::String(uid.clone()));
         am.insert("version".to_string(), json!(next_ver));
         am.insert("tqmsVehicleId".to_string(), Value::String(new_vid.clone()));
         am.insert("canonicalVehicleNumber".to_string(), Value::String(new_canon));
-        am.insert("VehicleId".to_string(), Value::String(new_vid.clone()));
-        am.insert("VehicleNumber".to_string(), Value::String(new_plate.clone()));
-        am.insert("NormalizedVehicleNumber".to_string(), Value::String(new_norm));
         am.insert("confirmedProfile".to_string(), new_confirmed);
     }
     sync_operational_metadata_mirrors(&mut after_inner, &op_preserved);
@@ -4453,6 +4795,7 @@ pub(crate) fn prepare_vehicle_update_inner(
     Ok(expected_ver)
 }
 
+#[derive(Debug)]
 pub(crate) enum CreateBillVehicleGateError {
     Blacklisted {
         reason: Option<String>,
@@ -4590,10 +4933,29 @@ pub(crate) fn check_vehicle_gate_for_bill(
         &canon_plates,
     );
     if bl.is_blacklisted {
-        // Respect explicit unblacklist on matched VehicleResource against stale HISTORY_TAG-only hits.
+        // Respect explicit unblacklist ONLY when the matched VehicleResource carries an explicit
+        // unblacklist record (never let a newly recreated VehicleResource with default/absent
+        // blacklist fields bypass a deleted blacklisted vehicle's HISTORY_TAG hit on a reused plate).
         let explicitly_unblacklisted_direct = matched_vehicle
             .and_then(|mv| mv.inner_content.as_ref())
-            .is_some_and(|inner| !crate::billing_actions::is_vehicle_blacklisted(inner))
+            .is_some_and(|inner| {
+                !crate::billing_actions::is_vehicle_blacklisted(inner)
+                    && (inner
+                        .pointer("/operationalMetadata/blacklistRemovalReason")
+                        .or_else(|| inner.pointer("/metadata/blacklistRemovalReason"))
+                        .or_else(|| inner.get("blacklistRemovalReason"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || inner
+                            .pointer("/operationalMetadata/unblacklistedAt")
+                            .or_else(|| inner.pointer("/metadata/unblacklistedAt"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                        || inner
+                            .pointer("/operationalMetadata/isBlacklisted")
+                            .and_then(Value::as_bool)
+                            == Some(false))
+            })
             && bl.matched_via.as_deref() == Some("HISTORY_TAG");
         if !explicitly_unblacklisted_direct {
             return Err(CreateBillVehicleGateError::Blacklisted {
@@ -4654,7 +5016,7 @@ pub(crate) async fn ensure_confirmed_vehicle_and_stamp_bill(
 
     enum Action {
         StampOnly(String),
-        UpdateExisting(i32, DatabaseResource, String),
+        UpdateExisting(i32, DatabaseResource, String, Option<(Value, Value)>),
         CreateNew(DatabaseResource, String),
     }
 
@@ -4676,7 +5038,21 @@ pub(crate) async fn ensure_confirmed_vehicle_and_stamp_bill(
             &vids,
             &canon_plates,
             &hist_db_ids,
-        );
+        )
+        .filter(|existing| {
+            // Item 9: Never stamp VUID-A onto B's bill when B has a distinct non-empty VehicleId.
+            let Some(ref bv) = vid_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return true;
+            };
+            let existing_vid = existing
+                .inner_content
+                .as_ref()
+                .and_then(extract_tqms_vehicle_id);
+            match existing_vid {
+                Some(ref ev) if !ev.is_empty() => ev.eq_ignore_ascii_case(bv),
+                _ => true,
+            }
+        });
 
         if let Some(existing) = matched {
             let uid = extract_or_derive_vehicle_uid(existing, eff_uid.as_deref());
@@ -4689,21 +5065,51 @@ pub(crate) async fn ensure_confirmed_vehicle_and_stamp_bill(
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty())
                 || !ex_inner.get("version").and_then(Value::as_i64).is_some_and(|v| v >= 1);
-            if needs_init {
+            // Item 8: If the bill carries an updated vehicleNumber for this same VehicleId, keep
+            // VehicleResource & VehicleHistoryResource aligned so Sadasya Suchi shows the new plate.
+            let ex_plate = extract_raw_plate(&ex_inner).unwrap_or_default();
+            let bill_plate_update = plate_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != ex_plate.trim())
+                .map(String::from);
+            if needs_init || bill_plate_update.is_some() {
                 if let Some(ex_id) = existing.id {
-                    let initialized = initialize_confirmed_vehicle_inner(
-                        &ex_inner,
-                        Some(ex_id),
-                        ex_inner.get("tqmsSnapshot"),
-                    );
-                    let final_uid = initialized
+                    let mut updated_inner = if needs_init {
+                        initialize_confirmed_vehicle_inner(
+                            &ex_inner,
+                            Some(ex_id),
+                            ex_inner.get("tqmsSnapshot"),
+                        )
+                    } else {
+                        ex_inner.clone()
+                    };
+                    let mut hist_change = None;
+                    if let Some(new_plate) = bill_plate_update {
+                        let new_norm = narayani_core::normalize_vehicle_number(&new_plate)
+                            .unwrap_or_else(|| new_plate.clone());
+                        let new_canon = canonical_plate_key(&new_plate);
+                        if let Some(map) = updated_inner.as_object_mut() {
+                            map.insert("VehicleNumber".to_string(), Value::String(new_plate.clone()));
+                            map.insert("NormalizedVehicleNumber".to_string(), Value::String(new_norm.clone()));
+                            if !new_canon.is_empty() {
+                                map.insert("canonicalVehicleNumber".to_string(), Value::String(new_canon));
+                            }
+                            if let Some(cp) = map.get_mut("confirmedProfile").and_then(Value::as_object_mut) {
+                                cp.insert("VehicleNumber".to_string(), Value::String(new_plate.clone()));
+                                cp.insert("NormalizedVehicleNumber".to_string(), Value::String(new_norm));
+                            }
+                        }
+                        hist_change = Some((ex_inner.clone(), updated_inner.clone()));
+                    }
+                    let final_uid = updated_inner
                         .get("vehicleUid")
                         .and_then(Value::as_str)
                         .map(str::to_string)
                         .unwrap_or(uid);
                     let mut updated = existing.clone();
-                    updated.inner_content = Some(initialized);
-                    Action::UpdateExisting(ex_id, updated, final_uid)
+                    updated.inner_content = Some(updated_inner);
+                    Action::UpdateExisting(ex_id, updated, final_uid, hist_change)
                 } else {
                     Action::StampOnly(uid)
                 }
@@ -4785,7 +5191,7 @@ pub(crate) async fn ensure_confirmed_vehicle_and_stamp_bill(
 
     let final_uid = match action {
         Action::StampOnly(uid) => uid,
-        Action::UpdateExisting(id, updated, uid) => {
+        Action::UpdateExisting(id, updated, uid, hist_change) => {
             if s_data
                 .db
                 .update_resource(ResourceName::VehicleResource, id, &updated)
@@ -4797,6 +5203,21 @@ pub(crate) async fn ensure_confirmed_vehicle_and_stamp_bill(
                     .write()
                     .await
                     .write(ResourceName::VehicleResource, id, updated);
+                if let Some((before, after)) = hist_change {
+                    let branch = tenant_ctx.sangh_branch();
+                    let _ = crate::vehicle_history::record_vehicle_change_scoped(
+                        s_data,
+                        crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+                        Some(id),
+                        Some(&before),
+                        Some(&after),
+                        Some("billing_plate_sync".to_string()),
+                        Some("Updated VehicleResource plate from new bill".to_string()),
+                        (!uid.is_empty()).then_some(uid.as_str()),
+                        branch,
+                    )
+                    .await;
+                }
             }
             uid
         }
@@ -6171,5 +6592,84 @@ mod tests {
         assert_eq!(stats2.merged_duplicates, 0);
         assert_eq!(stats2.backfilled, 0);
         assert_eq!(stats2.failed, 0);
+    }
+
+    #[test]
+    fn test_blacklist_blocks_recreated_vehicle_with_original_plate_after_edit_and_delete() {
+        let mut cache = crate::cache::Cache::new();
+        let tenant = narayani_core::TenantContext::tenant("qa-e2e-sandbox");
+
+        // History of blacklisted Vehicle A: started at KA-9-BL-0001 -> edited to KA-9-BL-0002 -> deleted (currentTags still has blacklisted)
+        let mut chain_a = crate::vehicle_history::VehicleHistoryChain::new("VHIST-BL-A".to_string());
+        let s1 = json!({
+            "VehicleId": "BL-A",
+            "VehicleNumber": "KA-9-BL-0001",
+            "operationalMetadata": { "isBlacklisted": true, "blacklistedReason": "Fraud" },
+            "metadata": { "isBlacklisted": true, "tags": ["blacklisted"] }
+        });
+        let s2 = json!({
+            "VehicleId": "BL-A",
+            "VehicleNumber": "KA-9-BL-0002",
+            "operationalMetadata": { "isBlacklisted": true, "blacklistedReason": "Fraud" },
+            "metadata": { "isBlacklisted": true, "tags": ["blacklisted"] }
+        });
+        chain_a.prepend_node(
+            crate::vehicle_history::VehicleChangeType::VehicleNumberChange,
+            Some(50),
+            Some(&s1),
+            Some(&s2),
+            None,
+            None,
+        );
+        chain_a.prepend_node(
+            crate::vehicle_history::VehicleChangeType::Delete,
+            Some(50),
+            Some(&s2),
+            None,
+            None,
+            Some("Deleted while blacklisted".to_string()),
+        );
+        let mut h_inner = chain_a.to_json_value();
+        h_inner["currentTags"] = json!(["blacklisted"]);
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            500,
+            DatabaseResource {
+                id: Some(500),
+                resource_name: Some(ResourceName::VehicleHistoryResource),
+                inner_content: Some(h_inner),
+                external_content: None,
+                sangh_branch: Some("qa-e2e-sandbox".to_string()),
+            },
+        );
+
+        // Recreated clean Vehicle B with brand-new VehicleId reusing original plate KA-9-BL-0001
+        cache.write(
+            ResourceName::VehicleResource,
+            51,
+            DatabaseResource {
+                id: Some(51),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "BL-B",
+                    "VehicleNumber": "KA-9-BL-0001",
+                    "sanghBranch": "qa-e2e-sandbox"
+                })),
+                external_content: None,
+                sangh_branch: Some("qa-e2e-sandbox".to_string()),
+            },
+        );
+
+        let bill_inner = json!({
+            "vehicle": { "id": "BL-B", "vehicleNumber": "KA-9-BL-0001" },
+            "total": 500,
+            "items": [{ "title": "Fee", "amount": 500 }],
+            "sanghBranch": "qa-e2e-sandbox"
+        });
+        let gate = check_vehicle_gate_for_bill(&cache, &tenant, &bill_inner);
+        assert!(
+            matches!(gate, Err(CreateBillVehicleGateError::Blacklisted { .. })),
+            "Expected Blacklisted gate error for recreated vehicle reusing blacklisted plate, got {gate:?}"
+        );
     }
 }

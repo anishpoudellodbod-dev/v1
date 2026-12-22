@@ -118,6 +118,7 @@ pub struct VehicleIndex<'a> {
     pub canonical_count: usize,
     pub canonical_vehicles: Vec<&'a DatabaseResource>,
     parent: Vec<usize>,
+    component_vids: Vec<HashSet<String>>,
     by_db_id: HashMap<i32, usize>,
     by_vehicle_id: HashMap<String, usize>,
     by_vehicle_number: HashMap<String, usize>,
@@ -125,6 +126,16 @@ pub struct VehicleIndex<'a> {
     by_external_id: HashMap<String, String>,
     by_external_number: HashMap<String, String>,
     by_external_canonical: HashMap<String, String>,
+    external_vids: HashMap<String, HashSet<String>>,
+}
+
+#[inline]
+fn is_vehicle_merged(res: &DatabaseResource) -> bool {
+    res.inner_content
+        .as_ref()
+        .and_then(|inner| inner.get("status"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("MERGED"))
 }
 
 fn extract_vehicle_identifiers(
@@ -176,24 +187,36 @@ impl<'a> VehicleIndex<'a> {
         db_vehicles: &[&DatabaseResource],
         vehicle_histories: &[&DatabaseResource],
     ) -> Self {
-        // Rank newest-first by (createdTime, id) so lowest index in any union component
-        // always represents the latest canonical VehicleResource record.
-        let mut ranked: Vec<(Option<DateTime<Utc>>, Option<i32>, &'a DatabaseResource)> =
-            cached_vehicles
-                .iter()
-                .map(|&res| (extract_vehicle_created_time(res), res.id, res))
-                .collect();
-        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        // Exclude MERGED rows and rank newest-first preferring (updatedAt, version)
+        // over external_content.createdTime, then id, so lowest index in any union
+        // component always represents the latest canonical VehicleResource record.
+        let mut ranked: Vec<(
+            (
+                Option<DateTime<Utc>>,
+                Option<i64>,
+                Option<DateTime<Utc>>,
+                Option<i32>,
+            ),
+            &'a DatabaseResource,
+        )> = cached_vehicles
+            .iter()
+            .copied()
+            .filter(|res| !is_vehicle_merged(res))
+            .map(|res| (extract_vehicle_sort_key(res), res))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
         let cap = ranked.len();
         let canonical_vehicles: Vec<&'a DatabaseResource> =
-            ranked.into_iter().map(|(_, _, r)| r).collect();
+            ranked.into_iter().map(|(_, r)| r).collect();
         let parent: Vec<usize> = (0..cap).collect();
+        let component_vids: Vec<HashSet<String>> = vec![HashSet::new(); cap];
 
         let mut idx = Self {
             canonical_count: cap,
             canonical_vehicles,
             parent,
+            component_vids,
             by_db_id: HashMap::with_capacity(cap),
             by_vehicle_id: HashMap::with_capacity(cap),
             by_vehicle_number: HashMap::with_capacity(cap),
@@ -201,6 +224,7 @@ impl<'a> VehicleIndex<'a> {
             by_external_id: HashMap::new(),
             by_external_number: HashMap::new(),
             by_external_canonical: HashMap::new(),
+            external_vids: HashMap::new(),
         };
 
         for pos in 0..cap {
@@ -217,6 +241,9 @@ impl<'a> VehicleIndex<'a> {
 
         // Link previous DB vehicle configurations back to their canonical vehicle.
         for db_v in db_vehicles {
+            if is_vehicle_merged(db_v) {
+                continue;
+            }
             let (db_id, v_id, v_num, canon) = extract_vehicle_identifiers(db_v);
             idx.link_canonical_group(
                 db_id.as_slice(),
@@ -228,7 +255,8 @@ impl<'a> VehicleIndex<'a> {
         }
 
         // Link all historical IDs/numbers recorded in VehicleHistoryResource linked lists
-        // to ONE unified canonical component (or ONE external group) even when both ID & number changed.
+        // to ONE unified canonical component (or ONE external group) even when both ID & number changed,
+        // without colliding with a distinct VehicleId that later reused an old plate.
         for hist_res in vehicle_histories {
             let Some(inner) = hist_res.inner_content.as_ref() else {
                 continue;
@@ -265,12 +293,16 @@ impl<'a> VehicleIndex<'a> {
                 }
                 for num in &h_nums {
                     if let Some(k) = idx.by_external_number.get(num) {
-                        existing_keys.push(k.clone());
+                        if !idx.ext_has_vid_conflict_slice(k, &h_vids) {
+                            existing_keys.push(k.clone());
+                        }
                     }
                 }
                 for c in &h_canons {
                     if let Some(k) = idx.by_external_canonical.get(c) {
-                        existing_keys.push(k.clone());
+                        if !idx.ext_has_vid_conflict_slice(k, &h_vids) {
+                            existing_keys.push(k.clone());
+                        }
                     }
                 }
                 let unified_key = if existing_keys.is_empty() {
@@ -285,14 +317,32 @@ impl<'a> VehicleIndex<'a> {
                     chosen
                 };
 
-                for vid in h_vids {
-                    idx.by_external_id.insert(vid, unified_key.clone());
+                {
+                    let vids_entry = idx.external_vids.entry(unified_key.clone()).or_default();
+                    for vid in &h_vids {
+                        vids_entry.insert(vid.clone());
+                    }
+                }
+                for vid in &h_vids {
+                    idx.by_external_id.insert(vid.clone(), unified_key.clone());
                 }
                 for num in h_nums {
-                    idx.by_external_number.insert(num, unified_key.clone());
+                    let keep_existing = idx
+                        .by_external_number
+                        .get(&num)
+                        .is_some_and(|k| idx.ext_has_vid_conflict_slice(k, &h_vids));
+                    if !keep_existing {
+                        idx.by_external_number.insert(num, unified_key.clone());
+                    }
                 }
                 for c in h_canons {
-                    idx.by_external_canonical.insert(c, unified_key.clone());
+                    let keep_existing = idx
+                        .by_external_canonical
+                        .get(&c)
+                        .is_some_and(|k| idx.ext_has_vid_conflict_slice(k, &h_vids));
+                    if !keep_existing {
+                        idx.by_external_canonical.insert(c, unified_key.clone());
+                    }
                 }
             }
         }
@@ -336,9 +386,44 @@ impl<'a> VehicleIndex<'a> {
     fn union_keep_min(&mut self, a: usize, b: usize) -> usize {
         let ra = self.find_root(a);
         let rb = self.find_root(b);
-        let (keep, drop) = if ra <= rb { (ra, rb) } else { (rb, ra) };
+        if ra == rb {
+            return ra;
+        }
+        let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) };
         self.parent[drop] = keep;
+        let dropped_vids = std::mem::take(&mut self.component_vids[drop]);
+        self.component_vids[keep].extend(dropped_vids);
         keep
+    }
+
+    fn has_vid_conflict_slice(&self, idx: usize, cand_vids: &[String]) -> bool {
+        if cand_vids.is_empty() {
+            return false;
+        }
+        let root = self.find_root_immutable(idx);
+        let exist = &self.component_vids[root];
+        !exist.is_empty() && !cand_vids.iter().any(|cv| exist.contains(cv))
+    }
+
+    fn has_vid_conflict_str(&self, idx: usize, cand_vid: &str) -> bool {
+        let root = self.find_root_immutable(idx);
+        let exist = &self.component_vids[root];
+        !exist.is_empty() && !exist.contains(cand_vid)
+    }
+
+    fn ext_has_vid_conflict_slice(&self, ext_key: &str, cand_vids: &[String]) -> bool {
+        if cand_vids.is_empty() {
+            return false;
+        }
+        self.external_vids
+            .get(ext_key)
+            .is_some_and(|exist| !exist.is_empty() && !cand_vids.iter().any(|cv| exist.contains(cv)))
+    }
+
+    fn ext_has_vid_conflict_str(&self, ext_key: &str, cand_vid: &str) -> bool {
+        self.external_vids
+            .get(ext_key)
+            .is_some_and(|exist| !exist.is_empty() && !exist.contains(cand_vid))
     }
 
     fn rekey_external(&mut self, old_key: &str, new_key: &str) {
@@ -356,6 +441,12 @@ impl<'a> VehicleIndex<'a> {
             if v == old_key {
                 *v = new_key.to_string();
             }
+        }
+        if let Some(old_vids) = self.external_vids.remove(old_key) {
+            self.external_vids
+                .entry(new_key.to_string())
+                .or_default()
+                .extend(old_vids);
         }
     }
 
@@ -381,12 +472,16 @@ impl<'a> VehicleIndex<'a> {
         }
         for num in v_nums {
             if let Some(&idx) = self.by_vehicle_number.get(num) {
-                matched.push(idx);
+                if !self.has_vid_conflict_slice(idx, v_ids) {
+                    matched.push(idx);
+                }
             }
         }
         for c in canons {
             if let Some(&idx) = self.by_canonical_plate.get(c) {
-                matched.push(idx);
+                if !self.has_vid_conflict_slice(idx, v_ids) {
+                    matched.push(idx);
+                }
             }
         }
 
@@ -396,6 +491,9 @@ impl<'a> VehicleIndex<'a> {
             root = self.union_keep_min(root, other);
         }
 
+        for vid in v_ids {
+            self.component_vids[root].insert(vid.clone());
+        }
         for &id in db_ids {
             self.by_db_id.insert(id, root);
         }
@@ -403,10 +501,22 @@ impl<'a> VehicleIndex<'a> {
             self.by_vehicle_id.insert(vid.clone(), root);
         }
         for num in v_nums {
-            self.by_vehicle_number.insert(num.clone(), root);
+            let keep_existing = self
+                .by_vehicle_number
+                .get(num)
+                .is_some_and(|&exist_idx| self.has_vid_conflict_slice(exist_idx, v_ids));
+            if !keep_existing {
+                self.by_vehicle_number.insert(num.clone(), root);
+            }
         }
         for c in canons {
-            self.by_canonical_plate.insert(c.clone(), root);
+            let keep_existing = self
+                .by_canonical_plate
+                .get(c)
+                .is_some_and(|&exist_idx| self.has_vid_conflict_slice(exist_idx, v_ids));
+            if !keep_existing {
+                self.by_canonical_plate.insert(c.clone(), root);
+            }
         }
 
         Some(root)
@@ -422,22 +532,27 @@ impl<'a> VehicleIndex<'a> {
             .and_then(canonical_normalized_key)
             .or_else(|| norm.as_deref().and_then(canonical_normalized_key));
 
-        // Do not union two distinct canonical VehicleResources via bill fields;
-        // cross-ID/number linking of stored vehicles belongs to VehicleHistoryResource.
-        let canonical_root = norm
-            .as_deref()
-            .and_then(|n| self.by_vehicle_number.get(n).copied())
+        // Do not union two distinct canonical VehicleResources via bill fields,
+        // and never collide on a reused plate when both records have distinct VehicleIds.
+        let canonical_root = vid_trimmed
+            .and_then(|vid| self.by_vehicle_id.get(vid).copied())
+            .or_else(|| {
+                norm.as_deref()
+                    .and_then(|n| self.by_vehicle_number.get(n).copied())
+                    .filter(|&idx| !vid_trimmed.is_some_and(|vid| self.has_vid_conflict_str(idx, vid)))
+            })
             .or_else(|| {
                 canon
                     .as_deref()
                     .and_then(|c| self.by_canonical_plate.get(c).copied())
+                    .filter(|&idx| !vid_trimmed.is_some_and(|vid| self.has_vid_conflict_str(idx, vid)))
             })
-            .or_else(|| vid_trimmed.and_then(|vid| self.by_vehicle_id.get(vid).copied()))
             .map(|idx| self.find_root(idx));
 
         if let Some(root) = canonical_root {
             if let Some(vid) = vid_trimmed {
                 self.by_vehicle_id.entry(vid.to_string()).or_insert(root);
+                self.component_vids[root].insert(vid.to_string());
             }
             if let Some(n) = norm {
                 self.by_vehicle_number.entry(n).or_insert(root);
@@ -449,21 +564,45 @@ impl<'a> VehicleIndex<'a> {
         }
 
         let mut ext_keys = Vec::new();
-        if let Some(ref n) = norm {
-            if let Some(k) = self.by_external_number.get(n) {
-                ext_keys.push(k.clone());
-            }
-        }
-        if let Some(ref c) = canon {
-            if let Some(k) = self.by_external_canonical.get(c) {
-                ext_keys.push(k.clone());
-            }
-        }
         if let Some(vid) = vid_trimmed {
             if let Some(k) = self.by_external_id.get(vid) {
                 ext_keys.push(k.clone());
             }
         }
+        if let Some(ref n) = norm {
+            if let Some(k) = self.by_external_number.get(n) {
+                if !vid_trimmed.is_some_and(|vid| self.ext_has_vid_conflict_str(k, vid)) {
+                    ext_keys.push(k.clone());
+                }
+            }
+        }
+        if let Some(ref c) = canon {
+            if let Some(k) = self.by_external_canonical.get(c) {
+                if !vid_trimmed.is_some_and(|vid| self.ext_has_vid_conflict_str(k, vid)) {
+                    ext_keys.push(k.clone());
+                }
+            }
+        }
+
+        let plate_conflicts_existing = vid_trimmed.is_some_and(|vid| {
+            norm.as_deref().is_some_and(|n| {
+                self.by_vehicle_number
+                    .get(n)
+                    .is_some_and(|&idx| self.has_vid_conflict_str(idx, vid))
+                    || self
+                        .by_external_number
+                        .get(n)
+                        .is_some_and(|k| self.ext_has_vid_conflict_str(k, vid))
+            }) || canon.as_deref().is_some_and(|c| {
+                self.by_canonical_plate
+                    .get(c)
+                    .is_some_and(|&idx| self.has_vid_conflict_str(idx, vid))
+                    || self
+                        .by_external_canonical
+                        .get(c)
+                        .is_some_and(|k| self.ext_has_vid_conflict_str(k, vid))
+            })
+        });
 
         let ext_key = if let Some(first) = ext_keys.first().cloned() {
             for other in ext_keys.into_iter().skip(1) {
@@ -472,6 +611,8 @@ impl<'a> VehicleIndex<'a> {
                 }
             }
             Some(first)
+        } else if plate_conflicts_existing {
+            vid_trimmed.map(|vid| format!("id:{vid}"))
         } else {
             canon
                 .as_ref()
@@ -483,12 +624,30 @@ impl<'a> VehicleIndex<'a> {
         if let Some(key) = ext_key {
             if let Some(vid) = vid_trimmed {
                 self.by_external_id.insert(vid.to_string(), key.clone());
+                self.external_vids
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(vid.to_string());
             }
             if let Some(n) = norm {
-                self.by_external_number.insert(n, key.clone());
+                let keep_existing = vid_trimmed.is_some_and(|vid| {
+                    self.by_external_number
+                        .get(&n)
+                        .is_some_and(|k| self.ext_has_vid_conflict_str(k, vid))
+                });
+                if !keep_existing {
+                    self.by_external_number.insert(n, key.clone());
+                }
             }
             if let Some(c) = canon {
-                self.by_external_canonical.insert(c, key);
+                let keep_existing = vid_trimmed.is_some_and(|vid| {
+                    self.by_external_canonical
+                        .get(&c)
+                        .is_some_and(|k| self.ext_has_vid_conflict_str(k, vid))
+                });
+                if !keep_existing {
+                    self.by_external_canonical.insert(c, key);
+                }
             }
         }
     }
@@ -521,42 +680,65 @@ impl<'a> VehicleIndex<'a> {
         norm: Option<&str>,
         canon: Option<&str>,
     ) -> Option<VehicleKey> {
-        if let Some(n) = norm {
-            if let Some(&idx) = self.by_vehicle_number.get(n) {
-                return Some(VehicleKey::Canonical(self.find_root_immutable(idx)));
-            }
-        }
-        if let Some(c) = canon {
-            if let Some(&idx) = self.by_canonical_plate.get(c) {
-                return Some(VehicleKey::Canonical(self.find_root_immutable(idx)));
-            }
-        }
-
         if let Some(vid) = vid_trimmed {
             if let Some(&idx) = self.by_vehicle_id.get(vid) {
                 return Some(VehicleKey::Canonical(self.find_root_immutable(idx)));
             }
-            if let Ok(db_id) = vid.parse::<i32>() {
-                if let Some(&idx) = self.by_db_id.get(&db_id) {
+        }
+
+        let mut plate_conflict = false;
+        if let Some(n) = norm {
+            if let Some(&idx) = self.by_vehicle_number.get(n) {
+                if vid_trimmed.is_some_and(|vid| self.has_vid_conflict_str(idx, vid)) {
+                    plate_conflict = true;
+                } else {
+                    return Some(VehicleKey::Canonical(self.find_root_immutable(idx)));
+                }
+            }
+        }
+        if let Some(c) = canon {
+            if let Some(&idx) = self.by_canonical_plate.get(c) {
+                if vid_trimmed.is_some_and(|vid| self.has_vid_conflict_str(idx, vid)) {
+                    plate_conflict = true;
+                } else {
                     return Some(VehicleKey::Canonical(self.find_root_immutable(idx)));
                 }
             }
         }
 
-        if let Some(n) = norm {
-            if let Some(ext) = self.by_external_number.get(n) {
-                return Some(VehicleKey::External(ext.clone()));
+        if let Some(vid) = vid_trimmed {
+            if let Ok(db_id) = vid.parse::<i32>() {
+                if let Some(&idx) = self.by_db_id.get(&db_id) {
+                    return Some(VehicleKey::Canonical(self.find_root_immutable(idx)));
+                }
             }
-        }
-        if let Some(c) = canon {
-            if let Some(ext) = self.by_external_canonical.get(c) {
+            if let Some(ext) = self.by_external_id.get(vid) {
                 return Some(VehicleKey::External(ext.clone()));
             }
         }
 
-        if let Some(vid) = vid_trimmed {
-            if let Some(ext) = self.by_external_id.get(vid) {
-                return Some(VehicleKey::External(ext.clone()));
+        if let Some(n) = norm {
+            if let Some(ext) = self.by_external_number.get(n) {
+                if vid_trimmed.is_some_and(|vid| self.ext_has_vid_conflict_str(ext, vid)) {
+                    plate_conflict = true;
+                } else {
+                    return Some(VehicleKey::External(ext.clone()));
+                }
+            }
+        }
+        if let Some(c) = canon {
+            if let Some(ext) = self.by_external_canonical.get(c) {
+                if vid_trimmed.is_some_and(|vid| self.ext_has_vid_conflict_str(ext, vid)) {
+                    plate_conflict = true;
+                } else {
+                    return Some(VehicleKey::External(ext.clone()));
+                }
+            }
+        }
+
+        if plate_conflict {
+            if let Some(vid) = vid_trimmed {
+                return Some(VehicleKey::External(format!("id:{vid}")));
             }
         }
 
@@ -673,17 +855,55 @@ pub fn extract_normalized_number_from_vehicle(inner: &Value) -> Option<String> {
         })
 }
 
-fn extract_vehicle_created_time(resource: &DatabaseResource) -> Option<DateTime<Utc>> {
-    let raw = resource
+fn extract_vehicle_sort_key(
+    resource: &DatabaseResource,
+) -> (
+    Option<DateTime<Utc>>,
+    Option<i64>,
+    Option<DateTime<Utc>>,
+    Option<i32>,
+) {
+    let parse_rfc3339 = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+    };
+    let updated_at = resource
+        .inner_content
+        .as_ref()
+        .and_then(|inner| {
+            parse_rfc3339(inner.get("updatedAt"))
+                .or_else(|| parse_rfc3339(inner.get("updated_at")))
+        })
+        .or_else(|| {
+            resource.external_content.as_ref().and_then(|ext| {
+                parse_rfc3339(ext.get("updatedTime"))
+                    .or_else(|| parse_rfc3339(ext.get("updatedAt")))
+            })
+        });
+    let version = resource.inner_content.as_ref().and_then(|inner| {
+        inner
+            .get("version")
+            .or_else(|| inner.get("Version"))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+    });
+    let created_time = resource
         .external_content
         .as_ref()
-        .and_then(|ext| ext.get("createdTime"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+        .and_then(|ext| parse_rfc3339(ext.get("createdTime")))
+        .or_else(|| {
+            resource
+                .inner_content
+                .as_ref()
+                .and_then(|inner| parse_rfc3339(inner.get("createdAt")))
+        });
+    (updated_at, version, created_time, resource.id)
 }
 
 pub fn extract_member_timestamp(resource: &DatabaseResource) -> Option<DateTime<Utc>> {
@@ -713,6 +933,28 @@ pub fn is_vehicle_displaced(inner: &Value) -> bool {
         || inner.get("is_displaced").and_then(Value::as_bool) == Some(true)
     {
         return true;
+    }
+
+    if let Some(op_meta) = inner.get("operationalMetadata") {
+        if op_meta
+            .get("isDisplaced")
+            .or_else(|| op_meta.get("is_displaced"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+        if op_meta
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| {
+                tags.iter()
+                    .filter_map(Value::as_str)
+                    .any(|t| t.trim().eq_ignore_ascii_case("displaced"))
+            })
+        {
+            return true;
+        }
     }
 
     if let Some(meta) = inner.get("metadata") {
@@ -992,6 +1234,56 @@ struct ComputedKeyBuckets<'a> {
     date: Date,
 }
 
+fn has_explicit_displaced_tagging(res: &DatabaseResource) -> bool {
+    let Some(inner) = res.inner_content.as_ref() else {
+        return false;
+    };
+    inner
+        .pointer("/vehicleManagement/displacedTagging/enabled")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            inner
+                .get("displacedTagging")
+                .and_then(|d| d.get("enabled"))
+                .and_then(Value::as_bool)
+        })
+        .is_some()
+}
+
+fn is_displaced_tagging_enabled_for_tenant(
+    settings: &[&DatabaseResource],
+    tenant: &TenantContext,
+) -> bool {
+    if tenant.is_unrestricted_all_branches() {
+        return is_displaced_tagging_enabled_in_resources(settings.iter().copied());
+    }
+    let scoped_explicit: Vec<&DatabaseResource> = settings
+        .iter()
+        .copied()
+        .filter(|s| tenant.allows_resource(s) && has_explicit_displaced_tagging(s))
+        .collect();
+    if !scoped_explicit.is_empty() {
+        return is_displaced_tagging_enabled_in_resources(scoped_explicit);
+    }
+    let global_explicit: Vec<&DatabaseResource> = settings
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.sangh_branch
+                .as_deref()
+                .is_none_or(|b| b.trim().is_empty())
+                && s.inner_content
+                    .as_ref()
+                    .is_none_or(|inner| extract_sangh_branch_from_value(inner).is_none())
+                && has_explicit_displaced_tagging(s)
+        })
+        .collect();
+    if !global_explicit.is_empty() {
+        return is_displaced_tagging_enabled_in_resources(global_explicit);
+    }
+    true
+}
+
 fn compute_member_key_buckets<'a>(
     query: &DashboardQuery,
     cache: &'a Cache,
@@ -1001,10 +1293,13 @@ fn compute_member_key_buckets<'a>(
 ) -> ComputedKeyBuckets<'a> {
     let cached_vehicles: Vec<&DatabaseResource> = cache
         .read_all_scoped(ResourceName::VehicleResource, tenant)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| !is_vehicle_merged(v))
+        .collect();
     let scoped_db_vehicles: Vec<&DatabaseResource> = db_vehicles
         .iter()
-        .filter(|v| tenant.allows_resource(v))
+        .filter(|v| tenant.allows_resource(v) && !is_vehicle_merged(v))
         .collect();
     let vehicle_histories: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::VehicleHistoryResource)
@@ -1148,42 +1443,44 @@ fn compute_member_key_buckets<'a>(
     let settings: Vec<&DatabaseResource> = cache
         .read_all(ResourceName::SettingResource)
         .unwrap_or_default();
-    let member_displaced = if is_displaced_tagging_enabled_in_resources(settings.iter().copied()) {
-        collect_displaced_refs(
+    let displaced_tagging_enabled = is_displaced_tagging_enabled_for_tenant(&settings, tenant);
+    let displaced: Vec<(VehicleKey, &'a DatabaseResource)> = if displaced_tagging_enabled {
+        let member_displaced = collect_displaced_refs(
             members,
             &index,
             target_group_id,
             target_rank,
             custom_range.as_ref().map(|r| r.end_bs.as_str()),
             &fy_config,
-        )
+        );
+        let mut scoped_displaced_vehicles: Vec<&'a DatabaseResource> = cached_vehicles
+            .iter()
+            .copied()
+            .filter(|v| {
+                v.resource_name.is_some()
+                    && !is_vehicle_merged(v)
+                    && v.inner_content
+                        .as_ref()
+                        .is_some_and(|i| !i.is_null() && is_vehicle_displaced(i))
+            })
+            .collect();
+        scoped_displaced_vehicles.sort_by_key(|v| v.id.unwrap_or(0));
+        let (disp_ids, disp_vids, disp_plates) =
+            collect_displaced_identity_sets(&scoped_displaced_vehicles);
+
+        let mut out: Vec<(VehicleKey, &'a DatabaseResource)> = scoped_displaced_vehicles
+            .into_iter()
+            .map(|v| (VehicleKey::External(format!("veh:{}", v.id.unwrap_or(0))), v))
+            .collect();
+        for (key, res) in member_displaced {
+            if !resource_matches_displaced_identity(res, &disp_ids, &disp_vids, &disp_plates) {
+                out.push((key, res));
+            }
+        }
+        out
     } else {
         Vec::new()
     };
-
-    let mut scoped_displaced_vehicles: Vec<&'a DatabaseResource> = cached_vehicles
-        .iter()
-        .copied()
-        .filter(|v| {
-            v.resource_name.is_some()
-                && v.inner_content
-                    .as_ref()
-                    .is_some_and(|i| !i.is_null() && is_vehicle_displaced(i))
-        })
-        .collect();
-    scoped_displaced_vehicles.sort_by_key(|v| v.id.unwrap_or(0));
-    let (disp_ids, disp_vids, disp_plates) =
-        collect_displaced_identity_sets(&scoped_displaced_vehicles);
-
-    let mut displaced: Vec<(VehicleKey, &'a DatabaseResource)> = scoped_displaced_vehicles
-        .into_iter()
-        .map(|v| (VehicleKey::External(format!("veh:{}", v.id.unwrap_or(0))), v))
-        .collect();
-    for (key, res) in member_displaced {
-        if !resource_matches_displaced_identity(res, &disp_ids, &disp_vids, &disp_plates) {
-            displaced.push((key, res));
-        }
-    }
 
     ComputedKeyBuckets {
         fiscal_year: target_fiscal_year,
@@ -1462,4 +1759,267 @@ pub fn compute_statistics(
         ..Default::default()
     };
     compute_statistics_with_query(&query, cache, db_vehicles, current_date)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn vehicle_index_excludes_merged_and_prefers_updated_at_and_version_over_created_time() {
+        let merged = DatabaseResource {
+            id: Some(100),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(json!({
+                "VehicleId": "V-100",
+                "VehicleNumber": "BA-1-PA-1000",
+                "status": "MERGED",
+                "updatedAt": "2026-12-22T00:00:00Z"
+            })),
+            external_content: Some(json!({ "createdTime": "2026-12-22T00:00:00Z" })),
+            sangh_branch: None,
+        };
+        let newer_created_only = DatabaseResource {
+            id: Some(200),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(json!({
+                "VehicleId": "V-200",
+                "VehicleNumber": "BA-1-PA-2000"
+            })),
+            external_content: Some(json!({ "createdTime": "2026-12-20T00:00:00Z" })),
+            sangh_branch: None,
+        };
+        let older_created_with_updated_at = DatabaseResource {
+            id: Some(150),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(json!({
+                "VehicleId": "V-200",
+                "VehicleNumber": "BA-1-PA-2001",
+                "updatedAt": "2026-12-10T00:00:00Z"
+            })),
+            external_content: Some(json!({ "createdTime": "2026-01-01T00:00:00Z" })),
+            sangh_branch: None,
+        };
+        let higher_version_no_updated_at = DatabaseResource {
+            id: Some(301),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(json!({
+                "VehicleId": "V-300",
+                "VehicleNumber": "BA-1-PA-3002",
+                "version": 3
+            })),
+            external_content: Some(json!({ "createdTime": "2026-01-01T00:00:00Z" })),
+            sangh_branch: None,
+        };
+        let lower_version_newer_created = DatabaseResource {
+            id: Some(302),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(json!({
+                "VehicleId": "V-300",
+                "VehicleNumber": "BA-1-PA-3001",
+                "version": 1
+            })),
+            external_content: Some(json!({ "createdTime": "2026-12-21T00:00:00Z" })),
+            sangh_branch: None,
+        };
+
+        let cached = vec![
+            &merged,
+            &newer_created_only,
+            &older_created_with_updated_at,
+            &higher_version_no_updated_at,
+            &lower_version_newer_created,
+        ];
+        let idx = VehicleIndex::build_with_history_refs(&cached, &[], &[]);
+        assert_eq!(idx.canonical_vehicles.len(), 4);
+        assert!(idx
+            .canonical_vehicles
+            .iter()
+            .all(|v| v.id != Some(100)));
+
+        let v200 = idx.resolve(Some("V-200"), None).unwrap();
+        let VehicleKey::Canonical(v200_idx) = v200 else {
+            panic!("expected canonical V-200");
+        };
+        assert_eq!(idx.canonical_vehicles[v200_idx].id, Some(150));
+
+        let v300 = idx.resolve(Some("V-300"), None).unwrap();
+        let VehicleKey::Canonical(v300_idx) = v300 else {
+            panic!("expected canonical V-300");
+        };
+        assert_eq!(idx.canonical_vehicles[v300_idx].id, Some(301));
+    }
+
+    #[test]
+    fn vehicle_index_isolates_distinct_vehicle_ids_on_reused_plate() {
+        let veh_a = DatabaseResource {
+            id: Some(1),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(json!({
+                "VehicleId": "A",
+                "VehicleNumber": "KA-9-BA-0205"
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        let veh_b = DatabaseResource {
+            id: Some(2),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(json!({
+                "VehicleId": "B",
+                "VehicleNumber": "KA-9-BA-0204"
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        // Older DB snapshot of A still carrying reused plate KA-9-BA-0204
+        let db_a_old = DatabaseResource {
+            id: Some(1),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(json!({
+                "VehicleId": "A",
+                "VehicleNumber": "KA-9-BA-0204"
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        // History chain for A linking KA-9-BA-0204 -> KA-9-BA-0205
+        let hist_a = DatabaseResource {
+            id: Some(10),
+            resource_name: Some(ResourceName::VehicleHistoryResource),
+            inner_content: Some(json!({
+                "schemaVersion": 1,
+                "vehicleUid": "VUID-A",
+                "currentDbId": 1,
+                "currentVehicleId": "A",
+                "currentVehicleNumber": "KA-9-BA-0205",
+                "knownDbIds": [1],
+                "knownVehicleIds": ["A"],
+                "knownVehicleNumbers": ["KA-9-BA-0204", "KA-9-BA-0205"],
+                "head": null
+            })),
+            external_content: None,
+            sangh_branch: None,
+        };
+
+        let cached = vec![&veh_a, &veh_b];
+        let db_refs = vec![&db_a_old];
+        let hist_refs = vec![&hist_a];
+        let mut idx = VehicleIndex::build_with_history_refs(&cached, &db_refs, &hist_refs);
+
+        let key_a = idx.resolve(Some("A"), Some("KA-9-BA-0204")).unwrap();
+        let key_b = idx.resolve(Some("B"), Some("KA-9-BA-0204")).unwrap();
+        assert_ne!(key_a, key_b);
+
+        // External bill vehicle C reusing plate KA-9-BA-0204 must not merge into B or A
+        idx.register_bill_vehicle_with_norm(Some("C"), Some("KA-9-BA-0204"));
+        let key_c = idx.resolve(Some("C"), Some("KA-9-BA-0204")).unwrap();
+        assert_ne!(key_c, key_a);
+        assert_ne!(key_c, key_b);
+        assert_eq!(key_c, VehicleKey::External("id:C".to_string()));
+        // Un-ID'd plate lookup stays on B (current holder of KA-9-BA-0204)
+        assert_eq!(idx.resolve(None, Some("KA-9-BA-0204")), Some(key_b));
+    }
+
+    #[test]
+    fn is_vehicle_displaced_checks_operational_metadata_and_honors_disabled_setting() {
+        assert!(is_vehicle_displaced(&json!({
+            "VehicleId": "1",
+            "operationalMetadata": { "isDisplaced": true }
+        })));
+        assert!(is_vehicle_displaced(&json!({
+            "VehicleId": "2",
+            "operationalMetadata": { "tags": ["displaced"] }
+        })));
+        assert!(!is_vehicle_displaced(&json!({
+            "VehicleId": "3",
+            "operationalMetadata": { "isDisplaced": false }
+        })));
+
+        let mut cache = Cache::new();
+        cache.write(
+            ResourceName::VehicleResource,
+            10,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(json!({
+                    "VehicleId": "V-DISP",
+                    "VehicleNumber": "BA-1-KA-7777",
+                    "sanghBranch": "Tenant A",
+                    "operationalMetadata": { "isDisplaced": true }
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        );
+        cache.write(
+            ResourceName::SettingResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "sanghBranch": "Tenant A",
+                    "vehicleManagement": { "displacedTagging": { "enabled": false } }
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        );
+        cache.write(
+            ResourceName::SettingResource,
+            2,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "sanghBranch": "Tenant B",
+                    "vehicleManagement": { "displacedTagging": { "enabled": true } }
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant B".into()),
+            },
+        );
+
+        let date: Date = DateParams {
+            year: 2026,
+            month: 12,
+            day: 22,
+        }
+        .into();
+        let tenant_a = TenantContext::tenant("Tenant A");
+        let disabled_stats = compute_statistics_with_query_and_tenant(
+            &DashboardQuery::default(),
+            &cache,
+            &[],
+            date.clone(),
+            &tenant_a,
+        );
+        assert_eq!(disabled_stats.displaced_users_year, 0);
+
+        cache.write(
+            ResourceName::SettingResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "sanghBranch": "Tenant A",
+                    "vehicleManagement": { "displacedTagging": { "enabled": true } }
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        );
+        let enabled_stats = compute_statistics_with_query_and_tenant(
+            &DashboardQuery::default(),
+            &cache,
+            &[],
+            date,
+            &tenant_a,
+        );
+        assert_eq!(enabled_stats.displaced_users_year, 1);
+    }
 }

@@ -773,6 +773,10 @@ pub struct AuditSummaryQuery {
 #[serde(rename_all = "camelCase")]
 pub struct AuditTrailSummary {
     pub total_entries: usize,
+    #[serde(default)]
+    pub today_events: usize,
+    #[serde(default)]
+    pub unique_actors: usize,
     pub by_category: BTreeMap<String, usize>,
     pub by_action: BTreeMap<String, usize>,
     pub by_outcome: BTreeMap<String, usize>,
@@ -1425,6 +1429,9 @@ impl AsyncAuditTrailLogger {
         let branch = non_empty_trimmed(&params.branch);
 
         let mut total_entries = 0usize;
+        let mut today_events = 0usize;
+        let mut actors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let since_24h = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
         let mut by_category_raw: HashMap<&'static str, usize> = HashMap::new();
         let mut by_action_raw: HashMap<&'static str, usize> = HashMap::new();
         let mut by_outcome_raw: HashMap<&'static str, usize> = HashMap::new();
@@ -1447,6 +1454,20 @@ impl AsyncAuditTrailLogger {
                 continue;
             }
             total_entries += 1;
+            if entry.timestamp.as_str() >= since_24h.as_str() {
+                today_events += 1;
+            }
+            if let Some(actor_key) = entry
+                .actor
+                .email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+                .or_else(|| entry.actor.user_id.map(|id| format!("user:{id}")))
+            {
+                actors.insert(actor_key);
+            }
             *by_category_raw.entry(entry.category.as_str()).or_insert(0) += 1;
             *by_action_raw.entry(entry.action.as_str()).or_insert(0) += 1;
             *by_outcome_raw.entry(entry.outcome.as_str()).or_insert(0) += 1;
@@ -1477,6 +1498,8 @@ impl AsyncAuditTrailLogger {
 
         AuditTrailSummary {
             total_entries,
+            today_events,
+            unique_actors: actors.len(),
             by_category,
             by_action,
             by_outcome,
@@ -1528,8 +1551,22 @@ impl AsyncAuditTrailLogger {
                         }
                     }
 
+                    let since_24h = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+                    let (today_events, unique_actors) = db
+                        .query_audit_today_and_actors(
+                            from.as_deref(),
+                            to.as_deref(),
+                            branch.as_deref(),
+                            &since_24h,
+                        )
+                        .await
+                        .map(|(t, u)| (t.max(0) as usize, u.max(0) as usize))
+                        .unwrap_or((0, 0));
+
                     return AuditTrailSummary {
                         total_entries,
+                        today_events,
+                        unique_actors,
                         by_category,
                         by_action,
                         by_outcome,

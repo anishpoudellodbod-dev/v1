@@ -203,21 +203,20 @@ fn collect_vehicle_history_identities(
     vid: &str,
     vnum: &str,
 ) -> (HashSet<String>, HashSet<String>) {
-    if !cache.is_history_dirty() {
-        let vid_opt = (!vid.trim().is_empty()).then_some(vid.trim());
+    let vid_clean = narayani_core::normalize_ascii_digits(vid.trim()).to_ascii_lowercase();
+    if !cache.is_history_dirty() && vid_clean.is_empty() {
         let vnum_opt = (!vnum.trim().is_empty()).then_some(vnum.trim());
         let (vids, plates, _, _, _) = cache
             .derived()
             .history_search_unscoped
-            .collect_identities(None, vid_opt, vnum_opt);
+            .collect_identities(None, None, vnum_opt);
         return (vids, plates);
     }
 
     let mut vids: HashSet<String> = HashSet::new();
     let mut plates: HashSet<String> = HashSet::new();
-    let vid_clean = narayani_core::normalize_ascii_digits(vid.trim()).to_ascii_lowercase();
     if !vid_clean.is_empty() {
-        vids.insert(vid_clean);
+        vids.insert(vid_clean.clone());
     }
     let vnum_ascii = narayani_core::normalize_ascii_digits(vnum.trim());
     let vnum_norm = normalize_vehicle_number(&vnum_ascii);
@@ -249,7 +248,13 @@ fn collect_vehicle_history_identities(
     loop {
         let mut changed = false;
         for (hv, hn) in &groups {
-            let hit = hv.iter().any(|v| vids.contains(v))
+            let vid_hit = hv.iter().any(|v| vids.contains(v));
+            // Item 9: When caller supplied non-empty VehicleId B, never expand via a reused plate
+            // through a history group belonging exclusively to different VehicleId(s).
+            if !vid_clean.is_empty() && !vid_hit && !hv.is_empty() {
+                continue;
+            }
+            let hit = vid_hit
                 || hn.iter().any(|n| {
                     plates.contains(n)
                         || narayani_plate::canonical_normalized_key(n)
@@ -287,6 +292,372 @@ fn format_sequence_violation_details(violations: &[PaymentSequenceViolation]) ->
             )
         })
         .collect()
+}
+
+fn resolve_period_start_for_selected_fees(selected_fees: &[SelectedFee]) -> Option<String> {
+    let mut best: Option<(BsMonth, String)> = None;
+    for fee in selected_fees {
+        for p in &fee.periods {
+            if let Some(bm) = parse_bs_month_period_id(&p.period_id) {
+                let bs_start = format!("{:04}-{:02}-01", bm.year, bm.month);
+                if best.as_ref().is_none_or(|(cur, _)| bm < *cur) {
+                    best = Some((bm, bs_start));
+                }
+            }
+        }
+    }
+    best.map(|(_, start)| start)
+}
+
+fn parse_flexible_ad_date(raw: &str) -> Option<chrono::NaiveDate> {
+    let normalized = narayani_core::normalize_ascii_digits(raw.trim()).replace('/', "-");
+    let date_part = normalized.split('T').next().unwrap_or(normalized.as_str()).trim();
+    let padded = {
+        let parts: Vec<&str> = date_part.split('-').collect();
+        if parts.len() == 3
+            && parts[0].len() == 4
+            && parts[1].chars().all(|c| c.is_ascii_digit())
+            && parts[2].chars().all(|c| c.is_ascii_digit())
+        {
+            format!(
+                "{}-{:0>2}-{:0>2}",
+                parts[0],
+                parts[1],
+                parts[2]
+            )
+        } else {
+            date_part.to_string()
+        }
+    };
+    narayani_date::parse_ad_naive_date(&padded)
+        .or_else(|| narayani_date::parse_naive_date_converting_bs_to_ad(&padded))
+}
+
+fn item_is_periodic_validity_extending(item: &Value) -> bool {
+    let period_str = item
+        .get("period")
+        .or_else(|| item.get("frequency"))
+        .or_else(|| item.get("billingPeriodType"))
+        .or_else(|| item.get("periodType"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if matches!(
+        period_str.as_str(),
+        "ONE_TIME" | "ONETIME" | "ONCE" | "SINGLE" | "NON_PERIODIC"
+    ) {
+        return false;
+    }
+    if matches!(
+        period_str.as_str(),
+        "MONTH" | "MONTHLY" | "FISCAL_YEAR" | "FISCALYEAR" | "YEAR" | "YEARLY" | "ANNUAL"
+    ) || period_str.contains("MONTH")
+        || period_str.contains("YEAR")
+    {
+        return true;
+    }
+    if item
+        .get("billingMonths")
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .is_some_and(|m| m >= 1.0)
+    {
+        return true;
+    }
+    if item
+        .get("periodId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if item
+        .get("periods")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        return true;
+    }
+    false
+}
+
+fn periodic_item_fee_key(item: &Value) -> String {
+    for k in ["feeHeadId", "fee_head_id", "ruleId", "feeId"] {
+        if let Some(v) = item.get(k) {
+            let s = match v {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+            if !s.is_empty() {
+                return format!("id:{s}");
+            }
+        }
+    }
+    for k in ["title", "name", "feeTitle"] {
+        if let Some(s) = item.get(k).and_then(Value::as_str) {
+            let norm = s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+            if !norm.is_empty() {
+                return format!("t:{norm}");
+            }
+        }
+    }
+    "__periodic__".to_string()
+}
+
+/// Bug 4: Reject empty `{}`, `null` `inner_content`, or bills lacking both non-empty `items` and positive `total`.
+pub(crate) fn validate_bill_payload_non_empty(inner_opt: Option<&Value>) -> Result<(), String> {
+    let Some(inner) = inner_opt.and_then(Value::as_object) else {
+        return Err("Bill payload inner_content must be a non-empty JSON object".to_string());
+    };
+    if inner.is_empty() {
+        return Err("Bill payload cannot be empty".to_string());
+    }
+    let has_items = inner
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let has_positive_total = inner
+        .get("total")
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .is_some_and(|t| t.is_finite() && t > 0.0);
+    if !has_items && !has_positive_total {
+        return Err("Bill payload must include at least one item or a positive total".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) struct ValidityOverlapError {
+    pub existing_valid_until: String,
+    pub requested_period_end: String,
+    pub message: String,
+}
+
+/// New 1: Hard-blocks creating a periodic/validity-extending bill whose `periodEnd <= max_existing_period_end`
+/// or whose `[periodStart, periodEnd]` overlaps an existing non-cancelled paid periodic bill for the
+/// same vehicle & fee head (respecting Item 9 distinct `VehicleId` isolation).
+pub(crate) fn check_periodic_validity_overlap<'a, I>(
+    candidate_inner: &Value,
+    existing_bills: I,
+    hist_vids: &HashSet<String>,
+    hist_norms: &HashSet<String>,
+) -> Option<ValidityOverlapError>
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    let items_opt = candidate_inner.get("items").and_then(Value::as_array);
+    let cand_periodic_keys: HashSet<String> = match items_opt {
+        Some(items) if !items.is_empty() => items
+            .iter()
+            .filter(|item| item_is_periodic_validity_extending(item))
+            .map(periodic_item_fee_key)
+            .collect(),
+        _ => {
+            let has_months = candidate_inner
+                .get("billingMonths")
+                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                .is_some_and(|m| m >= 1.0);
+            let is_membership = candidate_inner
+                .get("billingType")
+                .or_else(|| candidate_inner.get("billType"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("MEMBERSHIP"));
+            if has_months || is_membership {
+                HashSet::from(["__periodic__".to_string()])
+            } else {
+                HashSet::new()
+            }
+        }
+    };
+    if cand_periodic_keys.is_empty() {
+        return None;
+    }
+
+    let req_end_raw = candidate_inner
+        .get("periodEnd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let req_end = parse_flexible_ad_date(req_end_raw)?;
+    let req_start_raw = candidate_inner
+        .get("periodStart")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_start = req_start_raw.and_then(parse_flexible_ad_date).unwrap_or(req_end);
+
+    let (cand_vid, cand_vnum) = extract_bill_vehicle_identity(candidate_inner);
+    let cand_vid_lc = narayani_core::normalize_ascii_digits(cand_vid.trim()).to_ascii_lowercase();
+    let cand_vnorm = normalize_vehicle_number(&narayani_core::normalize_ascii_digits(&cand_vnum));
+    let cand_canon = narayani_plate::canonical_normalized_key(&cand_vnum);
+    let cand_branch = extract_bill_sangh_branch(candidate_inner);
+
+    let mut all_vids: HashSet<String> = hist_vids
+        .iter()
+        .map(|s| narayani_core::normalize_ascii_digits(s.trim()).to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !cand_vid_lc.is_empty() {
+        all_vids.insert(cand_vid_lc.clone());
+    }
+    let mut all_plates: HashSet<String> = HashSet::new();
+    for p in hist_norms {
+        let norm = normalize_vehicle_number(&narayani_core::normalize_ascii_digits(p.trim()));
+        if !norm.is_empty() {
+            all_plates.insert(norm);
+        }
+        if let Some(c) = narayani_plate::canonical_normalized_key(p.trim()) {
+            all_plates.insert(c);
+        }
+    }
+    if !cand_vnorm.is_empty() {
+        all_plates.insert(cand_vnorm);
+    }
+    if let Some(c) = cand_canon {
+        all_plates.insert(c);
+    }
+
+    let mut max_existing_end: Option<(chrono::NaiveDate, String)> = None;
+    let mut overlap_hit: Option<(chrono::NaiveDate, String)> = None;
+
+    for bill in existing_bills {
+        let Some(inner) = bill.inner_content.as_ref() else {
+            continue;
+        };
+        if crate::dashboard_statistics::is_bill_ignored(inner) {
+            continue;
+        }
+        let status = inner
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_else(|| "PAID".to_string());
+        if matches!(
+            status.as_str(),
+            "CANCELLED" | "CANCELED" | "DELETED" | "AMENDED" | "ROLLED_BACK" | "VOID"
+        ) {
+            continue;
+        }
+        let exist_branch = bill
+            .sangh_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| extract_bill_sangh_branch(inner));
+        let same_branch = match (cand_branch.as_deref(), exist_branch.as_deref()) {
+            (Some(cb), Some(eb)) => branch_matches(cb, eb),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_branch {
+            continue;
+        }
+
+        let (e_vid, e_vnum) = extract_bill_vehicle_identity(inner);
+        let e_vid_lc = narayani_core::normalize_ascii_digits(e_vid.trim()).to_ascii_lowercase();
+        let e_vnorm = normalize_vehicle_number(&narayani_core::normalize_ascii_digits(&e_vnum));
+        let e_canon = narayani_plate::canonical_normalized_key(&e_vnum);
+
+        // Item 9: When BOTH bills have non-empty VehicleIds and they differ, treat as distinct vehicles.
+        let same_vehicle = if !cand_vid_lc.is_empty() && !e_vid_lc.is_empty() {
+            cand_vid_lc == e_vid_lc || all_vids.contains(&e_vid_lc)
+        } else {
+            (!e_vid_lc.is_empty() && all_vids.contains(&e_vid_lc))
+                || (!e_vnorm.is_empty() && all_plates.contains(&e_vnorm))
+                || e_canon.as_ref().is_some_and(|c| all_plates.contains(c))
+        };
+        if !same_vehicle {
+            continue;
+        }
+
+        let exist_periodic_keys: HashSet<String> = match inner.get("items").and_then(Value::as_array) {
+            Some(items) if !items.is_empty() => items
+                .iter()
+                .filter(|item| item_is_periodic_validity_extending(item))
+                .map(periodic_item_fee_key)
+                .collect(),
+            _ => {
+                let has_months = inner
+                    .get("billingMonths")
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                    .is_some_and(|m| m >= 1.0);
+                let is_membership = inner
+                    .get("billingType")
+                    .or_else(|| inner.get("billType"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("MEMBERSHIP"));
+                if has_months || is_membership {
+                    HashSet::from(["__periodic__".to_string()])
+                } else {
+                    HashSet::new()
+                }
+            }
+        };
+        if exist_periodic_keys.is_empty() {
+            continue;
+        }
+        let shares_fee_head = cand_periodic_keys.contains("__periodic__")
+            || exist_periodic_keys.contains("__periodic__")
+            || cand_periodic_keys
+                .iter()
+                .any(|k| exist_periodic_keys.contains(k));
+        if !shares_fee_head {
+            continue;
+        }
+
+        let Some(exist_end_raw) = inner
+            .get("periodEnd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(exist_end) = parse_flexible_ad_date(exist_end_raw) else {
+            continue;
+        };
+        let exist_start = inner
+            .get("periodStart")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(parse_flexible_ad_date)
+            .unwrap_or(exist_end);
+
+        if max_existing_end.as_ref().is_none_or(|(d, _)| exist_end > *d) {
+            max_existing_end = Some((exist_end, exist_end_raw.to_string()));
+        }
+        if req_start <= exist_end && req_end >= exist_start {
+            if overlap_hit.as_ref().is_none_or(|(d, _)| exist_end > *d) {
+                overlap_hit = Some((exist_end, exist_end_raw.to_string()));
+            }
+        }
+    }
+
+    if let Some((max_end, max_end_raw)) = max_existing_end {
+        if req_end <= max_end {
+            return Some(ValidityOverlapError {
+                existing_valid_until: max_end_raw.clone(),
+                requested_period_end: req_end_raw.to_string(),
+                message: format!(
+                    "Requested periodic validity end ({req_end_raw}) does not extend beyond existing paid validity ({max_end_raw})."
+                ),
+            });
+        }
+    }
+    if let Some((_, exist_end_raw)) = overlap_hit {
+        return Some(ValidityOverlapError {
+            existing_valid_until: exist_end_raw.clone(),
+            requested_period_end: req_end_raw.to_string(),
+            message: format!(
+                "Requested periodic billing period overlaps an already-paid validity period ending {exist_end_raw}."
+            ),
+        });
+    }
+    None
 }
 
 fn resolve_period_end_for_selected_fees(selected_fees: &[SelectedFee]) -> Option<String> {
@@ -2633,6 +3004,13 @@ pub async fn submit_vehicle_payment(
     let mut bill_items = Vec::with_capacity(total_items);
     let selected_fees_count = payload.selected_fees.len();
     for fee in &payload.selected_fees {
+        let inferred_period_type = if fee.periods.is_empty() {
+            "ONE_TIME"
+        } else if fee.periods.iter().any(|p| p.period_id.contains('/')) {
+            "FISCAL_YEAR"
+        } else {
+            "MONTH"
+        };
         if fee.periods.is_empty() {
             let f_amt: f64 = fee
                 .amount
@@ -2643,6 +3021,9 @@ pub async fn submit_vehicle_payment(
                 "title": fee.fee_title,
                 "amount": f_amt,
                 "ruleId": fee.fee_id,
+                "feeHeadId": fee.fee_id,
+                "billingPeriodType": inferred_period_type,
+                "fiscalYear": fee.fiscal_year,
                 "billingEntity": "नारायणी यातायात व्यवसायी संघ",
                 "billingEntityId": "1"
             }));
@@ -2653,7 +3034,10 @@ pub async fn submit_vehicle_payment(
                     "title": fee.fee_title,
                     "amount": p_amt,
                     "ruleId": fee.fee_id,
+                    "feeHeadId": fee.fee_id,
                     "periodId": p.period_id,
+                    "billingPeriodType": inferred_period_type,
+                    "fiscalYear": fee.fiscal_year,
                     "billingEntity": "नारायणी यातायात व्यवसायी संघ",
                     "billingEntityId": "1"
                 }));
@@ -3163,6 +3547,9 @@ pub async fn submit_vehicle_payment(
     });
     if let Some(ref branch) = resolved_branch {
         new_bill_content["sanghBranch"] = Value::String(branch.clone());
+    }
+    if let Some(ps) = resolve_period_start_for_selected_fees(&payload.selected_fees) {
+        new_bill_content["periodStart"] = Value::String(ps);
     }
     if let Some(pe) = resolve_period_end_for_selected_fees(&payload.selected_fees) {
         new_bill_content["periodEnd"] = Value::String(pe);
@@ -4039,6 +4426,15 @@ pub async fn create_bill(
 
     normalize_bill_payment_method_on_resource(&mut resource);
 
+    if let Err(msg) = validate_bill_payload_non_empty(resource.inner_content.as_ref()) {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "success": false,
+            "code": "INVALID_BILL_PAYLOAD",
+            "message": msg,
+            "requestId": extract_request_id(&req),
+        }));
+    }
+
     if let Some(ref mut candidate_inner) = resource.inner_content {
         let (cand_vid, cand_vnum) = extract_bill_vehicle_identity(candidate_inner);
         let req_branch = extract_bill_sangh_branch(candidate_inner);
@@ -4046,6 +4442,7 @@ pub async fn create_bill(
         enum CreateBillRuleError {
             BranchUnavailable,
             DuplicateBill(i32),
+            ValidityPeriodOverlap(ValidityOverlapError),
             OutstandingPreviousPeriods(Vec<PaymentSequenceViolation>),
             FiscalYearDenied(crate::settings::FiscalYearBillingAccessResult),
             LinkedFeeDuplicate(Vec<String>),
@@ -4118,7 +4515,8 @@ pub async fn create_bill(
                         HashSet<String>,
                         Option<Vec<&DatabaseResource>>,
                     ) = if rule_err.is_none() {
-                        let (hv, hn, hist_uids, hist_db_ids) = if !cache.is_history_dirty() {
+                        let (hv, hn, hist_uids, hist_db_ids) =
+                            if !cache.is_history_dirty() && cand_vid.trim().is_empty() {
                             let cand_uid = candidate_inner
                                 .get("vehicleUid")
                                 .or_else(|| candidate_inner.pointer("/vehicle/vehicleUid"))
@@ -4352,6 +4750,26 @@ pub async fn create_bill(
                         }
                     }
 
+                    if rule_err.is_none() {
+                        // New 1: Hard-block periodic/validity-extending bills overlapping or regressing paid validity.
+                        // Never bypassable via ?forced=true.
+                        let existing_bills_for_validity: Vec<&DatabaseResource> =
+                            match candidate_bills_narrowed.as_deref() {
+                                Some(narrowed) => narrowed.to_vec(),
+                                None => cache
+                                    .read_all(ResourceName::BillResource)
+                                    .unwrap_or_default(),
+                            };
+                        if let Some(overlap) = check_periodic_validity_overlap(
+                            candidate_inner,
+                            existing_bills_for_validity,
+                            &hist_vids,
+                            &hist_norms,
+                        ) {
+                            rule_err = Some(CreateBillRuleError::ValidityPeriodOverlap(overlap));
+                        }
+                    }
+
                     if rule_err.is_none() && !forced {
                         let existing_bills: Vec<&DatabaseResource> = match candidate_bills_narrowed
                         {
@@ -4444,6 +4862,16 @@ pub async fn create_bill(
                         },
                         request_id: req_id.clone(),
                     })
+                }
+                CreateBillRuleError::ValidityPeriodOverlap(overlap) => {
+                    HttpResponse::Conflict().json(serde_json::json!({
+                        "success": false,
+                        "code": "VALIDITY_PERIOD_OVERLAP",
+                        "message": overlap.message,
+                        "existingValidUntil": overlap.existing_valid_until,
+                        "requestedPeriodEnd": overlap.requested_period_end,
+                        "requestId": req_id,
+                    }))
                 }
                 CreateBillRuleError::OutstandingPreviousPeriods(violations) => {
                     let details = format_sequence_violation_details(&violations);
@@ -5404,10 +5832,22 @@ fn validate_bill_repair_patch<'a>(
     bill_id: i32,
     original: &DatabaseResource,
     orig_inner: &Value,
-) -> Result<&'a serde_json::Map<String, Value>, (&'static str, String, Vec<String>)> {
-    const ALLOWED_REPAIR_FIELDS: &[&str] = &["paymentMethod", "billingDate", "periodEnd", "items"];
-    const ALLOWED_WRAPPER_KEYS: &[&str] =
-        &["inner_content", "id", "resource_name", "sanghBranch", "sangh_branch"];
+) -> Result<(&'a serde_json::Map<String, Value>, String), (&'static str, String, Vec<String>)> {
+    const ALLOWED_REPAIR_FIELDS: &[&str] = &[
+        "paymentMethod",
+        "billingDate",
+        "periodEnd",
+        "items",
+        "note",
+    ];
+    const ALLOWED_WRAPPER_KEYS: &[&str] = &[
+        "inner_content",
+        "id",
+        "resource_name",
+        "sanghBranch",
+        "sangh_branch",
+        "reason",
+    ];
 
     let Some(root_obj) = raw_body.as_object() else {
         return Err((
@@ -5416,6 +5856,13 @@ fn validate_bill_repair_patch<'a>(
             Vec::new(),
         ));
     };
+
+    let wrapper_reason = root_obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let patch_obj = if let Some(inner_val) = root_obj.get("inner_content") {
         let disallowed_outer: Vec<String> = root_obj
@@ -5426,7 +5873,7 @@ fn validate_bill_repair_patch<'a>(
         if !disallowed_outer.is_empty() {
             return Err((
                 "UNALLOWED_REPAIR_FIELDS",
-                "Only inner_content (and matching metadata id, resource_name, sanghBranch) is allowed in bill repair wrapper".to_string(),
+                "Only inner_content (and matching metadata id, resource_name, sanghBranch, reason) is allowed in bill repair wrapper".to_string(),
                 disallowed_outer,
             ));
         }
@@ -5482,28 +5929,57 @@ fn validate_bill_repair_patch<'a>(
         root_obj
     };
 
-    if patch_obj.is_empty() {
-        return Err((
-            "EMPTY_REPAIR_PAYLOAD",
-            "Provide at least one editable field: paymentMethod, billingDate, periodEnd, or items"
-                .to_string(),
-            Vec::new(),
-        ));
-    }
+    let reason = patch_obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or(wrapper_reason);
 
     let mut disallowed: Vec<String> = patch_obj
         .keys()
-        .filter(|k| !ALLOWED_REPAIR_FIELDS.contains(&k.as_str()))
+        .filter(|k| k.as_str() != "reason" && !ALLOWED_REPAIR_FIELDS.contains(&k.as_str()))
         .cloned()
         .collect();
     if !disallowed.is_empty() {
         disallowed.sort();
         return Err((
             "UNALLOWED_REPAIR_FIELDS",
-            "Only paymentMethod, billingDate, periodEnd, and items can be edited in bill repair"
+            "Only paymentMethod, billingDate, periodEnd, items, and note can be edited in bill repair"
                 .to_string(),
             disallowed,
         ));
+    }
+
+    let has_editable_field = patch_obj
+        .keys()
+        .any(|k| ALLOWED_REPAIR_FIELDS.contains(&k.as_str()));
+    if !has_editable_field {
+        return Err((
+            "EMPTY_REPAIR_PAYLOAD",
+            "Provide at least one editable field: paymentMethod, billingDate, periodEnd, items, or note"
+                .to_string(),
+            Vec::new(),
+        ));
+    }
+
+    let Some(reason) = reason else {
+        return Err((
+            "REPAIR_REASON_REQUIRED",
+            "A non-empty reason is required to repair a bill".to_string(),
+            vec!["reason".to_string()],
+        ));
+    };
+
+    if let Some(note_val) = patch_obj.get("note") {
+        if !note_val.is_string() {
+            return Err((
+                "INVALID_REPAIR_PAYLOAD",
+                "note must be a string".to_string(),
+                vec!["note".to_string()],
+            ));
+        }
     }
 
     if let Some(pm_val) = patch_obj.get("paymentMethod") {
@@ -5621,7 +6097,7 @@ fn validate_bill_repair_patch<'a>(
         }
     }
 
-    Ok(patch_obj)
+    Ok((patch_obj, reason))
 }
 
 fn json_number_from_money(v: f64) -> Value {
@@ -5709,14 +6185,35 @@ pub async fn repair_bill(
     }
 
     let orig_inner = original.inner_content.clone().unwrap_or(Value::Null);
-    let patch_obj = match validate_bill_repair_patch(&raw_body, bill_id, &original, &orig_inner) {
-        Ok(obj) => obj,
-        Err((code, msg, details)) => {
-            return api_bad_request_error(code, msg, details, &req);
-        }
-    };
+    let orig_status = orig_inner
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_else(|| "PAID".to_string());
+    if orig_status != "PAID" {
+        return HttpResponse::Conflict().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "BILL_NOT_REPAIRABLE".to_string(),
+                message: format!(
+                    "Only PAID bills can be repaired (current status: {})",
+                    orig_status
+                ),
+                details: vec![orig_status],
+            },
+            request_id: extract_request_id(&req),
+        });
+    }
 
-    let changed_fields: Vec<String> = ["paymentMethod", "billingDate", "periodEnd", "items"]
+    let (patch_obj, repair_reason) =
+        match validate_bill_repair_patch(&raw_body, bill_id, &original, &orig_inner) {
+            Ok(pair) => pair,
+            Err((code, msg, details)) => {
+                return api_bad_request_error(code, msg, details, &req);
+            }
+        };
+
+    let changed_fields: Vec<String> = ["paymentMethod", "billingDate", "periodEnd", "items", "note"]
         .iter()
         .filter(|k| patch_obj.contains_key(**k))
         .map(|k| (*k).to_string())
@@ -5741,6 +6238,10 @@ pub async fn repair_bill(
     archived_external.insert(
         "archiveAction".to_string(),
         Value::String("BILL_REPAIR".to_string()),
+    );
+    archived_external.insert(
+        "reason".to_string(),
+        Value::String(repair_reason.clone()),
     );
     archived_external.insert(
         "changedFields".to_string(),
@@ -5800,6 +6301,25 @@ pub async fn repair_bill(
                 Value::String(pe.trim().to_string()),
             );
         }
+        if let Some(note) = patch_obj.get("note").and_then(Value::as_str) {
+            repaired_map.insert("note".to_string(), Value::String(note.trim().to_string()));
+        }
+        // Invalidate stale cached PDF URL/blob so subsequent views regenerate with repaired fields.
+        repaired_map.remove("receiptPdf");
+        repaired_map.remove("receiptUrl");
+        let mut audit_history = repaired_map
+            .get("auditHistory")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        audit_history.push(serde_json::json!({
+            "action": "REPAIRED",
+            "reason": repair_reason,
+            "changedFields": changed_fields,
+            "at": now_rfc3339,
+            "by": performed_by,
+        }));
+        repaired_map.insert("auditHistory".to_string(), Value::Array(audit_history));
         if let Some(items_val) = patch_obj.get("items") {
             let items_slice = items_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
             let discount = orig_inner
@@ -5889,9 +6409,10 @@ pub async fn repair_bill(
         previous_state: Some(orig_inner.clone()),
         new_state: Some(repaired_inner.clone()),
         details: Some(format!(
-            "Repaired bill {} (fields: {}; archived copy: {})",
+            "Repaired bill {} (fields: {}; reason: {}; archived copy: {})",
             bill_id,
             changed_fields.join(", "),
+            repair_reason,
             archived_id
         )),
         is_rolled_back: false,
@@ -5907,8 +6428,8 @@ pub async fn repair_bill(
         resource_name: Some("BillResource".to_string()),
         resource_id: Some(bill_id.to_string()),
         summary: format!(
-            "Repaired bill {} (archived snapshot id {})",
-            bill_id, archived_id
+            "Repaired bill {} (reason: {}; archived snapshot id {})",
+            bill_id, repair_reason, archived_id
         ),
         before_state: Some(orig_inner),
         after_state: Some(repaired_inner),
@@ -5916,6 +6437,7 @@ pub async fn repair_bill(
             "billId": bill_id,
             "archivedBillId": archived_id,
             "changedFields": changed_fields,
+            "reason": repair_reason,
             "auditRequired": audit_required,
         })),
         ..Default::default()
@@ -5925,6 +6447,7 @@ pub async fn repair_bill(
         "success": true,
         "billId": bill_id,
         "archivedBillId": archived_id,
+        "reason": repair_reason,
         "changedFields": changed_fields,
         "bill": repaired_bill,
         "archivedBill": archived_bill,
@@ -14292,15 +14815,14 @@ mod tests {
         )
         .await;
 
-        // 1. Disallowed fields (e.g. status, vehicle, fiscalYear, total, note, periodStart) -> 400
+        // 1. Disallowed fields (e.g. status, vehicle, fiscalYear, total, periodStart) -> 400
         for bad_body in [
-            json!({ "status": "CANCELLED" }),
-            json!({ "paymentMethod": "eSewa", "total": 9999 }),
-            json!({ "vehicle": { "vehicleNumber": "BA-1-PA-1" } }),
-            json!({ "periodStart": "2026-12-01" }),
-            json!({ "note": "changed" }),
-            json!({ "inner_content": { "paymentMethod": "eSewa" }, "external_content": { "x": 1 } }),
-            json!({ "id": 999, "inner_content": { "paymentMethod": "eSewa" } }),
+            json!({ "status": "CANCELLED", "reason": "fix" }),
+            json!({ "paymentMethod": "eSewa", "total": 9999, "reason": "fix" }),
+            json!({ "vehicle": { "vehicleNumber": "BA-1-PA-1" }, "reason": "fix" }),
+            json!({ "periodStart": "2026-12-01", "reason": "fix" }),
+            json!({ "inner_content": { "paymentMethod": "eSewa", "reason": "fix" }, "external_content": { "x": 1 } }),
+            json!({ "id": 999, "inner_content": { "paymentMethod": "eSewa", "reason": "fix" } }),
         ] {
             let resp = actix_test::call_service(
                 &app,
@@ -14314,6 +14836,26 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
             let body: Value = actix_test::read_body_json(resp).await;
             assert_eq!(body["error"]["code"], "UNALLOWED_REPAIR_FIELDS");
+        }
+
+        // Missing or blank reason -> 400 REPAIR_REASON_REQUIRED
+        for no_reason in [
+            json!({ "paymentMethod": "eSewa" }),
+            json!({ "paymentMethod": "eSewa", "reason": "   " }),
+            json!({ "note": "updated tippani" }),
+        ] {
+            let resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::put()
+                    .uri("/api/v1/bills/repair/524")
+                    .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                    .set_json(no_reason)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body: Value = actix_test::read_body_json(resp).await;
+            assert_eq!(body["error"]["code"], "REPAIR_REASON_REQUIRED");
         }
 
         // Empty payload, periodEnd < periodStart, and invalid items -> 400
@@ -14332,12 +14874,27 @@ mod tests {
             "EMPTY_REPAIR_PAYLOAD"
         );
 
+        let reason_only_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::put()
+                .uri("/api/v1/bills/repair/524")
+                .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                .set_json(json!({ "reason": "only reason no field" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(reason_only_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            actix_test::read_body_json::<Value, _>(reason_only_resp).await["error"]["code"],
+            "EMPTY_REPAIR_PAYLOAD"
+        );
+
         let bad_period_resp = actix_test::call_service(
             &app,
             actix_test::TestRequest::put()
                 .uri("/api/v1/bills/repair/524")
                 .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
-                .set_json(json!({ "periodEnd": "2026-12-01" }))
+                .set_json(json!({ "periodEnd": "2026-12-01", "reason": "fix period" }))
                 .to_request(),
         )
         .await;
@@ -14348,7 +14905,7 @@ mod tests {
             actix_test::TestRequest::put()
                 .uri("/api/v1/bills/repair/524")
                 .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
-                .set_json(json!({ "items": [] }))
+                .set_json(json!({ "items": [], "reason": "fix items" }))
                 .to_request(),
         )
         .await;
@@ -14360,7 +14917,7 @@ mod tests {
             actix_test::TestRequest::put()
                 .uri("/api/v1/bills/repair/524")
                 .insert_header(("Authorization", format!("Bearer {cashier_a_tok}")))
-                .set_json(json!({ "paymentMethod": "eSewa" }))
+                .set_json(json!({ "paymentMethod": "eSewa", "reason": "fix" }))
                 .to_request(),
         )
         .await
@@ -14371,7 +14928,7 @@ mod tests {
             actix_test::TestRequest::put()
                 .uri("/api/v1/bills/repair/524")
                 .insert_header(("Authorization", format!("Bearer {admin_b_tok}")))
-                .set_json(json!({ "paymentMethod": "eSewa" }))
+                .set_json(json!({ "paymentMethod": "eSewa", "reason": "fix" }))
                 .to_request(),
         )
         .await;
@@ -14383,7 +14940,7 @@ mod tests {
             actix_test::TestRequest::put()
                 .uri("/api/v1/bills/repair/999999")
                 .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
-                .set_json(json!({ "paymentMethod": "eSewa" }))
+                .set_json(json!({ "paymentMethod": "eSewa", "reason": "fix" }))
                 .to_request(),
         )
         .await;
@@ -14398,11 +14955,13 @@ mod tests {
                 .is_none_or(|rows| rows.is_empty()));
         }
 
-        // 2. Valid repair updating paymentMethod, billingDate, periodEnd, and items
+        // 2. Valid repair updating paymentMethod, billingDate, periodEnd, items, and note with compulsory reason
         let repair_payload = json!({
             "paymentMethod": "eSewa",
             "billingDate": "2026-12-14",
             "periodEnd": "2027-03-12",
+            "note": "updated tippani note",
+            "reason": "Corrected payment method, amount, and note",
             "items": [
                 {
                     "title": "नामसरी तथा नम्बर परीवर्तन वापत (Repaired)",
@@ -14425,10 +14984,11 @@ mod tests {
         let ok_json: Value = actix_test::read_body_json(ok_resp).await;
         assert_eq!(ok_json["success"], true);
         assert_eq!(ok_json["billId"], 524);
+        assert_eq!(ok_json["reason"], "Corrected payment method, amount, and note");
         let archived_id = ok_json["archivedBillId"].as_i64().unwrap() as i32;
         assert_eq!(
             ok_json["changedFields"],
-            json!(["paymentMethod", "billingDate", "periodEnd", "items"])
+            json!(["paymentMethod", "billingDate", "periodEnd", "items", "note"])
         );
 
         // Original BillResource updated in place (same ID, NOT soft-deleted/amended, untouched fields preserved)
@@ -14447,8 +15007,16 @@ mod tests {
             assert_eq!(live_inner["total"], 3390);
             assert_eq!(live_inner["periodStart"], "2026-12-13");
             assert_eq!(live_inner["receiptNumber"], "LB-01.524");
-            assert_eq!(live_inner["note"], "original immutable note");
+            assert_eq!(live_inner["note"], "updated tippani note");
             assert_eq!(live_inner["vehicle"]["vehicleNumber"], "Ko Pra-90-99-PHA-78");
+            assert!(live_inner.get("receiptPdf").is_none());
+            assert!(live_inner.get("receiptUrl").is_none());
+            let hist = live_inner["auditHistory"].as_array().unwrap();
+            assert_eq!(hist.last().unwrap()["action"], "REPAIRED");
+            assert_eq!(
+                hist.last().unwrap()["reason"],
+                "Corrected payment method, amount, and note"
+            );
 
             // ArchivedBillResource has the exact untouched pre-repair snapshot
             let archived_rows = guard.tables.get("archivedbillresource").unwrap();
@@ -14458,6 +15026,7 @@ mod tests {
             let ext = archived_rows[0].external_content.as_ref().unwrap();
             assert_eq!(ext["originalBillId"], 524);
             assert_eq!(ext["archiveAction"], "BILL_REPAIR");
+            assert_eq!(ext["reason"], "Corrected payment method, amount, and note");
             assert_eq!(ext["archivedBy"], "admin@narayanisangh.com");
         }
 
@@ -14496,6 +15065,32 @@ mod tests {
         )
         .await;
         assert_eq!(del_arch_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Reject repairing non-PAID bills (CANCELLED / DELETED / AMENDED / ROLLED_BACK) -> 409
+        for non_paid_status in ["CANCELLED", "DELETED", "AMENDED", "ROLLED_BACK"] {
+            let mut non_paid_inner = original_bill_inner.clone();
+            non_paid_inner["status"] = json!(non_paid_status);
+            let res = DatabaseResource {
+                id: Some(524),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(non_paid_inner),
+                external_content: Some(json!({ "source": "counter" })),
+                sangh_branch: Some(tenant_a.to_string()),
+            };
+            s_data.cache.write().await.write(ResourceName::BillResource, 524, res);
+            let resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::put()
+                    .uri("/api/v1/bills/repair/524")
+                    .insert_header(("Authorization", format!("Bearer {admin_a_tok}")))
+                    .set_json(json!({ "note": "should fail", "reason": "attempt on non-paid" }))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "status={non_paid_status}");
+            let body: Value = actix_test::read_body_json(resp).await;
+            assert_eq!(body["error"]["code"], "BILL_NOT_REPAIRABLE");
+        }
     }
 
     #[actix_web::test]
@@ -16052,7 +16647,7 @@ mod tests {
         // Operator 1 CAN repair their own bill
         let op1_repair_ok = repair_bill(
             web::Path::from(op1_bill_id),
-            web::Json(json!({ "paymentMethod": "Connect IPS" })),
+            web::Json(json!({ "paymentMethod": "Connect IPS", "reason": "test repair" })),
             op1_req(),
             s_legacy.clone(),
         )
@@ -16063,7 +16658,7 @@ mod tests {
         // even if attempting to spoof createdBy in modify_bill payload
         let op2_repair_denied = repair_bill(
             web::Path::from(op1_bill_id),
-            web::Json(json!({ "paymentMethod": "Esewa" })),
+            web::Json(json!({ "paymentMethod": "Esewa", "reason": "test repair" })),
             op2_req(),
             s_legacy.clone(),
         )
@@ -16104,7 +16699,7 @@ mod tests {
         for blocked_id in [901, 902] {
             let resp = repair_bill(
                 web::Path::from(blocked_id),
-                web::Json(json!({ "paymentMethod": "CASH" })),
+                web::Json(json!({ "paymentMethod": "CASH", "reason": "test repair" })),
                 op2_req(),
                 s_legacy.clone(),
             )
@@ -16115,7 +16710,7 @@ mod tests {
         // Admin overrides and repairs Lodbod bill (901) and Op1's bill
         let admin_repair_901 = repair_bill(
             web::Path::from(901),
-            web::Json(json!({ "paymentMethod": "Esewa" })),
+            web::Json(json!({ "paymentMethod": "Esewa", "reason": "test repair" })),
             admin_req(),
             s_legacy.clone(),
         )
@@ -16125,7 +16720,7 @@ mod tests {
         // SuperAdmin overrides and repairs missing-creator bill (902)
         let super_repair_902 = repair_bill(
             web::Path::from(902),
-            web::Json(json!({ "paymentMethod": "Connect IPS" })),
+            web::Json(json!({ "paymentMethod": "Connect IPS", "reason": "test repair" })),
             super_req(),
             s_legacy.clone(),
         )
@@ -16374,7 +16969,7 @@ mod tests {
         // Non-admin with ALL_BRANCHES CAN repair their own bill 951
         let own_rbac_ok = repair_bill(
             web::Path::from(951),
-            web::Json(json!({ "paymentMethod": "Esewa" })),
+            web::Json(json!({ "paymentMethod": "Esewa", "reason": "test repair" })),
             allbranch_nonadmin_req(),
             s_rbac.clone(),
         )
@@ -16384,7 +16979,7 @@ mod tests {
         // Non-admin with ALL_BRANCHES is STILL DENIED on bill 950 created by user 201
         let other_rbac_denied = repair_bill(
             web::Path::from(950),
-            web::Json(json!({ "paymentMethod": "Esewa" })),
+            web::Json(json!({ "paymentMethod": "Esewa", "reason": "test repair" })),
             allbranch_nonadmin_req(),
             s_rbac.clone(),
         )
@@ -16399,7 +16994,7 @@ mod tests {
         // Admin & SuperAdmin CAN override and repair bill 950
         let admin_rbac_ok = repair_bill(
             web::Path::from(950),
-            web::Json(json!({ "paymentMethod": "Esewa" })),
+            web::Json(json!({ "paymentMethod": "Esewa", "reason": "test repair" })),
             admin_req(),
             s_rbac.clone(),
         )
@@ -16408,7 +17003,7 @@ mod tests {
 
         let super_rbac_ok = repair_bill(
             web::Path::from(950),
-            web::Json(json!({ "paymentMethod": "Connect IPS" })),
+            web::Json(json!({ "paymentMethod": "Connect IPS", "reason": "test repair" })),
             super_req(),
             s_rbac,
         )
@@ -17343,5 +17938,19 @@ mod tests {
         srv_handle.stop(true).await;
         let _ = srv_task.await;
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[test]
+    fn test_validate_bill_payload_rejects_empty_and_null() {
+        assert!(validate_bill_payload_non_empty(None).is_err());
+        assert!(validate_bill_payload_non_empty(Some(&Value::Null)).is_err());
+        assert!(validate_bill_payload_non_empty(Some(&serde_json::json!({}))).is_err());
+        assert!(validate_bill_payload_non_empty(Some(&serde_json::json!({ "status": "PAID" }))).is_err());
+        assert!(validate_bill_payload_non_empty(Some(&serde_json::json!({ "items": [] }))).is_err());
+        assert!(validate_bill_payload_non_empty(Some(&serde_json::json!({
+            "items": [{ "title": "Fee", "amount": 100 }]
+        })))
+        .is_ok());
+        assert!(validate_bill_payload_non_empty(Some(&serde_json::json!({ "total": 1000.0 }))).is_ok());
     }
 }

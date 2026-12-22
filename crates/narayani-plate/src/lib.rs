@@ -125,20 +125,90 @@ impl VehicleState {
     }
 
     fn parse_provincial_tokens_opt(tokens: &[&str]) -> Option<Self> {
-        let mut buf = [0u8; 32];
+        let mut buf = [0u8; 64];
         let mut len = 0usize;
+        let push_ascii = |buf: &mut [u8; 64], len: &mut usize, s: &str| -> bool {
+            for b in s.bytes() {
+                if *len >= buf.len() {
+                    return false;
+                }
+                buf[*len] = b.to_ascii_uppercase();
+                *len += 1;
+            }
+            true
+        };
         for part in tokens {
-            for c in part.trim().chars() {
-                if c.is_ascii_alphanumeric() {
-                    if len >= buf.len() {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.is_ascii() {
+                for c in trimmed.chars() {
+                    if c.is_ascii_alphanumeric() {
+                        if len >= buf.len() {
+                            return None;
+                        }
+                        buf[len] = (c as u8).to_ascii_uppercase();
+                        len += 1;
+                    } else if c == '-' || c == '.' || c.is_whitespace() {
+                        continue;
+                    } else {
                         return None;
                     }
-                    buf[len] = (c as u8).to_ascii_uppercase();
-                    len += 1;
-                } else if c == '-' || c.is_whitespace() {
-                    continue;
-                } else {
-                    return None;
+                }
+            } else {
+                // Normalize Devanagari province tokens word-by-word (splitting on '.', '।', '-', whitespace).
+                for sub in trimmed.split(|c: char| c == '-' || c == '.' || c == '।' || c.is_whitespace()) {
+                    if sub.is_empty() {
+                        continue;
+                    }
+                    let mapped = match sub {
+                        "को" | "कोशी" => Some("KO"),
+                        "म" => Some("MA"),
+                        "मधेश" | "मदेश" => Some("MADHESH"),
+                        "बा" | "बाग" | "बागमती" => Some("BAGMATI"),
+                        "ग" | "गण्डकी" | "गन्डकी" => Some("GANDAKI"),
+                        "लु" | "लुम्बिनी" | "लुम्विनी" => Some("LUMBINI"),
+                        "क" | "कर्णाली" => Some("KARNALI"),
+                        "सु" => Some("SU"),
+                        "प" => Some("PA"),
+                        "सुप" => Some("SUPA"),
+                        "सुदूरपश्चिम" | "सुदुरपश्चिम" => Some("SUDURPASHCHIM"),
+                        "प्र" | "प्रदेश" => Some("PRA"),
+                        "स्टेट" | "राज्य" => Some("STATE"),
+                        "पी" | "पि" => Some("P"),
+                        "नं" | "न" => Some("NO"),
+                        _ => {
+                            let mut ok = true;
+                            for c in sub.chars() {
+                                if let Some(d) = devanagari_digit_to_ascii(c) {
+                                    if !push_ascii(&mut buf, &mut len, std::str::from_utf8(&[d]).unwrap_or("")) {
+                                        return None;
+                                    }
+                                } else if c.is_ascii_alphanumeric() {
+                                    if len >= buf.len() {
+                                        return None;
+                                    }
+                                    buf[len] = (c as u8).to_ascii_uppercase();
+                                    len += 1;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                continue;
+                            }
+                            None
+                        }
+                    };
+                    if let Some(m) = mapped {
+                        if !push_ascii(&mut buf, &mut len, m) {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
                 }
             }
         }
@@ -147,37 +217,68 @@ impl VehicleState {
         }
         let normalized = std::str::from_utf8(&buf[..len]).ok()?;
         match normalized {
-            "P1" | "PROVINCE1" | "PRADESH1" | "STATE1" | "PROVINCE01" | "PRADESH01" | "STATE01"
-            | "KOPRA" | "KOSHIPRA" | "KOSHIPRADESH" | "KOSHIPROVINCE" | "KOSHISTATE" | "KOSHI" => {
+            "P1" | "P01" | "PR1" | "PR01" | "PRO1" | "PRO01" | "PRA1" | "PRA01"
+            | "PROVINCE1" | "PRADESH1" | "STATE1" | "NO1" | "NO01" | "PRADESHNO1" | "PROVINCENO1"
+            | "PROVINCE01" | "PRADESH01" | "STATE01" | "PRANO1" | "PRANO01"
+            | "KOP" | "KOPRA" | "KOSHIPRA" | "KOSHIPRADESH" | "KOSHIPROVINCE" | "KOSHISTATE" | "KOSHI" => {
                 Some(Self::P1)
             }
-            "P2" | "PROVINCE2" | "PRADESH2" | "STATE2" | "PROVINCE02" | "PRADESH02" | "STATE02"
-            | "MAPRA" | "MADHESHPRA" | "MADHESHPRADESH" | "MADHESHPROVINCE" | "MADHESHSTATE"
+            "P2" | "P02" | "PR2" | "PR02" | "PRO2" | "PRO02" | "PRA2" | "PRA02"
+            | "PROVINCE2" | "PRADESH2" | "STATE2" | "NO2" | "NO02" | "PRADESHNO2" | "PROVINCENO2"
+            | "PROVINCE02" | "PRADESH02" | "STATE02" | "PRANO2" | "PRANO02"
+            | "MAP" | "MAPRA" | "MADHESHPRA" | "MADHESHPRADESH" | "MADHESHPROVINCE" | "MADHESHSTATE"
             | "MADHESH" | "MADESHPRA" | "MADESHPRADESH" | "MADESHPROVINCE" | "MADESH" => {
                 Some(Self::P2)
             }
-            "P3" | "PROVINCE3" | "PRADESH3" | "STATE3" | "PROVINCE03" | "PRADESH03" | "STATE03"
-            | "BAPRA" | "BAGMATIPRA" | "BAGMATIPRADESH" | "BAGMATIPROVINCE" | "BAGMATISTATE"
+            "P3" | "P03" | "PR3" | "PR03" | "PRO3" | "PRO03" | "PRA3" | "PRA03"
+            | "PROVINCE3" | "PRADESH3" | "STATE3" | "NO3" | "NO03" | "PRADESHNO3" | "PROVINCENO3"
+            | "PROVINCE03" | "PRADESH03" | "STATE03" | "PRANO3" | "PRANO03"
+            | "BAP" | "BAPRA" | "BAGMATIPRA" | "BAGMATIPRADESH" | "BAGMATIPROVINCE" | "BAGMATISTATE"
             | "BAGMATI" => Some(Self::P3),
-            "P4" | "PROVINCE4" | "PRADESH4" | "STATE4" | "PROVINCE04" | "PRADESH04" | "STATE04"
-            | "GAPRA" | "GANDAKIPRA" | "GANDAKIPRADESH" | "GANDAKIPROVINCE" | "GANDAKISTATE"
+            "P4" | "P04" | "PR4" | "PR04" | "PRO4" | "PRO04" | "PRA4" | "PRA04"
+            | "PROVINCE4" | "PRADESH4" | "STATE4" | "NO4" | "NO04" | "PRADESHNO4" | "PROVINCENO4"
+            | "PROVINCE04" | "PRADESH04" | "STATE04" | "PRANO4" | "PRANO04"
+            | "GAP" | "GAPRA" | "GANDAKIPRA" | "GANDAKIPRADESH" | "GANDAKIPROVINCE" | "GANDAKISTATE"
             | "GANDAKI" => Some(Self::P4),
-            "P5" | "PROVINCE5" | "PRADESH5" | "STATE5" | "PROVINCE05" | "PRADESH05" | "STATE05"
-            | "LUPRA" | "LUMBINIPRA" | "LUMBINIPRADESH" | "LUMBINIPROVINCE" | "LUMBINISTATE"
+            "P5" | "P05" | "PR5" | "PR05" | "PRO5" | "PRO05" | "PRA5" | "PRA05"
+            | "PROVINCE5" | "PRADESH5" | "STATE5" | "NO5" | "NO05" | "PRADESHNO5" | "PROVINCENO5"
+            | "PROVINCE05" | "PRADESH05" | "STATE05" | "PRANO5" | "PRANO05"
+            | "LUP" | "LUPRA" | "LUMBINIPRA" | "LUMBINIPRADESH" | "LUMBINIPROVINCE" | "LUMBINISTATE"
             | "LUMBINI" => Some(Self::P5),
-            "P6" | "PROVINCE6" | "PRADESH6" | "STATE6" | "PROVINCE06" | "PRADESH06" | "STATE06"
-            | "KAPRA" | "KARNALIPRA" | "KARNALIPRADESH" | "KARNALIPROVINCE" | "KARNALISTATE"
+            "P6" | "P06" | "PR6" | "PR06" | "PRO6" | "PRO06" | "PRA6" | "PRA06"
+            | "PROVINCE6" | "PRADESH6" | "STATE6" | "NO6" | "NO06" | "PRADESHNO6" | "PROVINCENO6"
+            | "PROVINCE06" | "PRADESH06" | "STATE06" | "PRANO6" | "PRANO06"
+            | "KAP" | "KAPRA" | "KARNALIPRA" | "KARNALIPRADESH" | "KARNALIPROVINCE" | "KARNALISTATE"
             | "KARNALI" => Some(Self::P6),
-            "P7" | "PROVINCE7" | "PRADESH7" | "STATE7" | "PROVINCE07" | "PRADESH07" | "STATE07"
-            | "SUPAPRA" | "SUPRA" | "SUDURPASHCHIMPRA" | "SUDURPASHCHIMPRADESH"
-            | "SUDURPASHCHIMPROVINCE" | "SUDURPASHCHIMSTATE" | "SUDURPASHCHIM"
-            | "SUDURPASCHIMPRA" | "SUDURPASCHIMPRADESH" | "SUDURPASCHIMPROVINCE"
-            | "SUDURPASCHIM" => Some(Self::P7),
+            "P7" | "P07" | "PR7" | "PR07" | "PRO7" | "PRO07" | "PRA7" | "PRA07"
+            | "PROVINCE7" | "PRADESH7" | "STATE7" | "NO7" | "NO07" | "PRADESHNO7" | "PROVINCENO7"
+            | "PROVINCE07" | "PRADESH07" | "STATE07" | "PRANO7" | "PRANO07"
+            | "SUP" | "SUPP" | "SUPAP" | "SUPAPRA" | "SUPRA" | "SUDURPASHCHIMPRA"
+            | "SUDURPASHCHIMPRADESH" | "SUDURPASHCHIMPROVINCE" | "SUDURPASHCHIMSTATE"
+            | "SUDURPASHCHIM" | "SUDURPASCHIMPRA" | "SUDURPASCHIMPRADESH"
+            | "SUDURPASCHIMPROVINCE" | "SUDURPASCHIM" => Some(Self::P7),
             _ => None,
         }
     }
 
     fn parse_zonal_opt(s: &str) -> Option<Self> {
+        match s.trim().trim_matches('.') {
+            "मे" | "मेची" => return Some(Self::Mechi),
+            "को" | "कोशी" => return Some(Self::Koshi),
+            "स" | "सगरमाथा" => return Some(Self::Sagarmatha),
+            "ज" | "जनकपुर" => return Some(Self::Janakpur),
+            "बा" | "बागमती" => return Some(Self::Bagmati),
+            "ना" | "नारायणी" => return Some(Self::Narayani),
+            "ग" | "गण्डकी" | "गन्डकी" => return Some(Self::Gandaki),
+            "लु" | "लुम्बिनी" | "लुम्विनी" => return Some(Self::Lumbini),
+            "ध" | "धवलागिरि" | "धौलागिरि" => return Some(Self::Dhaulagiri),
+            "रा" | "राप्ती" => return Some(Self::Rapti),
+            "क" | "कर्णाली" => return Some(Self::Karnali),
+            "भे" | "भेरी" => return Some(Self::Bheri),
+            "से" | "सेती" => return Some(Self::Seti),
+            "म" | "महाकाली" => return Some(Self::Mahakali),
+            _ => {}
+        }
         let mut buf = [0u8; 32];
         let normalized = normalize_token_stack(s, &mut buf)?;
         match normalized {
@@ -377,6 +478,30 @@ impl VehicleCategory {
     #[inline]
     fn from_str_opt(s: &str) -> Option<Self> {
         let trimmed = s.trim();
+        match trimmed {
+            "क" => return Some(Self::KA),
+            "ख" => return Some(Self::KHA),
+            "ग" => return Some(Self::GA),
+            "घ" => return Some(Self::GHA),
+            "ङ" => return Some(Self::NGA),
+            "च" => return Some(Self::CHA),
+            "छ" => return Some(Self::CHHA),
+            "ज" => return Some(Self::JA),
+            "झ" => return Some(Self::JHA),
+            "ञ" => return Some(Self::NYA),
+            "प" => return Some(Self::PA),
+            "फ" => return Some(Self::PHA),
+            "ब" => return Some(Self::BA),
+            "भ" => return Some(Self::BHA),
+            "म" => return Some(Self::MA),
+            "य" => return Some(Self::YA),
+            "र" => return Some(Self::RA),
+            "ल" => return Some(Self::LA),
+            "व" => return Some(Self::WA),
+            "श" => return Some(Self::SHA),
+            "ह" => return Some(Self::HA),
+            _ => {}
+        }
         let bytes = trimmed.as_bytes();
         if bytes.len() < 2 || bytes.len() > 4 {
             return None;
@@ -542,17 +667,56 @@ fn tokenize_plate_stack(s: &str) -> Option<([&str; 12], usize)> {
 }
 
 #[inline]
+fn devanagari_digit_to_ascii(c: char) -> Option<u8> {
+    match c {
+        '०' => Some(b'0'),
+        '१' => Some(b'1'),
+        '२' => Some(b'2'),
+        '३' => Some(b'3'),
+        '४' => Some(b'4'),
+        '५' => Some(b'5'),
+        '६' => Some(b'6'),
+        '७' => Some(b'7'),
+        '८' => Some(b'8'),
+        '९' => Some(b'9'),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_ascii_or_devanagari_digits(s: &str, max_len: usize) -> Option<u32> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    let mut count = 0usize;
+    for c in trimmed.chars() {
+        let d = if c.is_ascii_digit() {
+            c as u8 - b'0'
+        } else if let Some(b) = devanagari_digit_to_ascii(c) {
+            b - b'0'
+        } else {
+            return None;
+        };
+        count += 1;
+        if count > max_len {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(d as u32)?;
+    }
+    Some(val)
+}
+
+#[inline]
 fn parse_u16_1_to_999(s: &str) -> Option<u16> {
-    let v = s.trim().parse::<u16>().ok()?;
-    (1..=999).contains(&v).then_some(v)
+    let v = parse_ascii_or_devanagari_digits(s, 3)?;
+    (1..=999).contains(&v).then_some(v as u16)
 }
 
 #[inline]
 fn parse_reg_number_opt(reg_str: &str) -> Option<u32> {
-    if reg_str.len() > 4 || !reg_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let n = reg_str.parse::<u32>().ok()?;
+    let n = parse_ascii_or_devanagari_digits(reg_str, 4)?;
     (1..=9999).contains(&n).then_some(n)
 }
 
@@ -574,7 +738,18 @@ fn parse_vehicle_number_fast(raw: &str) -> Option<VehicleNumber> {
         return None;
     }
     if prefix_tokens.len() == 1 {
-        let state = VehicleState::parse_zonal_opt(prefix_tokens[0])?;
+        // Keep 4-token zonal plates (e.g. "Koshi-23-KHA-5555") distinct from provincial shorthand
+        // like "P4-23-KHA-5555" or "Ko.Pra-23-KHA-5555".
+        if let Some(state) = VehicleState::parse_zonal_opt(prefix_tokens[0]) {
+            return Some(VehicleNumber::new(
+                state,
+                None,
+                group_code,
+                vehicle_category,
+                registration_number,
+            ));
+        }
+        let state = VehicleState::parse_provincial_tokens_opt(prefix_tokens)?;
         return Some(VehicleNumber::new(
             state,
             None,
@@ -584,11 +759,23 @@ fn parse_vehicle_number_fast(raw: &str) -> Option<VehicleNumber> {
         ));
     }
     let office_str = prefix_tokens[prefix_tokens.len() - 1];
-    let state = VehicleState::parse_provincial_tokens_opt(&prefix_tokens[..prefix_tokens.len() - 1])?;
-    let office = TransportOffice(parse_u16_1_to_999(office_str)?);
+    if let (Some(state), Some(office_num)) = (
+        VehicleState::parse_provincial_tokens_opt(&prefix_tokens[..prefix_tokens.len() - 1]),
+        parse_u16_1_to_999(office_str),
+    ) {
+        return Some(VehicleNumber::new(
+            state,
+            Some(TransportOffice(office_num)),
+            group_code,
+            vehicle_category,
+            registration_number,
+        ));
+    }
+    // 4-token provincial plate missing transport office code (e.g. "Ko Pra-23-KHA-5555", "Province-4-23-KHA-5555").
+    let state = VehicleState::parse_provincial_tokens_opt(prefix_tokens)?;
     Some(VehicleNumber::new(
         state,
-        Some(office),
+        None,
         group_code,
         vehicle_category,
         registration_number,
@@ -978,15 +1165,10 @@ mod tests {
             "ME-15-23-KHA-5555",
             "Mechi-15-23-KHA-5555",
             "Narayani-15-23-KHA-5555",
-            // Provincial plate missing transport office code (4 tokens instead of 5)
-            "Province-4-23-KHA-5555",
-            "Ga-Pra-23-KHA-5555",
-            "P4-23-KHA-5555",
             // Special characters / punctuation injected into state or zone
             "Ga$Pra-15-23-KHA-5555",
             "Province_4-15-23-KHA-5555",
             "B@A-23-KHA-5555",
-            "Ga.Pra-15-23-KHA-5555",
             // Extra numeric token in prefix
             "Province-4-10-15-23-KHA-5555",
         ];
@@ -1001,6 +1183,52 @@ mod tests {
                 VehicleNumber::from_str(input)
             );
         }
+
+        // Provincial plate missing transport office code (now parsed with transport_office = None,
+        // while keeping 4-token zonal "Koshi-23-KHA-5555" distinct from "Ko Pra-23-KHA-5555")
+        let p4_no_office: VehicleNumber = "Province-4-23-KHA-5555".parse().unwrap();
+        assert_eq!(p4_no_office.vehicle_state, VehicleState::P4);
+        assert_eq!(p4_no_office.transport_office, None);
+        let ga_no_office: VehicleNumber = "Ga-Pra-23-KHA-5555".parse().unwrap();
+        assert_eq!(p4_no_office, ga_no_office);
+        let p4_short: VehicleNumber = "P4-23-KHA-5555".parse().unwrap();
+        assert_eq!(p4_no_office, p4_short);
+        let koshi_zonal: VehicleNumber = "Koshi-23-KHA-5555".parse().unwrap();
+        let ko_pra_no_office: VehicleNumber = "Ko Pra-23-KHA-5555".parse().unwrap();
+        assert_eq!(koshi_zonal.vehicle_state, VehicleState::Koshi);
+        assert_eq!(ko_pra_no_office.vehicle_state, VehicleState::P1);
+        assert_ne!(koshi_zonal, ko_pra_no_office);
+        // Dotted shorthand now supported
+        assert_eq!(
+            VehicleNumber::from_str("Ga.Pra-15-23-KHA-5555").unwrap(),
+            VehicleNumber::from_str("Province-4-15-23-KHA-5555").unwrap()
+        );
+        // Devanagari & shorthand province tokens equivalent to Province-1
+        for variant in [
+            "Province-1-01-001-KA-1234",
+            "Ko Pra-01-001-KA-1234",
+            "Ko.Pra-01-001-KA-1234",
+            "Ko. Pra.-01-001-KA-1234",
+            "को प्र-०१-००१-क-१२३४",
+            "प्रदेश १-01-001-KA-1234",
+            "प्र १-01-001-KA-1234",
+            "P.1-01-001-KA-1234",
+            "Pr.1-01-001-KA-1234",
+            "PRA1-01-001-KA-1234",
+            "PRA01-01-001-KA-1234",
+            "PRO1-01-001-KA-1234",
+            "PR1-01-001-KA-1234",
+            "KOP-01-001-KA-1234",
+            "NO1-01-001-KA-1234",
+        ] {
+            let parsed: VehicleNumber = variant.parse().unwrap_or_else(|e| panic!("failed {variant}: {e}"));
+            assert_eq!(parsed.vehicle_state, VehicleState::P1, "state for {variant}");
+            assert_eq!(parsed.to_string(), "Province-1-1-1-KA-1234", "canonical for {variant}");
+        }
+        assert_eq!(
+            VehicleNumber::from_str("लु-५४८-ग-६२३७").unwrap().to_string(),
+            "LU-548-GA-6237"
+        );
     }
 
     #[test]

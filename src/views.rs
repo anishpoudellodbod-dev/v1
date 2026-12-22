@@ -2970,6 +2970,9 @@ struct LatestReceiptInfo {
     branch_code: String,
     branch_name: String,
     sangh_branch: String,
+    fiscal_year: String,
+    period_start: String,
+    created_by_name: String,
 }
 
 #[derive(Clone, Default)]
@@ -3061,6 +3064,17 @@ fn build_latest_receipt_by_vehicle(
             branch_code: r.branch_code.clone(),
             branch_name: r.branch_name.clone(),
             sangh_branch: r.sangh_branch.clone(),
+            fiscal_year: if !r.fiscal_year_canonical.is_empty() {
+                r.fiscal_year_canonical.clone()
+            } else {
+                r.fiscal_year_id.clone()
+            },
+            period_start: r.period_start_str.clone(),
+            created_by_name: if !r.created_by_name.is_empty() {
+                r.created_by_name.clone()
+            } else {
+                r.created_by_username.clone()
+            },
         };
 
         if !r.vehicle_id.is_empty() {
@@ -3131,6 +3145,42 @@ pub struct MemberRowDto {
     pub tqms_vehicle_type: String,
     pub owner_name: String,
     pub sanchalak_name: String,
+    #[serde(default)]
+    pub owner_count: usize,
+    #[serde(default)]
+    pub paper_owner_name: String,
+    #[serde(default)]
+    pub citizenship_number: String,
+    #[serde(default)]
+    pub fiscal_year_name: String,
+    #[serde(default)]
+    pub branch_name: String,
+    #[serde(default)]
+    pub bill_number: String,
+    #[serde(default)]
+    pub billing_date: String,
+    #[serde(default)]
+    pub period_start: String,
+    #[serde(default)]
+    pub bill_issuer: String,
+    #[serde(default)]
+    pub blacklisted_reason: Option<String>,
+    #[serde(default)]
+    pub blacklisted_at: Option<String>,
+    #[serde(default)]
+    pub blacklisted_by: Option<String>,
+    #[serde(default)]
+    pub blacklist_source: Option<String>,
+    #[serde(default)]
+    pub blacklist_removal_reason: Option<String>,
+    #[serde(default)]
+    pub displaced_reason: Option<String>,
+    #[serde(default)]
+    pub displaced_at: Option<String>,
+    #[serde(default)]
+    pub displaced_by: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub status: String,
     pub valid_until: String,
     pub phone: String,
@@ -3154,6 +3204,11 @@ pub(crate) fn collect_scoped_displaced_members<'a>(
     tenant_ctx: &TenantContext,
     bucket_displaced: &[&'a DatabaseResource],
 ) -> Vec<&'a DatabaseResource> {
+    let displaced_enabled =
+        crate::settings::is_displaced_tagging_enabled_for_tenant_in_cache(cache, tenant_ctx);
+    if !displaced_enabled {
+        return Vec::new();
+    }
     let mut combined: Vec<&'a DatabaseResource> = cache
         .read_all_scoped(ResourceName::VehicleResource, tenant_ctx)
         .unwrap_or_default()
@@ -3256,22 +3311,53 @@ impl ValidBillCachePlateIndex {
     }
 }
 
-fn parse_vehicle_cache_ts(res: &DatabaseResource) -> Option<chrono::DateTime<chrono::Utc>> {
-    let raw = res
+fn parse_vehicle_cache_sort_key(
+    res: &DatabaseResource,
+) -> (Option<chrono::DateTime<chrono::Utc>>, i64, Option<chrono::DateTime<chrono::Utc>>, i32) {
+    let updated_ts = res
+        .inner_content
+        .as_ref()
+        .and_then(|i| {
+            i.get("updatedAt")
+                .or_else(|| i.get("updated_at"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            res.external_content
+                .as_ref()
+                .and_then(|e| e.get("updatedTime").or_else(|| e.get("updatedAt")))
+                .and_then(Value::as_str)
+        })
+        .and_then(|raw| {
+            chrono::DateTime::parse_from_rfc3339(raw.trim())
+                .ok()
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+        });
+    let version = res
+        .inner_content
+        .as_ref()
+        .and_then(|i| i.get("version").or_else(|| i.get("Version")))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .unwrap_or(0);
+    let created_ts = res
         .external_content
         .as_ref()
         .and_then(|e| e.get("createdTime"))
         .and_then(Value::as_str)
         .or_else(|| {
-            res.inner_content.as_ref().and_then(|i| {
-                i.get("updatedAt")
-                    .or_else(|| i.get("createdAt"))
-                    .and_then(Value::as_str)
-            })
-        })?;
-    chrono::DateTime::parse_from_rfc3339(raw.trim())
-        .ok()
-        .map(|dt| dt.with_timezone(&chrono::Utc))
+            res.inner_content
+                .as_ref()
+                .and_then(|i| i.get("createdAt").and_then(Value::as_str))
+        })
+        .and_then(|raw| {
+            chrono::DateTime::parse_from_rfc3339(raw.trim())
+                .ok()
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+        });
+    (updated_ts, version, created_ts, res.id.unwrap_or(0))
 }
 
 pub(crate) fn build_valid_bill_cache_plate_index(
@@ -3361,12 +3447,15 @@ pub(crate) fn build_valid_bill_cache_plate_index(
         .read_all_scoped(ResourceName::VehicleResource, tenant_ctx)
         .unwrap_or_default()
         .into_iter()
-        .filter(|v| is_non_null_tombstone(v))
+        .filter(|v| {
+            is_non_null_tombstone(v)
+                && v.inner_content
+                    .as_ref()
+                    .is_some_and(|i| !crate::vehicle_reconciliation::is_merged_vehicle(i))
+        })
         .collect();
     cached_vehicles.sort_unstable_by(|a, b| {
-        parse_vehicle_cache_ts(b)
-            .cmp(&parse_vehicle_cache_ts(a))
-            .then_with(|| b.id.cmp(&a.id))
+        parse_vehicle_cache_sort_key(b).cmp(&parse_vehicle_cache_sort_key(a))
     });
 
     let mut by_db_id: HashMap<i32, String> = HashMap::new();
@@ -3583,8 +3672,122 @@ pub async fn members_list_handler(
                             })
                             .cloned()
                             .collect();
+                        let mut existing_vids: HashSet<String> = sources
+                            .iter()
+                            .filter_map(|s| {
+                                s.inner_content.as_ref().and_then(|i| {
+                                    extract_string_or_int(i.get("VehicleId"))
+                                        .or_else(|| extract_string_or_int(i.get("vehicleId")))
+                                })
+                            })
+                            .map(|v| narayani_core::normalize_ascii_digits(&v).to_ascii_lowercase())
+                            .filter(|v| !v.is_empty())
+                            .collect();
+                        let mut existing_plates: HashSet<String> = sources
+                            .iter()
+                            .filter_map(|s| {
+                                s.inner_content.as_ref().and_then(|i| {
+                                    let p = s_field(i, &["VehicleNumber", "vehicleNumber"]);
+                                    (!p.is_empty()).then(|| normalize_vehicle_number(&p)).flatten()
+                                })
+                            })
+                            .collect();
+                        let mut deleted_blacklisted: Vec<DatabaseResource> = Vec::new();
+                        for h in cache
+                            .read_all_scoped(ResourceName::VehicleHistoryResource, &tenant_ctx)
+                            .unwrap_or_default()
+                        {
+                            let Some(h_inner) = h.inner_content.as_ref() else {
+                                continue;
+                            };
+                            let has_bl_tag = h_inner
+                                .get("currentTags")
+                                .and_then(Value::as_array)
+                                .is_some_and(|arr| {
+                                    arr.iter().any(|t| {
+                                        t.as_str()
+                                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("blacklisted"))
+                                    })
+                                });
+                            if !has_bl_tag {
+                                continue;
+                            }
+                            let h_vid = extract_string_or_int(h_inner.get("currentVehicleId"))
+                                .unwrap_or_default();
+                            let h_vid_lc = narayani_core::normalize_ascii_digits(&h_vid)
+                                .to_ascii_lowercase();
+                            let h_plate = h_inner
+                                .get("currentVehicleNumber")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("")
+                                .to_string();
+                            let h_plate_norm = normalize_vehicle_number(&h_plate).unwrap_or_default();
+                            if (!h_vid_lc.is_empty() && existing_vids.contains(&h_vid_lc))
+                                || (!h_plate_norm.is_empty()
+                                    && existing_plates.contains(&h_plate_norm))
+                            {
+                                continue;
+                            }
+                            if !h_vid_lc.is_empty() {
+                                existing_vids.insert(h_vid_lc);
+                            }
+                            if !h_plate_norm.is_empty() {
+                                existing_plates.insert(h_plate_norm);
+                            }
+                            let snap = h_inner
+                                .get("head")
+                                .and_then(|hd| hd.get("snapshot").or_else(|| hd.get("before")))
+                                .filter(|v| v.is_object())
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            let mut synth = snap.as_object().cloned().unwrap_or_default();
+                            if !h_vid.is_empty() {
+                                synth
+                                    .entry("VehicleId".to_string())
+                                    .or_insert_with(|| Value::String(h_vid.clone()));
+                            }
+                            if !h_plate.is_empty() {
+                                synth
+                                    .entry("VehicleNumber".to_string())
+                                    .or_insert_with(|| Value::String(h_plate.clone()));
+                            }
+                            synth.insert("isBlacklisted".to_string(), Value::Bool(true));
+                            synth.insert("status".to_string(), Value::String("BLACKLISTED".to_string()));
+                            synth
+                                .entry("blacklistSource".to_string())
+                                .or_insert_with(|| Value::String("HISTORY_DELETED".to_string()));
+                            if let Some(reason) = h_inner
+                                .get("head")
+                                .and_then(|hd| hd.get("reason"))
+                                .filter(|v| v.is_string())
+                            {
+                                synth
+                                    .entry("blacklistedReason".to_string())
+                                    .or_insert_with(|| reason.clone());
+                            }
+                            synth.insert(
+                                "operationalMetadata".to_string(),
+                                json!({
+                                    "isBlacklisted": true,
+                                    "blacklistedReason": synth.get("blacklistedReason").cloned().unwrap_or(Value::Null),
+                                    "blacklistedAt": h_inner.get("head").and_then(|hd| hd.get("timestamp")).cloned().unwrap_or(Value::Null),
+                                    "blacklistedBy": h_inner.get("head").and_then(|hd| hd.get("changedBy")).cloned().unwrap_or(Value::Null),
+                                    "blacklistSource": synth.get("blacklistSource").cloned().unwrap_or(json!("HISTORY_DELETED")),
+                                    "managementTags": ["blacklisted"],
+                                }),
+                            );
+                            deleted_blacklisted.push(DatabaseResource {
+                                id: h.id.map(|i| -i),
+                                resource_name: Some(ResourceName::VehicleResource),
+                                inner_content: Some(Value::Object(synth)),
+                                external_content: h.external_content.clone(),
+                                sangh_branch: h.sangh_branch.clone(),
+                            });
+                        }
                         drop(cache);
                         sources.extend(non_member_sources);
+                        sources.extend(deleted_blacklisted);
                     }
                     materialize_member_rows(&s_data, &ctx, &sources, false).await
                 }
@@ -5243,13 +5446,16 @@ impl PreparedStaticIndexes {
 
         let mut vehicle_fallback_vid: HashMap<String, VehicleMetaFallback> = HashMap::new();
         let mut vehicle_fallback_plate: HashMap<String, VehicleMetaFallback> = HashMap::new();
-        let mut ranked_vehicles: Vec<(Option<chrono::DateTime<chrono::Utc>>, Option<i32>, &DatabaseResource)> =
-            cache
+        let mut ranked_vehicles: Vec<(
+            (Option<chrono::DateTime<chrono::Utc>>, i64, Option<chrono::DateTime<chrono::Utc>>, i32),
+            Option<i32>,
+            &DatabaseResource,
+        )> = cache
                 .read_all_scoped(ResourceName::VehicleResource, tenant_ctx)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|v| is_non_null_tombstone(v))
-                .map(|v| (parse_vehicle_cache_ts(v), v.id, v))
+                .map(|v| (parse_vehicle_cache_sort_key(v), v.id, v))
                 .collect();
         ranked_vehicles.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         let scoped_vehicles: Vec<&DatabaseResource> =
@@ -5945,17 +6151,24 @@ pub(crate) async fn materialize_member_rows(
 
         let is_active =
             vehicle_matches_member_key_set(res, &ctx.active_ids, &ctx.active_vids, &ctx.active_plates);
-        let is_disp = vehicle_matches_member_key_set(
-            res,
-            &ctx.displaced_ids,
-            &ctx.displaced_vids,
-            &ctx.displaced_plates,
-        ) || normalize_vehicle_number(&display_vehicle_number)
-            .is_some_and(|n| ctx.displaced_plates.contains(&n))
-            || res
-                .inner_content
-                .as_ref()
-                .is_some_and(is_vehicle_displaced);
+        let displaced_enabled = idx
+            .derived
+            .settings_for_tenant(&ctx.tenant_ctx)
+            .vehicle_management
+            .displaced_tagging
+            .enabled;
+        let is_disp = displaced_enabled
+            && (vehicle_matches_member_key_set(
+                res,
+                &ctx.displaced_ids,
+                &ctx.displaced_vids,
+                &ctx.displaced_plates,
+            ) || normalize_vehicle_number(&display_vehicle_number)
+                .is_some_and(|n| ctx.displaced_plates.contains(&n))
+                || res
+                    .inner_content
+                    .as_ref()
+                    .is_some_and(is_vehicle_displaced));
 
         let status = if vf.is_blacklisted {
             "BLACKLISTED".to_string()
@@ -6068,6 +6281,166 @@ pub(crate) async fn materialize_member_rows(
                     .unwrap_or_default()
             });
 
+        let (owner_count, paper_owner_name, resolved_sanchalak, citizenship_number, meta_info) = {
+            let inner = res.inner_content.as_ref().unwrap_or(&Value::Null);
+            let owners_arr = inner
+                .get("Owners")
+                .or_else(|| inner.get("owners"))
+                .and_then(Value::as_array);
+            let oc = owners_arr.map_or(0, Vec::len);
+            let mut paper = String::new();
+            let mut sanch = String::new();
+            let mut cit = String::new();
+            if let Some(arr) = owners_arr {
+                for (i, o) in arr.iter().enumerate() {
+                    if cit.is_empty() {
+                        cit = s_field(
+                            o,
+                            &[
+                                "CitizenshipNumber",
+                                "citizenshipNumber",
+                                "CitizenshipNo",
+                                "citizenshipNo",
+                            ],
+                        );
+                    }
+                    let nm = s_field(o, &["Name", "name"]);
+                    let is_paper = o
+                        .get("IsSawariDhani")
+                        .or_else(|| o.get("isSawariDhani"))
+                        .or_else(|| o.get("isPaperOwner"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                        || s_field(o, &["Type", "type"])
+                            .to_ascii_lowercase()
+                            .contains("paper")
+                        || s_field(o, &["Type", "type"])
+                            .to_ascii_lowercase()
+                            .contains("sawari");
+                    let is_sanch = o
+                        .get("IsSanchalak")
+                        .or_else(|| o.get("isSanchalak"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                        || s_field(o, &["Type", "type"])
+                            .to_ascii_lowercase()
+                            .contains("sanchalak");
+                    if is_paper && paper.is_empty() {
+                        paper = nm;
+                    } else if is_sanch && sanch.is_empty() {
+                        sanch = nm;
+                    } else if arr.len() >= 2 && i == 0 && sanch.is_empty() {
+                        sanch = nm;
+                    } else if arr.len() >= 2 && i >= 1 && paper.is_empty() {
+                        paper = nm;
+                    } else if arr.len() == 1 && paper.is_empty() {
+                        paper = nm;
+                    }
+                }
+            }
+            if cit.is_empty() {
+                cit = s_field(inner, &["CitizenshipNumber", "citizenshipNumber"]);
+            }
+            let opt_str = |paths: &[&str]| -> Option<String> {
+                paths.iter().find_map(|p| {
+                    inner
+                        .pointer(p)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+            };
+            let bl_reason = opt_str(&[
+                "/operationalMetadata/blacklistedReason",
+                "/metadata/blacklistedReason",
+                "/blacklistedReason",
+            ]);
+            let bl_at = opt_str(&[
+                "/operationalMetadata/blacklistedAt",
+                "/metadata/blacklistedAt",
+                "/blacklistedAt",
+            ]);
+            let bl_by = opt_str(&[
+                "/operationalMetadata/blacklistedBy",
+                "/metadata/blacklistedBy",
+                "/blacklistedBy",
+            ]);
+            let bl_source = opt_str(&[
+                "/operationalMetadata/blacklistSource",
+                "/metadata/blacklistSource",
+                "/blacklistSource",
+            ]);
+            let bl_removal = opt_str(&[
+                "/operationalMetadata/blacklistRemovalReason",
+                "/metadata/blacklistRemovalReason",
+                "/blacklistRemovalReason",
+            ]);
+            let d_reason = opt_str(&[
+                "/operationalMetadata/displacedReason",
+                "/metadata/displacedReason",
+                "/displacedReason",
+            ]);
+            let d_at = opt_str(&[
+                "/operationalMetadata/displacedAt",
+                "/metadata/displacedAt",
+                "/displacedAt",
+            ]);
+            let d_by = opt_str(&[
+                "/operationalMetadata/displacedBy",
+                "/metadata/displacedBy",
+                "/displacedBy",
+            ]);
+            (
+                oc,
+                paper,
+                sanch,
+                cit,
+                (bl_reason, bl_at, bl_by, bl_source, bl_removal, d_reason, d_at, d_by),
+            )
+        };
+        let (
+            blacklisted_reason,
+            blacklisted_at,
+            blacklisted_by,
+            blacklist_source,
+            blacklist_removal_reason,
+            displaced_reason,
+            displaced_at,
+            displaced_by,
+        ) = meta_info;
+        let final_sanchalak = if !sanchalak_name.is_empty() {
+            sanchalak_name
+        } else {
+            resolved_sanchalak
+        };
+        let final_branch_name = latest_receipt
+            .map(|lr| {
+                if !lr.branch_name.is_empty() {
+                    lr.branch_name.clone()
+                } else {
+                    lr.sangh_branch.clone()
+                }
+            })
+            .unwrap_or_default()
+            .if_empty_then(|| row_branch_raw.clone());
+        let fiscal_year_name = latest_receipt
+            .map(|lr| lr.fiscal_year.clone())
+            .unwrap_or_default();
+        let bill_number = latest_receipt
+            .map(|lr| lr.receipt_number.clone())
+            .unwrap_or_default();
+        let billing_date = latest_receipt
+            .map(|lr| normalize_date_display(&lr.billing_date))
+            .unwrap_or_default();
+        let period_start = latest_receipt
+            .map(|lr| lr.period_start.clone())
+            .unwrap_or_default();
+        let bill_issuer = latest_receipt
+            .map(|lr| lr.created_by_name.clone())
+            .unwrap_or_default();
+        let tags = current_tags.clone();
+
         let row = MemberRowDto {
             id: vf.id,
             member_number: resolved_member_number,
@@ -6081,7 +6454,25 @@ pub(crate) async fn materialize_member_rows(
                 canonical_tqms_vt
             },
             owner_name,
-            sanchalak_name,
+            sanchalak_name: final_sanchalak,
+            owner_count,
+            paper_owner_name,
+            citizenship_number,
+            fiscal_year_name,
+            branch_name: final_branch_name,
+            bill_number,
+            billing_date,
+            period_start,
+            bill_issuer,
+            blacklisted_reason,
+            blacklisted_at,
+            blacklisted_by,
+            blacklist_source,
+            blacklist_removal_reason,
+            displaced_reason,
+            displaced_at,
+            displaced_by,
+            tags,
             status,
             valid_until,
             phone,
@@ -6388,7 +6779,7 @@ pub async fn vehicles_list_handler(
     ]);
     let assign_fp = cache.member_number_assignments.len().to_string();
     let vlist_etag = make_etag(&[
-        "vehicles/list/v7",
+        "vehicles/list/v8",
         &ver_fp,
         &assign_fp,
         &format!("{tenant_ctx:?}"),
@@ -6802,6 +7193,32 @@ pub async fn vehicles_list_handler(
         });
     }
 
+    // Item 8: Deduplicate multiple non-merged rows sharing the same VehicleId, keeping the latest row.
+    let mut best_by_vid: HashMap<String, usize> = HashMap::new();
+    let mut deduped_matching: Vec<VehicleListItem> = Vec::with_capacity(matching.len());
+    for item in matching {
+        let pv = &vri.vehicles[item.idx];
+        let vid_key = narayani_core::normalize_ascii_digits(pv.vehicle_id.trim()).to_ascii_lowercase();
+        if !vid_key.is_empty() && vid_key != "0" && vid_key != pv.db_id.to_string() {
+            if let Some(&pos) = best_by_vid.get(&vid_key) {
+                let prev_id = vri.vehicles[deduped_matching[pos].idx].db_id;
+                let prev_key = cache
+                    .read_ref(ResourceName::VehicleResource, prev_id)
+                    .map(parse_vehicle_cache_sort_key);
+                let cur_key = cache
+                    .read_ref(ResourceName::VehicleResource, pv.db_id)
+                    .map(parse_vehicle_cache_sort_key);
+                if cur_key > prev_key {
+                    deduped_matching[pos] = item;
+                }
+                continue;
+            }
+            best_by_vid.insert(vid_key, deduped_matching.len());
+        }
+        deduped_matching.push(item);
+    }
+    let mut matching = deduped_matching;
+
     let page = q.page.unwrap_or(1);
     let page_size = q.page_size.unwrap_or(25).clamp(1, 100);
     let cmp_veh = |a: &VehicleListItem, b: &VehicleListItem| {
@@ -6916,6 +7333,139 @@ pub async fn vehicles_list_handler(
                 .if_empty_then(|| tenant_ctx.sangh_branch().unwrap_or("").to_string());
             let (billing_cat, tqms_vt) = derived
                 .resolve_canonical_vehicle_types(tenant_ctx.sangh_branch(), &effective_vehicle_type);
+            let raw_veh_inner = cache
+                .read_ref(ResourceName::VehicleResource, pv.db_id)
+                .and_then(|r| r.inner_content.as_ref());
+            let (
+                citizenship_number,
+                paper_owner_name,
+                resolved_op_name,
+                is_bl,
+                bl_reason,
+                is_disp,
+                disp_reason,
+                tags,
+                reg_date,
+            ) = if let Some(inner) = raw_veh_inner {
+                let owners_arr = inner
+                    .get("Owners")
+                    .or_else(|| inner.get("owners"))
+                    .and_then(Value::as_array);
+                let mut cit = String::new();
+                let mut paper = String::new();
+                let mut sanch = String::new();
+                if let Some(arr) = owners_arr {
+                    for (i, o) in arr.iter().enumerate() {
+                        if cit.is_empty() {
+                            cit = s_field(
+                                o,
+                                &[
+                                    "CitizenshipNumber",
+                                    "citizenshipNumber",
+                                    "CitizenshipNo",
+                                    "citizenshipNo",
+                                ],
+                            );
+                        }
+                        let nm = s_field(o, &["Name", "name"]);
+                        let low_t = s_field(o, &["Type", "type"]).to_ascii_lowercase();
+                        let is_p = o
+                            .get("IsSawariDhani")
+                            .or_else(|| o.get("isSawariDhani"))
+                            .or_else(|| o.get("isPaperOwner"))
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                            || low_t.contains("paper")
+                            || low_t.contains("sawari");
+                        let is_s = o
+                            .get("IsSanchalak")
+                            .or_else(|| o.get("isSanchalak"))
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                            || low_t.contains("sanchalak");
+                        if is_p && paper.is_empty() {
+                            paper = nm;
+                        } else if is_s && sanch.is_empty() {
+                            sanch = nm;
+                        } else if arr.len() >= 2 && i == 0 && sanch.is_empty() {
+                            sanch = nm;
+                        } else if arr.len() >= 2 && i >= 1 && paper.is_empty() {
+                            paper = nm;
+                        } else if arr.len() == 1 && paper.is_empty() {
+                            paper = nm;
+                        }
+                    }
+                }
+                if cit.is_empty() {
+                    cit = s_field(inner, &["CitizenshipNumber", "citizenshipNumber"]);
+                }
+                let opt_str = |paths: &[&str]| -> Option<String> {
+                    paths.iter().find_map(|p| {
+                        inner
+                            .pointer(p)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                    })
+                };
+                let bl = is_vehicle_blacklisted(inner);
+                let bl_r = opt_str(&[
+                    "/operationalMetadata/blacklistedReason",
+                    "/metadata/blacklistedReason",
+                    "/blacklistedReason",
+                ]);
+                let disp = derived
+                    .settings_for_tenant(&tenant_ctx)
+                    .vehicle_management
+                    .displaced_tagging
+                    .enabled
+                    && is_vehicle_displaced(inner);
+                let disp_r = opt_str(&[
+                    "/operationalMetadata/displacedReason",
+                    "/metadata/displacedReason",
+                    "/displacedReason",
+                ]);
+                let t = narayani_vehicle_history::extract_vehicle_tags(inner);
+                let rd = s_field(
+                    inner,
+                    &[
+                        "RegistrationDate",
+                        "registrationDate",
+                        "RegisteredDate",
+                        "registeredDate",
+                    ],
+                )
+                .if_empty_then(|| {
+                    inner
+                        .get("Registration")
+                        .map(|r| s_field(r, &["Date", "RegisteredDate", "RegistrationDate"]))
+                        .unwrap_or_default()
+                });
+                (cit, paper, sanch, bl, bl_r, disp, disp_r, t, rd)
+            } else {
+                (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    None,
+                    false,
+                    None,
+                    Vec::new(),
+                    String::new(),
+                )
+            };
+            let final_operator = if !operator_name.is_empty() {
+                operator_name
+            } else {
+                resolved_op_name
+            };
+            let latest_bill_number = lr.map(|r| r.receipt_number.clone()).unwrap_or_default();
+            let latest_bill_date = lr
+                .map(|r| normalize_date_display(&r.billing_date))
+                .unwrap_or_default();
+            let valid_until = lr.map(|r| r.period_end.clone()).unwrap_or_default();
             let mut val = json!({
                 "id": pv.db_id,
                 "vehicleId": pv.vehicle_id,
@@ -6925,12 +7475,23 @@ pub async fn vehicles_list_handler(
                 "billingCategory": billing_cat,
                 "tqmsVehicleType": tqms_vt,
                 "ownerName": owner_name,
-                "operatorName": operator_name,
+                "operatorName": final_operator,
+                "paperOwnerName": paper_owner_name,
+                "citizenshipNumber": citizenship_number,
                 "phone": phone,
                 "isDummyPhoneUsed": pv.is_dummy_phone_used,
                 "branch": branch,
                 "status": pv.status,
                 "address": address,
+                "isBlacklisted": is_bl,
+                "blacklistedReason": bl_reason,
+                "isDisplaced": is_disp,
+                "displacedReason": disp_reason,
+                "tags": tags,
+                "registrationDate": reg_date,
+                "latestBillNumber": latest_bill_number,
+                "latestBillDate": latest_bill_date,
+                "validUntil": valid_until,
             });
             if let Some(ref fields) = fields_filter {
                 val = crate::http_cache::project_json_fields(&val, fields);
@@ -8349,9 +8910,25 @@ pub async fn bills_by_vehicle_handler(
         // Include ALL valid and invalid/cancelled/voided/deleted/amended/rolled-back bills
         let (b_vid_opt, b_vnum_opt) = narayani_core::extract_bill_vehicle(inner);
         let veh_obj = inner.get("vehicle");
-        let vid_matched = b_vid_opt.as_deref().is_some_and(|v| {
-            let norm = narayani_core::normalize_ascii_digits(v.trim());
-            target_vids.contains(&norm)
+        let b_vid_norm = b_vid_opt
+            .as_deref()
+            .map(|v| narayani_core::normalize_ascii_digits(v.trim()))
+            .filter(|v| !v.is_empty());
+        // Item 9: When BOTH target and bill carry non-empty VehicleIds and they differ,
+        // do NOT collide solely on a reused historical plate.
+        if !target_vids.is_empty() {
+            if let Some(ref bv) = b_vid_norm {
+                if !target_vids.contains(bv)
+                    && !bv
+                        .parse::<i32>()
+                        .is_ok_and(|db_id| target_db_ids.contains(&db_id))
+                {
+                    return false;
+                }
+            }
+        }
+        let vid_matched = b_vid_norm.as_deref().is_some_and(|norm| {
+            target_vids.contains(norm)
                 || norm
                     .parse::<i32>()
                     .is_ok_and(|db_id| target_db_ids.contains(&db_id))

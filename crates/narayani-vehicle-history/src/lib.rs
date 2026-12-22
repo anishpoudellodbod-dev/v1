@@ -804,7 +804,7 @@ fn extract_all_identifiers_full_from_history(
     (db_ids, vehicle_ids, norm_numbers, canonical_keys, raw_plates)
 }
 
-fn extract_all_identifiers_and_canon_from_history(
+pub fn extract_all_identifiers_and_canon_from_history(
     inner: &Value,
 ) -> (Vec<i32>, Vec<String>, Vec<String>, Vec<String>) {
     let (db_ids, vehicle_ids, norm_numbers, canonical_keys, _) =
@@ -3029,6 +3029,7 @@ impl VehicleAliasMap {
 struct RankedEntry<T> {
     rank: (Option<DateTime<Utc>>, u64, i32),
     value: T,
+    known_vids: Vec<String>,
 }
 
 type LatestNumberEntry = RankedEntry<String>;
@@ -3111,10 +3112,12 @@ pub fn pick_preferred_display_vehicle_number(
 
     match (hist, curr) {
         (Some(h), Some(c)) => {
-            if raw.as_deref() != Some(h.as_str()) {
+            if raw.as_deref() == Some(h.as_str()) {
                 Some(h)
             } else {
-                Some(c)
+                // Prefer history when raw still disagrees with history; fall back to curr only if hist is empty.
+                let _ = c;
+                Some(h)
             }
         }
         (Some(h), None) => Some(h),
@@ -3326,25 +3329,44 @@ fn lookup_best_ranked<'a, T>(
     if let Some(id) = db_id {
         pick_higher_rank(&mut best, by_db_id.get(&id));
     }
-    if let Some(vid) = vehicle_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let ascii_vid = ascii_digits_cow(vid);
-        let vid_key = ascii_vid.to_ascii_lowercase();
-        let by_vid = by_vehicle_id.get(&vid_key);
+    let req_vid_lc = vehicle_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| ascii_digits_cow(s).to_ascii_lowercase());
+    if let Some(ref vid_key) = req_vid_lc {
+        let by_vid = by_vehicle_id.get(vid_key.as_str());
         if by_vid.is_some() {
             pick_higher_rank(&mut best, by_vid);
         } else if db_id.is_none() {
-            if let Ok(parsed_db_id) = ascii_vid.parse::<i32>() {
+            if let Ok(parsed_db_id) = vid_key.parse::<i32>() {
                 pick_higher_rank(&mut best, by_db_id.get(&parsed_db_id));
             }
         }
     }
+    let plate_entry_compatible = |entry: &RankedEntry<T>| -> bool {
+        let Some(ref rv) = req_vid_lc else {
+            return true;
+        };
+        if entry.known_vids.is_empty() {
+            return true;
+        }
+        entry.known_vids.iter().any(|kv| kv == rv)
+    };
     if let Some(raw_num) = vehicle_number.map(str::trim).filter(|s| !s.is_empty()) {
         let ascii_num = ascii_digits_cow(raw_num);
         if let Some(norm) = normalize_vehicle_number(ascii_num.as_ref()) {
-            pick_higher_rank(&mut best, by_norm_number.get(&norm));
+            pick_higher_rank(
+                &mut best,
+                by_norm_number.get(&norm).filter(|e| plate_entry_compatible(e)),
+            );
         }
         if let Some(canon) = narayani_plate::canonical_normalized_key(ascii_num.as_ref()) {
-            pick_higher_rank(&mut best, by_canonical_number.get(&canon));
+            pick_higher_rank(
+                &mut best,
+                by_canonical_number
+                    .get(&canon)
+                    .filter(|e| plate_entry_compatible(e)),
+            );
         }
     }
     best
@@ -3369,7 +3391,11 @@ impl VehicleHistoryCurrentTagsIndex {
         let Some((tags, rank)) = extract_current_tags_and_rank(res) else {
             return;
         };
-        let entry = RankedEntry { rank, value: tags };
+        let entry = RankedEntry {
+            rank,
+            value: tags,
+            known_vids: Vec::new(),
+        };
         insert_indexed_entry(
             &mut self.by_db_id,
             &mut self.by_vehicle_id,
@@ -3429,9 +3455,16 @@ impl VehicleHistoryLatestNumberIndex {
             if let Some(hid) = res.id.filter(|&id| id > 0) {
                 idx.latest_by_hist_id.insert(hid, latest_num.clone());
             }
+            let (_, raw_vids, _, _) = collect_history_index_keys(inner, Some(&latest_num));
+            let known_vids: Vec<String> = raw_vids
+                .into_iter()
+                .map(|v| ascii_digits_cow(v.trim()).to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .collect();
             let entry = LatestNumberEntry {
                 rank,
                 value: latest_num.clone(),
+                known_vids,
             };
             insert_indexed_entry(
                 &mut idx.by_db_id,
@@ -3464,9 +3497,16 @@ impl VehicleHistoryLatestNumberIndex {
         if let Some(hid) = res.id.filter(|&id| id > 0) {
             self.latest_by_hist_id.insert(hid, latest_num.clone());
         }
+        let (_, raw_vids, _, _) = collect_history_index_keys(inner, Some(&latest_num));
+        let known_vids: Vec<String> = raw_vids
+            .into_iter()
+            .map(|v| ascii_digits_cow(v.trim()).to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .collect();
         let mut entry = LatestNumberEntry {
             rank,
             value: latest_num.clone(),
+            known_vids,
         };
         if let Some(resolved) =
             Self::resolve_chain_target(&self.by_norm_number, &self.by_canonical_number, &entry)
@@ -3565,6 +3605,16 @@ impl VehicleHistoryLatestNumberIndex {
                 break;
             };
             if cand.rank < current.rank {
+                break;
+            }
+            // Item 9: Do not transitively hop across chains belonging to disjoint VehicleIds.
+            if !current.known_vids.is_empty()
+                && !cand.known_vids.is_empty()
+                && !current
+                    .known_vids
+                    .iter()
+                    .any(|kv| cand.known_vids.iter().any(|cv| cv == kv))
+            {
                 break;
             }
             let cand_norm = normalize_vehicle_number(&cand.value)
@@ -4310,5 +4360,38 @@ mod tests {
         alias_exp.expand_from_aliases(&alias_map);
         assert!(alias_exp.matched_norm_numbers.contains("STATE2IKK9876"));
         assert!(alias_exp.matched_vehicle_ids.contains("5001"));
+    }
+
+    #[test]
+    fn test_latest_number_index_does_not_overwrite_reused_plate_for_distinct_vehicle_id() {
+        let mut chain_a = VehicleHistoryChain::new("VHIST-A".to_string());
+        let old_a = json!({ "VehicleId": "QA-V9A", "VehicleNumber": "KA-9-BA-0204" });
+        let new_a = json!({ "VehicleId": "QA-V9A", "VehicleNumber": "KA-9-BA-0205" });
+        chain_a.prepend_node(
+            VehicleChangeType::VehicleNumberChange,
+            Some(100),
+            Some(&old_a),
+            Some(&new_a),
+            None,
+            None,
+        );
+        let h_a = DatabaseResource {
+            id: Some(1),
+            resource_name: Some(ResourceName::VehicleHistoryResource),
+            inner_content: Some(chain_a.to_json_value()),
+            external_content: None,
+            sangh_branch: Some("qa-e2e-sandbox".to_string()),
+        };
+
+        let idx = VehicleHistoryLatestNumberIndex::build([&h_a]);
+        assert_eq!(
+            idx.resolve_latest_vehicle_number(Some(100), Some("QA-V9A"), Some("KA-9-BA-0204")),
+            Some("KA-9-BA-0205")
+        );
+        // Brand-new vehicle B with distinct VehicleId QA-V9B reusing KA-9-BA-0204 must NOT inherit A's KA-9-BA-0205.
+        assert_eq!(
+            idx.resolve_latest_vehicle_number(Some(200), Some("QA-V9B"), Some("KA-9-BA-0204")),
+            None
+        );
     }
 }

@@ -2,6 +2,7 @@ use crate::fontasy::{
     fontasy_from_unicode, split_script_segments, ParsedTtfFont, ScriptSegment, FONTASY_TTF_BYTES,
 };
 use crate::helvetica_metrics::{encode_winansi_hex, measure_helvetica};
+use crate::nepali_format::to_nepali_digits;
 use crate::receipt_data::ReceiptRenderData;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -231,35 +232,39 @@ fn compress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("zlib finish error: {e}"))
 }
 
-/// Render a pixel-accurate Narayani Receipt A5 Landscape PDF (`595.276 x 419.528 pt`)
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct PdfLayoutMetrics {
+    page_height: f64,
+    rem_box_bottom: f64,
+    sig_line_y: f64,
+    extra_h: f64,
+}
+
+/// Render a pixel-accurate Narayani Receipt A5 Landscape PDF (`595.276 x 419.528 pt`,
+/// expanding page height dynamically when line items would collide with signatures)
 /// matching `invoice-cmxslkez20v97o44dklr6b2a1.pdf` layout, colors, typography, and embedded Fontasy font + JPEG logo.
 pub fn render_narayani_receipt_pdf(
     data: &ReceiptRenderData,
     logo_jpeg: Option<(&[u8], u32, u32)>,
 ) -> Result<Vec<u8>, String> {
-    let mut stream = String::with_capacity(16 * 1024);
+    let (bytes, _) = render_narayani_receipt_pdf_inner(data, logo_jpeg)?;
+    Ok(bytes)
+}
 
-    // 1. Optional VOID watermark behind foreground content (with /GS_VOID 0.55 alpha)
-    if data.is_voided {
-        stream.push_str("q\n/GS_VOID gs\n");
-        draw_mixed_text(
-            &mut stream,
-            "रद्द",
-            CENTER_X,
-            185.0,
-            72.0,
-            true,
-            TextAlign::Center,
-            (0.68, 0.68, 0.68),
-        );
-        stream.push_str("Q\n");
-    }
+fn render_narayani_receipt_pdf_inner(
+    data: &ReceiptRenderData,
+    logo_jpeg: Option<(&[u8], u32, u32)>,
+) -> Result<(Vec<u8>, PdfLayoutMetrics), String> {
+    // Render body content (header -> remarks box) first so we can dynamically expand
+    // page height whenever many rows would collide with the footer signatures.
+    let mut body_stream = String::with_capacity(16 * 1024);
 
     // ================= HEADER (top 419.528 -> 334.251) =================
     if let Some(ref reg) = data.registration_number {
         let reg_label = format!("द.नं. {reg}");
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             &reg_label,
             MARGIN,
             397.68,
@@ -280,7 +285,7 @@ pub fn render_narayani_receipt_pdf(
         let box_bottom = 345.527559;
         let logo_y = box_bottom + (max_dim - draw_h) / 2.0;
         let _ = writeln!(
-            stream,
+            body_stream,
             "q\n1 0 0 1 {} {} cm\n{} 0 0 {} 0 0 cm\n/Im1 Do\nQ",
             pt(logo_x),
             pt(logo_y),
@@ -292,7 +297,7 @@ pub fn render_narayani_receipt_pdf(
     // Top-right contact numbers box (x = 495.20)
     let contacts_x = 495.1994;
     draw_mixed_text(
-        &mut stream,
+        &mut body_stream,
         "सम्पर्क नम्बरहरू:",
         contacts_x,
         391.337,
@@ -305,7 +310,7 @@ pub fn render_narayani_receipt_pdf(
         let cy = 383.585 - (i as f64) * 9.286;
         let line = format!("{}: {}", cb.name, cb.phones);
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             &line,
             contacts_x,
             cy,
@@ -318,7 +323,7 @@ pub fn render_narayani_receipt_pdf(
 
     // Centered Organization Header
     draw_mixed_text(
-        &mut stream,
+        &mut body_stream,
         &data.organization_name,
         CENTER_X,
         390.632,
@@ -328,7 +333,7 @@ pub fn render_narayani_receipt_pdf(
         INK_DARK,
     );
     draw_mixed_text(
-        &mut stream,
+        &mut body_stream,
         &data.office_address,
         CENTER_X,
         379.360,
@@ -338,7 +343,7 @@ pub fn render_narayani_receipt_pdf(
         INK_DARK,
     );
     draw_mixed_text(
-        &mut stream,
+        &mut body_stream,
         &data.regional_office_text,
         CENTER_X,
         366.670,
@@ -348,7 +353,7 @@ pub fn render_narayani_receipt_pdf(
         INK_BODY,
     );
     draw_mixed_text(
-        &mut stream,
+        &mut body_stream,
         &data.organization_purpose,
         CENTER_X,
         353.280,
@@ -358,7 +363,7 @@ pub fn render_narayani_receipt_pdf(
         INK_DARK,
     );
     draw_mixed_text(
-        &mut stream,
+        &mut body_stream,
         &data.receipt_title,
         CENTER_X,
         338.480,
@@ -368,12 +373,12 @@ pub fn render_narayani_receipt_pdf(
         INK_DARK,
     );
 
-    draw_line(&mut stream, MARGIN, 334.251, RIGHT_EDGE, 334.251, 0.9);
+    draw_line(&mut body_stream, MARGIN, 334.251, RIGHT_EDGE, 334.251, 0.9);
 
     // ================= META STRIP (334.251 -> 318.747) =================
     let bill_label = format!("बिल नं. {}   ({})", data.receipt_number, data.branch_name);
     draw_mixed_text(
-        &mut stream,
+        &mut body_stream,
         &bill_label,
         23.26,
         322.78,
@@ -386,7 +391,7 @@ pub fn render_narayani_receipt_pdf(
     if let Some(ref pan) = data.pan_number {
         let pan_label = format!("पान नं. {pan}");
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             &pan_label,
             CENTER_X,
             322.78,
@@ -399,7 +404,7 @@ pub fn render_narayani_receipt_pdf(
 
     let date_label = format!("मिति {} ({})", data.billing_date_bs, data.created_time);
     draw_mixed_text(
-        &mut stream,
+        &mut body_stream,
         &date_label,
         RIGHT_EDGE - 6.35, // 572.01
         322.78,
@@ -409,7 +414,7 @@ pub fn render_narayani_receipt_pdf(
         INK_DARK,
     );
 
-    draw_line(&mut stream, MARGIN, 318.747, RIGHT_EDGE, 318.747, 0.9);
+    draw_line(&mut body_stream, MARGIN, 318.747, RIGHT_EDGE, 318.747, 0.9);
 
     // ================= DETAILS BLOCK (starts y = 301.83) =================
     let detail_left_x = 23.96;
@@ -432,7 +437,7 @@ pub fn render_narayani_receipt_pdf(
         party_lines_count = lines.len();
         for (li, line) in lines.iter().enumerate() {
             draw_mixed_text(
-                &mut stream,
+                &mut body_stream,
                 line,
                 detail_left_x,
                 y_detail - (li as f64) * detail_wrap_step,
@@ -452,7 +457,7 @@ pub fn render_narayani_receipt_pdf(
         let suffix_w = measure_mixed_text(suffix_text, 7.068, false);
         if main_w + suffix_w <= detail_left_max {
             draw_mixed_text(
-                &mut stream,
+                &mut body_stream,
                 &main_party,
                 detail_left_x,
                 y_detail,
@@ -462,7 +467,7 @@ pub fn render_narayani_receipt_pdf(
                 INK_DARK,
             );
             draw_mixed_text(
-                &mut stream,
+                &mut body_stream,
                 suffix_text,
                 detail_left_x + main_w,
                 y_detail,
@@ -481,7 +486,7 @@ pub fn render_narayani_receipt_pdf(
             let last_idx = lines.len().saturating_sub(1);
             for (li, line) in lines.iter().enumerate() {
                 draw_mixed_text(
-                    &mut stream,
+                    &mut body_stream,
                     line,
                     detail_left_x,
                     y_detail - (li as f64) * detail_wrap_step,
@@ -493,7 +498,7 @@ pub fn render_narayani_receipt_pdf(
             }
             if last_w + suffix_w <= detail_left_max {
                 draw_mixed_text(
-                    &mut stream,
+                    &mut body_stream,
                     suffix_text,
                     detail_left_x + last_w,
                     y_detail - (last_idx as f64) * detail_wrap_step,
@@ -505,7 +510,7 @@ pub fn render_narayani_receipt_pdf(
                 party_lines_count = lines.len();
             } else {
                 draw_mixed_text(
-                    &mut stream,
+                    &mut body_stream,
                     suffix_text.trim_start(),
                     detail_left_x,
                     y_detail - (lines.len() as f64) * detail_wrap_step,
@@ -524,7 +529,7 @@ pub fn render_narayani_receipt_pdf(
     let addr_lines = wrap_mixed_text(&addr_text, detail_right_max, 8.556, false);
     for (li, line) in addr_lines.iter().enumerate() {
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             line,
             detail_right_x,
             y_detail - (li as f64) * detail_wrap_step,
@@ -541,7 +546,7 @@ pub fn render_narayani_receipt_pdf(
         if let Some(ref cpan) = data.customer_pan {
             let line = format!("पान नं.: {cpan}");
             draw_mixed_text(
-                &mut stream,
+                &mut body_stream,
                 &line,
                 detail_left_x,
                 y_detail,
@@ -558,7 +563,7 @@ pub fn render_narayani_receipt_pdf(
             let op_lines = wrap_mixed_text(&op_line, detail_full_max, 8.649, false);
             for (li, line) in op_lines.iter().enumerate() {
                 draw_mixed_text(
-                    &mut stream,
+                    &mut body_stream,
                     line,
                     detail_left_x,
                     y_detail - (li as f64) * detail_wrap_step,
@@ -578,7 +583,7 @@ pub fn render_narayani_receipt_pdf(
         let veh_lines = wrap_mixed_text(&veh_line, detail_full_max, 8.649, false);
         for (li, line) in veh_lines.iter().enumerate() {
             draw_mixed_text(
-                &mut stream,
+                &mut body_stream,
                 line,
                 detail_left_x,
                 y_detail - (li as f64) * detail_wrap_step,
@@ -614,7 +619,7 @@ pub fn render_narayani_receipt_pdf(
     let fy_lines = wrap_mixed_text(&fy_line, detail_full_max, 8.277, false);
     for (li, line) in fy_lines.iter().enumerate() {
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             line,
             detail_left_x,
             y_detail - (li as f64) * detail_wrap_step,
@@ -646,7 +651,7 @@ pub fn render_narayani_receipt_pdf(
     let headers = ["सि.नं.", "रसिद विवरण", "रकम दर", "जम्मा रकम", "कैफियत"];
     for c in 0..5 {
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             headers[c],
             col_x[c] + col_widths[c] / 2.0,
             hdr_bottom + 4.23,
@@ -656,7 +661,7 @@ pub fn render_narayani_receipt_pdf(
             INK_DARK,
         );
     }
-    draw_line(&mut stream, MARGIN, hdr_bottom, RIGHT_EDGE, hdr_bottom, 0.8);
+    draw_line(&mut body_stream, MARGIN, hdr_bottom, RIGHT_EDGE, hdr_bottom, 0.8);
     y_cursor = hdr_bottom;
 
     // Item rows (no horizontal lines between rows; outer box + full-height column dividers drawn below)
@@ -680,7 +685,7 @@ pub fn render_narayani_receipt_pdf(
         };
 
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             &item.sn,
             col_x[0] + col_widths[0] / 2.0,
             text_top_y,
@@ -691,7 +696,7 @@ pub fn render_narayani_receipt_pdf(
         );
         for (li, line) in desc_lines.iter().enumerate() {
             draw_mixed_text(
-                &mut stream,
+                &mut body_stream,
                 line,
                 col_x[1] + 5.3,
                 text_top_y - (li as f64) * row_wrap_step,
@@ -702,7 +707,7 @@ pub fn render_narayani_receipt_pdf(
             );
         }
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             &item.rate,
             col_x[3] - 5.5,
             text_top_y,
@@ -712,7 +717,7 @@ pub fn render_narayani_receipt_pdf(
             INK_DARK,
         );
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             &item.amount,
             col_x[4] - 5.5,
             text_top_y,
@@ -724,7 +729,7 @@ pub fn render_narayani_receipt_pdf(
         for (li, line) in rem_lines.iter().enumerate() {
             if !line.is_empty() {
                 draw_mixed_text(
-                    &mut stream,
+                    &mut body_stream,
                     line,
                     col_x[4] + col_widths[4] / 2.0,
                     text_top_y - (li as f64) * row_wrap_step,
@@ -741,11 +746,11 @@ pub fn render_narayani_receipt_pdf(
 
     // Optional Discount Row (top horizontal rule 0.8 w)
     if data.has_discount {
-        draw_line(&mut stream, MARGIN, y_cursor, RIGHT_EDGE, y_cursor, 0.8);
+        draw_line(&mut body_stream, MARGIN, y_cursor, RIGHT_EDGE, y_cursor, 0.8);
         let disc_h = 14.80;
         let disc_bottom = y_cursor - disc_h;
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             "छुट:",
             col_x[0] + col_widths[0] / 2.0,
             disc_bottom + 4.5,
@@ -756,7 +761,7 @@ pub fn render_narayani_receipt_pdf(
         );
         let neg_disc = format!("-{}", data.discount_formatted);
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             &neg_disc,
             col_x[3] - 5.5,
             disc_bottom + 4.5,
@@ -766,7 +771,7 @@ pub fn render_narayani_receipt_pdf(
             INK_DARK,
         );
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             &neg_disc,
             col_x[4] - 5.5,
             disc_bottom + 4.5,
@@ -778,8 +783,58 @@ pub fn render_narayani_receipt_pdf(
         y_cursor = disc_bottom;
     }
 
+    // Optional VAT Row (top horizontal rule 0.8 w)
+    if data.has_vat {
+        draw_line(&mut body_stream, MARGIN, y_cursor, RIGHT_EDGE, y_cursor, 0.8);
+        let vat_h = 14.80;
+        let vat_bottom = y_cursor - vat_h;
+        let vat_desc = match data.vat_rate_pct {
+            Some(pct) => {
+                let pct_str = if (pct.fract()).abs() < 1e-6 {
+                    format!("{}", pct.round() as i64)
+                } else {
+                    let s = format!("{pct:.2}");
+                    s.trim_end_matches('0').trim_end_matches('.').to_string()
+                };
+                format!("मू.अ.कर (VAT {}%)", to_nepali_digits(&pct_str))
+            }
+            None => "मू.अ.कर (VAT)".to_string(),
+        };
+        draw_mixed_text(
+            &mut body_stream,
+            "कर:",
+            col_x[0] + col_widths[0] / 2.0,
+            vat_bottom + 4.5,
+            8.091,
+            false,
+            TextAlign::Center,
+            INK_BODY,
+        );
+        draw_mixed_text(
+            &mut body_stream,
+            &vat_desc,
+            col_x[1] + 5.3,
+            vat_bottom + 4.5,
+            8.277,
+            false,
+            TextAlign::Left,
+            INK_BODY,
+        );
+        draw_mixed_text(
+            &mut body_stream,
+            &data.vat_formatted,
+            col_x[4] - 5.5,
+            vat_bottom + 4.5,
+            8.649,
+            false,
+            TextAlign::Right,
+            INK_DARK,
+        );
+        y_cursor = vat_bottom;
+    }
+
     // Total Row (top horizontal rule 0.8 w)
-    draw_line(&mut stream, MARGIN, y_cursor, RIGHT_EDGE, y_cursor, 0.8);
+    draw_line(&mut body_stream, MARGIN, y_cursor, RIGHT_EDGE, y_cursor, 0.8);
     let route_lines = if !data.is_general_bill && !data.vehicle_route.is_empty() {
         wrap_mixed_text(&data.vehicle_route, col_widths[1] - 10.0, 8.091, false)
     } else {
@@ -800,7 +855,7 @@ pub fn render_narayani_receipt_pdf(
     };
     if !data.is_general_bill {
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             "रुट:",
             col_x[0] + col_widths[0] / 2.0,
             total_base_y,
@@ -811,7 +866,7 @@ pub fn render_narayani_receipt_pdf(
         );
         for (li, line) in route_lines.iter().enumerate() {
             draw_mixed_text(
-                &mut stream,
+                &mut body_stream,
                 line,
                 col_x[1] + 5.3,
                 total_base_y - (li as f64) * row_wrap_step,
@@ -823,7 +878,7 @@ pub fn render_narayani_receipt_pdf(
         }
     }
     draw_mixed_text(
-        &mut stream,
+        &mut body_stream,
         "जम्मा रु.",
         col_x[2] + col_widths[2] / 2.0,
         total_bottom + 4.46,
@@ -833,7 +888,7 @@ pub fn render_narayani_receipt_pdf(
         INK_DARK,
     );
     draw_mixed_text(
-        &mut stream,
+        &mut body_stream,
         &data.total_formatted,
         col_x[4] - 5.5,
         total_bottom + 4.28,
@@ -845,7 +900,7 @@ pub fn render_narayani_receipt_pdf(
     if data.show_copy_label {
         let copy_text = format!("प्रतिलिपि {}", data.copy_number_np);
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             &copy_text,
             col_x[4] + col_widths[4] / 2.0,
             total_bottom + 4.37,
@@ -860,7 +915,7 @@ pub fn render_narayani_receipt_pdf(
 
     // Outer table border (0.9 w) and internal full-height column dividers (0.7 w)
     draw_rect(
-        &mut stream,
+        &mut body_stream,
         MARGIN,
         table_bottom,
         CONTENT_WIDTH,
@@ -868,7 +923,7 @@ pub fn render_narayani_receipt_pdf(
         0.9,
     );
     for &vx in &col_x[1..=4] {
-        draw_line(&mut stream, vx, table_bottom, vx, table_top, 0.7);
+        draw_line(&mut body_stream, vx, table_bottom, vx, table_top, 0.7);
     }
 
     // ================= REMARKS BOXES =================
@@ -888,7 +943,7 @@ pub fn render_narayani_receipt_pdf(
     };
     for (li, line) in words_lines.iter().enumerate() {
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             line,
             23.26,
             words_y - (li as f64) * 10.8,
@@ -914,7 +969,7 @@ pub fn render_narayani_receipt_pdf(
     };
     for (li, line) in rem_box_lines.iter().enumerate() {
         draw_mixed_text(
-            &mut stream,
+            &mut body_stream,
             line,
             23.26,
             rem_box_y - (li as f64) * 10.8,
@@ -925,7 +980,7 @@ pub fn render_narayani_receipt_pdf(
         );
     }
     draw_rect(
-        &mut stream,
+        &mut body_stream,
         MARGIN,
         rem_box_bottom,
         CONTENT_WIDTH,
@@ -933,17 +988,54 @@ pub fn render_narayani_receipt_pdf(
         0.7,
     );
     draw_line(
-        &mut stream,
+        &mut body_stream,
         MARGIN,
         words_bottom,
         RIGHT_EDGE,
         words_bottom,
         0.7,
     );
-    y_cursor = rem_box_bottom;
 
-    // ================= FOOTER & SIGNATURES =================
-    let sig_line_y = 103.0895_f64.min((y_cursor - 20.0).max(34.0));
+    // ================= DYNAMIC PAGE HEIGHT & FOOTER =================
+    const MIN_SIG_LINE_Y: f64 = 103.0895;
+    const MIN_GAP_ABOVE_SIG: f64 = 20.0;
+    let required_bottom = MIN_SIG_LINE_Y + MIN_GAP_ABOVE_SIG;
+    let extra_h = if rem_box_bottom < required_bottom {
+        required_bottom - rem_box_bottom
+    } else {
+        0.0
+    };
+    let page_height = PAGE_HEIGHT + extra_h;
+    let sig_line_y = MIN_SIG_LINE_Y;
+
+    let mut stream = String::with_capacity(body_stream.len() + 2048);
+
+    // 1. Optional VOID watermark behind foreground content (with /GS_VOID 0.55 alpha)
+    if data.is_voided {
+        stream.push_str("q\n/GS_VOID gs\n");
+        draw_mixed_text(
+            &mut stream,
+            "रद्द",
+            CENTER_X,
+            185.0 + extra_h / 2.0,
+            72.0,
+            true,
+            TextAlign::Center,
+            (0.68, 0.68, 0.68),
+        );
+        stream.push_str("Q\n");
+    }
+
+    // 2. Body shifted up by `extra_h` only when page height expanded
+    if extra_h > 0.0 {
+        let _ = writeln!(stream, "q\n1 0 0 1 0 {} cm", pt(extra_h));
+        stream.push_str(&body_stream);
+        stream.push_str("Q\n");
+    } else {
+        stream.push_str(&body_stream);
+    }
+
+    // 3. Footer & Signatures anchored cleanly at the bottom of the page
     draw_line(&mut stream, 25.371, sig_line_y, 90.210, sig_line_y, 0.6);
     draw_line(&mut stream, 505.066, sig_line_y, 569.904, sig_line_y, 0.6);
 
@@ -999,7 +1091,16 @@ pub fn render_narayani_receipt_pdf(
         INK_MUTED,
     );
 
-    assemble_pdf_document(stream.as_bytes(), logo_jpeg)
+    let bytes = assemble_pdf_document(stream.as_bytes(), logo_jpeg, page_height)?;
+    Ok((
+        bytes,
+        PdfLayoutMetrics {
+            page_height,
+            rem_box_bottom: rem_box_bottom + extra_h,
+            sig_line_y,
+            extra_h,
+        },
+    ))
 }
 
 struct StaticPdfFontAssets {
@@ -1036,6 +1137,7 @@ impl StaticPdfFontAssets {
 fn assemble_pdf_document(
     content_stream: &[u8],
     logo_jpeg: Option<(&[u8], u32, u32)>,
+    page_height: f64,
 ) -> Result<Vec<u8>, String> {
     let ttf = ParsedTtfFont::shared();
     let assets = StaticPdfFontAssets::shared()?;
@@ -1084,7 +1186,7 @@ fn assemble_pdf_document(
     let page_dict = format!(
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R >>{xobject_dict} /ExtGState << /GS_VOID << /Type /ExtGState /ca 0.55 >> >> >> /Contents 10 0 R >>",
         pt(PAGE_WIDTH),
-        pt(PAGE_HEIGHT)
+        pt(page_height)
     );
     push_obj(&mut pdf, &mut offsets, 3, page_dict.as_bytes());
 
@@ -1191,4 +1293,170 @@ fn assemble_pdf_document(
     );
 
     Ok(pdf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::branch_registry::BranchReceiptTemplate;
+    use crate::PdfRenderJob;
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+
+    fn extract_content_stream(pdf: &[u8]) -> String {
+        let marker = b"10 0 obj\n";
+        let pos = pdf
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("10 0 obj present");
+        let after = &pdf[pos + marker.len()..];
+        let s_marker = b"stream\n";
+        let s_pos = after
+            .windows(s_marker.len())
+            .position(|w| w == s_marker)
+            .expect("stream start")
+            + s_marker.len();
+        let e_marker = b"\nendstream";
+        let e_pos = after[s_pos..]
+            .windows(e_marker.len())
+            .position(|w| w == e_marker)
+            .expect("endstream");
+        let mut decoder = ZlibDecoder::new(&after[s_pos..s_pos + e_pos]);
+        let mut out = String::new();
+        decoder.read_to_string(&mut out).expect("decompress stream");
+        out
+    }
+
+    fn job_with_payload(bill_payload: serde_json::Value) -> PdfRenderJob {
+        PdfRenderJob {
+            job_id: "job-pdf-test".to_string(),
+            bill_id: 999,
+            billing_id: "BILL-999".to_string(),
+            lodbod_payment_reference_id: "LB-999".to_string(),
+            esewa_transaction_id: "ESW-999".to_string(),
+            vehicle_id: "99".to_string(),
+            vehicle_number: "BA PRA-06-001-KHA-0903".to_string(),
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+            receipt_number: "2.999".to_string(),
+            paid_amount: "0.00".to_string(),
+            currency: "NPR".to_string(),
+            processed_at: "2026-12-18T12:03:24+05:45".to_string(),
+            bill_payload,
+        }
+    }
+
+    #[test]
+    fn test_vat_row_rendered_and_normal_page_height_unchanged() {
+        let branding = BranchReceiptTemplate::loadboard_sthaniya_default()
+            .manifest
+            .branding;
+        let data = ReceiptRenderData::from_job(
+            &job_with_payload(serde_json::json!({
+                "fiscalYear": "2083/84",
+                "items": [{ "title": "सेवा शुल्क", "amount": 1000.0 }],
+                "subtotal": 1000.0,
+                "vatAmount": 130.0,
+                "vatRatePct": 13.0,
+                "total": 1130.0,
+                "paymentMethod": "नगद",
+                "note": "वापसी नहुने"
+            })),
+            &branding,
+        );
+        let (bytes, metrics) =
+            render_narayani_receipt_pdf_inner(&data, None).expect("render PDF with VAT");
+        assert!((metrics.page_height - PAGE_HEIGHT).abs() < 1e-6);
+        assert_eq!(metrics.extra_h, 0.0);
+        assert!(metrics.rem_box_bottom >= metrics.sig_line_y + 20.0 - 1e-4);
+
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("/MediaBox [0 0 595.276 419.528]"));
+
+        let stream = extract_content_stream(&bytes);
+        assert!(
+            stream.contains(&encode_winansi_hex(" (VAT ")),
+            "expected VAT row label in content stream"
+        );
+        let ttf = ParsedTtfFont::shared();
+        let vat_amt_hex = ttf.encode_identity_h_hex(&fontasy_from_unicode("१३०"));
+        assert!(
+            stream.contains(&format!("<{vat_amt_hex}>")),
+            "expected formatted VAT amount in content stream"
+        );
+        let pm_hex = ttf.encode_identity_h_hex(&fontasy_from_unicode("नगद"));
+        assert!(
+            stream.contains(&format!("<{pm_hex}>")),
+            "expected paymentMethod in remarks box"
+        );
+        assert!(
+            stream.contains(&encode_winansi_hex(" | ")),
+            "expected pipe separator in remarks box"
+        );
+    }
+
+    #[test]
+    fn test_many_rows_expand_page_height_without_signature_overlap() {
+        let branding = BranchReceiptTemplate::loadboard_sthaniya_default()
+            .manifest
+            .branding;
+        for row_count in [15usize, 25usize] {
+            let items: Vec<serde_json::Value> = (1..=row_count)
+                .map(|i| {
+                    serde_json::json!({
+                        "feeHeadId": format!("FH-{i:02}"),
+                        "title": format!("शुल्क शीर्षक {i}"),
+                        "amount": 100.0 * (i as f64)
+                    })
+                })
+                .collect();
+            let data = ReceiptRenderData::from_job(
+                &job_with_payload(serde_json::json!({
+                    "fiscalYear": "2083/84",
+                    "items": items,
+                    "vatAmount": 130.0,
+                    "vatRatePct": 13.0,
+                    "paymentMethod": "नगद",
+                    "note": "धेरै पङ्क्ति परीक्षण"
+                })),
+                &branding,
+            );
+            let (bytes, metrics) =
+                render_narayani_receipt_pdf_inner(&data, None).expect("render tall PDF");
+            assert!(
+                metrics.page_height > PAGE_HEIGHT,
+                "expected expanded page height for {row_count} rows, got {}",
+                metrics.page_height
+            );
+            assert!(
+                metrics.extra_h > 0.0,
+                "expected positive extra_h shift for {row_count} rows"
+            );
+            assert!(
+                metrics.rem_box_bottom >= metrics.sig_line_y + 20.0 - 1e-4,
+                "remarks box ({}) collided with signature line ({}) for {row_count} rows",
+                metrics.rem_box_bottom,
+                metrics.sig_line_y
+            );
+            assert!(
+                metrics.sig_line_y - 21.848 > 0.0,
+                "footer printed metadata clipped below page bottom"
+            );
+
+            let expected_box = format!(
+                "/MediaBox [0 0 {} {}]",
+                pt(PAGE_WIDTH),
+                pt(metrics.page_height)
+            );
+            assert!(
+                String::from_utf8_lossy(&bytes).contains(&expected_box),
+                "PDF MediaBox missing expanded height {expected_box}"
+            );
+            let stream = extract_content_stream(&bytes);
+            assert!(
+                stream.contains(&format!("1 0 0 1 0 {} cm", pt(metrics.extra_h))),
+                "content stream missing vertical shift for expanded page"
+            );
+            assert!(stream.contains("103.0895"));
+        }
+    }
 }

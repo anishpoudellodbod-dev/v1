@@ -865,12 +865,106 @@ pub async fn post_mahasang_handler(
     crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
 }
 
+fn percent_decode_form(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                };
+                if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_mahasang_request_from_query_string(qs: &str) -> MahasangReportRequest {
+    let mut map = serde_json::Map::new();
+    let mut seen_vehicle_types = false;
+    let mut vehicle_types: Vec<String> = Vec::new();
+    let mut seen_bill_type = false;
+    let mut bill_type: Option<String> = None;
+
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = percent_decode_form(raw_k);
+        let val = percent_decode_form(raw_v);
+        if key == "vehicleTypes" || key == "vehicleTypes[]" {
+            seen_vehicle_types = true;
+            for part in val.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    vehicle_types.push(trimmed.to_string());
+                }
+            }
+            continue;
+        }
+        if key == "billType" {
+            seen_bill_type = true;
+            let trimmed = val.trim();
+            bill_type = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            continue;
+        }
+        if key == "page" || key == "pageSize" || key == "limit" || key == "offset" {
+            if let Ok(num) = val.trim().parse::<u64>() {
+                map.insert(key, serde_json::Value::Number(num.into()));
+                continue;
+            }
+        }
+        if key == "includeInactive" || key == "onlyActive" {
+            if let Ok(b) = val.trim().parse::<bool>() {
+                map.insert(key, serde_json::Value::Bool(b));
+                continue;
+            }
+        }
+        if !val.is_empty() || key == "dateFrom" || key == "dateTo" {
+            map.insert(key, serde_json::Value::String(val));
+        }
+    }
+
+    let mut parsed: MahasangReportRequest =
+        serde_json::from_value(serde_json::Value::Object(map)).unwrap_or_default();
+    if seen_vehicle_types {
+        parsed.vehicle_types = Some(vehicle_types);
+    }
+    if seen_bill_type {
+        parsed.bill_type = bill_type;
+    }
+    parsed
+}
+
 pub async fn get_mahasang_handler(
     req: HttpRequest,
-    query: web::Query<MahasangReportRequest>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let filter_req = query.into_inner();
+    let filter_req = parse_mahasang_request_from_query_string(req.query_string());
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
@@ -880,7 +974,7 @@ pub async fn get_mahasang_handler(
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
         let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-        let etag_tag = format!("reports/mahasang/v5|{tenant_ctx:?}");
+        let etag_tag = format!("reports/mahasang/v7|{tenant_ctx:?}");
         let etag = report_etag(&cache, &caller, &etag_tag, &req);
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(
@@ -912,11 +1006,33 @@ pub async fn get_mahasang_handler(
 
 pub async fn post_mahasang_export_handler(
     req: HttpRequest,
-    body: Option<web::Json<MahasangExportRequest>>,
+    body: Option<web::Json<serde_json::Value>>,
     fmt_query: web::Query<ExportFormatQuery>,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let payload = body.map(|b| b.into_inner()).unwrap_or_default();
+    let payload: MahasangExportRequest = match body.map(|b| b.into_inner()) {
+        None => MahasangExportRequest::default(),
+        Some(raw) => {
+            if raw.get("filters").is_some_and(serde_json::Value::is_object) {
+                serde_json::from_value(raw).unwrap_or_default()
+            } else {
+                let format = raw
+                    .get("format")
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from);
+                let visible_columns = raw
+                    .get("visibleColumns")
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+                let filters: MahasangReportRequest =
+                    serde_json::from_value(raw).unwrap_or_default();
+                MahasangExportRequest {
+                    filters,
+                    visible_columns,
+                    format,
+                }
+            }
+        }
+    };
     let fmt = match parse_export_format(
         payload.format.as_deref().or(fmt_query.format.as_deref()),
         false,

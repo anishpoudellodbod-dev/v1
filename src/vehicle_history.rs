@@ -148,6 +148,39 @@ pub async fn record_vehicle_change_scoped(
 
     let matched = {
         let cache = s_data.cache.read().await;
+        let plate_chain_compatible_for_vid = |chain: &VehicleHistoryChain, req_vid: Option<&str>, req_plate: Option<&str>| -> bool {
+            let Some(rv) = req_vid.map(str::trim).filter(|s| !s.is_empty()) else {
+                return true;
+            };
+            let rv_norm = narayani_core::normalize_ascii_digits(rv);
+            if chain.known_vehicle_ids.iter().any(|v| {
+                narayani_core::normalize_ascii_digits(v.trim()).eq_ignore_ascii_case(&rv_norm)
+            }) {
+                return true;
+            }
+            let has_other_vid = chain
+                .current_vehicle_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|cv| !narayani_core::normalize_ascii_digits(cv).eq_ignore_ascii_case(&rv_norm))
+                || chain.known_vehicle_ids.iter().any(|cv| {
+                    let cvn = narayani_core::normalize_ascii_digits(cv.trim());
+                    !cvn.is_empty() && !cvn.eq_ignore_ascii_case(&rv_norm)
+                });
+            if !has_other_vid {
+                return true;
+            }
+            match (chain.current_vehicle_number.as_deref(), req_plate) {
+                (Some(cp), Some(rp)) => {
+                    let cp_c = narayani_plate::canonical_normalized_key(cp);
+                    let rp_c = narayani_plate::canonical_normalized_key(rp);
+                    (cp_c.is_some() && cp_c == rp_c)
+                        || normalize_vehicle_number(cp) == normalize_vehicle_number(rp)
+                }
+                _ => false,
+            }
+        };
         let indexed_hit = cache
             .find_vehicle_history_indexed(
                 effective_tenant.as_deref(),
@@ -166,6 +199,15 @@ pub async fn record_vehicle_change_scoped(
             .and_then(|res| {
                 let inner = res.inner_content.as_ref()?;
                 let chain = VehicleHistoryChain::from_json_value(inner).ok()?;
+                if db_id.is_none()
+                    && !plate_chain_compatible_for_vid(
+                        &chain,
+                        a_vid.as_deref().or(b_vid.as_deref()),
+                        a_num.as_deref().or(b_num.as_deref()),
+                    )
+                {
+                    return None;
+                }
                 Some((res.clone(), chain))
             });
         if indexed_hit.is_some() || explicit_vehicle_uid.is_none() {
