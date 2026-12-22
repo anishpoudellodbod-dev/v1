@@ -3383,9 +3383,12 @@ async fn main() -> std::io::Result<()> {
                         "/tenants/admin",
                         web::post().to(tenant_setup::create_tenant_admin_handler),
                     )
-                    .route(
-                        "/tenants/logo",
-                        web::post().to(file_upload::upload_sangh_logo_handler),
+                    .service(
+                        web::resource("/tenants/logo")
+                            .app_data(web::PayloadConfig::new(
+                                file_upload::MAX_LOGO_REQUEST_PAYLOAD_BYTES,
+                            ))
+                            .route(web::post().to(file_upload::upload_sangh_logo_handler)),
                     ),
             )
             .service(

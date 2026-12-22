@@ -13,6 +13,12 @@ use std::time::Instant;
 
 pub use narayani_billing::lodbod::resolve_public_asset_url;
 
+/// Maximum permissible size for a sangh logo image file (5 MiB).
+pub const MAX_LOGO_FILE_SIZE_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum HTTP request body size for `/api/v1/platform/tenants/logo`
+/// (5 MiB logo file + 1 MiB headroom for multipart boundaries and form fields).
+pub const MAX_LOGO_REQUEST_PAYLOAD_BYTES: usize = MAX_LOGO_FILE_SIZE_BYTES + 1024 * 1024;
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -360,6 +366,16 @@ pub async fn upload_sangh_logo_handler(
         }));
     }
 
+    if parsed.data.len() > MAX_LOGO_FILE_SIZE_BYTES {
+        return HttpResponse::PayloadTooLarge().json(serde_json::json!({
+            "success": false,
+            "message": format!(
+                "Logo file size ({} bytes) exceeds limit ({MAX_LOGO_FILE_SIZE_BYTES} bytes)",
+                parsed.data.len()
+            )
+        }));
+    }
+
     let Some((detected_content_type, detected_ext)) = detect_image_format(&parsed.data) else {
         return HttpResponse::BadRequest().json(serde_json::json!({
             "success": false,
@@ -416,8 +432,11 @@ pub async fn upload_sangh_logo_handler(
         .get::<auth::Claims>()
         .map(|claims| claims.sub.clone());
 
+    let mut logo_config = config;
+    logo_config.max_file_size_bytes = MAX_LOGO_FILE_SIZE_BYTES;
+
     let meta = match save_file_to_disk(
-        &config,
+        &logo_config,
         &safe_filename,
         Some(detected_content_type),
         &parsed.data,
@@ -1415,5 +1434,242 @@ mod tests {
             None => std::env::remove_var("PUBLIC_BASE_URL"),
         }
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[actix_web::test]
+    async fn test_upload_sangh_logo_permits_5_mib_and_rejects_oversized() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "narayani_sangh_logo_5mib_test_{}_{}",
+            std::process::id(),
+            TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Even if generic FileUploadConfig has a smaller limit (e.g. 1 MiB),
+        // sangh logo uploads must still permit up to 5 MiB.
+        let mut upload_cfg = FileUploadConfig::new(&temp_dir);
+        upload_cfg.max_file_size_bytes = 1024 * 1024;
+
+        let (s_data, db_state) = create_mock_server_data_with_state(MockDbState::default()).await;
+        let setting_res = DatabaseResource {
+            id: None,
+            resource_name: Some(ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "sanghBranch": "Pokhara Sangh",
+                "sanghCode": "PKR",
+                "activeFiscalYear": "2083/2084"
+            })),
+            external_content: None,
+            sangh_branch: Some("Pokhara Sangh".to_string()),
+        };
+        let setting_id = s_data
+            .db
+            .create_resource(ResourceName::SettingResource, &setting_res)
+            .await
+            .expect("create setting");
+        let mut cached_setting = setting_res;
+        cached_setting.id = Some(setting_id);
+        s_data
+            .cache
+            .write()
+            .await
+            .write(ResourceName::SettingResource, setting_id, cached_setting);
+
+        let pdf_res = DatabaseResource {
+            id: None,
+            resource_name: Some(ResourceName::SettingResource),
+            inner_content: Some(serde_json::json!({
+                "key": "pdf-template",
+                "sanghBranch": "Pokhara Sangh",
+                "pdfTemplate": {
+                    "branchName": "Pokhara Sangh",
+                    "branchSlug": "pokhara-sangh",
+                    "branding": {
+                        "organizationName": "Pokhara Transport",
+                        "officeAddress": "Pokhara",
+                        "regionalOfficeText": "Gandaki",
+                        "organizationPurpose": "Transport",
+                        "receiptTitle": "Receipt"
+                    }
+                }
+            })),
+            external_content: None,
+            sangh_branch: Some("Pokhara Sangh".to_string()),
+        };
+        let pdf_id = s_data
+            .db
+            .create_resource(ResourceName::SettingResource, &pdf_res)
+            .await
+            .expect("create pdf template setting");
+        let mut cached_pdf = pdf_res;
+        cached_pdf.id = Some(pdf_id);
+        s_data
+            .cache
+            .write()
+            .await
+            .write(ResourceName::SettingResource, pdf_id, cached_pdf);
+
+        let app = test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .app_data(web::Data::new(upload_cfg))
+                .service(
+                    web::scope("/api/v1/platform")
+                        .wrap(crate::middleware::AuthMiddleware::with_role(
+                            Roles::SuperAdmin,
+                        ))
+                        .service(
+                            web::resource("/tenants/logo")
+                                .app_data(web::PayloadConfig::new(MAX_LOGO_REQUEST_PAYLOAD_BYTES))
+                                .route(web::post().to(upload_sangh_logo_handler)),
+                        ),
+                )
+                .route("/files/{filename}", web::get().to(serve_public_file)),
+        )
+        .await;
+
+        let superadmin_token = auth::create_jwt_with_tenant_context(
+            "superadmin@narayanisangh.com",
+            &Roles::SuperAdmin,
+            Some(99),
+            None,
+            None,
+            None,
+        )
+        .expect("SuperAdmin JWT");
+
+        // 1. Exact 5 MiB PNG via multipart (with sanghBranch placed AFTER the file part)
+        let mut png_5mib = vec![0u8; MAX_LOGO_FILE_SIZE_BYTES];
+        png_5mib[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let boundary = "----NarayaniFiveMiBBoundary";
+        let mut mp_5mib = Vec::with_capacity(MAX_LOGO_FILE_SIZE_BYTES + 1024);
+        mp_5mib.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big-logo.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        mp_5mib.extend_from_slice(&png_5mib);
+        mp_5mib.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"sanghBranch\"\r\n\r\nPokhara Sangh\r\n--{boundary}--\r\n"
+            )
+            .as_bytes(),
+        );
+
+        let resp_5mib = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/platform/tenants/logo")
+                .insert_header((AUTHORIZATION, format!("Bearer {superadmin_token}")))
+                .insert_header((
+                    CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                ))
+                .set_payload(mp_5mib)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_5mib.status(), StatusCode::OK);
+        let json_5mib: Value = test::read_body_json(resp_5mib).await;
+        assert_eq!(json_5mib["success"], true);
+        assert_eq!(json_5mib["sizeBytes"], MAX_LOGO_FILE_SIZE_BYTES);
+        assert_eq!(json_5mib["contentType"], "image/png");
+        let stored_png = json_5mib["storedName"].as_str().unwrap().to_string();
+
+        // Public GET serves the full 5 MiB PNG intact
+        let get_png = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/files/{stored_png}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(get_png.status(), StatusCode::OK);
+        let fetched_png = test::read_body(get_png).await;
+        assert_eq!(fetched_png.len(), MAX_LOGO_FILE_SIZE_BYTES);
+        assert_eq!(fetched_png.as_ref(), png_5mib.as_slice());
+
+        // 2. Exact 5 MiB JPEG via raw body syncs pdf-template cleanly
+        let mut jpeg_5mib = vec![0x11u8; MAX_LOGO_FILE_SIZE_BYTES];
+        let header_jpeg = minimal_valid_jpeg();
+        let hdr_prefix = &header_jpeg[..header_jpeg.len() - 2];
+        jpeg_5mib[..hdr_prefix.len()].copy_from_slice(hdr_prefix);
+        let tail_pos = MAX_LOGO_FILE_SIZE_BYTES - 2;
+        jpeg_5mib[tail_pos..].copy_from_slice(&[0xFF, 0xD9]);
+
+        let resp_jpg = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/platform/tenants/logo?sanghBranch=Pokhara%20Sangh&filename=big.jpg")
+                .insert_header((AUTHORIZATION, format!("Bearer {superadmin_token}")))
+                .insert_header((CONTENT_TYPE, "image/jpeg"))
+                .set_payload(jpeg_5mib.clone())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_jpg.status(), StatusCode::OK);
+        let json_jpg: Value = test::read_body_json(resp_jpg).await;
+        assert_eq!(json_jpg["success"], true);
+        assert_eq!(json_jpg["sizeBytes"], MAX_LOGO_FILE_SIZE_BYTES);
+        assert_eq!(json_jpg["contentType"], "image/jpeg");
+        assert_eq!(json_jpg["pdfTemplateSynced"], true);
+        let stored_jpg = json_jpg["storedName"].as_str().unwrap().to_string();
+
+        let registered =
+            crate::billing_actions::resolve_registered_pdf_template_for_branch("Pokhara Sangh")
+                .expect("registered template");
+        let (reg_bytes, w, h) = registered.logo_jpeg.expect("registered logo bytes");
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(reg_bytes.len(), MAX_LOGO_FILE_SIZE_BYTES);
+
+        // 3. 5 MiB + 1 byte is rejected with 413 Payload Too Large (and does not create FileResource)
+        let mut png_over = vec![0u8; MAX_LOGO_FILE_SIZE_BYTES + 1];
+        png_over[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let resp_over = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/platform/tenants/logo?sanghBranch=Pokhara%20Sangh&filename=too-big.png")
+                .insert_header((AUTHORIZATION, format!("Bearer {superadmin_token}")))
+                .insert_header((CONTENT_TYPE, "image/png"))
+                .set_payload(png_over)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_over.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let json_over: Value = test::read_body_json(resp_over).await;
+        assert_eq!(json_over["success"], false);
+
+        // 4. 7 MiB exceeds Actix PayloadConfig (6 MiB) -> 413
+        let mut png_7mib = vec![0u8; 7 * 1024 * 1024];
+        png_7mib[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let res_7mib = test::try_call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/platform/tenants/logo?sanghBranch=Pokhara%20Sangh&filename=way-too-big.png")
+                .insert_header((AUTHORIZATION, format!("Bearer {superadmin_token}")))
+                .insert_header((CONTENT_TYPE, "image/png"))
+                .set_payload(png_7mib)
+                .to_request(),
+        )
+        .await;
+        let status_7mib = match res_7mib {
+            Ok(resp) => resp.status(),
+            Err(err) => err.as_response_error().status_code(),
+        };
+        assert_eq!(status_7mib, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Only the 2 valid 5 MiB uploads created FileResource records
+        {
+            let guard = db_state.lock().await;
+            let files = guard.tables.get("fileresource").expect("fileresource table");
+            assert_eq!(files.len(), 2);
+        }
+
+        // Cleanup uploaded files & temp directory
+        assert!(temp_dir.join(&stored_png).exists());
+        assert!(temp_dir.join(&stored_jpg).exists());
+        tokio::fs::remove_dir_all(&temp_dir)
+            .await
+            .expect("cleanup temp dir");
+        assert!(!temp_dir.exists());
     }
 }
