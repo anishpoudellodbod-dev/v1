@@ -51,6 +51,7 @@ pub struct PdfRenderJob {
     pub bill_id: i32,
     pub billing_id: String,
     pub lodbod_payment_reference_id: String,
+    #[serde(alias = "transactionId")]
     pub esewa_transaction_id: String,
     pub vehicle_id: String,
     pub vehicle_number: String,

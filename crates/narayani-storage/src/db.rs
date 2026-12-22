@@ -248,11 +248,75 @@ impl<'a> RlsConn<'a> {
     }
 }
 
+pub const DEFAULT_CREATE_BATCH_WINDOW_MS: u64 = 25;
+pub const DEFAULT_CREATE_BATCH_MAX_SIZE: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CreateBatchKey {
+    resource_name: ResourceName,
+    rls_ctx: Option<TenantContext>,
+}
+
+#[derive(Debug)]
+struct PendingCreate {
+    resource: DatabaseResource,
+    reply: tokio::sync::oneshot::Sender<Result<i32, DbError>>,
+}
+
+#[derive(Debug)]
+struct CreateBatchBucket {
+    items: Vec<PendingCreate>,
+    flush_scheduled: bool,
+    flush_now: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug, Clone)]
+struct CreateBatcher {
+    window: std::time::Duration,
+    max_batch_size: usize,
+    buckets: Arc<std::sync::Mutex<std::collections::HashMap<CreateBatchKey, CreateBatchBucket>>>,
+    batches_flushed: Arc<std::sync::atomic::AtomicU64>,
+    items_batched: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl CreateBatcher {
+    fn from_env() -> Self {
+        let window_ms = std::env::var("CREATE_BATCH_WINDOW_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_CREATE_BATCH_WINDOW_MS);
+        let max_batch_size = std::env::var("CREATE_BATCH_MAX_SIZE")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_CREATE_BATCH_MAX_SIZE)
+            .clamp(1, 5000);
+        Self {
+            window: std::time::Duration::from_millis(window_ms),
+            max_batch_size,
+            buckets: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            batches_flushed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            items_batched: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    fn with_window(mut self, window: std::time::Duration) -> Self {
+        self.window = window;
+        self
+    }
+
+    fn with_max_batch_size(mut self, max_size: usize) -> Self {
+        self.max_batch_size = max_size.clamp(1, 5000);
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Database {
     pub resource_name: Vec<ResourceName>,
     backend: DbBackend,
     pub rls_session_enabled: bool,
+    create_batcher: CreateBatcher,
 }
 
 fn default_resource_names() -> Vec<ResourceName> {
@@ -538,6 +602,7 @@ impl Database {
                 rls_lock: Arc::new(tokio::sync::Mutex::new(())),
             },
             rls_session_enabled: false,
+            create_batcher: CreateBatcher::from_env(),
         }
     }
 
@@ -546,7 +611,33 @@ impl Database {
             resource_name: default_resource_names(),
             backend: DbBackend::Pooled { pool, max_size },
             rls_session_enabled: false,
+            create_batcher: CreateBatcher::from_env(),
         }
+    }
+
+    pub fn with_create_batch_window(mut self, window: std::time::Duration) -> Self {
+        self.create_batcher = self.create_batcher.with_window(window);
+        self
+    }
+
+    pub fn with_create_batch_max_size(mut self, max_size: usize) -> Self {
+        self.create_batcher = self.create_batcher.with_max_batch_size(max_size);
+        self
+    }
+
+    pub fn create_batch_window(&self) -> std::time::Duration {
+        self.create_batcher.window
+    }
+
+    pub fn create_batch_stats(&self) -> (u64, u64) {
+        (
+            self.create_batcher
+                .batches_flushed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.create_batcher
+                .items_batched
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     pub fn connect_pooled(database_url: &str) -> Result<Self, anyhow::Error> {
@@ -1304,7 +1395,7 @@ impl Database {
         )
     }
 
-    async fn create_resource_with_ctx(
+    async fn create_resource_direct_with_ctx(
         &self,
         resource_name: ResourceName,
         resource: &DatabaseResource,
@@ -1358,6 +1449,312 @@ impl Database {
         } else {
             err
         })
+    }
+
+    async fn create_resource_with_ctx(
+        &self,
+        resource_name: ResourceName,
+        resource: &DatabaseResource,
+        ctx: &TenantContext,
+    ) -> Result<i32, DbError> {
+        Self::validate_write_payload(resource_name, resource)?;
+        if self.create_batcher.window.is_zero() {
+            return self
+                .create_resource_direct_with_ctx(resource_name, resource, ctx)
+                .await;
+        }
+
+        let key = CreateBatchKey {
+            resource_name,
+            rls_ctx: self.rls_session_enabled.then(|| ctx.clone()),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawn_flusher = {
+            let mut buckets = self
+                .create_batcher
+                .buckets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let bucket = buckets.entry(key.clone()).or_insert_with(|| CreateBatchBucket {
+                items: Vec::new(),
+                flush_scheduled: false,
+                flush_now: Arc::new(tokio::sync::Notify::new()),
+            });
+            bucket.items.push(PendingCreate {
+                resource: resource.clone(),
+                reply: tx,
+            });
+            let should_spawn = if !bucket.flush_scheduled {
+                bucket.flush_scheduled = true;
+                true
+            } else {
+                false
+            };
+            let notify_opt = (bucket.items.len() >= self.create_batcher.max_batch_size)
+                .then(|| Arc::clone(&bucket.flush_now));
+            let flush_now = Arc::clone(&bucket.flush_now);
+            drop(buckets);
+            if let Some(n) = notify_opt {
+                n.notify_one();
+            }
+            should_spawn.then_some(flush_now)
+        };
+
+        if let Some(flush_now) = spawn_flusher {
+            let db = self.clone();
+            let key_clone = key;
+            let window = self.create_batcher.window;
+            let max_batch_size = self.create_batcher.max_batch_size;
+            tokio::spawn(async move {
+                loop {
+                    let already_full = {
+                        let buckets = db
+                            .create_batcher
+                            .buckets
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        buckets
+                            .get(&key_clone)
+                            .is_some_and(|b| b.items.len() >= max_batch_size)
+                    };
+                    if !already_full {
+                        tokio::select! {
+                            _ = tokio::time::sleep(window) => {}
+                            _ = flush_now.notified() => {}
+                        }
+                    }
+
+                    let drained = {
+                        let mut buckets = db
+                            .create_batcher
+                            .buckets
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let Some(bucket) = buckets.get_mut(&key_clone) else {
+                            break;
+                        };
+                        let take = bucket.items.len().min(max_batch_size);
+                        let drained: Vec<PendingCreate> = bucket.items.drain(..take).collect();
+                        if bucket.items.is_empty() {
+                            bucket.flush_scheduled = false;
+                            buckets.remove(&key_clone);
+                        }
+                        drained
+                    };
+
+                    if !drained.is_empty() {
+                        db.flush_create_batch(&key_clone, drained).await;
+                    }
+
+                    let keep_going = {
+                        let buckets = db
+                            .create_batcher
+                            .buckets
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        buckets
+                            .get(&key_clone)
+                            .is_some_and(|b| b.flush_scheduled)
+                    };
+                    if !keep_going {
+                        break;
+                    }
+                }
+            });
+        }
+
+        rx.await.map_err(|_| {
+            DbError::Pool("Create batch worker dropped reply channel".to_string())
+        })?
+    }
+
+    async fn flush_create_batch(&self, key: &CreateBatchKey, batch: Vec<PendingCreate>) {
+        if batch.is_empty() {
+            return;
+        }
+        let resource_name = key.resource_name;
+        let ctx = key.rls_ctx.as_ref().unwrap_or(&TenantContext::SuperAdmin);
+
+        if batch.len() == 1 {
+            let item = batch.into_iter().next().expect("len == 1");
+            let single = self
+                .create_resource_direct_with_ctx(resource_name, &item.resource, ctx)
+                .await;
+            if single.is_ok() {
+                self.create_batcher
+                    .batches_flushed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.create_batcher
+                    .items_batched
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = item.reply.send(single);
+            return;
+        }
+
+        let needs_conflicts = batch
+            .iter()
+            .any(|item| Self::needs_conflict_scan(resource_name, &item.resource));
+        let to_insert: Vec<PendingCreate> = if needs_conflicts {
+            let existing_res = self.read_all_resource(resource_name).await;
+            let mut seen = match existing_res {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let msg = err.to_string();
+                    for item in batch {
+                        let _ = item.reply.send(Err(DbError::Pool(msg.clone())));
+                    }
+                    return;
+                }
+            };
+            let mut accepted = Vec::with_capacity(batch.len());
+            for item in batch {
+                if Self::needs_conflict_scan(resource_name, &item.resource) {
+                    if let Err(conflict) =
+                        Self::check_write_conflict(resource_name, &item.resource, None, &seen)
+                    {
+                        let _ = item.reply.send(Err(conflict));
+                        continue;
+                    }
+                    seen.push(item.resource.clone());
+                }
+                accepted.push(item);
+            }
+            accepted
+        } else {
+            batch
+        };
+
+        if to_insert.is_empty() {
+            return;
+        }
+        if to_insert.len() == 1 {
+            let item = to_insert.into_iter().next().expect("len == 1");
+            let single = self
+                .create_resource_direct_with_ctx(resource_name, &item.resource, ctx)
+                .await;
+            if single.is_ok() {
+                self.create_batcher
+                    .batches_flushed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.create_batcher
+                    .items_batched
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = item.reply.send(single);
+            return;
+        }
+
+        let table = resource_name.table_name();
+        let query = format!(
+            "INSERT INTO {table} (inner_content, external_content, sangh_branch, sangh_branch_slugs) \
+             SELECT u.ic, u.ec, u.sb, \
+             CASE WHEN u.slugs IS NULL THEN NULL ELSE ARRAY(SELECT jsonb_array_elements_text(u.slugs)) END \
+             FROM UNNEST($1::jsonb[], $2::jsonb[], $3::text[], $4::jsonb[]) AS u(ic, ec, sb, slugs) \
+             RETURNING id;"
+        );
+
+        let mut inners: Vec<Option<serde_json::Value>> = Vec::with_capacity(to_insert.len());
+        let mut externals: Vec<Option<serde_json::Value>> = Vec::with_capacity(to_insert.len());
+        let mut branches: Vec<Option<String>> = Vec::with_capacity(to_insert.len());
+        let mut slugs_json: Vec<Option<serde_json::Value>> = Vec::with_capacity(to_insert.len());
+        for item in &to_insert {
+            inners.push(item.resource.inner_content.clone());
+            externals.push(Self::prepare_external_content_for_create(
+                &item.resource.external_content,
+            ));
+            branches.push(extract_sangh_branch_from_resource(&item.resource));
+            let slugs = extract_sangh_branch_slugs(&item.resource);
+            slugs_json.push(if slugs.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Array(
+                    slugs.into_iter().map(serde_json::Value::String).collect(),
+                ))
+            });
+        }
+
+        let conn = match self.acquire_for_ctx(ctx).await {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = err.to_string();
+                for item in to_insert {
+                    let _ = item.reply.send(Err(DbError::Pool(msg.clone())));
+                }
+                return;
+            }
+        };
+
+        let rows_res = conn
+            .client()
+            .query(&query[..], &[&inners, &externals, &branches, &slugs_json])
+            .await;
+        let finish_res = conn.finish(rows_res).await;
+
+        let final_res = match finish_res {
+            Ok(rows) => Ok(rows),
+            Err(err) if err.is_undefined_sangh_branch_slugs_column() => {
+                let legacy_q = format!(
+                    "INSERT INTO {table} (inner_content, external_content, sangh_branch) \
+                     SELECT u.ic, u.ec, u.sb \
+                     FROM UNNEST($1::jsonb[], $2::jsonb[], $3::text[]) AS u(ic, ec, sb) \
+                     RETURNING id;"
+                );
+                match self.acquire_for_ctx(ctx).await {
+                    Ok(fallback_conn) => {
+                        let fallback_rows = fallback_conn
+                            .client()
+                            .query(&legacy_q[..], &[&inners, &externals, &branches])
+                            .await;
+                        fallback_conn.finish(fallback_rows).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+        match final_res {
+            Ok(rows) if rows.len() == to_insert.len() => {
+                self.create_batcher
+                    .batches_flushed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.create_batcher
+                    .items_batched
+                    .fetch_add(to_insert.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                for (item, row) in to_insert.into_iter().zip(rows.into_iter()) {
+                    let _ = item.reply.send(Ok(row.get::<usize, i32>(0)));
+                }
+            }
+            Ok(rows) => {
+                let msg = format!(
+                    "Batched insert row count mismatch for {resource_name:?}: expected {}, got {}",
+                    to_insert.len(),
+                    rows.len()
+                );
+                for item in to_insert {
+                    let _ = item.reply.send(Err(DbError::Pool(msg.clone())));
+                }
+            }
+            Err(err) => {
+                if to_insert.len() == 1 {
+                    let item = to_insert.into_iter().next().expect("len == 1");
+                    let mapped = if err.is_conflict() {
+                        DbError::Conflict(format!("{resource_name:?} conflict: {err}"))
+                    } else {
+                        err
+                    };
+                    let _ = item.reply.send(Err(mapped));
+                } else {
+                    for item in to_insert {
+                        let single = self
+                            .create_resource_direct_with_ctx(resource_name, &item.resource, ctx)
+                            .await;
+                        let _ = item.reply.send(single);
+                    }
+                }
+            }
+        }
     }
 
     pub async fn create_resource_scoped_db(
@@ -2635,5 +3032,46 @@ mod tests {
             assert!(!sql.contains("$3 IS NULL"));
         }
         assert!(upd.contains("WHERE id = $4::int4;"));
+    }
+
+    #[test]
+    fn test_create_batcher_defaults_builders_and_rls_key() {
+        let pool = create_db_pool("postgres://postgres:postgres@127.0.0.1:5432/postgres", Some(4))
+            .expect("valid postgres URI");
+        let db = Database::from_pool(pool, 4);
+        assert_eq!(
+            db.create_batch_window(),
+            std::time::Duration::from_millis(DEFAULT_CREATE_BATCH_WINDOW_MS)
+        );
+        assert_eq!(db.create_batch_window(), std::time::Duration::from_millis(25));
+        assert_eq!(db.create_batch_stats(), (0, 0));
+
+        let custom = db
+            .with_create_batch_window(std::time::Duration::from_millis(40))
+            .with_create_batch_max_size(128);
+        assert_eq!(custom.create_batch_window(), std::time::Duration::from_millis(40));
+        assert_eq!(custom.create_batcher.max_batch_size, 128);
+        let clamped_zero = custom.with_create_batch_max_size(0);
+        assert_eq!(clamped_zero.create_batcher.max_batch_size, 1);
+
+        let k1 = CreateBatchKey {
+            resource_name: ResourceName::VehicleResource,
+            rls_ctx: Some(TenantContext::tenant("Alpha")),
+        };
+        let k2 = CreateBatchKey {
+            resource_name: ResourceName::VehicleResource,
+            rls_ctx: Some(TenantContext::tenant("Beta")),
+        };
+        let k1_dup = CreateBatchKey {
+            resource_name: ResourceName::VehicleResource,
+            rls_ctx: Some(TenantContext::tenant("Alpha")),
+        };
+        let k_none = CreateBatchKey {
+            resource_name: ResourceName::VehicleResource,
+            rls_ctx: None,
+        };
+        assert_eq!(k1, k1_dup);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k_none);
     }
 }

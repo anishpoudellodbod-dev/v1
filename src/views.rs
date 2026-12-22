@@ -1864,6 +1864,142 @@ fn resolve_vehicle_display_number(
     .unwrap_or_else(|| vf.vehicle_number.clone())
 }
 
+fn member_number_assignments_fingerprint(cache: &crate::cache::Cache) -> String {
+    #[inline]
+    fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+    let mut sum: u64 = 0;
+    let mut xor: u64 = 0;
+    for ((tenant_slug, vehicle_key), member_number) in &cache.member_number_assignments {
+        let mut h: u64 = 0xcbf29ce484222325;
+        h = fnv1a_bytes(h, tenant_slug.as_bytes());
+        h = fnv1a_bytes(h, &[0xff]);
+        h = fnv1a_bytes(h, vehicle_key.as_bytes());
+        h = fnv1a_bytes(h, &[0xff]);
+        h = fnv1a_bytes(h, member_number.as_bytes());
+        sum = sum.wrapping_add(h);
+        xor ^= h;
+    }
+    format!(
+        "{}:{sum:016x}:{xor:016x}",
+        cache.member_number_assignments.len()
+    )
+}
+
+fn resolve_receipt_member_number(
+    r: &ProjectedReceipt,
+    cache: &crate::cache::Cache,
+    history_alias: &HistoryAliasView,
+    vehicle_aliases: &narayani_vehicle_history::VehicleAliasMap,
+    latest_plate_index: &VehicleHistoryLatestNumberIndex,
+) -> String {
+    let tenant_slug = primary_sangh_branch(&r.sangh_branch)
+        .map(|b| normalize_tenant_slug(&b))
+        .unwrap_or_else(|| normalize_tenant_slug(&r.sangh_branch));
+    if tenant_slug.is_empty() {
+        return String::new();
+    }
+
+    let current_plate = latest_plate_index
+        .resolve_latest_vehicle_number(
+            None,
+            (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
+            (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
+        )
+        .unwrap_or("");
+
+    let mut plates_buf: Vec<&str> = Vec::with_capacity(2 + r.extra_plates_norm.len());
+    if !r.vehicle_number.is_empty() {
+        plates_buf.push(r.vehicle_number.as_str());
+    }
+    if !current_plate.is_empty() && current_plate != r.vehicle_number {
+        plates_buf.push(current_plate);
+    }
+    for ep in &r.extra_plates_norm {
+        if !ep.is_empty() && !plates_buf.contains(&ep.as_str()) {
+            plates_buf.push(ep.as_str());
+        }
+    }
+
+    let mut candidate_keys = history_alias.candidate_keys(
+        None,
+        (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
+        &plates_buf,
+    );
+
+    let mut push_unique = |k: String| {
+        if !candidate_keys.contains(&k) {
+            candidate_keys.push(k);
+        }
+    };
+
+    if !r.vehicle_uid.is_empty() {
+        push_unique(format!("vhist:{}", r.vehicle_uid));
+    }
+    for evid in &r.extra_vehicle_ids {
+        let trimmed = evid.trim();
+        if !trimmed.is_empty() {
+            push_unique(format!("vid:{trimmed}"));
+            for ek in history_alias.candidate_keys(None, Some(trimmed), &[]) {
+                push_unique(ek);
+            }
+        }
+    }
+    for ep in &r.extra_plates_norm {
+        let trimmed = ep.trim();
+        if !trimmed.is_empty() {
+            push_unique(format!("plate:{trimmed}"));
+        }
+    }
+    for pl in &plates_buf {
+        if let Some(norm) = normalize_vehicle_number(pl) {
+            push_unique(format!("plate:{norm}"));
+        }
+    }
+    if let Some(alias_res) = vehicle_aliases.resolve(
+        (!r.vehicle_id.is_empty()).then_some(r.vehicle_id.as_str()),
+        (!r.vehicle_number.is_empty()).then_some(r.vehicle_number.as_str()),
+    ) {
+        let mut target_plates: Vec<&str> =
+            Vec::with_capacity(1 + alias_res.target.previous_vehicle_numbers.len());
+        if !alias_res.target.vehicle_number.is_empty() {
+            target_plates.push(alias_res.target.vehicle_number.as_str());
+        }
+        for pp in &alias_res.target.previous_vehicle_numbers {
+            if !pp.is_empty() {
+                target_plates.push(pp.as_str());
+            }
+        }
+        for tk in history_alias.candidate_keys(
+            alias_res.target.db_id.filter(|id| *id > 0),
+            (!alias_res.target.vehicle_id.is_empty())
+                .then_some(alias_res.target.vehicle_id.as_str()),
+            &target_plates,
+        ) {
+            push_unique(tk);
+        }
+        for pl in &target_plates {
+            if let Some(norm) = normalize_vehicle_number(pl) {
+                push_unique(format!("plate:{norm}"));
+            }
+        }
+    }
+
+    if candidate_keys.is_empty() {
+        return String::new();
+    }
+
+    cache
+        .resolve_member_number_for_candidates(&tenant_slug, &candidate_keys)
+        .map(|(_, m)| m)
+        .unwrap_or_default()
+}
+
 pub async fn bills_list_handler(
     req: HttpRequest,
     query: web::Query<BillsListQuery>,
@@ -1880,11 +2016,14 @@ pub async fn bills_list_handler(
             ResourceName::BranchResource,
             ResourceName::BillingRuleResource,
             ResourceName::SettingResource,
+            ResourceName::VehicleResource,
+            ResourceName::MemberResource,
             ResourceName::VehicleHistoryResource,
         ],
     )
     .await;
     ensure_reports_fresh_if_needed(&s_data).await;
+    ensure_all_billed_member_numbers_assigned(&s_data).await;
 
     let q = query.into_inner();
     let claims_opt = req.extensions().get::<Claims>().cloned();
@@ -1960,12 +2099,16 @@ pub async fn bills_list_handler(
             ResourceName::BranchResource,
             ResourceName::BillingRuleResource,
             ResourceName::SettingResource,
+            ResourceName::VehicleResource,
+            ResourceName::MemberResource,
             ResourceName::VehicleHistoryResource,
             ResourceName::PermissionResource,
         ]);
+        let assign_fp = member_number_assignments_fingerprint(&cache);
         let etag = make_etag(&[
-            "bills/list/v6",
+            "bills/list/v7",
             &ver_fp,
+            &assign_fp,
             &cache.user_version().to_string(),
             &format!("{tenant_ctx:?}"),
             caller.assigned_branch_name.as_deref().unwrap_or(""),
@@ -2042,6 +2185,7 @@ pub async fn bills_list_handler(
     let latest_plate_index = derived.history_latest_for_tenant(tenant_ctx.sangh_branch());
     let vri = &derived.vehicle_read_index;
     let hist_search_idx = derived.history_search_for_tenant(&tenant_ctx);
+    let history_alias = get_history_alias_view(&cache);
 
     let search_raw_owned = q
         .search
@@ -2180,7 +2324,14 @@ pub async fn bills_list_handler(
         None,
     );
 
-    let mut matched: Vec<(&ProjectedReceipt, String)> = Vec::new();
+    let sort_desc = !q
+        .sort_dir
+        .as_deref()
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("asc"));
+    let sort_by = q.sort_by.as_deref().unwrap_or("paymentDate").trim();
+    let sort_by_member_number = sort_by.eq_ignore_ascii_case("memberNumber");
+
+    let mut matched: Vec<(&ProjectedReceipt, String, Option<String>)> = Vec::new();
     let candidates_iter: Box<dyn Iterator<Item = &Arc<ProjectedReceipt>>> = match &candidate_set {
         Some(ids) => Box::new(
             ids.iter()
@@ -2246,6 +2397,7 @@ pub async fn bills_list_handler(
         if !dr.matches_receipt(r, basis, false) {
             continue;
         }
+        let mut resolved_member_number: Option<String> = None;
         if let Some(ref sl) = search_lower {
             let latest_plate = latest_plate_index
                 .resolve_latest_vehicle_number(
@@ -2290,19 +2442,37 @@ pub async fn bills_list_handler(
                 });
             }
             if !hit {
+                let mn = resolve_receipt_member_number(
+                    r.as_ref(),
+                    &cache,
+                    &history_alias,
+                    &derived.vehicle_aliases,
+                    latest_plate_index,
+                );
+                if mn.to_ascii_lowercase().contains(sl) {
+                    hit = true;
+                }
+                resolved_member_number = Some(mn);
+            }
+            if !hit {
                 continue;
             }
         }
 
-        matched.push((r.as_ref(), r.vehicle_number.clone()));
+        if sort_by_member_number && resolved_member_number.is_none() {
+            resolved_member_number = Some(resolve_receipt_member_number(
+                r.as_ref(),
+                &cache,
+                &history_alias,
+                &derived.vehicle_aliases,
+                latest_plate_index,
+            ));
+        }
+
+        matched.push((r.as_ref(), r.vehicle_number.clone(), resolved_member_number));
     }
 
-    let sort_desc = !q
-        .sort_dir
-        .as_deref()
-        .is_some_and(|d| d.trim().eq_ignore_ascii_case("asc"));
-    let sort_by = q.sort_by.as_deref().unwrap_or("paymentDate").trim();
-    matched.sort_by(|(a, a_vnum), (b, b_vnum)| {
+    matched.sort_by(|(a, a_vnum, a_mnum), (b, b_vnum, b_mnum)| {
         let ord = match sort_by {
             s if s.eq_ignore_ascii_case("receiptNumber") => a
                 .receipt_number
@@ -2315,6 +2485,11 @@ pub async fn bills_list_handler(
                 .then_with(|| a.receipt_id.cmp(&b.receipt_id)),
             s if s.eq_ignore_ascii_case("vehicleNumber") => a_vnum
                 .cmp(b_vnum)
+                .then_with(|| a.receipt_id.cmp(&b.receipt_id)),
+            s if s.eq_ignore_ascii_case("memberNumber") => a_mnum
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b_mnum.as_deref().unwrap_or(""))
                 .then_with(|| a.receipt_id.cmp(&b.receipt_id)),
             s if s.eq_ignore_ascii_case("customer") || s.eq_ignore_ascii_case("customerName") => a
                 .customer_name
@@ -2337,7 +2512,16 @@ pub async fn bills_list_handler(
     let (page_slice, pagination) = paginate(&matched, page, page_size, 100);
     let rows: Vec<Value> = page_slice
         .into_iter()
-        .map(|(r, display_vehicle_number)| {
+        .map(|(r, display_vehicle_number, member_number_opt)| {
+            let member_number = member_number_opt.clone().unwrap_or_else(|| {
+                resolve_receipt_member_number(
+                    r,
+                    &cache,
+                    &history_alias,
+                    &derived.vehicle_aliases,
+                    latest_plate_index,
+                )
+            });
             let raw_bill = cache.read_ref(ResourceName::BillResource, r.receipt_id);
             let printed_copy_count = printed_copy_count_for_bill(raw_bill);
             let user_name = if !r.created_by_name.is_empty() {
@@ -2399,7 +2583,7 @@ pub async fn bills_list_handler(
                 "id": r.receipt_id.to_string(),
                 "receiptNumber": r.receipt_number,
                 "billingType": r.billing_type,
-                "vehicleId": r.vehicle_id,
+                "memberNumber": member_number,
                 "vehicleUid": r.vehicle_uid,
                 "vehicleNumber": display_vehicle_number,
                 "currentVehicleNumber": current_plate,
@@ -15714,5 +15898,456 @@ mod tests {
         assert_eq!(bl_b.status(), StatusCode::OK);
         let bl_b_json: Value = actix_test::read_body_json(bl_b).await;
         assert_eq!(bl_b_json["rows"].as_array().unwrap().len(), 0);
+    }
+
+    #[actix_web::test]
+    async fn test_bills_list_member_number_search_sort_history_and_etag() {
+        use crate::access::test_helpers::MockDbState;
+
+        let mut db_state = MockDbState::default();
+        db_state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "schemaVersion": 1,
+                    "sanghBranch": "Sangh Alpha",
+                    "sanghCode": "ALP",
+                    "branchName": "Sangh Alpha"
+                })),
+                external_content: None,
+                sangh_branch: Some("Sangh Alpha".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({
+                    "id": "10",
+                    "code": "BR1",
+                    "name": "Alpha BR1",
+                    "BranchCode": "BR1",
+                    "status": "ACTIVE",
+                    "billingEntityIds": [1],
+                    "sanghBranch": "Sangh Alpha"
+                })),
+                external_content: None,
+                sangh_branch: Some("Sangh Alpha".into()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(11),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(json!({
+                    "id": "11",
+                    "code": "BR2",
+                    "name": "Alpha BR2",
+                    "BranchCode": "BR2",
+                    "status": "ACTIVE",
+                    "billingEntityIds": [1],
+                    "sanghBranch": "Sangh Alpha"
+                })),
+                external_content: None,
+                sangh_branch: Some("Sangh Alpha".into()),
+            },
+        );
+        for (db_id, vid, plate, owner) in [
+            (1001, "VA-1", "NA-1-KA-1001", "Alpha Owner 1"),
+            (1002, "VA-2", "NA-1-KA-1002", "Alpha Owner 2"),
+            (1003, "VA-3", "NA-1-KA-1003", "Alpha Owner 3"),
+        ] {
+            db_state.seed(
+                ResourceName::VehicleResource,
+                DatabaseResource {
+                    id: Some(db_id),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": vid,
+                        "VehicleNumber": plate,
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Sangh Alpha",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": owner, "Phone": "9800001001", "SanghBranch": "Sangh Alpha" }]
+                    })),
+                    external_content: Some(json!({ "createdTime": "2026-08-01T00:00:00Z" })),
+                    sangh_branch: Some("Sangh Alpha".into()),
+                },
+            );
+        }
+        // Bill 2001 (earlier, BR1 -> ALP-BR1-1), Bill 2002 (later, BR1 -> ALP-BR1-2), Bill 2003 (BR2 -> ALP-BR2-1)
+        for (bill_id, rec_no, b_id, b_name, b_code, b_date, vid, plate, owner) in [
+            (2001, "REC-2001", "10", "Alpha BR1", "BR1", "2026-08-05", "VA-1", "NA-1-KA-1001", "Alpha Owner 1"),
+            (2002, "REC-2002", "10", "Alpha BR1", "BR1", "2026-08-10", "VA-2", "NA-1-KA-1002", "Alpha Owner 2"),
+            (2003, "REC-2003", "11", "Alpha BR2", "BR2", "2026-08-12", "VA-3", "NA-1-KA-1003", "Alpha Owner 3"),
+        ] {
+            db_state.seed(
+                ResourceName::BillResource,
+                DatabaseResource {
+                    id: Some(bill_id),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(json!({
+                        "receiptNumber": rec_no,
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "paymentMethod": "नगद",
+                        "billingDate": b_date,
+                        "paidAt": format!("{b_date}T10:00:00Z"),
+                        "periodStart": b_date,
+                        "periodEnd": "2027-07-15",
+                        "total": 1000.0,
+                        "customerName": owner,
+                        "branch": { "id": b_id, "name": b_name, "BranchCode": b_code },
+                        "vehicle": { "id": vid, "vehicleNumber": plate, "vehicleType": "Truck" },
+                        "items": [{ "feeHeadId": "1", "title": "Membership", "amount": 1000.0 }],
+                        "sanghBranch": "Sangh Alpha"
+                    })),
+                    external_content: Some(json!({ "createdTime": format!("{b_date}T10:00:00Z") })),
+                    sangh_branch: Some("Sangh Alpha".into()),
+                },
+            );
+        }
+        // GENERAL bill without any vehicle -> memberNumber must be ""
+        db_state.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(2004),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "GEN-2004",
+                    "billingType": "GENERAL",
+                    "fiscalYear": "2083/84",
+                    "status": "PAID",
+                    "paymentMethod": "नगद",
+                    "billingDate": "2026-08-15",
+                    "paidAt": "2026-08-15T10:00:00Z",
+                    "periodStart": "2026-08-15",
+                    "periodEnd": "2026-08-15",
+                    "total": 250.0,
+                    "customerName": "Walk-In Customer",
+                    "branch": { "id": "10", "name": "Alpha BR1", "BranchCode": "BR1" },
+                    "items": [{ "feeHeadId": "9", "title": "Misc Fee", "amount": 250.0 }],
+                    "sanghBranch": "Sangh Alpha"
+                })),
+                external_content: Some(json!({ "createdTime": "2026-08-15T10:00:00Z" })),
+                sangh_branch: Some("Sangh Alpha".into()),
+            },
+        );
+
+        let (s_data, _db_guard) =
+            crate::access::test_helpers::create_mock_server_data_with_state(db_state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/v1/bills")
+                        .wrap(AuthMiddleware::with_roles(&[Roles::SuperAdmin, Roles::Admin]))
+                        .route("/list", web::get().to(bills_list_handler))
+                        .route("/create", web::post().to(crate::billing_actions::create_bill)),
+                )
+                .service(
+                    web::scope("/api/v1/members")
+                        .wrap(AuthMiddleware::with_roles(&[Roles::SuperAdmin, Roles::Admin]))
+                        .configure(crate::members::configure_routes),
+                )
+                .service(
+                    web::scope("/api/v1/update")
+                        .wrap(AuthMiddleware::with_roles(&[Roles::SuperAdmin, Roles::Admin]))
+                        .route("/{resource_name}/{id}", web::put().to(crate::actions::update)),
+                ),
+        )
+        .await;
+
+        let super_tok = crate::auth::create_jwt_with_tenant_context(
+            "super@narayani.test",
+            &Roles::SuperAdmin,
+            Some(99),
+            Some("SuperAdmin".to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 1. Call bills/list FIRST (before members/list) -> backfill runs, memberNumber present, vehicleId absent
+        let r_bills = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/list?fiscalYear=2083/84&sanghBranch=Sangh%20Alpha&pageSize=20")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_bills.status(), StatusCode::OK);
+        let etag_v1 = r_bills
+            .headers()
+            .get(actix_web::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let b_bills: Value = actix_test::read_body_json(r_bills).await;
+        let bill_rows = b_bills["rows"].as_array().unwrap();
+        assert_eq!(bill_rows.len(), 4);
+        for row in bill_rows {
+            assert!(
+                row.get("vehicleId").is_none(),
+                "bills/list row must NOT contain vehicleId: {row}"
+            );
+            assert!(
+                row.get("memberNumber").is_some(),
+                "bills/list row must contain memberNumber: {row}"
+            );
+        }
+
+        // Cross-check with members/list
+        let r_mem = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/members/list?tab=all&fiscalYear=2083/84&sanghBranch=Sangh%20Alpha")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_mem.status(), StatusCode::OK);
+        let b_mem: Value = actix_test::read_body_json(r_mem).await;
+        let mem_rows = b_mem["rows"].as_array().unwrap();
+        let mem_num_for_vid = |vid: &str| {
+            mem_rows
+                .iter()
+                .find(|r| r["vehicleId"] == vid)
+                .unwrap()["memberNumber"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let bill_row_by_rec = |rec: &str| {
+            bill_rows
+                .iter()
+                .find(|r| r["receiptNumber"] == rec)
+                .unwrap()
+        };
+        assert_eq!(bill_row_by_rec("REC-2001")["memberNumber"], mem_num_for_vid("VA-1"));
+        assert_eq!(bill_row_by_rec("REC-2002")["memberNumber"], mem_num_for_vid("VA-2"));
+        assert_eq!(bill_row_by_rec("REC-2003")["memberNumber"], mem_num_for_vid("VA-3"));
+        assert_eq!(bill_row_by_rec("REC-2001")["memberNumber"], "ALP-BR1-1");
+        assert_eq!(bill_row_by_rec("REC-2002")["memberNumber"], "ALP-BR1-2");
+        assert_eq!(bill_row_by_rec("REC-2003")["memberNumber"], "ALP-BR2-1");
+        // GENERAL bill with no vehicle returns empty string
+        assert_eq!(bill_row_by_rec("GEN-2004")["memberNumber"], "");
+
+        // 2. search=<memberNumber> (exact + case-insensitive)
+        for (q, expected_rec) in [("ALP-BR1-2", "REC-2002"), ("alp-br2-1", "REC-2003")] {
+            let r_s = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri(&format!(
+                        "/api/v1/bills/list?fiscalYear=2083/84&sanghBranch=Sangh%20Alpha&search={q}"
+                    ))
+                    .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(r_s.status(), StatusCode::OK);
+            let b_s: Value = actix_test::read_body_json(r_s).await;
+            let s_rows = b_s["rows"].as_array().unwrap();
+            assert_eq!(s_rows.len(), 1, "expected 1 row for search={q}");
+            assert_eq!(s_rows[0]["receiptNumber"], expected_rec);
+            assert!(s_rows[0].get("vehicleId").is_none());
+        }
+
+        // 3. sortBy=memberNumber asc & desc (case-insensitive sortBy)
+        let r_asc = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/list?fiscalYear=2083/84&sanghBranch=Sangh%20Alpha&sortBy=memberNumber&sortDir=asc")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_asc.status(), StatusCode::OK);
+        let b_asc: Value = actix_test::read_body_json(r_asc).await;
+        let asc_nums: Vec<&str> = b_asc["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["memberNumber"].as_str().unwrap())
+            .collect();
+        assert_eq!(asc_nums, vec!["", "ALP-BR1-1", "ALP-BR1-2", "ALP-BR2-1"]);
+
+        let r_desc = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/list?fiscalYear=2083/84&sanghBranch=Sangh%20Alpha&sortBy=membernumber&sortDir=desc")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_desc.status(), StatusCode::OK);
+        let b_desc: Value = actix_test::read_body_json(r_desc).await;
+        let desc_nums: Vec<&str> = b_desc["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["memberNumber"].as_str().unwrap())
+            .collect();
+        assert_eq!(desc_nums, vec!["ALP-BR2-1", "ALP-BR1-2", "ALP-BR1-1", ""]);
+
+        // 4. ETag returns 304 when unchanged
+        let r_304 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/list?fiscalYear=2083/84&sanghBranch=Sangh%20Alpha&pageSize=20")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .insert_header((actix_web::http::header::IF_NONE_MATCH, etag_v1.clone()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 5. ETag invalidates when an existing memberNumber value changes in-place (same map len)
+        let original_entry = {
+            let mut cache = s_data.cache.write().await;
+            let key = cache
+                .member_number_assignments
+                .iter()
+                .find(|(_, v)| v.as_str() == "ALP-BR1-1")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .expect("expected ALP-BR1-1 assignment");
+            cache
+                .member_number_assignments
+                .insert(key.0.clone(), "ALP-BR1-99".to_string());
+            key
+        };
+        let r_after_change = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/list?fiscalYear=2083/84&sanghBranch=Sangh%20Alpha&pageSize=20")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .insert_header((actix_web::http::header::IF_NONE_MATCH, etag_v1.clone()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_after_change.status(), StatusCode::OK);
+        let etag_v2 = r_after_change
+            .headers()
+            .get(actix_web::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(etag_v1, etag_v2);
+        let b_after_change: Value = actix_test::read_body_json(r_after_change).await;
+        let rec_2001_changed = b_after_change["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["receiptNumber"] == "REC-2001")
+            .unwrap();
+        assert_eq!(rec_2001_changed["memberNumber"], "ALP-BR1-99");
+
+        // Restore original assignment before testing plate/ID change
+        {
+            let mut cache = s_data.cache.write().await;
+            cache
+                .member_number_assignments
+                .insert(original_entry.0, original_entry.1);
+        }
+
+        // 6. Vehicle plate + ID change keeps the same permanent memberNumber in bills/list
+        let r_upd_v = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::put()
+                .uri("/api/v1/update/VehicleResource/1001")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .set_json(json!({
+                    "inner_content": {
+                        "VehicleId": "VA-1-NEW",
+                        "VehicleNumber": "Province-4-01-KHA-9001",
+                        "VehicleType": "Truck",
+                        "sanghBranch": "Sangh Alpha",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": "Alpha Owner 1", "Phone": "9800001001", "SanghBranch": "Sangh Alpha" }]
+                    },
+                    "sangh_branch": "Sangh Alpha",
+                    "external_content": { "createdTime": "2026-09-01T00:00:00Z" }
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_upd_v.status(), StatusCode::OK);
+
+        // ETag must also have invalidated after VehicleResource/VehicleHistoryResource update
+        let r_after_hist = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/list?fiscalYear=2083/84&sanghBranch=Sangh%20Alpha&pageSize=20")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .insert_header((actix_web::http::header::IF_NONE_MATCH, etag_v2.clone()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_after_hist.status(), StatusCode::OK);
+        let etag_v3 = r_after_hist
+            .headers()
+            .get(actix_web::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(etag_v2, etag_v3);
+
+        // Re-bill VA-1 under NEW plate & ID at BR2 -> must STILL keep "ALP-BR1-1"
+        let r_rebill = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .set_json(json!({
+                    "inner_content": {
+                        "billingType": "MEMBERSHIP",
+                        "fiscalYear": "2083/84",
+                        "status": "PAID",
+                        "billingDate": "2026-09-05",
+                        "periodStart": "2026-09-05",
+                        "periodEnd": "2027-07-15",
+                        "total": 1200.0,
+                        "customerName": "Alpha Owner 1",
+                        "branch": { "id": "11" },
+                        "vehicle": { "id": "VA-1-NEW", "vehicleNumber": "Province-4-01-KHA-9001" },
+                        "items": [{ "feeHeadId": "1", "title": "Membership", "amount": 1200.0 }],
+                        "sanghBranch": "Sangh Alpha"
+                    }
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_rebill.status(), StatusCode::CREATED);
+
+        let r_search_old_mem = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/v1/bills/list?fiscalYear=2083/84&sanghBranch=Sangh%20Alpha&search=ALP-BR1-1")
+                .insert_header(("Authorization", format!("Bearer {super_tok}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_search_old_mem.status(), StatusCode::OK);
+        let b_old_mem: Value = actix_test::read_body_json(r_search_old_mem).await;
+        let old_mem_rows = b_old_mem["rows"].as_array().unwrap();
+        assert_eq!(old_mem_rows.len(), 2, "both old and new bill should share ALP-BR1-1");
+        for row in old_mem_rows {
+            assert_eq!(row["memberNumber"], "ALP-BR1-1");
+            assert!(row.get("vehicleId").is_none());
+        }
     }
 }

@@ -20,6 +20,15 @@ pub fn shared_http_client() -> &'static Client {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LodbodPaymentLineItem {
+    pub fee_id: String,
+    pub fee_title: String,
+    pub billing_period: String,
+    pub amount: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LodbodPaymentUpdatePayload {
     #[serde(rename = "eventId")]
     pub event_id: String,
@@ -53,12 +62,16 @@ pub struct LodbodPaymentUpdatePayload {
     pub payment_date: String,
     #[serde(rename = "receiptNumber")]
     pub receipt_number: String,
+    #[serde(rename = "receiptUrl", default)]
+    pub receipt_url: Option<String>,
     #[serde(rename = "dueDate")]
     pub due_date: Option<String>,
     #[serde(rename = "lodbodPaymentReferenceId")]
     pub lodbod_payment_reference_id: Option<String>,
-    #[serde(rename = "esewaTransactionId")]
-    pub esewa_transaction_id: Option<String>,
+    #[serde(rename = "transactionId", alias = "esewaTransactionId", default)]
+    pub transaction_id: Option<String>,
+    #[serde(rename = "items", default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<LodbodPaymentLineItem>,
 }
 
 pub fn build_lodbod_webhook_url(base_url: &str) -> Option<String> {
@@ -240,9 +253,11 @@ mod tests {
             payment_method: "CASH".to_string(),
             payment_date: "2026-10-28".to_string(),
             receipt_number: "MAIN.215".to_string(),
+            receipt_url: None,
             due_date: Some("2026-10-31".to_string()),
             lodbod_payment_reference_id: None,
-            esewa_transaction_id: None,
+            transaction_id: None,
+            items: Vec::new(),
         }
     }
 
@@ -277,13 +292,55 @@ mod tests {
         p.due_date = None;
         let val = serde_json::to_value(&p).unwrap();
         let obj = val.as_object().unwrap();
-        assert_eq!(obj.len(), 20);
+        assert_eq!(obj.len(), 21);
         assert_eq!(val["sthaniyaBranch"], "lodbod");
         assert!(obj.get("organizationCode").is_none());
+        assert_eq!(val["receiptUrl"], serde_json::Value::Null);
         assert_eq!(val["dueDate"], serde_json::Value::Null);
         assert_eq!(val["lodbodPaymentReferenceId"], serde_json::Value::Null);
-        assert_eq!(val["esewaTransactionId"], serde_json::Value::Null);
+        assert_eq!(val["transactionId"], serde_json::Value::Null);
+        assert!(obj.get("esewaTransactionId").is_none());
+        assert!(obj.get("items").is_none());
         assert_eq!(val["fiscalYear"], "2082/2083");
+
+        // Legacy alias deserialization + populated items + receiptUrl
+        let legacy_json = serde_json::json!({
+            "eventId": "EVT-LEGACY",
+            "eventType": "BILLING_PAYMENT_RECORDED",
+            "occurredAt": "2026-10-28T11:45:00+05:45",
+            "sthaniyaBranch": "lodbod",
+            "vehicleId": "35997",
+            "vehicleNumber": "Ga Pra-23-45-GA-3320",
+            "billingId": "BILL-176",
+            "feeId": "FEE-01,FEE-02",
+            "feeTitle": "Sadahitkosh Sulka, Membership Renewal",
+            "fiscalYear": "2083/2084",
+            "billingPeriod": "2083-04, 2083/2084",
+            "amount": "2500.00",
+            "currency": "NPR",
+            "paymentStatus": "PAID",
+            "paymentMethod": "अनलाइन",
+            "paymentDate": "2026-10-28",
+            "receiptNumber": "ONL-0001",
+            "dueDate": null,
+            "lodbodPaymentReferenceId": "LB-1",
+            "esewaTransactionId": "ESW-LEGACY-99",
+            "items": [
+                { "feeId": "FEE-01", "feeTitle": "Sadahitkosh Sulka", "billingPeriod": "2083-04", "amount": "2000.00" },
+                { "feeId": "FEE-02", "feeTitle": "Membership Renewal", "billingPeriod": "2083/2084", "amount": "500.00" }
+            ]
+        });
+        let parsed: LodbodPaymentUpdatePayload = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.transaction_id.as_deref(), Some("ESW-LEGACY-99"));
+        assert_eq!(parsed.receipt_url, None);
+        assert_eq!(parsed.items.len(), 2);
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(reserialized["transactionId"], "ESW-LEGACY-99");
+        assert!(reserialized.get("esewaTransactionId").is_none());
+        assert_eq!(reserialized["receiptUrl"], serde_json::Value::Null);
+        assert_eq!(reserialized["items"].as_array().unwrap().len(), 2);
+        assert_eq!(reserialized["items"][0]["feeId"], "FEE-01");
+        assert_eq!(reserialized["items"][1]["billingPeriod"], "2083/2084");
     }
 
     #[tokio::test]

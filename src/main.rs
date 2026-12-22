@@ -573,7 +573,8 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         serde_json::json!({
             "body": {
                 "lodbodPaymentReferenceId": ctx.payment_ref,
-                "esewaTransactionId": "ESEWA-11021",
+                "paymentMethod": "esewa",
+                "transactionId": "ESEWA-11021",
                 "paymentVerifiedBy": "LODBOD",
                 "paymentVerifiedAt": "2026-10-28T11:30:00+05:45",
                 "vehicleId": ctx.vehicle_id,
@@ -1192,6 +1193,30 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         "Bearer JWT (SuperAdmin)",
         serde_json::json!({}),
         serde_json::json!({ "tenantBranches": { "totalTenants": 0, "tenants": [] }, "users": {}, "integrations": {}, "activity": {} }),
+    );
+    push_route(
+        &mut routes,
+        "POST",
+        "/api/v1/platform/tenants/logo",
+        "Bearer JWT (SuperAdmin)",
+        serde_json::json!({
+            "contentType": "multipart/form-data (or raw image/* with ?sanghBranch=...)",
+            "fields": {
+                "sanghBranch": ctx.branch,
+                "file": "<PNG/JPEG/GIF/WEBP binary>"
+            }
+        }),
+        serde_json::json!({
+            "success": true,
+            "sanghBranch": ctx.branch,
+            "logoUrl": "/files/1734840000000-1-logo.png",
+            "relativeUrl": "/files/1734840000000-1-logo.png",
+            "storedName": "1734840000000-1-logo.png",
+            "contentType": "image/png",
+            "sizeBytes": 1234,
+            "settingId": 1,
+            "pdfTemplateSynced": false
+        }),
     );
     push_route(
         &mut routes,
@@ -3357,6 +3382,10 @@ async fn main() -> std::io::Result<()> {
                     .route(
                         "/tenants/admin",
                         web::post().to(tenant_setup::create_tenant_admin_handler),
+                    )
+                    .route(
+                        "/tenants/logo",
+                        web::post().to(file_upload::upload_sangh_logo_handler),
                     ),
             )
             .service(

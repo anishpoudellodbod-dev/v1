@@ -2,7 +2,8 @@ use chrono::{Datelike, NaiveDate};
 use narayani_core::resource::{DatabaseResource, ResourceName};
 use narayani_date::{Date, DateParams};
 pub use narayani_integrations::lodbod::{
-    LodbodPaymentUpdatePayload, LODBOD_EVENT_PAYMENT_CHANGED, LODBOD_EVENT_PAYMENT_RECORDED,
+    LodbodPaymentLineItem, LodbodPaymentUpdatePayload, LODBOD_EVENT_PAYMENT_CHANGED,
+    LODBOD_EVENT_PAYMENT_RECORDED,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,8 +56,8 @@ pub struct BillResource {
     pub receipt_url: Option<String>,
     #[serde(rename = "lodbodPaymentReferenceId")]
     pub lodbod_payment_reference_id: Option<String>,
-    #[serde(rename = "esewaTransactionId")]
-    pub esewa_transaction_id: Option<String>,
+    #[serde(rename = "transactionId", alias = "esewaTransactionId", default)]
+    pub transaction_id: Option<String>,
     #[serde(rename = "sanghBranch", alias = "SanghBranch", default, skip_serializing_if = "Option::is_none")]
     pub sangh_branch: Option<String>,
     pub status: Option<String>,
@@ -211,10 +212,14 @@ pub struct PaymentHistoryItem {
     pub payment_date: String,
     #[serde(rename = "receiptNumber")]
     pub receipt_number: String,
+    #[serde(rename = "receiptUrl", default)]
+    pub receipt_url: Option<String>,
     #[serde(rename = "dueDate", skip_serializing_if = "Option::is_none")]
     pub due_date: Option<String>,
     #[serde(rename = "lodbodPaymentReferenceId")]
     pub lodbod_payment_reference_id: Option<String>,
+    #[serde(rename = "items", default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<LodbodPaymentLineItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +230,8 @@ pub struct VehicleBillingDetails {
     pub vehicle_number: String,
     #[serde(rename = "sthaniyaBranch", default, skip_serializing_if = "Option::is_none")]
     pub sthaniya_branch: Option<String>,
+    #[serde(rename = "logoUrl", default)]
+    pub logo_url: Option<String>,
     #[serde(rename = "vehicleStatus")]
     pub vehicle_status: String,
     pub owners: Option<OwnersResolution>,
@@ -330,6 +337,62 @@ where
     }
 }
 
+pub fn resolve_public_asset_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_http = trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if is_http {
+        return trimmed.to_string();
+    }
+    let relative = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    if let Ok(base) = std::env::var("PUBLIC_BASE_URL") {
+        let base_trimmed = base.trim().trim_end_matches('/');
+        if !base_trimmed.is_empty() {
+            return format!("{base_trimmed}{relative}");
+        }
+    }
+    relative
+}
+
+pub fn extract_bill_transaction_id(inner: &Value) -> Option<String> {
+    for key in ["transactionId", "esewaTransactionId"] {
+        if let Some(s) = inner
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+pub fn parse_lodbod_payment_gateway(raw: Option<&str>) -> Result<&'static str, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok("esewa");
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "connectips" => Ok("connectips"),
+        "esewa" => Ok("esewa"),
+        "nepalpay" => Ok("nepalpay"),
+        _ => Err(format!(
+            "Invalid paymentMethod '{trimmed}'. Allowed values are: connectips, esewa, nepalpay"
+        )),
+    }
+}
+
 pub fn resolve_lodbod_payment_method(raw: Option<&str>) -> String {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -342,15 +405,15 @@ pub struct SubmitVehiclePaymentRequest {
     #[serde(rename = "lodbodPaymentReferenceId")]
     pub lodbod_payment_reference_id: String,
     #[serde(
-        rename = "esewaTransactionId",
-        alias = "transactionId",
+        rename = "transactionId",
+        alias = "esewaTransactionId",
         alias = "paymentTransactionId",
         alias = "gatewayTransactionId",
         alias = "connectIpsTransactionId",
         default,
         deserialize_with = "deserialize_string_or_null_default"
     )]
-    pub esewa_transaction_id: String,
+    pub transaction_id: String,
     #[serde(rename = "paymentVerifiedBy")]
     pub payment_verified_by: String,
     #[serde(rename = "paymentVerifiedAt")]
@@ -391,8 +454,8 @@ pub struct SubmitVehiclePaymentRequest {
 pub struct VehiclePaymentResult {
     #[serde(rename = "lodbodPaymentReferenceId")]
     pub lodbod_payment_reference_id: String,
-    #[serde(rename = "esewaTransactionId")]
-    pub esewa_transaction_id: String,
+    #[serde(rename = "transactionId", alias = "esewaTransactionId")]
+    pub transaction_id: String,
     #[serde(rename = "vehicleId")]
     pub vehicle_id: String,
     pub status: String,
@@ -432,8 +495,8 @@ pub struct PaymentStatusVehicleItem {
 pub struct PaymentStatusResponseData {
     #[serde(rename = "lodbodPaymentReferenceId")]
     pub lodbod_payment_reference_id: String,
-    #[serde(rename = "esewaTransactionId")]
-    pub esewa_transaction_id: String,
+    #[serde(rename = "transactionId", alias = "esewaTransactionId")]
+    pub transaction_id: String,
     #[serde(rename = "overallStatus")]
     pub overall_status: String,
     pub vehicles: Vec<PaymentStatusVehicleItem>,
@@ -2046,12 +2109,33 @@ where
                     .map(normalize_bill_date)
                     .filter(|s| !s.is_empty())
             });
+        let bill_receipt_url = inner
+            .get("receiptUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(resolve_public_asset_url);
 
         if let Some(items) = inner.get("items").and_then(Value::as_array) {
             if !items.is_empty() {
                 let bill_has_specific_monthly =
                     fee_cfg.bill_has_specific_monthly_item(items, billing_rules);
-                history.reserve(items.len());
+                let item_expanded_fy =
+                    if narayani_date::parse_fiscal_year_start(&fiscal_year_display).is_some() {
+                        format_expanded_fiscal_year(&fiscal_year_display)
+                    } else {
+                        fiscal_year_display.clone()
+                    };
+
+                let mut bill_fee_ids: Vec<String> = Vec::new();
+                let mut bill_fee_titles: Vec<String> = Vec::new();
+                let mut bill_bs_months: BTreeSet<BsMonth> = BTreeSet::new();
+                let mut bill_extra_periods: Vec<String> = Vec::new();
+                let mut bill_line_items: Vec<LodbodPaymentLineItem> =
+                    if items.len() > 1 { Vec::with_capacity(items.len()) } else { Vec::new() };
+                let mut items_sum_cents: i64 = 0;
+                let mut latest_month_end_ad: Option<NaiveDate> = None;
+
                 for (idx, item) in items.iter().enumerate() {
                     let fee_title = item
                         .get("title")
@@ -2067,6 +2151,7 @@ where
                         })
                         .unwrap_or(0.0);
                     let amount_str = format!("{:.2}", amount_num);
+                    items_sum_cents += (amount_num * 100.0).round() as i64;
 
                     let raw_rule_id = ["ruleId", "billingRuleId", "feeId"]
                         .iter()
@@ -2142,43 +2227,137 @@ where
                         bill_fy_pair,
                     });
 
-                    let item_expanded_fy = if narayani_date::parse_fiscal_year_start(&fiscal_year_display).is_some() {
-                        format_expanded_fiscal_year(&fiscal_year_display)
-                    } else {
-                        fiscal_year_display.clone()
-                    };
-                    let billing_period = coverage
-                        .format_billing_period_display(is_yearly && !is_monthly, Some(&item_expanded_fy))
-                        .unwrap_or_else(|| "2083-06".to_string());
+                    let item_explicit_pid = item
+                        .get("periodId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
 
-                    let item_due_date = bill_due_date.clone().or_else(|| {
-                        if let Some(&max_m) = coverage.explicit_months.iter().next_back() {
-                            bs_month_ad_date_range(max_m)
-                                .map(|(_, end)| end.format("%Y-%m-%d").to_string())
-                        } else if let Some(fb) = coverage.fallback_single_month {
-                            bs_month_ad_date_range(fb)
-                                .map(|(_, end)| end.format("%Y-%m-%d").to_string())
+                    let item_period_display = if let Some(pid) = item_explicit_pid {
+                        let (months, fys) = parse_history_explicit_period_tokens(pid);
+                        if !months.is_empty() || !fys.is_empty() {
+                            let mut parts: Vec<String> = Vec::new();
+                            for m in &months {
+                                bill_bs_months.insert(*m);
+                                parts.push(m.format_period_id());
+                            }
+                            for (y1, y2) in &fys {
+                                let fy_str = format!("{y1:04}/{y2:04}");
+                                push_unique_ordered(&mut bill_extra_periods, &fy_str);
+                                push_unique_ordered(&mut parts, &fy_str);
+                            }
+                            parts.join(", ")
                         } else {
-                            None
+                            let norm_pid = narayani_core::normalize_ascii_digits(pid);
+                            push_unique_ordered(&mut bill_extra_periods, &norm_pid);
+                            norm_pid
                         }
-                    });
+                    } else if is_yearly && !is_monthly {
+                        push_unique_ordered(&mut bill_extra_periods, &item_expanded_fy);
+                        item_expanded_fy.clone()
+                    } else {
+                        let disp = coverage
+                            .format_billing_period_display(false, Some(&item_expanded_fy))
+                            .unwrap_or_else(|| "2083-06".to_string());
+                        for tok in disp.split(',') {
+                            let t = tok.trim();
+                            if t.is_empty() {
+                                continue;
+                            }
+                            if let Some(m) = parse_bs_month_period_id(t) {
+                                bill_bs_months.insert(m);
+                            } else {
+                                push_unique_ordered(&mut bill_extra_periods, t);
+                            }
+                        }
+                        disp
+                    };
 
-                    history.push(PaymentHistoryItem {
-                        billing_id: billing_id.clone(),
-                        fee_id,
-                        fee_title,
-                        amount: amount_str,
-                        currency: "NPR".to_string(),
-                        fiscal_year: fiscal_year_display.clone(),
-                        billing_period,
-                        payment_status: "PAID".to_string(),
-                        payment_method: payment_method.clone(),
-                        payment_date: payment_date.clone(),
-                        receipt_number: receipt_number.clone(),
-                        due_date: item_due_date,
-                        lodbod_payment_reference_id: lodbod_ref.clone(),
-                    });
+                    if let Some(&max_m) = coverage.explicit_months.iter().next_back() {
+                        if let Some((_, end)) = bs_month_ad_date_range(max_m) {
+                            latest_month_end_ad = Some(
+                                latest_month_end_ad.map_or(end, |prev| prev.max(end)),
+                            );
+                        }
+                    } else if let Some(fb) = coverage.fallback_single_month {
+                        if let Some((_, end)) = bs_month_ad_date_range(fb) {
+                            latest_month_end_ad = Some(
+                                latest_month_end_ad.map_or(end, |prev| prev.max(end)),
+                            );
+                        }
+                    }
+
+                    push_unique_ordered(&mut bill_fee_ids, &fee_id);
+                    push_unique_ordered(&mut bill_fee_titles, &fee_title);
+
+                    if items.len() > 1 {
+                        bill_line_items.push(LodbodPaymentLineItem {
+                            fee_id,
+                            fee_title,
+                            billing_period: item_period_display,
+                            amount: amount_str,
+                        });
+                    }
                 }
+
+                let combined_fee_id = if bill_fee_ids.is_empty() {
+                    "FEE-01".to_string()
+                } else {
+                    bill_fee_ids.join(",")
+                };
+                let combined_fee_title = if bill_fee_titles.is_empty() {
+                    "Fee".to_string()
+                } else {
+                    bill_fee_titles.join(", ")
+                };
+
+                let mut combined_periods: Vec<String> = bill_bs_months
+                    .iter()
+                    .map(|m| m.format_period_id())
+                    .collect();
+                for ep in &bill_extra_periods {
+                    push_unique_ordered(&mut combined_periods, ep);
+                }
+                let billing_period = if combined_periods.is_empty() {
+                    "2083-06".to_string()
+                } else {
+                    combined_periods.join(", ")
+                };
+
+                let bill_total_cents = inner
+                    .get("total")
+                    .and_then(parse_json_amount_cents)
+                    .filter(|&c| c > 0)
+                    .or_else(|| {
+                        inner
+                            .get("paidAmount")
+                            .and_then(parse_json_amount_cents)
+                            .filter(|&c| c > 0)
+                    })
+                    .unwrap_or(items_sum_cents);
+                let bill_amount_str = format!("{:.2}", (bill_total_cents as f64) / 100.0);
+
+                let resolved_due_date = bill_due_date.clone().or_else(|| {
+                    latest_month_end_ad.map(|end| end.format("%Y-%m-%d").to_string())
+                });
+
+                history.push(PaymentHistoryItem {
+                    billing_id,
+                    fee_id: combined_fee_id,
+                    fee_title: combined_fee_title,
+                    amount: bill_amount_str,
+                    currency: "NPR".to_string(),
+                    fiscal_year: fiscal_year_display,
+                    billing_period,
+                    payment_status: "PAID".to_string(),
+                    payment_method,
+                    payment_date,
+                    receipt_number,
+                    receipt_url: bill_receipt_url,
+                    due_date: resolved_due_date,
+                    lodbod_payment_reference_id: lodbod_ref,
+                    items: bill_line_items,
+                });
                 continue;
             }
         }
@@ -2953,14 +3132,26 @@ pub fn is_same_bill_date_vehicle_payment(candidate: &Value, existing: &Value) ->
 
     // 4. Same Fee Head / Payment check
     // 4a. Explicit transaction / payment reference ID match
-    for ref_key in ["lodbodPaymentReferenceId", "esewaTransactionId"] {
-        if let (Some(c_ref), Some(e_ref)) = (
-            candidate.get(ref_key).and_then(Value::as_str).map(str::trim),
-            existing.get(ref_key).and_then(Value::as_str).map(str::trim),
-        ) {
-            if !c_ref.is_empty() && !e_ref.is_empty() && c_ref == e_ref {
-                return true;
-            }
+    if let (Some(c_ref), Some(e_ref)) = (
+        candidate
+            .get("lodbodPaymentReferenceId")
+            .and_then(Value::as_str)
+            .map(str::trim),
+        existing
+            .get("lodbodPaymentReferenceId")
+            .and_then(Value::as_str)
+            .map(str::trim),
+    ) {
+        if !c_ref.is_empty() && !e_ref.is_empty() && c_ref == e_ref {
+            return true;
+        }
+    }
+    if let (Some(c_tx), Some(e_tx)) = (
+        extract_bill_transaction_id(candidate),
+        extract_bill_transaction_id(existing),
+    ) {
+        if c_tx == e_tx {
+            return true;
         }
     }
 
@@ -3311,37 +3502,115 @@ pub fn build_aggregated_lodbod_payment_webhook(
         .map(|id| format!("BILL-{id}"))
         .unwrap_or_else(|| "BILL-0".to_string());
 
+    let fiscal_year = resolve_expanded_fiscal_year_for_bill(inner, settings);
+
     let mut fee_ids: Vec<String> = Vec::new();
     let mut fee_titles: Vec<String> = Vec::new();
-    let mut period_strs: Vec<String> = Vec::new();
+    let mut bs_months: BTreeSet<BsMonth> = BTreeSet::new();
+    let mut extra_periods: Vec<String> = Vec::new();
+    let mut line_items: Vec<LodbodPaymentLineItem> = Vec::new();
     let mut items_sum_cents: i64 = 0;
 
     if let Some(items) = inner.get("items").and_then(Value::as_array) {
-        for item in items {
+        let multi = items.len() > 1;
+        if multi {
+            line_items.reserve(items.len());
+        }
+        for (idx, item) in items.iter().enumerate() {
             let raw_fid = item
                 .get("ruleId")
                 .or_else(|| item.get("feeId"))
                 .or_else(|| item.get("feeHeadId"))
                 .map(extract_value_str_or_int)
                 .unwrap_or_default();
-            if !raw_fid.is_empty() {
-                push_unique_ordered(&mut fee_ids, &format_webhook_fee_id(&raw_fid));
-            }
-            if let Some(title) = item
+            let item_fee_id = if !raw_fid.is_empty() {
+                let formatted = format_webhook_fee_id(&raw_fid);
+                push_unique_ordered(&mut fee_ids, &formatted);
+                formatted
+            } else {
+                format!("FEE-{:02}", idx + 1)
+            };
+
+            let item_fee_title = item
                 .get("title")
                 .or_else(|| item.get("feeTitle"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Fee")
+                .to_string();
+            if item
+                .get("title")
+                .or_else(|| item.get("feeTitle"))
+                .and_then(Value::as_str)
+                .is_some()
             {
-                push_unique_ordered(&mut fee_titles, title);
+                push_unique_ordered(&mut fee_titles, &item_fee_title);
             }
-            if let Some(pid) = item.get("periodId").and_then(Value::as_str) {
-                let norm_pid = narayani_core::normalize_ascii_digits(pid.trim());
-                push_unique_ordered(&mut period_strs, &norm_pid);
-            }
-            items_sum_cents += item
+
+            let item_amount_cents = item
                 .get("amount")
                 .and_then(parse_json_amount_cents)
                 .unwrap_or(0);
+            items_sum_cents += item_amount_cents;
+
+            let explicit_pid = item
+                .get("periodId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let item_period_display = if let Some(pid) = explicit_pid {
+                let (months, fys) = parse_history_explicit_period_tokens(pid);
+                if !months.is_empty() || !fys.is_empty() {
+                    let mut parts: Vec<String> = Vec::new();
+                    for m in &months {
+                        bs_months.insert(*m);
+                        parts.push(m.format_period_id());
+                    }
+                    for (y1, y2) in &fys {
+                        let fy_str = format!("{y1:04}/{y2:04}");
+                        push_unique_ordered(&mut extra_periods, &fy_str);
+                        push_unique_ordered(&mut parts, &fy_str);
+                    }
+                    parts.join(", ")
+                } else {
+                    let norm_pid = narayani_core::normalize_ascii_digits(pid);
+                    push_unique_ordered(&mut extra_periods, &norm_pid);
+                    norm_pid
+                }
+            } else {
+                let bpt_is_year = item
+                    .get("billingPeriodType")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| {
+                        matches!(
+                            s.trim().to_ascii_uppercase().as_str(),
+                            "YEAR" | "YEARLY" | "ANNUAL" | "ANNUALLY" | "FISCAL_YEAR"
+                        )
+                    });
+                let fee_id_norm = normalize_rule_id(&raw_fid);
+                let is_yearly_item = !is_monthly_sadahitkosh_title(&item_fee_title)
+                    && !is_unrelated_non_lodbod_fee_title(&item_fee_title)
+                    && (bpt_is_year
+                        || fee_id_norm == "2"
+                        || is_yearly_membership_title(&item_fee_title));
+                if is_yearly_item {
+                    push_unique_ordered(&mut extra_periods, &fiscal_year);
+                    fiscal_year.clone()
+                } else {
+                    fiscal_year.clone()
+                }
+            };
+
+            if multi {
+                line_items.push(LodbodPaymentLineItem {
+                    fee_id: item_fee_id,
+                    fee_title: item_fee_title,
+                    billing_period: item_period_display,
+                    amount: format!("{:.2}", (item_amount_cents as f64) / 100.0),
+                });
+            }
         }
     }
 
@@ -3356,30 +3625,16 @@ pub fn build_aggregated_lodbod_payment_webhook(
         fee_titles.join(", ")
     };
 
-    let fiscal_year = resolve_expanded_fiscal_year_for_bill(inner, settings);
+    let mut combined_periods: Vec<String> = bs_months
+        .iter()
+        .map(|m| m.format_period_id())
+        .collect();
+    for ep in &extra_periods {
+        push_unique_ordered(&mut combined_periods, ep);
+    }
 
-    let billing_period = if !period_strs.is_empty() {
-        let mut parsed_months: Vec<BsMonth> = Vec::with_capacity(period_strs.len());
-        if period_strs
-            .iter()
-            .all(|s| match parse_bs_month_period_id(s) {
-                Some(m) => {
-                    parsed_months.push(m);
-                    true
-                }
-                None => false,
-            })
-        {
-            parsed_months.sort();
-            parsed_months.dedup();
-            parsed_months
-                .into_iter()
-                .map(|m| m.format_period_id())
-                .collect::<Vec<_>>()
-                .join(", ")
-        } else {
-            period_strs.join(", ")
-        }
+    let billing_period = if !combined_periods.is_empty() {
+        combined_periods.join(", ")
     } else if let Some(bp) = inner
         .get("billingPeriod")
         .and_then(Value::as_str)
@@ -3451,6 +3706,13 @@ pub fn build_aggregated_lodbod_payment_webhook(
         .map(String::from)
         .unwrap_or_else(|| billing_id.clone());
 
+    let receipt_url = inner
+        .get("receiptUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(resolve_public_asset_url);
+
     let due_date = inner
         .get("periodEnd")
         .and_then(Value::as_str)
@@ -3464,12 +3726,7 @@ pub fn build_aggregated_lodbod_payment_webhook(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let esewa_transaction_id = inner
-        .get("esewaTransactionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+    let transaction_id = extract_bill_transaction_id(inner);
 
     LodbodPaymentUpdatePayload {
         event_id,
@@ -3489,9 +3746,11 @@ pub fn build_aggregated_lodbod_payment_webhook(
         payment_method,
         payment_date,
         receipt_number,
+        receipt_url,
         due_date,
         lodbod_payment_reference_id,
-        esewa_transaction_id,
+        transaction_id,
+        items: line_items,
     }
 }
 
@@ -4965,10 +5224,12 @@ mod tests {
         assert_eq!(p.billing_period, "2082-04");
         assert_eq!(p.amount, "2000.00");
         assert_eq!(p.due_date.as_deref(), Some("2026-10-31"));
+        assert_eq!(p.receipt_url, None);
         assert_eq!(p.lodbod_payment_reference_id, None);
-        assert_eq!(p.esewa_transaction_id, None);
+        assert_eq!(p.transaction_id, None);
+        assert!(p.items.is_empty());
 
-        // Multi-item sorted period deduplication + UUID fiscal year + BILLING_PAYMENT_CHANGED
+        // Multi-item sorted period deduplication + yearly FY combined + UUID fiscal year + BILLING_PAYMENT_CHANGED
         let multi = make_bill(
             Some(200),
             serde_json::json!({
@@ -4978,6 +5239,7 @@ mod tests {
                 "fiscalYearId": "fy-82",
                 "paymentMethod": "eSewa",
                 "status": "AMENDED",
+                "receiptUrl": "/files/receipt-200.pdf",
                 "lodbodPaymentReferenceId": "LB-9",
                 "esewaTransactionId": "ESW-9",
                 "vehicle": { "id": 36000, "vehicleNumber": "NA-1-KHA-1000" },
@@ -4994,13 +5256,17 @@ mod tests {
         assert_eq!(pm.sthaniya_branch, "Other Branch");
         assert_eq!(pm.fee_id, "FEE-01,FEE-02");
         assert_eq!(pm.fee_title, "Monthly, Annual");
-        assert_eq!(pm.billing_period, "2082-04, 2082-06");
+        assert_eq!(pm.billing_period, "2082-04, 2082-06, 2082/2083");
         assert_eq!(pm.amount, "4500.00");
         assert_eq!(pm.payment_date, "2026-11-10");
         assert_eq!(pm.due_date.as_deref(), Some("2026-12-15"));
         assert_eq!(pm.payment_status, "AMENDED");
         assert_eq!(pm.lodbod_payment_reference_id.as_deref(), Some("LB-9"));
-        assert_eq!(pm.esewa_transaction_id.as_deref(), Some("ESW-9"));
+        assert_eq!(pm.transaction_id.as_deref(), Some("ESW-9"));
+        assert!(pm.receipt_url.as_deref().is_some_and(|u| u.ends_with("/files/receipt-200.pdf")));
+        assert_eq!(pm.items.len(), 3);
+        assert_eq!(pm.items[2].billing_period, "2082/2083");
+        assert_eq!(pm.items[2].amount, "500.00");
 
         // Sparse DB sample with no periodEnd -> due_date None
         let sparse = make_bill(
@@ -5983,6 +6249,181 @@ mod tests {
             validate_vehicle_sangh_branch(&top_only, Some("Tenant A")),
             Ok(Some("Tenant A".to_string()))
         );
+    }
+
+    #[test]
+    fn test_resolve_public_asset_url_and_gateway_validation() {
+        assert_eq!(
+            resolve_public_asset_url("https://cdn.example.com/logo.png"),
+            "https://cdn.example.com/logo.png"
+        );
+        assert_eq!(
+            resolve_public_asset_url("HTTP://cdn.example.com/r.pdf"),
+            "HTTP://cdn.example.com/r.pdf"
+        );
+        assert_eq!(resolve_public_asset_url(""), "");
+
+        let old_base = std::env::var("PUBLIC_BASE_URL").ok();
+        std::env::set_var("PUBLIC_BASE_URL", "https://api.narayani.test///");
+        assert_eq!(
+            resolve_public_asset_url("/files/receipt-1.pdf"),
+            "https://api.narayani.test/files/receipt-1.pdf"
+        );
+        assert_eq!(
+            resolve_public_asset_url("files/logo.png"),
+            "https://api.narayani.test/files/logo.png"
+        );
+        std::env::remove_var("PUBLIC_BASE_URL");
+        assert_eq!(
+            resolve_public_asset_url("files/logo.png"),
+            "/files/logo.png"
+        );
+        assert_eq!(
+            resolve_public_asset_url("/files/logo.png"),
+            "/files/logo.png"
+        );
+        if let Some(v) = old_base {
+            std::env::set_var("PUBLIC_BASE_URL", v);
+        }
+
+        assert_eq!(parse_lodbod_payment_gateway(None), Ok("esewa"));
+        assert_eq!(parse_lodbod_payment_gateway(Some("")), Ok("esewa"));
+        assert_eq!(parse_lodbod_payment_gateway(Some("  ")), Ok("esewa"));
+        assert_eq!(parse_lodbod_payment_gateway(Some("Esewa")), Ok("esewa"));
+        assert_eq!(parse_lodbod_payment_gateway(Some(" CONNECTIPS ")), Ok("connectips"));
+        assert_eq!(parse_lodbod_payment_gateway(Some("NepalPay")), Ok("nepalpay"));
+        assert!(parse_lodbod_payment_gateway(Some("khalti")).is_err());
+        assert!(parse_lodbod_payment_gateway(Some("Connect IPS")).is_err());
+    }
+
+    #[test]
+    fn test_multi_fee_head_single_payment_history_item_and_legacy_tx_alias() {
+        let multi_bill = make_bill(
+            Some(777),
+            serde_json::json!({
+                "status": "PAID",
+                "sanghBranch": "Loadboard sthaniya",
+                "billingDate": "2026-10-28",
+                "periodEnd": "2026-09-15",
+                "fiscalYear": "2083/84",
+                "paymentMethod": "अनलाइन",
+                "receiptNumber": "ONL-000777",
+                "receiptUrl": "/files/receipt-ONL-000777.pdf",
+                "lodbodPaymentReferenceId": "LB-MULTI-777",
+                "transactionId": "CIPS-TX-777",
+                "total": 4500.0,
+                "vehicle": { "id": "36237", "vehicleNumber": "BHE-3-GA-6785" },
+                "items": [
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "FEE-01", "periodId": "2083-05" },
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "FEE-01", "periodId": "2083-04" },
+                    { "title": "सदस्यता नविकरण शूल्क", "amount": 500.0, "ruleId": "FEE-02" }
+                ]
+            }),
+            Some("Loadboard sthaniya"),
+        );
+
+        let single_bill = make_bill(
+            Some(778),
+            serde_json::json!({
+                "status": "PAID",
+                "sanghBranch": "Loadboard sthaniya",
+                "billingDate": "2026-10-29",
+                "fiscalYear": "2083/84",
+                "paymentMethod": "अनलाइन",
+                "receiptNumber": "ONL-000778",
+                "esewaTransactionId": "ESW-LEGACY-778",
+                "total": 2000.0,
+                "vehicle": { "id": "36237", "vehicleNumber": "BHE-3-GA-6785" },
+                "items": [
+                    { "title": "Sadahitkosh Sulka", "amount": 2000.0, "ruleId": "FEE-01", "periodId": "2083-06" }
+                ]
+            }),
+            Some("Loadboard sthaniya"),
+        );
+
+        let empty_ids = HashSet::new();
+        let empty_plates = HashSet::new();
+        let (history, fees) = build_payment_history_and_applicable_fees(
+            "36237",
+            "BHE-3-GA-6785",
+            Some("Loadboard sthaniya"),
+            &empty_ids,
+            &empty_plates,
+            [&multi_bill, &single_bill],
+            &[],
+            &[],
+            None,
+            Some("2083/2084".to_string()),
+            true,
+        );
+
+        assert_eq!(history.len(), 2);
+
+        let h_multi = history.iter().find(|h| h.billing_id == "BILL-777").unwrap();
+        assert_eq!(h_multi.fee_id, "FEE-01,FEE-02");
+        assert_eq!(h_multi.fee_title, "Sadahitkosh Sulka, सदस्यता नविकरण शूल्क");
+        assert_eq!(h_multi.billing_period, "2083-04, 2083-05, 2083/2084");
+        assert_eq!(h_multi.amount, "4500.00");
+        assert_eq!(h_multi.receipt_url.as_deref(), Some("/files/receipt-ONL-000777.pdf"));
+        assert_eq!(h_multi.items.len(), 3);
+        let h_multi_json = serde_json::to_value(h_multi).unwrap();
+        assert_eq!(h_multi_json["receiptUrl"], "/files/receipt-ONL-000777.pdf");
+        assert_eq!(h_multi_json["items"].as_array().unwrap().len(), 3);
+
+        let h_single = history.iter().find(|h| h.billing_id == "BILL-778").unwrap();
+        assert_eq!(h_single.fee_id, "FEE-01");
+        assert_eq!(h_single.billing_period, "2083-06");
+        assert_eq!(h_single.receipt_url, None);
+        assert!(h_single.items.is_empty());
+        let h_single_json = serde_json::to_value(h_single).unwrap();
+        assert_eq!(h_single_json["receiptUrl"], Value::Null);
+        assert!(h_single_json.get("items").is_none());
+
+        // All 3 months (04, 05, 06) and yearly membership renewal are marked paid!
+        assert_eq!(fees[0].periods.len(), 9);
+        assert!(!fees[0].periods.iter().any(|p| p.period_id == "2083-04"));
+        assert!(!fees[0].periods.iter().any(|p| p.period_id == "2083-05"));
+        assert!(!fees[0].periods.iter().any(|p| p.period_id == "2083-06"));
+        assert!(fees[1].periods.is_empty());
+
+        // Legacy esewaTransactionId matches new transactionId in find_duplicate_bill
+        let cand_new = serde_json::json!({
+            "billingDate": "2026-10-29",
+            "sanghBranch": "Loadboard sthaniya",
+            "transactionId": "ESW-LEGACY-778",
+            "vehicle": { "id": "36237", "vehicleNumber": "BHE-3-GA-6785" }
+        });
+        assert_eq!(
+            find_duplicate_bill(&cand_new, [&single_bill]).and_then(|b| b.id),
+            Some(778)
+        );
+        let cand_legacy = serde_json::json!({
+            "billingDate": "2026-10-28",
+            "sanghBranch": "Loadboard sthaniya",
+            "esewaTransactionId": "CIPS-TX-777",
+            "vehicle": { "id": "36237", "vehicleNumber": "BHE-3-GA-6785" }
+        });
+        assert_eq!(
+            find_duplicate_bill(&cand_legacy, [&multi_bill]).and_then(|b| b.id),
+            Some(777)
+        );
+
+        // VehicleBillingDetails logoUrl serializes as null when None
+        let details = VehicleBillingDetails {
+            vehicle_id: "36237".to_string(),
+            vehicle_number: "BHE-3-GA-6785".to_string(),
+            sthaniya_branch: Some("Loadboard sthaniya".to_string()),
+            logo_url: None,
+            vehicle_status: "ELIGIBLE".to_string(),
+            owners: None,
+            fees: vec![],
+            payment_history: vec![],
+            is_sample_billing_data: None,
+            sample_source_branch: None,
+            message: None,
+        };
+        let d_json = serde_json::to_value(&details).unwrap();
+        assert_eq!(d_json["logoUrl"], Value::Null);
     }
 }
 

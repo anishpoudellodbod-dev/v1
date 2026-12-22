@@ -1964,6 +1964,12 @@ pub(crate) mod test_helpers {
         pub vehicle_distinct_links:
             BTreeMap<(String, String), (String, Option<String>, Option<String>, Option<String>, Option<String>)>,
         pub idempotency_keys: BTreeMap<(String, String, String), (String, i32, Value)>,
+        pub unnest_insert_batches: usize,
+        pub unnest_insert_rows: usize,
+        pub single_insert_rows: usize,
+        pub unnest_insert_batches_by_table: BTreeMap<String, usize>,
+        pub unnest_insert_rows_by_table: BTreeMap<String, usize>,
+        pub single_insert_rows_by_table: BTreeMap<String, usize>,
     }
 
     impl MockDbState {
@@ -3219,6 +3225,10 @@ pub(crate) mod test_helpers {
                                             sangh_branch,
                                         },
                                     );
+                                    st.single_insert_rows += 1;
+                                    *st.single_insert_rows_by_table
+                                        .entry(table.clone())
+                                        .or_insert(0) += 1;
                                     push_pg_msg(
                                         &mut resp_buf,
                                         b'D',
@@ -3232,6 +3242,14 @@ pub(crate) mod test_helpers {
                                     let branches = decode_pg_array_elems(params.get(2).unwrap_or(&None));
                                     let rname = ResourceName::from_str_case_insensitive(&table);
                                     let n = inners.len();
+                                    st.unnest_insert_batches += 1;
+                                    st.unnest_insert_rows += n;
+                                    *st.unnest_insert_batches_by_table
+                                        .entry(table.clone())
+                                        .or_insert(0) += 1;
+                                    *st.unnest_insert_rows_by_table
+                                        .entry(table.clone())
+                                        .or_insert(0) += n;
                                     for i in 0..n {
                                         let inner = decode_jsonb_opt(inners.get(i).unwrap_or(&None));
                                         let ext = decode_jsonb_opt(exts.get(i).unwrap_or(&None));

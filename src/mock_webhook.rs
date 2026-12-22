@@ -265,9 +265,10 @@ pub(crate) mod tests {
             "paymentMethod": "CASH",
             "paymentDate": "2026-10-28",
             "receiptNumber": "MAIN.215",
+            "receiptUrl": null,
             "dueDate": "2026-10-31",
             "lodbodPaymentReferenceId": null,
-            "esewaTransactionId": null
+            "transactionId": null
         })
     }
 
@@ -404,6 +405,40 @@ pub(crate) mod tests {
         let del_body: Value = web_test::read_body_json(del_resp).await;
         assert_eq!(del_body["cleared"], 1);
         assert!(store.is_empty());
+
+        // 8. Legacy esewaTransactionId alias still accepted and normalized to transactionId
+        let mut legacy = sample_payload();
+        legacy.as_object_mut().unwrap().remove("transactionId");
+        legacy["esewaTransactionId"] = json!("ESW-LEGACY-ALIAS");
+        legacy["receiptUrl"] = json!("https://api.example.com/files/r1.pdf");
+        legacy["items"] = json!([
+            { "feeId": "FEE-01", "feeTitle": "Sadahitkosh Sulka", "billingPeriod": "2083-04", "amount": "2000.00" },
+            { "feeId": "FEE-02", "feeTitle": "Membership Renewal", "billingPeriod": "2083/2084", "amount": "500.00" }
+        ]);
+        let resp_leg = web_test::call_service(
+            &app,
+            web_test::TestRequest::post()
+                .uri("/_webhooks/lodbod/billing/payment-updates")
+                .insert_header((
+                    "Authorization",
+                    format!(
+                        "Bearer {}",
+                        narayani_integrations::DEFAULT_LODBOD_WEBHOOK_SERVICE_TOKEN
+                    ),
+                ))
+                .set_json(legacy)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp_leg.status(), actix_web::http::StatusCode::OK);
+        let events = store.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload.transaction_id.as_deref(), Some("ESW-LEGACY-ALIAS"));
+        assert_eq!(
+            events[0].payload.receipt_url.as_deref(),
+            Some("https://api.example.com/files/r1.pdf")
+        );
+        assert_eq!(events[0].payload.items.len(), 2);
     }
 
     #[actix_web::test]

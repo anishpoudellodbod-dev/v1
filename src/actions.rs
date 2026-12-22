@@ -9724,4 +9724,611 @@ mod tests {
             actix_web::http::StatusCode::FORBIDDEN
         );
     }
+
+    #[actix_web::test]
+    async fn test_rolling_window_batch_create_groups_concurrent_creates_and_runs_all_single_side_effects() {
+        use actix_web::{test as web_test, App};
+        use futures_util::future::join_all;
+        use std::time::Duration;
+
+        let tenant = "Loadboard sthaniya";
+        let (s_data, db_state) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(
+                crate::access::test_helpers::MockDbState::default(),
+            )
+            .await;
+        assert_eq!(s_data.db.create_batch_window(), Duration::from_millis(25));
+
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.mark_fully_loaded(ResourceName::VehicleResource);
+            cache.mark_fully_loaded(ResourceName::VehicleHistoryResource);
+            cache.mark_fully_loaded(ResourceName::UserResource);
+        }
+
+        let admin_tok = crate::auth::create_jwt_with_tenant_context(
+            "batch-admin@narayani.test",
+            &crate::roles::Roles::Admin,
+            Some(1),
+            None,
+            Some(tenant.to_string()),
+            Some(tenant.to_string()),
+        )
+        .unwrap();
+
+        let app = web_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1")
+                    .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                        crate::roles::Roles::User,
+                        crate::roles::Roles::Admin,
+                    ]))
+                    .service(
+                        web::resource("/create/{resource_name}").route(web::post().to(write)),
+                    ),
+            ),
+        )
+        .await;
+
+        let veh_futs = (0..5).map(|i| {
+            let req = web_test::TestRequest::post()
+                .uri("/api/v1/create/VehicleResource")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(serde_json::json!({
+                    "sanghBranch": tenant,
+                    "inner_content": {
+                        "VehicleId": 9100 + i,
+                        "VehicleNumber": format!("BA-01-KHA-{:04}", 5100 + i),
+                        "SanghBranch": tenant,
+                        "Registration": { "Status": "ACTIVE" }
+                    }
+                }))
+                .to_request();
+            web_test::call_service(&app, req)
+        });
+        let veh_resps = join_all(veh_futs).await;
+        let mut created_ids = Vec::new();
+        for resp in veh_resps {
+            assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+            let body: DatabaseResource = web_test::read_body_json(resp).await;
+            let id = body.id.expect("created vehicle id");
+            created_ids.push(id);
+        }
+        created_ids.sort_unstable();
+        created_ids.dedup();
+        assert_eq!(created_ids.len(), 5, "all 5 vehicles must get distinct IDs");
+
+        {
+            let st = db_state.lock().await;
+            assert_eq!(
+                st.single_insert_rows_by_table
+                    .get("vehicleresource")
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "VehicleResource must use batched UNNEST insert, not single-row INSERT"
+            );
+            assert_eq!(
+                st.unnest_insert_batches_by_table
+                    .get("vehicleresource")
+                    .copied()
+                    .unwrap_or(0),
+                1,
+                "all 5 concurrent VehicleResource creates should land in 1 batch"
+            );
+            assert_eq!(
+                st.unnest_insert_rows_by_table
+                    .get("vehicleresource")
+                    .copied()
+                    .unwrap_or(0),
+                5
+            );
+            assert_eq!(
+                st.tables
+                    .get("vehiclehistoryresource")
+                    .map(Vec::len)
+                    .unwrap_or(0),
+                5,
+                "single-create VehicleHistoryResource side effect must run for every vehicle"
+            );
+        }
+        {
+            let cache = s_data.cache.read().await;
+            for id in &created_ids {
+                assert!(
+                    cache.read_ref(ResourceName::VehicleResource, *id).is_some(),
+                    "created vehicle {id} must be cached"
+                );
+            }
+        }
+        let (batches, items) = s_data.db.create_batch_stats();
+        assert!(batches >= 1 && items >= 5);
+    }
+
+    #[actix_web::test]
+    async fn test_rolling_window_batch_create_isolates_intra_batch_conflicts_for_branch_and_user() {
+        use actix_web::{test as web_test, App};
+        use futures_util::future::join_all;
+
+        let tenant = "Loadboard sthaniya";
+        let (s_data, db_state) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(
+                crate::access::test_helpers::MockDbState::default(),
+            )
+            .await;
+
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.mark_fully_loaded(ResourceName::BranchResource);
+            cache.mark_fully_loaded(ResourceName::UserResource);
+        }
+
+        let sa_tok = crate::auth::create_jwt_with_tenant_context(
+            "sa@narayani.test",
+            &crate::roles::Roles::SuperAdmin,
+            Some(99),
+            Some("SuperAdmin".to_string()),
+            Some("platform".to_string()),
+            Some("all".to_string()),
+        )
+        .unwrap();
+
+        let app = web_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1")
+                    .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                        crate::roles::Roles::User,
+                        crate::roles::Roles::Admin,
+                        crate::roles::Roles::SuperAdmin,
+                    ]))
+                    .service(
+                        web::resource("/create/{resource_name}").route(web::post().to(write)),
+                    ),
+            ),
+        )
+        .await;
+
+        // 3 concurrent BranchResource creates: B1, B2, duplicate B1
+        let branch_payloads = vec![
+            ("B1", "Branch One"),
+            ("B2", "Branch Two"),
+            ("B1", "Branch One Dup"),
+        ];
+        let branch_resps = join_all(branch_payloads.into_iter().map(|(code, name)| {
+            let req = web_test::TestRequest::post()
+                .uri("/api/v1/create/BranchResource")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .set_json(serde_json::json!({
+                    "sanghBranch": tenant,
+                    "inner_content": {
+                        "code": code,
+                        "name": name,
+                        "status": "ACTIVE",
+                        "sanghBranch": tenant,
+                        "billingEntityIds": [1]
+                    }
+                }))
+                .to_request();
+            web_test::call_service(&app, req)
+        }))
+        .await;
+        let b_ok = branch_resps
+            .iter()
+            .filter(|r| r.status() == actix_web::http::StatusCode::OK)
+            .count();
+        let b_conflict = branch_resps
+            .iter()
+            .filter(|r| r.status() == actix_web::http::StatusCode::CONFLICT)
+            .count();
+        assert_eq!(b_ok, 2, "exactly 2 unique branches should succeed");
+        assert_eq!(b_conflict, 1, "duplicate branch in same batch must return 409");
+
+        // 3 concurrent UserResource creates in same tenant: dup, unique, dup
+        let user_emails = vec!["dup@example.com", "unique@example.com", "dup@example.com"];
+        let user_resps = join_all(user_emails.into_iter().map(|email| {
+            let req = web_test::TestRequest::post()
+                .uri("/api/v1/create/UserResource")
+                .insert_header(("Authorization", format!("Bearer {sa_tok}")))
+                .set_json(serde_json::json!({
+                    "sanghBranch": tenant,
+                    "inner_content": {
+                        "email": email,
+                        "password": "Password@123",
+                        "role": "User",
+                        "SanghBranch": tenant
+                    }
+                }))
+                .to_request();
+            web_test::call_service(&app, req)
+        }))
+        .await;
+        let u_ok = user_resps
+            .iter()
+            .filter(|r| r.status() == actix_web::http::StatusCode::OK)
+            .count();
+        let u_conflict = user_resps
+            .iter()
+            .filter(|r| r.status() == actix_web::http::StatusCode::CONFLICT)
+            .count();
+        assert_eq!(u_ok, 2, "exactly 2 unique users should succeed");
+        assert_eq!(u_conflict, 1, "duplicate user email in same batch must return 409");
+
+        {
+            let st = db_state.lock().await;
+            assert_eq!(
+                st.single_insert_rows_by_table
+                    .get("branchresource")
+                    .copied()
+                    .unwrap_or(0),
+                0
+            );
+            assert_eq!(
+                st.unnest_insert_batches_by_table
+                    .get("branchresource")
+                    .copied()
+                    .unwrap_or(0),
+                1
+            );
+            assert_eq!(
+                st.unnest_insert_rows_by_table
+                    .get("branchresource")
+                    .copied()
+                    .unwrap_or(0),
+                2
+            );
+            assert_eq!(
+                st.single_insert_rows_by_table
+                    .get("userresource")
+                    .copied()
+                    .unwrap_or(0),
+                0
+            );
+            assert_eq!(
+                st.unnest_insert_batches_by_table
+                    .get("userresource")
+                    .copied()
+                    .unwrap_or(0),
+                1
+            );
+            assert_eq!(
+                st.unnest_insert_rows_by_table
+                    .get("userresource")
+                    .copied()
+                    .unwrap_or(0),
+                2
+            );
+            assert_eq!(
+                st.tables
+                    .get("permissionresource")
+                    .map(Vec::len)
+                    .unwrap_or(0),
+                2,
+                "paired PermissionResource side effect must run for both created users"
+            );
+        }
+        {
+            let cache = s_data.cache.read().await;
+            assert_eq!(
+                cache
+                    .read_all(ResourceName::BranchResource)
+                    .map(|v| v.len())
+                    .unwrap_or(0),
+                2
+            );
+            assert_eq!(cache.derived().user_directory.users.len(), 2);
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_rolling_window_batch_create_bills_computes_single_create_side_effects_and_batches_db_insert() {
+        use actix_web::{test as web_test, App};
+        use futures_util::future::join_all;
+        use std::collections::HashSet;
+
+        let tenant = "Loadboard sthaniya";
+        let mut init = crate::access::test_helpers::MockDbState::default();
+        init.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "sanghBranch": tenant,
+                    "sanghCode": "LB",
+                    "fiscalYear": { "currentFiscalYear": "2083/84" }
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+        init.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(serde_json::json!({
+                    "id": "10",
+                    "code": "LBM",
+                    "name": "Main",
+                    "status": "ACTIVE",
+                    "sanghBranch": tenant,
+                    "billingEntityIds": [1]
+                })),
+                external_content: None,
+                sangh_branch: Some(tenant.to_string()),
+            },
+        );
+        for i in 0..4 {
+            init.seed(
+                ResourceName::VehicleResource,
+                DatabaseResource {
+                    id: Some(100 + i),
+                    resource_name: Some(ResourceName::VehicleResource),
+                    inner_content: Some(serde_json::json!({
+                        "VehicleId": 7000 + i,
+                        "VehicleNumber": format!("NA-04-KHA-{:04}", 2000 + i),
+                        "SanghBranch": tenant,
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{ "Name": format!("Owner {i}"), "SanghBranch": tenant }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some(tenant.to_string()),
+                },
+            );
+        }
+
+        let (s_data, db_state) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(init).await;
+        {
+            let st = db_state.lock().await;
+            let mut cache = s_data.cache.write().await;
+            for (table, rname) in [
+                ("settingresource", ResourceName::SettingResource),
+                ("branchresource", ResourceName::BranchResource),
+                ("vehicleresource", ResourceName::VehicleResource),
+            ] {
+                if let Some(rows) = st.tables.get(table) {
+                    for row in rows {
+                        if let Some(id) = row.id {
+                            cache.write(rname, id, row.clone());
+                        }
+                    }
+                }
+                cache.mark_fully_loaded(rname);
+            }
+            cache.mark_fully_loaded(ResourceName::BillResource);
+            cache.ensure_reports_fresh();
+        }
+
+        let admin_tok = crate::auth::create_jwt_with_tenant_context(
+            "cashier@narayani.test",
+            &crate::roles::Roles::Admin,
+            Some(2),
+            None,
+            Some(tenant.to_string()),
+            Some(tenant.to_string()),
+        )
+        .unwrap();
+
+        let app = web_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1")
+                    .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                        crate::roles::Roles::User,
+                        crate::roles::Roles::Admin,
+                    ]))
+                    .service(
+                        web::resource("/bills/create")
+                            .route(web::post().to(crate::billing_actions::create_bill)),
+                    ),
+            ),
+        )
+        .await;
+
+        let bill_resps = join_all((0..4).map(|i| {
+            let pm = if i == 0 { "eSewa" } else { "Cash" };
+            let req = web_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+                .set_json(serde_json::json!({
+                    "sanghBranch": tenant,
+                    "inner_content": {
+                        "sanghBranch": tenant,
+                        "fiscalYear": "2083/84",
+                        "billingDate": "2083-06-15",
+                        "paymentDate": "2083-06-15",
+                        "paymentMethod": pm,
+                        "billingType": "GENERAL",
+                        "status": "PAID",
+                        "totalAmount": 500.0,
+                        "branch": { "id": 10, "name": "Main", "code": "LBM" },
+                        "items": [{ "feeHeadId": "101", "feeHead": "Fee", "amount": 500.0 }],
+                        "vehicle": {
+                            "id": 7000 + i,
+                            "vehicleNumber": format!("NA-04-KHA-{:04}", 2000 + i),
+                            "ownerName": format!("Owner {i}")
+                        }
+                    }
+                }))
+                .to_request();
+            web_test::call_service(&app, req)
+        }))
+        .await;
+
+        let mut bill_ids = HashSet::new();
+        let mut receipts = HashSet::new();
+        let mut saw_online_np = false;
+        for resp in bill_resps {
+            assert_eq!(resp.status(), actix_web::http::StatusCode::CREATED);
+            let body: DatabaseResource = web_test::read_body_json(resp).await;
+            bill_ids.insert(body.id.expect("bill id"));
+            let inner = body.inner_content.expect("bill inner");
+            receipts.insert(
+                inner
+                    .get("receiptNumber")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            if inner.get("paymentMethod").and_then(serde_json::Value::as_str) == Some("अनलाइन") {
+                saw_online_np = true;
+            }
+        }
+        assert_eq!(bill_ids.len(), 4);
+        assert_eq!(receipts.len(), 4);
+        assert!(
+            saw_online_np,
+            "eSewa must still be normalized to अनलाइन on batched bill creates"
+        );
+
+        {
+            let st = db_state.lock().await;
+            assert_eq!(
+                st.single_insert_rows_by_table
+                    .get("billresource")
+                    .copied()
+                    .unwrap_or(0),
+                0
+            );
+            assert_eq!(
+                st.unnest_insert_batches_by_table
+                    .get("billresource")
+                    .copied()
+                    .unwrap_or(0),
+                1,
+                "all 4 concurrent bills must be inserted in 1 UNNEST batch"
+            );
+            assert_eq!(
+                st.unnest_insert_rows_by_table
+                    .get("billresource")
+                    .copied()
+                    .unwrap_or(0),
+                4
+            );
+            assert_eq!(
+                st.member_number_assignments.len(),
+                4,
+                "memberNumber must be assigned for all 4 vehicles"
+            );
+        }
+        {
+            let cache = s_data.cache.read().await;
+            for id in &bill_ids {
+                assert!(cache.read_ref(ResourceName::BillResource, *id).is_some());
+            }
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_rolling_window_batch_create_window_separation_max_size_early_flush_and_rls_isolation() {
+        use futures_util::future::join_all;
+        use std::time::{Duration, Instant};
+
+        let make_veh = |vid: i32, branch: &str| DatabaseResource {
+            id: None,
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(serde_json::json!({
+                "VehicleId": vid,
+                "VehicleNumber": format!("GA-01-KHA-{vid}"),
+                "SanghBranch": branch
+            })),
+            external_content: None,
+            sangh_branch: Some(branch.to_string()),
+        };
+
+        // 1. Two creates separated by >35ms form 2 separate batches (25ms window)
+        let (s_data, db_state) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(
+                crate::access::test_helpers::MockDbState::default(),
+            )
+            .await;
+        let id1 = s_data
+            .db
+            .create_resource(ResourceName::VehicleResource, make_veh(1, "Alpha"))
+            .await
+            .expect("first create");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let id2 = s_data
+            .db
+            .create_resource(ResourceName::VehicleResource, make_veh(2, "Alpha"))
+            .await
+            .expect("second create");
+        assert_ne!(id1, id2);
+        assert_eq!(s_data.db.create_batch_stats(), (2, 2));
+        {
+            let st = db_state.lock().await;
+            let total_flushes = st
+                .unnest_insert_batches_by_table
+                .get("vehicleresource")
+                .copied()
+                .unwrap_or(0)
+                + st.single_insert_rows_by_table
+                    .get("vehicleresource")
+                    .copied()
+                    .unwrap_or(0);
+            assert_eq!(total_flushes, 2);
+        }
+
+        // 2. max_batch_size triggers immediate early flush before long window expires
+        let fast_db = s_data
+            .db
+            .as_ref()
+            .clone()
+            .with_create_batch_window(Duration::from_millis(500))
+            .with_create_batch_max_size(3);
+        let t0 = Instant::now();
+        let early_res = join_all((10..13).map(|vid| {
+            fast_db.create_resource(ResourceName::VehicleResource, make_veh(vid, "Alpha"))
+        }))
+        .await;
+        let elapsed = t0.elapsed();
+        for r in early_res {
+            assert!(r.is_ok());
+        }
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "batch at max_batch_size should flush early, took {elapsed:?}"
+        );
+
+        // 3. RLS session mode isolates different TenantContexts into separate batches
+        let (rls_data, rls_state) =
+            crate::access::test_helpers::create_mock_rls_server_data_with_state(
+                crate::access::test_helpers::MockDbState::default(),
+            )
+            .await;
+        let ctx_a = narayani_core::TenantContext::tenant("Alpha");
+        let ctx_b = narayani_core::TenantContext::tenant("Beta");
+        let veh_a = make_veh(20, "Alpha");
+        let veh_b = make_veh(21, "Beta");
+        let (ra, rb) = tokio::join!(
+            rls_data.db.create_resource_scoped_db(
+                ResourceName::VehicleResource,
+                &veh_a,
+                &ctx_a,
+            ),
+            rls_data.db.create_resource_scoped_db(
+                ResourceName::VehicleResource,
+                &veh_b,
+                &ctx_b,
+            ),
+        );
+        assert!(ra.is_ok() && rb.is_ok());
+        assert_eq!(rls_data.db.create_batch_stats(), (2, 2));
+        {
+            let st = rls_state.lock().await;
+            let total_rls_flushes = st
+                .unnest_insert_batches_by_table
+                .get("vehicleresource")
+                .copied()
+                .unwrap_or(0)
+                + st.single_insert_rows_by_table
+                    .get("vehicleresource")
+                    .copied()
+                    .unwrap_or(0);
+            assert_eq!(
+                total_rls_flushes, 2,
+                "RLS-enabled creates for distinct tenants must flush in separate batches"
+            );
+        }
+    }
 }
