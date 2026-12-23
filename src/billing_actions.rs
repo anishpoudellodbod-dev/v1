@@ -704,6 +704,162 @@ async fn dispatch_bill_payment_webhook(
     narayani_integrations::spawn_lodbod_payment_update(payload, is_lodbod_origin);
 }
 
+async fn persist_bill_receipt_metadata(
+    s_data: &ServerData,
+    bill_id: i32,
+    receipt_status: &str,
+    receipt_url: Option<&str>,
+) -> Option<DatabaseResource> {
+    let updated_resource = {
+        let mut cache = s_data.cache.write().await;
+        if let Some(existing_ref) = cache.read_ref(ResourceName::BillResource, bill_id) {
+            let mut updated = existing_ref.clone();
+            if let Some(Value::Object(ref mut map)) = updated.inner_content {
+                map.insert(
+                    "receiptStatus".to_string(),
+                    Value::String(receipt_status.to_string()),
+                );
+                if let Some(url) = receipt_url {
+                    map.insert("receiptUrl".to_string(), Value::String(url.to_string()));
+                }
+            }
+            cache.write(ResourceName::BillResource, bill_id, updated.clone());
+            Some(updated)
+        } else {
+            None
+        }
+    };
+
+    if let Some(ref updated) = updated_resource {
+        let _ = s_data
+            .db
+            .update_resource(ResourceName::BillResource, bill_id, updated)
+            .await;
+    }
+
+    updated_resource
+}
+
+fn spawn_counter_bill_pdf_and_webhook(
+    s_data: Arc<ServerData>,
+    bill_id: i32,
+    resource: DatabaseResource,
+) {
+    let inner = resource.inner_content.as_ref();
+    let vehicle_obj = inner.and_then(|i| i.get("vehicle"));
+    let vehicle_id = vehicle_obj
+        .and_then(|v| v.get("id"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .map(String::from)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+    let vehicle_number = vehicle_obj
+        .and_then(|v| v.get("vehicleNumber"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let sangh_branch = resource
+        .sangh_branch
+        .clone()
+        .or_else(|| narayani_core::extract_sangh_branch_from_resource(&resource));
+    let receipt_number = inner
+        .and_then(|i| {
+            ["receiptNumber", "receiptNo", "billNumber"]
+                .iter()
+                .find_map(|k| {
+                    i.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+        })
+        .unwrap_or_else(|| format!("BILL-{bill_id}"));
+    let paid_amount = inner
+        .and_then(|i| {
+            ["total", "paidAmount", "subtotal"].iter().find_map(|k| {
+                i.get(*k).and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                })
+            })
+        })
+        .map(|amt| format!("{amt:.2}"))
+        .unwrap_or_else(|| "0.00".to_string());
+    let currency = inner
+        .and_then(|i| i.get("currency"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| "NPR".to_string());
+    let processed_at = Utc::now().to_rfc3339();
+    let bill_payload = resource
+        .inner_content
+        .clone()
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let job = PdfRenderJob {
+        job_id: format!("pdf-{}-{}", bill_id, Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+        bill_id,
+        billing_id: format!("BILL-{bill_id}"),
+        lodbod_payment_reference_id: String::new(),
+        esewa_transaction_id: String::new(),
+        vehicle_id,
+        vehicle_number,
+        sangh_branch,
+        receipt_number,
+        paid_amount,
+        currency,
+        processed_at,
+        bill_payload,
+    };
+
+    match get_pdf_broker().publish(job) {
+        Ok(sub) => {
+            tokio::spawn(async move {
+                let (receipt_status, receipt_url) = match sub.recv().await {
+                    Some(event) if matches!(event.status, PdfRenderStatus::Generated) => {
+                        ("GENERATED", event.receipt_url)
+                    }
+                    _ => ("FAILED", None),
+                };
+
+                let updated_resource =
+                    persist_bill_receipt_metadata(&s_data, bill_id, receipt_status, receipt_url.as_deref())
+                        .await;
+                let webhook_bill = updated_resource.as_ref().unwrap_or(&resource);
+                dispatch_bill_payment_webhook(
+                    &s_data,
+                    webhook_bill,
+                    LODBOD_EVENT_PAYMENT_RECORDED,
+                    false,
+                )
+                .await;
+            });
+        }
+        Err(_) => {
+            tokio::spawn(async move {
+                let updated_resource =
+                    persist_bill_receipt_metadata(&s_data, bill_id, "FAILED", None).await;
+                let webhook_bill = updated_resource.as_ref().unwrap_or(&resource);
+                dispatch_bill_payment_webhook(
+                    &s_data,
+                    webhook_bill,
+                    LODBOD_EVENT_PAYMENT_RECORDED,
+                    false,
+                )
+                .await;
+            });
+        }
+    }
+}
+
 fn build_pdf_storage() -> FileUploadPdfStorage {
     #[cfg(test)]
     {
@@ -4983,7 +5139,7 @@ pub async fn create_bill(
     s_data.cache.write().await.write(ResourceName::BillResource, id, resource.clone());
     crate::reports::sync_report_projection(&s_data, ResourceName::BillResource, id, false).await;
     let _ = crate::views::ensure_member_number_for_bill(&s_data, &resource).await;
-    dispatch_bill_payment_webhook(&s_data, &resource, LODBOD_EVENT_PAYMENT_RECORDED, false).await;
+    spawn_counter_bill_pdf_and_webhook(s_data.get_ref().clone(), id, resource.clone());
     // Record audit log
     let performed_by = req
         .extensions()
@@ -17952,5 +18108,279 @@ mod tests {
         })))
         .is_ok());
         assert!(validate_bill_payload_non_empty(Some(&serde_json::json!({ "total": 1000.0 }))).is_ok());
+    }
+
+    #[actix_web::test]
+    async fn test_create_bill_generates_pdf_and_sends_webhook_with_receipt_url_and_transaction_id() {
+        use actix_web::{App, HttpServer};
+        let _env_guard = crate::mock_webhook::tests::LODBOD_WEBHOOK_ENV_LOCK
+            .lock()
+            .await;
+
+        let store = std::sync::Arc::new(crate::mock_webhook::MockWebhookStore::new());
+        let store_srv = store.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let srv = HttpServer::new(move || {
+            App::new()
+                .app_data(web::Data::new(store_srv.clone()))
+                .configure(crate::mock_webhook::configure_routes)
+        })
+        .listen(listener)
+        .unwrap()
+        .workers(1)
+        .run();
+        let srv_handle = srv.handle();
+        let srv_task = tokio::spawn(srv);
+
+        let webhook_base = format!("http://127.0.0.1:{port}");
+        let _vars = crate::mock_webhook::tests::EnvVarGuard::set(&[
+            ("LODBOD_BASE_URL", None),
+            ("LODBOD_WEBHOOK_BASE_URL", Some(&webhook_base)),
+            ("PUBLIC_BASE_URL", Some("https://billing.example.com")),
+        ]);
+
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::BillingEntityResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BillingEntityResource),
+                inner_content: Some(serde_json::json!({
+                    "id": 1,
+                    "name": "Loadboard Main Entity",
+                    "code": "LB-ENT1",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::BranchResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BranchResource),
+                inner_content: Some(serde_json::json!({
+                    "id": "1",
+                    "code": "LBM",
+                    "name": "Loadboard sthaniya Main",
+                    "status": "ACTIVE",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "billingEntityIds": [1]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "sanghCode": "LB",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "fiscalYear": {
+                        "currentFiscalYear": "2083/84",
+                        "billingAccess": { "allowPreviousYear": true, "allowNextYear": true, "archivedYears": [] }
+                    },
+                    "integrations": {
+                        "lodbod": {
+                            "feeMappings": [{
+                                "feeHeadId": "101",
+                                "feeId": "FEE-01",
+                                "feeTitle": "Sadahitkosh Sulka",
+                                "billingPeriodType": "MONTH"
+                            }]
+                        }
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::BillingRuleResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(serde_json::json!({
+                    "id": 1,
+                    "sanghBranch": "Loadboard sthaniya",
+                    "fiscalYear": "2083/84",
+                    "billingEntityId": 1,
+                    "vehicleType": "Truck 10 wheeler 17 ton",
+                    "items": [{
+                        "feeHeadId": "101",
+                        "feeHead": "Sadahitkosh Sulka",
+                        "amount": 2000.0,
+                        "billingPeriodType": "MONTH"
+                    }]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(501),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": 35997,
+                    "VehicleNumber": "GA-23-KHA-3320",
+                    "NormalizedVehicleNumber": "GA-23-KHA-3320",
+                    "VehicleType": "Truck 10 wheeler 17 ton",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "isBlacklisted": false,
+                    "Registration": { "Status": "ACTIVE" },
+                    "Owners": [{
+                        "Name": "Counter Bill Owner",
+                        "Phone": "9841000001",
+                        "OwnerId": 7001,
+                        "Type": "INDIVIDUAL",
+                        "SanghBranch": "Loadboard sthaniya"
+                    }],
+                    "metadata": { "tags": [], "isDisplaced": false }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::UserResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "id": 10,
+                    "email": "admin@loadboard.test",
+                    "role": "Admin",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "sthaniyaBranches": ["Loadboard sthaniya"]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+
+        let (s_data, db_state) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+            cache.set_permissions_hydrated(true);
+            let users: Vec<DatabaseResource> = cache
+                .read_all(ResourceName::UserResource)
+                .unwrap_or_default()
+                .into_iter()
+                .cloned()
+                .collect();
+            cache.sync_user_directory(users);
+        }
+
+        let app = actix_web::test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1/bills")
+                    .wrap(crate::middleware::AuthMiddleware::with_roles(&[
+                        crate::roles::Roles::Admin,
+                        crate::roles::Roles::SuperAdmin,
+                    ]))
+                    .route("/create", web::post().to(create_bill)),
+            ),
+        )
+        .await;
+
+        let admin_jwt = crate::auth::create_jwt_with_tenant_context(
+            "admin@loadboard.test",
+            &crate::roles::Roles::Admin,
+            Some(10),
+            None,
+            Some("loadboard-sthaniya".to_string()),
+            Some("Loadboard sthaniya".to_string()),
+        )
+        .unwrap();
+
+        let create_resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_jwt}")))
+                .set_json(serde_json::json!({
+                    "inner_content": {
+                        "sanghBranch": "Loadboard sthaniya",
+                        "billingDate": "2026-10-28",
+                        "fiscalYear": "2083/84",
+                        "paymentMethod": "CASH",
+                        "status": "PAID",
+                        "total": 2000.0,
+                        "branch": { "id": "1", "code": "LBM", "name": "Loadboard sthaniya Main" },
+                        "vehicle": { "id": "35997", "vehicleNumber": "GA-23-KHA-3320" },
+                        "items": [{
+                            "feeHeadId": "101",
+                            "title": "Sadahitkosh Sulka",
+                            "amount": 2000.0,
+                            "billingEntityId": "1",
+                            "periodId": "2083-04"
+                        }]
+                    }
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_bill: Value = actix_web::test::read_body_json(create_resp).await;
+        let bill_id = created_bill["id"].as_i64().unwrap() as i32;
+
+        let events = store
+            .wait_for_count(1, std::time::Duration::from_secs(5))
+            .await
+            .expect("webhook should arrive after counter bill PDF generation");
+        assert_eq!(events.len(), 1);
+        let wh = serde_json::to_value(&events[0].payload).unwrap();
+        assert_eq!(wh["eventType"], "BILLING_PAYMENT_RECORDED");
+        assert_eq!(wh["billingId"], format!("BILL-{bill_id}"));
+
+        let wh_receipt_url = wh["receiptUrl"]
+            .as_str()
+            .expect("receiptUrl must be non-null string in create_bill webhook");
+        assert!(wh_receipt_url.starts_with("https://billing.example.com/files/"));
+        assert!(wh_receipt_url.ends_with(".pdf"));
+        let expected_relative_url = wh_receipt_url
+            .strip_prefix("https://billing.example.com")
+            .unwrap();
+
+        let wh_obj = wh.as_object().unwrap();
+        assert!(wh_obj.contains_key("transactionId"));
+        assert!(wh["transactionId"].is_null());
+        assert!(!wh_obj.contains_key("esewaTransactionId"));
+
+        // Verify persisted receiptStatus & receiptUrl in cache
+        {
+            let cache = s_data.cache.read().await;
+            let cached_bill = cache
+                .read_ref(ResourceName::BillResource, bill_id)
+                .expect("bill in cache");
+            let inner = cached_bill.inner_content.as_ref().unwrap();
+            assert_eq!(inner["receiptStatus"], "GENERATED");
+            assert_eq!(inner["receiptUrl"], expected_relative_url);
+        }
+
+        // Verify persisted receiptStatus & receiptUrl in DB
+        {
+            let guard = db_state.lock().await;
+            let db_bill = guard
+                .tables
+                .get("billresource")
+                .and_then(|rows| rows.iter().find(|r| r.id == Some(bill_id)))
+                .expect("bill in mock DB");
+            let inner = db_bill.inner_content.as_ref().unwrap();
+            assert_eq!(inner["receiptStatus"], "GENERATED");
+            assert_eq!(inner["receiptUrl"], expected_relative_url);
+        }
+
+        srv_handle.stop(true).await;
+        let _ = srv_task.await;
     }
 }
