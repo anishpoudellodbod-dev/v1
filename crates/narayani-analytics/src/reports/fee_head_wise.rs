@@ -29,6 +29,10 @@ pub struct FeeHeadWiseQuery {
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub date_basis: Option<String>,
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default)]
+    pub sort_dir: Option<String>,
     pub page: Option<usize>,
     pub page_size: Option<usize>,
 }
@@ -357,12 +361,44 @@ fn compute_fee_head_wise_core(
         .map(|arc| arc.as_ref())
         .collect();
 
-    // Sort by billingDate DESC, receiptNumber DESC
+    let has_explicit_dates = query
+        .date_from
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || query
+            .date_to
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let sort_by = query.sort_by.as_deref().map(str::trim).unwrap_or("");
+    let sort_asc = match query
+        .sort_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(d) => d.eq_ignore_ascii_case("asc"),
+        None => has_explicit_dates && sort_by.is_empty(),
+    };
     matched.sort_by(|a, b| {
-        b.billing_date
-            .cmp(&a.billing_date)
-            .then_with(|| b.receipt_number.cmp(&a.receipt_number))
-            .then_with(|| b.receipt_id.cmp(&a.receipt_id))
+        let ord = if sort_by.eq_ignore_ascii_case("receiptNumber") {
+            narayani_core::natural_cmp(&a.receipt_number, &b.receipt_number)
+                .then_with(|| a.receipt_id.cmp(&b.receipt_id))
+        } else if sort_by.eq_ignore_ascii_case("paymentDate") {
+            a.payment_date
+                .cmp(&b.payment_date)
+                .then_with(|| narayani_core::natural_cmp(&a.receipt_number, &b.receipt_number))
+                .then_with(|| a.receipt_id.cmp(&b.receipt_id))
+        } else {
+            a.billing_date
+                .cmp(&b.billing_date)
+                .then_with(|| narayani_core::natural_cmp(&a.receipt_number, &b.receipt_number))
+                .then_with(|| a.receipt_id.cmp(&b.receipt_id))
+        };
+        if sort_asc {
+            ord
+        } else {
+            ord.reverse()
+        }
     });
 
     // Include any fee heads appearing in matched receipts not already in configured_fee_heads

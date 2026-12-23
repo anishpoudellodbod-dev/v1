@@ -140,28 +140,72 @@ fn is_vehicle_merged(res: &DatabaseResource) -> bool {
 
 fn extract_vehicle_identifiers(
     res: &DatabaseResource,
-) -> (Option<i32>, Option<String>, Option<String>, Option<String>) {
-    let v_id = res
-        .inner_content
-        .as_ref()
-        .and_then(|inner| extract_string_or_int(inner.get("VehicleId")));
-    let raw_num = res
-        .inner_content
-        .as_ref()
-        .and_then(|inner| {
-            inner
-                .get("VehicleNumber")
-                .or_else(|| inner.get("NormalizedVehicleNumber"))
-                .and_then(Value::as_str)
-        });
-    let v_num = res
-        .inner_content
-        .as_ref()
-        .and_then(extract_normalized_number_from_vehicle);
-    let canon = raw_num
-        .and_then(canonical_normalized_key)
-        .or_else(|| v_num.as_deref().and_then(canonical_normalized_key));
-    (res.id, v_id, v_num, canon)
+) -> (Option<i32>, Vec<String>, Vec<String>, Vec<String>) {
+    let mut v_ids = Vec::new();
+    let mut v_nums = Vec::new();
+    let mut canons = Vec::new();
+    if let Some(inner) = res.inner_content.as_ref() {
+        for key in ["VehicleId", "vehicleId", "tqmsVehicleId"] {
+            if let Some(id) = extract_string_or_int(inner.get(key)) {
+                if !id.is_empty() && !v_ids.contains(&id) {
+                    v_ids.push(id);
+                }
+            }
+        }
+        if let Some(arr) = inner.get("previousVehicleIds").and_then(Value::as_array) {
+            for val in arr {
+                if let Some(id) = extract_string_or_int(Some(val)) {
+                    if !id.is_empty() && !v_ids.contains(&id) {
+                        v_ids.push(id);
+                    }
+                }
+            }
+        }
+        let mut push_plate = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(norm) = normalize_vehicle_number(trimmed) {
+                if !v_nums.contains(&norm) {
+                    v_nums.push(norm);
+                }
+            }
+            if let Some(canon) = canonical_normalized_key(trimmed) {
+                if !canons.contains(&canon) {
+                    canons.push(canon);
+                }
+            }
+        };
+        for key in [
+            "VehicleNumber",
+            "NormalizedVehicleNumber",
+            "currentVehicleNumber",
+            "vehicleNumber",
+        ] {
+            if let Some(raw) = inner.get(key).and_then(Value::as_str) {
+                push_plate(raw);
+            }
+        }
+        if let Some(arr) = inner.get("previousVehicleNumbers").and_then(Value::as_array) {
+            for val in arr {
+                if let Some(raw) = val.as_str() {
+                    push_plate(raw);
+                }
+            }
+        }
+        if let Some(norm) = extract_normalized_number_from_vehicle(inner) {
+            if !v_nums.contains(&norm) {
+                if let Some(canon) = canonical_normalized_key(&norm) {
+                    if !canons.contains(&canon) {
+                        canons.push(canon);
+                    }
+                }
+                v_nums.push(norm);
+            }
+        }
+    }
+    (res.id, v_ids, v_nums, canons)
 }
 
 impl<'a> VehicleIndex<'a> {
@@ -229,12 +273,12 @@ impl<'a> VehicleIndex<'a> {
 
         for pos in 0..cap {
             let res = idx.canonical_vehicles[pos];
-            let (db_id, v_id, v_num, canon) = extract_vehicle_identifiers(res);
+            let (db_id, v_ids, v_nums, canons) = extract_vehicle_identifiers(res);
             idx.link_canonical_group(
                 db_id.as_slice(),
-                v_id.as_slice(),
-                v_num.as_slice(),
-                canon.as_slice(),
+                &v_ids,
+                &v_nums,
+                &canons,
                 Some(pos),
             );
         }
@@ -244,12 +288,12 @@ impl<'a> VehicleIndex<'a> {
             if is_vehicle_merged(db_v) {
                 continue;
             }
-            let (db_id, v_id, v_num, canon) = extract_vehicle_identifiers(db_v);
+            let (db_id, v_ids, v_nums, canons) = extract_vehicle_identifiers(db_v);
             idx.link_canonical_group(
                 db_id.as_slice(),
-                v_id.as_slice(),
-                v_num.as_slice(),
-                canon.as_slice(),
+                &v_ids,
+                &v_nums,
+                &canons,
                 None,
             );
         }
@@ -1302,7 +1346,7 @@ fn compute_member_key_buckets<'a>(
         .filter(|v| tenant.allows_resource(v) && !is_vehicle_merged(v))
         .collect();
     let vehicle_histories: Vec<&DatabaseResource> = cache
-        .read_all(ResourceName::VehicleHistoryResource)
+        .read_all_scoped(ResourceName::VehicleHistoryResource, tenant)
         .unwrap_or_default();
 
     let mut index = VehicleIndex::build_with_history_refs(
@@ -1607,12 +1651,16 @@ pub fn compute_member_buckets_with_tenant(
 
     for (key, entry) in member_pairs {
         let res = entry.into_resource(&kb.index.canonical_vehicles);
+        let is_blacklisted = res
+            .inner_content
+            .as_ref()
+            .is_some_and(narayani_core::is_vehicle_blacklisted);
         if kb.active_keys.contains(&key) {
             if !kb.billed_in_prior.contains(&key) {
                 new_users.push(res.clone());
             }
             total_active_users.push(res.clone());
-        } else {
+        } else if !is_blacklisted {
             inactive_year.push(res.clone());
         }
         total_users.push(res);
@@ -1668,12 +1716,16 @@ pub fn compute_member_bucket_refs_with_tenant<'a>(
 
     for (key, entry) in member_pairs {
         let cow_res = entry.to_cow(&kb.index.canonical_vehicles);
+        let is_blacklisted = cow_res
+            .inner_content
+            .as_ref()
+            .is_some_and(narayani_core::is_vehicle_blacklisted);
         if kb.active_keys.contains(&key) {
             if !kb.billed_in_prior.contains(&key) {
                 new_users.push(borrow_slice_item(&cow_res));
             }
             total_active_users.push(borrow_slice_item(&cow_res));
-        } else {
+        } else if !is_blacklisted {
             inactive_year.push(borrow_slice_item(&cow_res));
         }
         total_users.push(cow_res);
@@ -1734,7 +1786,23 @@ pub fn compute_statistics_with_query_and_tenant(
         .iter()
         .filter(|key| !kb.billed_in_prior.contains(*key))
         .count();
-    let total_inactive_users_year = total_users_year.saturating_sub(total_active_users_year);
+    let total_inactive_users_year = kb
+        .member_entries
+        .iter()
+        .filter(|(key, entry)| {
+            if kb.active_keys.contains(*key) {
+                return false;
+            }
+            let is_blacklisted = match entry {
+                ResolvedEntry::Canonical(idx) => kb.index.canonical_vehicles[*idx]
+                    .inner_content
+                    .as_ref()
+                    .is_some_and(narayani_core::is_vehicle_blacklisted),
+                ResolvedEntry::External(inner) => narayani_core::is_vehicle_blacklisted(inner),
+            };
+            !is_blacklisted
+        })
+        .count();
 
     DashBoardStatistics {
         fiscal_year: kb.fiscal_year,

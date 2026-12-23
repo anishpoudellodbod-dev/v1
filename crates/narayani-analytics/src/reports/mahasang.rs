@@ -26,6 +26,8 @@ pub struct MahasangReportRequest {
     pub fiscal_year: Option<String>,
     pub branch: Option<String>,
     #[serde(default)]
+    pub branches: Option<Vec<String>>,
+    #[serde(default)]
     pub user: Option<String>,
     pub fee_head: Option<String>,
     #[serde(default)]
@@ -39,6 +41,10 @@ pub struct MahasangReportRequest {
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub date_basis: Option<String>,
+    #[serde(default, rename = "sortBy")]
+    pub sort_by: Option<String>,
+    #[serde(default, rename = "sortDir")]
+    pub sort_dir: Option<String>,
     pub search: Option<String>,
     pub page: Option<usize>,
     pub page_size: Option<usize>,
@@ -110,6 +116,7 @@ pub struct MahasangActiveContext<'a> {
 
 struct VehicleAggregate {
     latest_rank: (Option<NaiveDate>, Option<NaiveDate>, Option<NaiveDate>, i32),
+    earliest_rank: (bool, Option<NaiveDate>, i32),
     bill_count: usize,
     all_receipt_numbers: Vec<String>,
     all_notes: Vec<String>,
@@ -235,6 +242,34 @@ pub fn build_mahasang_rows_with_context(
 
     let basis = DateBasis::from_opt(req.date_basis.as_deref());
     let eff_branch = caller.effective_branch_lower(req.branch.as_deref());
+    let multi_branches_norm: Option<Vec<String>> = {
+        let mut raw_list: Vec<String> = Vec::new();
+        if let Some(ref bs) = req.branches {
+            for b in bs {
+                for tok in b.split(',') {
+                    let t = tok.trim();
+                    if !t.is_empty() && !t.eq_ignore_ascii_case("all") {
+                        raw_list.push(normalize_key(t));
+                    }
+                }
+            }
+        } else if let Some(ref b) = req.branch {
+            if b.contains(',') {
+                for tok in b.split(',') {
+                    let t = tok.trim();
+                    if !t.is_empty() && !t.eq_ignore_ascii_case("all") {
+                        raw_list.push(normalize_key(t));
+                    }
+                }
+            }
+        }
+        (!raw_list.is_empty()).then_some(raw_list)
+    };
+    let eff_branch_for_caller = if multi_branches_norm.is_some() && caller.is_admin {
+        None
+    } else {
+        eff_branch.clone()
+    };
     let explicit_all_fy = req
         .fiscal_year
         .as_deref()
@@ -344,7 +379,7 @@ pub fn build_mahasang_rows_with_context(
                 .then_some(caller.tenant_sangh_branch.as_deref())
                 .flatten()
         });
-    let cand_branch = candidate_branch_lower(caller, eff_branch.as_deref(), index);
+    let cand_branch = candidate_branch_lower(caller, eff_branch_for_caller.as_deref(), index);
     let cand_ids =
         index.candidate_ids_vec(candidate_tenant, effective_fy.as_deref(), cand_branch, None, None);
     let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<narayani_storage::ProjectedReceipt>>> =
@@ -392,8 +427,17 @@ pub fn build_mahasang_rows_with_context(
                 continue;
             }
         }
-        if !caller.matches_receipt(r, eff_branch.as_deref()) {
+        if !caller.matches_receipt(r, eff_branch_for_caller.as_deref()) {
             continue;
+        }
+        if let Some(ref b_list) = multi_branches_norm {
+            let b_match = b_list.iter().any(|bn| {
+                r.branch_name_lower == *bn
+                    || (!r.branch_id.is_empty() && r.branch_id.eq_ignore_ascii_case(bn))
+            });
+            if !b_match {
+                continue;
+            }
         }
         if let Some(ref um) = user_match {
             if !um.matches(r) {
@@ -539,12 +583,18 @@ pub fn build_mahasang_rows_with_context(
         let membership_income = if !is_general { paid_total } else { 0.0 };
         let other_income = if is_general { paid_total } else { 0.0 };
 
-        let mut identity_keys: Vec<String> = Vec::with_capacity(6);
+        let mut identity_keys: Vec<String> = Vec::with_capacity(8);
         if let Some(pk) = canonical_or_norm_plate_key(&curr_vnum) {
             push_unique_identity_key(&mut identity_keys, pk);
         }
         if let Some(pk) = canonical_or_norm_plate_key(&r.vehicle_number) {
             push_unique_identity_key(&mut identity_keys, pk);
+        }
+        if !r.vehicle_uid.trim().is_empty() {
+            push_unique_identity_key(
+                &mut identity_keys,
+                format!("uid:{}", r.vehicle_uid.trim().to_ascii_lowercase()),
+            );
         }
         if let Some(db_id) = target_db_id.filter(|&id| id > 0) {
             push_unique_identity_key(&mut identity_keys, format!("db:{db_id}"));
@@ -558,6 +608,15 @@ pub fn build_mahasang_rows_with_context(
                 &mut identity_keys,
                 format!("vid:{}", r_vid_t.to_ascii_lowercase()),
             );
+        }
+        for evid in &r.extra_vehicle_ids {
+            let et = evid.trim();
+            if !et.is_empty() && et != "0" {
+                push_unique_identity_key(
+                    &mut identity_keys,
+                    format!("vid:{}", et.to_ascii_lowercase()),
+                );
+            }
         }
 
         let (target_owner_name, target_vehicle_type, target_prev_numbers) =
@@ -616,14 +675,44 @@ pub fn build_mahasang_rows_with_context(
     }
 
     let mut uf = DisjointSet::new(candidates.len());
-    let mut key_to_first_idx: HashMap<String, usize> = HashMap::with_capacity(candidates.len() * 2);
+    let cand_vids: Vec<HashSet<String>> = candidates
+        .iter()
+        .map(|cand| {
+            cand.identity_keys
+                .iter()
+                .filter_map(|k| k.strip_prefix("vid:").map(String::from))
+                .collect()
+        })
+        .collect();
+    let mut comp_vids: Vec<HashSet<String>> = cand_vids.clone();
+    let mut key_to_indices: HashMap<String, Vec<usize>> =
+        HashMap::with_capacity(candidates.len() * 2);
     for (i, cand) in candidates.iter().enumerate() {
         for key in &cand.identity_keys {
-            if let Some(&first_idx) = key_to_first_idx.get(key) {
-                uf.union(first_idx, i);
-            } else {
-                key_to_first_idx.insert(key.clone(), i);
+            let is_plate_key = !key.starts_with("vid:")
+                && !key.starts_with("db:")
+                && !key.starts_with("uid:");
+            let bucket = key_to_indices.entry(key.clone()).or_default();
+            for &prev_idx in bucket.iter() {
+                let ra = uf.find(prev_idx);
+                let rb = uf.find(i);
+                if ra == rb {
+                    continue;
+                }
+                if is_plate_key
+                    && !comp_vids[ra].is_empty()
+                    && !comp_vids[rb].is_empty()
+                    && !comp_vids[ra].iter().any(|v| comp_vids[rb].contains(v))
+                {
+                    continue;
+                }
+                uf.union(ra, rb);
+                let new_root = uf.find(ra);
+                let old_root = if new_root == ra { rb } else { ra };
+                let moved = std::mem::take(&mut comp_vids[old_root]);
+                comp_vids[new_root].extend(moved);
             }
+            bucket.push(i);
         }
     }
 
@@ -673,7 +762,22 @@ pub fn build_mahasang_rows_with_context(
             bill_count += 1;
             membership_income = round2(membership_income + cand.membership_income);
             other_income = round2(other_income + cand.other_income);
-            period_months += r.billing_months;
+            let is_one_day_span = matches!(
+                (r.period_start, r.period_end),
+                (Some(ps), Some(pe)) if pe <= ps
+            );
+            let is_one_time = r.billing_type.eq_ignore_ascii_case("ONE_TIME")
+                || r.billing_type.eq_ignore_ascii_case("ONETIME");
+            let effective_months = if is_one_time || (is_one_day_span && r.billing_months > 1) {
+                if r.billing_months > 0 && !is_one_time {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                r.billing_months
+            };
+            period_months += effective_months;
 
             if !r.receipt_number.trim().is_empty() && !all_receipt_numbers.contains(&r.receipt_number)
             {
@@ -859,6 +963,7 @@ pub fn build_mahasang_rows_with_context(
         let total = round2(membership_income + other_income);
         aggregates.push(VehicleAggregate {
             latest_rank: latest_cand.latest_rank,
+            earliest_rank: first_cand.first_rank,
             bill_count,
             all_receipt_numbers,
             all_notes,
@@ -934,11 +1039,33 @@ pub fn build_mahasang_rows_with_context(
         })
         .collect();
 
+    let sort_asc = match req
+        .sort_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(d) => d.eq_ignore_ascii_case("asc"),
+        None => has_explicit_dates,
+    };
+    let sort_by = req.sort_by.as_deref().map(str::trim).unwrap_or("");
     matched.sort_by(|a, b| {
-        b.latest_rank
-            .1
-            .cmp(&a.latest_rank.1)
-            .then_with(|| b.latest_rank.3.cmp(&a.latest_rank.3))
+        if sort_by.eq_ignore_ascii_case("receiptNumber") {
+            let ord = narayani_core::natural_cmp(&a.row.receipt_number, &b.row.receipt_number)
+                .then_with(|| a.latest_rank.3.cmp(&b.latest_rank.3));
+            if sort_asc { ord } else { ord.reverse() }
+        } else if sort_asc {
+            a.earliest_rank
+                .1
+                .cmp(&b.earliest_rank.1)
+                .then_with(|| narayani_core::natural_cmp(&a.row.receipt_number, &b.row.receipt_number))
+                .then_with(|| a.earliest_rank.2.cmp(&b.earliest_rank.2))
+        } else {
+            b.latest_rank
+                .1
+                .cmp(&a.latest_rank.1)
+                .then_with(|| b.latest_rank.3.cmp(&a.latest_rank.3))
+        }
     });
 
     let mut total_bills = 0usize;

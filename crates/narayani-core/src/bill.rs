@@ -193,6 +193,57 @@ pub fn extract_bill_vehicle_type(inner: &Value) -> Option<&str> {
         .or_else(|| s_trimmed_non_empty(inner.get("vehicleCategory")))
 }
 
+/// Returns true if a VehicleResource `inner_content` indicates the vehicle is blacklisted
+/// across `operationalMetadata`, `metadata`, tags, top-level flag, or `Registration.Status`.
+pub fn is_vehicle_blacklisted(inner: &Value) -> bool {
+    if inner
+        .pointer("/operationalMetadata/isBlacklisted")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+
+    if let Some(meta) = inner.get("metadata") {
+        if meta.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        if meta
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| {
+                tags.iter()
+                    .filter_map(Value::as_str)
+                    .any(|t| t.trim().eq_ignore_ascii_case("blacklisted"))
+            })
+        {
+            return true;
+        }
+    }
+
+    if inner
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter()
+                .filter_map(Value::as_str)
+                .any(|t| t.trim().eq_ignore_ascii_case("blacklisted"))
+        })
+    {
+        return true;
+    }
+
+    if inner.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+
+    inner
+        .get("Registration")
+        .and_then(|r| r.get("Status"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("BLACKLISTED"))
+}
+
 /// Extracts total monetary amount from a BillResource `inner_content`.
 pub fn extract_bill_total_amount(inner: &Value) -> f64 {
     for key in ["totalAmount", "grandTotal", "total", "amount"] {

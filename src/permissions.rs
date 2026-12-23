@@ -398,23 +398,17 @@ pub fn resolve_caller_assigned_branch_id_from_cache(
         .user_directory
         .find_user(claims.user_id, &claims.sub)
     {
-        if let Some(bid) = user_arc
+        return user_arc
             .inner_content
             .as_ref()
-            .and_then(resolve_user_branch_id_from_value)
-        {
-            return Some(bid);
-        }
+            .and_then(resolve_user_branch_id_from_value);
     }
     if let Some(uid) = claims.user_id {
         if let Some(user_row) = cache.read_ref(ResourceName::UserResource, uid) {
-            if let Some(bid) = user_row
+            return user_row
                 .inner_content
                 .as_ref()
-                .and_then(resolve_user_branch_id_from_value)
-            {
-                return Some(bid);
-            }
+                .and_then(resolve_user_branch_id_from_value);
         }
     }
     claims
@@ -968,8 +962,7 @@ pub fn resolve_effective_bill_branch_filter(
             if !bdef.name_lower.is_empty() {
                 allowed_names_lower.insert(bdef.name_lower.clone());
             }
-        }
-        if let Ok(branch_rows) = cache.read_all(ResourceName::BranchResource) {
+        } else if let Ok(branch_rows) = cache.read_all(ResourceName::BranchResource) {
             for br in branch_rows {
                 let row_id = br.id.map(|i| i.to_string()).or_else(|| {
                     br.inner_content
@@ -1690,17 +1683,20 @@ pub async fn get_my_role_permission(
         }));
     };
 
-    let perm_ver = s_data
-        .cache
-        .read()
-        .await
-        .resource_version(ResourceName::PermissionResource);
+    let (perm_ver, user_ver) = {
+        let c = s_data.cache.read().await;
+        (
+            c.resource_version(ResourceName::PermissionResource),
+            c.user_version(),
+        )
+    };
     let payload = serde_json::to_value(&effective).unwrap_or(serde_json::Value::Null);
     let etag_key = format!(
-        "permissions/me/v2:{}:{}:{}",
+        "permissions/me/v3:{}:{}:{}:u{}",
         caller.user_id.unwrap_or_default(),
         caller.role_name,
-        perm_ver
+        perm_ver,
+        user_ver
     );
     crate::http_cache::json_value_response_with_etag(&req, &etag_key, &payload)
 }
@@ -4495,7 +4491,7 @@ mod tests {
             actix_test::TestRequest::put()
                 .uri("/api/v1/bills/repair/501")
                 .insert_header(("Authorization", format!("Bearer {user2_tok}")))
-                .set_json(json!({ "paymentMethod": "eSewa" }))
+                .set_json(json!({ "paymentMethod": "eSewa", "reason": "Update payment method" }))
                 .to_request(),
         )
         .await;
@@ -4507,7 +4503,7 @@ mod tests {
             actix_test::TestRequest::put()
                 .uri("/api/v1/bills/repair/502")
                 .insert_header(("Authorization", format!("Bearer {user2_tok}")))
-                .set_json(json!({ "paymentMethod": "eSewa" }))
+                .set_json(json!({ "paymentMethod": "eSewa", "reason": "Update payment method" }))
                 .to_request(),
         )
         .await;
@@ -4521,7 +4517,7 @@ mod tests {
             actix_test::TestRequest::put()
                 .uri("/api/v1/bills/repair/503")
                 .insert_header(("Authorization", format!("Bearer {user2_tok}")))
-                .set_json(json!({ "paymentMethod": "eSewa" }))
+                .set_json(json!({ "paymentMethod": "eSewa", "reason": "Update payment method" }))
                 .to_request(),
         )
         .await;

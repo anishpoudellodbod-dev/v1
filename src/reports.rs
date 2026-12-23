@@ -304,6 +304,7 @@ async fn load_users_for_reports(s_data: &ServerData) -> Arc<Vec<DatabaseResource
 }
 
 fn resolve_report_caller(
+    req: &HttpRequest,
     cache: &crate::cache::Cache,
     tenant_ctx: &narayani_core::TenantContext,
     claims: Option<&Claims>,
@@ -311,7 +312,37 @@ fn resolve_report_caller(
 ) -> CallerBranchContext {
     let mut caller = resolve_caller_branch_context(claims, users, &cache.report_index);
     if !caller.is_super_admin {
-        if let Some(c) = claims {
+        if let Some(eff) = crate::permissions::resolve_effective_policy_from_cache(
+            req,
+            cache,
+            tenant_ctx.sangh_branch(),
+        ) {
+            caller.policy_branch_scope = Some(eff.branch_scope.clone());
+            if eff.branch_scope == "ALL_BRANCHES" {
+                caller.allowed_branch_ids.clear();
+                caller.allowed_branch_names_lower.clear();
+            } else if eff.branch_scope == "SPECIFIC_BRANCHES" && !eff.branch_ids.is_empty() {
+                caller.allowed_branch_ids = eff.branch_ids.clone();
+                caller.allowed_branch_names_lower = eff
+                    .branch_ids
+                    .iter()
+                    .filter_map(|id| {
+                        cache
+                            .report_index
+                            .branches_by_id
+                            .get(id.as_str())
+                            .map(|b| b.name_lower.clone())
+                    })
+                    .collect();
+            } else if eff.branch_scope == "OWN_BRANCH" {
+                if let Some(ref bid) = caller.assigned_branch_id {
+                    caller.allowed_branch_ids = vec![bid.clone()];
+                }
+                if let Some(ref bl) = caller.assigned_branch_lower {
+                    caller.allowed_branch_names_lower = vec![bl.clone()];
+                }
+            }
+        } else if let Some(c) = claims {
             let role_name = c.effective_role_name();
             let tenant_id = tenant_ctx
                 .sangh_branch()
@@ -333,6 +364,86 @@ fn resolve_report_caller(
         }
     }
     caller
+}
+
+fn enforce_report_branch_scope(
+    caller: &CallerBranchContext,
+    requested_branch: Option<&str>,
+    index: &narayani_storage::ReportIndex,
+) -> Option<HttpResponse> {
+    if caller.is_admin || caller.is_super_admin {
+        return None;
+    }
+    let req_b = requested_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))?;
+    if caller.policy_branch_scope.as_deref() == Some("ALL_BRANCHES") {
+        return None;
+    }
+    let req_norm = narayani_core::normalize_key(req_b);
+    let resolved_id = index
+        .branches_by_id
+        .get(req_b)
+        .or_else(|| index.branches_by_name_lower.get(req_norm.as_str()))
+        .map(|b| b.id.as_str());
+    let resolved_name_lower = index
+        .branches_by_id
+        .get(req_b)
+        .or_else(|| index.branches_by_name_lower.get(req_norm.as_str()))
+        .map(|b| b.name_lower.as_str())
+        .unwrap_or(req_norm.as_str());
+
+    let allowed = if caller.policy_branch_scope.as_deref() == Some("SPECIFIC_BRANCHES")
+        && !caller.allowed_branch_ids.is_empty()
+    {
+        caller.allowed_branch_ids.iter().any(|ab| {
+            ab.eq_ignore_ascii_case(req_b)
+                || resolved_id.is_some_and(|rid| ab.eq_ignore_ascii_case(rid))
+        }) || caller
+            .allowed_branch_names_lower
+            .iter()
+            .any(|an| an == resolved_name_lower || an == &req_norm)
+    } else {
+        let name_ok = caller
+            .assigned_branch_lower
+            .as_deref()
+            .is_some_and(|bl| !bl.is_empty() && (bl == req_norm || bl == resolved_name_lower));
+        let id_ok = caller.assigned_branch_id.as_deref().is_some_and(|bid| {
+            !bid.is_empty()
+                && (bid.eq_ignore_ascii_case(req_b)
+                    || resolved_id.is_some_and(|rid| bid.eq_ignore_ascii_case(rid)))
+        });
+        name_ok || id_ok
+    };
+    if allowed {
+        None
+    } else {
+        Some(HttpResponse::Forbidden().json(serde_json::json!({
+            "success": false,
+            "code": "BRANCH_SCOPE_DENIED",
+            "message": "You do not have access to the requested branch report"
+        })))
+    }
+}
+
+fn enforce_mahasang_branch_scope(
+    caller: &CallerBranchContext,
+    filter_req: &MahasangReportRequest,
+    index: &narayani_storage::ReportIndex,
+) -> Option<HttpResponse> {
+    if let Some(denied) = enforce_report_branch_scope(caller, filter_req.branch.as_deref(), index) {
+        return Some(denied);
+    }
+    if let Some(ref branches) = filter_req.branches {
+        for b in branches {
+            for tok in b.split(',') {
+                if let Some(denied) = enforce_report_branch_scope(caller, Some(tok), index) {
+                    return Some(denied);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn export_result_to_response(res: Result<ExportOutput, ExportError>) -> HttpResponse {
@@ -389,16 +500,20 @@ fn report_etag(
         ResourceName::BranchResource,
         ResourceName::VehicleCategoryResource,
         ResourceName::MemberResource,
+        ResourceName::PermissionResource,
     ]);
     let branches_fp = caller.allowed_branch_ids.join(",");
     let caller_key = format!(
-        "{}:{}:{}:{}:{}:u{}:{}",
+        "{}:{}:{}:{}:{}:{}:{}:u{}:mn{}:{}",
         caller.is_admin,
         caller.is_super_admin,
         caller.all_branches,
         caller.tenant_sangh_branch.as_deref().unwrap_or(""),
+        caller.assigned_branch_id.as_deref().unwrap_or(""),
         caller.assigned_branch_name.as_deref().unwrap_or(""),
+        caller.policy_branch_scope.as_deref().unwrap_or(""),
         cache.user_version(),
+        cache.member_number_assignments_version(),
         branches_fp,
     );
     let qfp = crate::http_cache::query_fingerprint(req);
@@ -417,11 +532,7 @@ fn reports_bytes_cache() -> &'static crate::http_cache::ShardedBytesCache<Report
 }
 
 async fn ensure_reports_fresh_if_dirty(s_data: &ServerData) {
-    if !s_data.cache.read().await.is_reports_dirty() {
-        return;
-    }
-    let mut cache = s_data.cache.write().await;
-    cache.ensure_reports_fresh();
+    crate::views::ensure_reports_fresh_if_needed(s_data).await;
 }
 
 pub async fn get_filter_options_handler(
@@ -430,11 +541,12 @@ pub async fn get_filter_options_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let claims = req.extensions().get::<Claims>().cloned();
+    crate::views::ensure_cache_buckets_loaded(&s_data, &[ResourceName::BranchResource]).await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
     let etag_tag = format!("reports/filter-options/v4|{tenant_ctx:?}");
     let etag = report_etag(&cache, &caller, &etag_tag, &req);
     let instance_id = cache.instance_id();
@@ -481,8 +593,11 @@ pub async fn get_income_report_handler(
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-    let etag = report_etag(&cache, &caller, "reports/income/v3", &req);
+    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+    if let Some(denied) = enforce_report_branch_scope(&caller, query.branch.as_deref(), &cache.report_index) {
+        return denied;
+    }
+    let etag = report_etag(&cache, &caller, "reports/income/v4", &req);
     let instance_id = cache.instance_id();
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
@@ -530,7 +645,12 @@ pub async fn export_income_report_handler(
         let cache = s_data.cache.read().await;
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        if let Some(denied) =
+            enforce_report_branch_scope(&caller, query.branch.as_deref(), &cache.report_index)
+        {
+            return denied;
+        }
         let derived = cache.derived();
         let latest_plate_index =
             derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
@@ -560,8 +680,11 @@ pub async fn get_fee_head_wise_handler(
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-    let etag = report_etag(&cache, &caller, "reports/fee-head-wise/v4", &req);
+    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+    if let Some(denied) = enforce_report_branch_scope(&caller, query.branch.as_deref(), &cache.report_index) {
+        return denied;
+    }
+    let etag = report_etag(&cache, &caller, "reports/fee-head-wise/v5", &req);
     let instance_id = cache.instance_id();
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
@@ -611,7 +734,12 @@ pub async fn export_fee_head_wise_handler(
         let cache = s_data.cache.read().await;
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        if let Some(denied) =
+            enforce_report_branch_scope(&caller, query.branch.as_deref(), &cache.report_index)
+        {
+            return denied;
+        }
         let derived = cache.derived();
         let latest_plate_index =
             derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
@@ -641,8 +769,11 @@ pub async fn get_vehicle_category_handler(
     ensure_reports_fresh_if_dirty(&s_data).await;
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-    let etag = report_etag(&cache, &caller, "reports/vehicle-category/v3", &req);
+    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+    if let Some(denied) = enforce_report_branch_scope(&caller, query.branch.as_deref(), &cache.report_index) {
+        return denied;
+    }
+    let etag = report_etag(&cache, &caller, "reports/vehicle-category/v4", &req);
     let instance_id = cache.instance_id();
     if crate::http_cache::if_none_match_matches(&req, &etag) {
         return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
@@ -693,7 +824,12 @@ pub async fn export_vehicle_category_handler(
         let cache = s_data.cache.read().await;
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        if let Some(denied) =
+            enforce_report_branch_scope(&caller, query.branch.as_deref(), &cache.report_index)
+        {
+            return denied;
+        }
         let derived = cache.derived();
         let latest_plate_index =
             derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
@@ -741,7 +877,7 @@ async fn run_mahasang_with_active_context<T>(
     let cache = s_data.cache.read().await;
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(req, &cache, None);
     let settings = cache.cached_settings_for_tenant(&tenant_ctx);
-    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), users);
+    let caller = resolve_report_caller(req, &cache, &tenant_ctx, claims.as_ref(), users);
     let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
     let static_data = crate::views::get_or_build_prepared_static_data(&cache, &tenant_ctx);
@@ -829,7 +965,12 @@ pub async fn post_mahasang_handler(
         let instance_id = cache.instance_id();
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        if let Some(denied) =
+            enforce_mahasang_branch_scope(&caller, &filter_req, &cache.report_index)
+        {
+            return denied;
+        }
         let body_json = serde_json::to_string(&filter_req).unwrap_or_default();
         let body_etag = crate::http_cache::make_etag(&[
             "reports/mahasang/post/v4",
@@ -903,6 +1044,8 @@ fn parse_mahasang_request_from_query_string(qs: &str) -> MahasangReportRequest {
     let mut map = serde_json::Map::new();
     let mut seen_vehicle_types = false;
     let mut vehicle_types: Vec<String> = Vec::new();
+    let mut seen_branches = false;
+    let mut branches: Vec<String> = Vec::new();
     let mut seen_bill_type = false;
     let mut bill_type: Option<String> = None;
 
@@ -922,6 +1065,16 @@ fn parse_mahasang_request_from_query_string(qs: &str) -> MahasangReportRequest {
                 let trimmed = part.trim();
                 if !trimmed.is_empty() {
                     vehicle_types.push(trimmed.to_string());
+                }
+            }
+            continue;
+        }
+        if key == "branches" || key == "branches[]" {
+            seen_branches = true;
+            for part in val.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    branches.push(trimmed.to_string());
                 }
             }
             continue;
@@ -954,6 +1107,9 @@ fn parse_mahasang_request_from_query_string(qs: &str) -> MahasangReportRequest {
     if seen_vehicle_types {
         parsed.vehicle_types = Some(vehicle_types);
     }
+    if seen_branches {
+        parsed.branches = Some(branches);
+    }
     if seen_bill_type {
         parsed.bill_type = bill_type;
     }
@@ -973,8 +1129,13 @@ pub async fn get_mahasang_handler(
         let instance_id = cache.instance_id();
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
-        let etag_tag = format!("reports/mahasang/v7|{tenant_ctx:?}");
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        if let Some(denied) =
+            enforce_mahasang_branch_scope(&caller, &filter_req, &cache.report_index)
+        {
+            return denied;
+        }
+        let etag_tag = format!("reports/mahasang/v8|{tenant_ctx:?}");
         let etag = report_etag(&cache, &caller, &etag_tag, &req);
         if crate::http_cache::if_none_match_matches(&req, &etag) {
             return crate::http_cache::json_response_with_etag(
@@ -1014,7 +1175,16 @@ pub async fn post_mahasang_export_handler(
         None => MahasangExportRequest::default(),
         Some(raw) => {
             if raw.get("filters").is_some_and(serde_json::Value::is_object) {
-                serde_json::from_value(raw).unwrap_or_default()
+                match serde_json::from_value(raw) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return HttpResponse::BadRequest().json(serde_json::json!({
+                            "success": false,
+                            "code": "INVALID_FILTERS",
+                            "message": format!("Invalid mahasang export filters: {e}")
+                        }));
+                    }
+                }
             } else {
                 let format = raw
                     .get("format")
@@ -1023,8 +1193,16 @@ pub async fn post_mahasang_export_handler(
                 let visible_columns = raw
                     .get("visibleColumns")
                     .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
-                let filters: MahasangReportRequest =
-                    serde_json::from_value(raw).unwrap_or_default();
+                let filters: MahasangReportRequest = match serde_json::from_value(raw) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return HttpResponse::BadRequest().json(serde_json::json!({
+                            "success": false,
+                            "code": "INVALID_FILTERS",
+                            "message": format!("Invalid mahasang export filters: {e}")
+                        }));
+                    }
+                };
                 MahasangExportRequest {
                     filters,
                     visible_columns,
@@ -1040,7 +1218,21 @@ pub async fn post_mahasang_export_handler(
         Ok(f) => f,
         Err(e) => return export_result_to_response(Err(e)),
     };
-    let (rows, summary, _) = run_mahasang_with_active_context(&req, &s_data, &payload.filters, None, |caller, index, aliases, settings, active_ctx| {
+    let claims = req.extensions().get::<Claims>().cloned();
+    let users = load_users_for_reports(&s_data).await;
+    ensure_reports_fresh_if_dirty(&s_data).await;
+    {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        if let Some(denied) =
+            enforce_mahasang_branch_scope(&caller, &payload.filters, &cache.report_index)
+        {
+            return denied;
+        }
+    }
+    let (rows, summary, _) = run_mahasang_with_active_context(&req, &s_data, &payload.filters, Some(&users), |caller, index, aliases, settings, active_ctx| {
         build_mahasang_rows_with_context(&payload.filters, caller, index, aliases, settings, active_ctx)
     })
     .await;
@@ -1146,7 +1338,7 @@ pub async fn search_member_transactions_handler(
     let cache = s_data.cache.read().await;
     let instance_id = cache.instance_id();
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
     let ep_tag = format!("reports/member-transactions/search/v1|{tenant_ctx:?}");
     let cache_key_str = report_etag(&cache, &caller, &ep_tag, &req);
     if let Some(hit) = reports_bytes_cache().get(&(
@@ -1206,7 +1398,7 @@ pub async fn get_member_transactions_handler(
     let cache = s_data.cache.read().await;
     let instance_id = cache.instance_id();
     let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
     let ep_tag = format!("reports/member-transactions/v4/{vehicle_key}");
     let etag = report_etag(&cache, &caller, &ep_tag, &req);
     if crate::http_cache::if_none_match_matches(&req, &etag) {
@@ -1294,7 +1486,7 @@ pub async fn export_member_transactions_handler(
         let cache = s_data.cache.read().await;
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-        let caller = resolve_report_caller(&cache, &tenant_ctx, claims.as_ref(), &users);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
         let prebuilt = get_or_build_member_tx_prebuilt(&cache, &caller, &tenant_ctx);
         let histories = cache
             .read_all(ResourceName::VehicleHistoryResource)

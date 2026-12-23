@@ -1209,7 +1209,7 @@ pub(crate) async fn assign_server_bill_receipt_number(
     resource: &mut DatabaseResource,
 ) -> Option<String> {
     let tenant_slug = normalize_bill_counter_tenant_slug(resource);
-    let (branch_code_display, billing_entity_id, floor_seq) = {
+    let (branch_code_display, billing_entity_id, fy_short, floor_seq) = {
         let inner = resource.inner_content.as_ref()?;
         if inner.is_null() {
             return None;
@@ -1228,11 +1228,26 @@ pub(crate) async fn assign_server_bill_receipt_number(
         );
         let branch_key_upper = branch_code_display.to_ascii_uppercase();
         let entity_key_upper = billing_entity_id.to_ascii_uppercase();
+        let raw_fy = inner
+            .get("fiscalYear")
+            .or_else(|| inner.get("fiscalYearId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let fy_short = if !raw_fy.is_empty() {
+            narayani_date::canonical_fiscal_year_short(raw_fy)
+        } else {
+            let mut fy_cfg = cache.fy_config.clone();
+            narayani_date::resolve_bill_fiscal_year(inner, &mut fy_cfg)
+                .map(|s| narayani_date::canonical_fiscal_year_short(&s))
+                .unwrap_or_default()
+        };
 
         let seq_key = (
             tenant_slug.clone(),
             branch_key_upper.clone(),
             entity_key_upper.clone(),
+            fy_short.clone(),
         );
         let had_cached_seq = cache.bill_receipt_sequences.contains_key(&seq_key);
         let mut floor_seq = cache
@@ -1262,6 +1277,25 @@ pub(crate) async fn assign_server_bill_receipt_number(
                     }
                     if normalize_bill_counter_tenant_slug(bill) != tenant_slug {
                         return;
+                    }
+                    if !fy_short.is_empty() {
+                        let b_raw_fy = b_inner
+                            .get("fiscalYear")
+                            .or_else(|| b_inner.get("fiscalYearId"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let b_fy_short = if !b_raw_fy.is_empty() {
+                            narayani_date::canonical_fiscal_year_short(b_raw_fy)
+                        } else {
+                            let mut fy_cfg = cache.fy_config.clone();
+                            narayani_date::resolve_bill_fiscal_year(b_inner, &mut fy_cfg)
+                                .map(|s| narayani_date::canonical_fiscal_year_short(&s))
+                                .unwrap_or_default()
+                        };
+                        if !b_fy_short.is_empty() && b_fy_short != fy_short {
+                            return;
+                        }
                     }
                     let (b_code, b_branch_match) =
                         resolve_bill_branch_code_from_cache(&cache, &tenant_slug, b_inner);
@@ -1299,12 +1333,18 @@ pub(crate) async fn assign_server_bill_receipt_number(
                 }
             }
         }
-        (branch_code_display, billing_entity_id, floor_seq)
+        (branch_code_display, billing_entity_id, fy_short, floor_seq)
     };
 
     let next_seq = match s_data
         .db
-        .next_bill_receipt_sequence(&tenant_slug, &branch_code_display, &billing_entity_id, floor_seq)
+        .next_bill_receipt_sequence(
+            &tenant_slug,
+            &branch_code_display,
+            &billing_entity_id,
+            &fy_short,
+            floor_seq,
+        )
         .await
     {
         Ok(seq) => {
@@ -1312,6 +1352,7 @@ pub(crate) async fn assign_server_bill_receipt_number(
                 &tenant_slug,
                 &branch_code_display,
                 &billing_entity_id,
+                &fy_short,
                 seq,
             );
             seq
@@ -1324,6 +1365,7 @@ pub(crate) async fn assign_server_bill_receipt_number(
                 &tenant_slug,
                 &branch_code_display,
                 &billing_entity_id,
+                &fy_short,
                 floor_seq,
             ),
     };
@@ -4752,7 +4794,9 @@ pub async fn create_bill(
                     };
 
                     if rule_err.is_none() {
-                    if let Some(app_settings) = crate::settings::load_settings_from_cache(&cache) {
+                    if let Some(app_settings) =
+                        crate::settings::load_settings_for_tenant_from_cache(&cache, &tenant_ctx)
+                    {
                         let bill_fy_str = candidate_inner
                             .get("fiscalYear")
                             .or_else(|| candidate_inner.get("fiscalYearId"))
@@ -5796,7 +5840,9 @@ pub async fn modify_bill(
             )
             .map(|(_, b)| b);
             let mut fy_err = None;
-            if let Some(app_settings) = crate::settings::load_settings_from_cache(&cache) {
+            if let Some(app_settings) =
+                crate::settings::load_settings_for_tenant_from_cache(&cache, &tenant_ctx)
+            {
                 let fy_str = new_inner
                     .get("fiscalYear")
                     .or_else(|| new_inner.get("fiscalYearId"))
@@ -5895,8 +5941,51 @@ pub async fn modify_bill(
 
     // Link new bill to superseded bill and preserve/stamp creator metadata
     normalize_bill_payment_method_on_resource(&mut new_resource);
+    let modify_reason = new_resource
+        .inner_content
+        .as_ref()
+        .and_then(|v| {
+            v.get("reason")
+                .or_else(|| v.get("repairedReason"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if let Some(ref mut inner) = new_resource.inner_content {
         inner["supersedesBillId"] = Value::Number(old_id.into());
+        if let Some(ref rsn) = modify_reason {
+            let now_rfc3339 = Utc::now().to_rfc3339();
+            let actor = req
+                .extensions()
+                .get::<crate::auth::Claims>()
+                .map(|c| c.sub.clone());
+            inner["isRepaired"] = Value::Bool(true);
+            inner["repairedAt"] = Value::String(now_rfc3339.clone());
+            inner["repairedReason"] = Value::String(rsn.clone());
+            if let Some(ref by) = actor {
+                inner["correctedBy"] = Value::String(by.clone());
+            }
+            inner["lastCorrection"] = serde_json::json!({
+                "reason": rsn,
+                "repairedAt": now_rfc3339,
+                "repairedBy": actor,
+            });
+            if let Some(map) = inner.as_object_mut() {
+                let mut audit_history = map
+                    .get("auditHistory")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                audit_history.push(serde_json::json!({
+                    "action": "REPAIRED",
+                    "reason": rsn,
+                    "at": now_rfc3339,
+                    "by": actor,
+                }));
+                map.insert("auditHistory".to_string(), Value::Array(audit_history));
+            }
+        }
     }
     preserve_bill_creator_on_update(
         &req,
@@ -6122,7 +6211,7 @@ fn validate_bill_repair_patch<'a>(
 
     let Some(reason) = reason else {
         return Err((
-            "REPAIR_REASON_REQUIRED",
+            "REASON_REQUIRED",
             "A non-empty reason is required to repair a bill".to_string(),
             vec!["reason".to_string()],
         ));
@@ -6365,6 +6454,17 @@ pub async fn repair_bill(
         match validate_bill_repair_patch(&raw_body, bill_id, &original, &orig_inner) {
             Ok(pair) => pair,
             Err((code, msg, details)) => {
+                if code == "REASON_REQUIRED" {
+                    return HttpResponse::UnprocessableEntity().json(ApiErrorResponse {
+                        success: false,
+                        error: ApiErrorDetails {
+                            code: code.to_string(),
+                            message: msg,
+                            details,
+                        },
+                        request_id: extract_request_id(&req),
+                    });
+                }
                 return api_bad_request_error(code, msg, details, &req);
             }
         };
@@ -6475,6 +6575,24 @@ pub async fn repair_bill(
             "at": now_rfc3339,
             "by": performed_by,
         }));
+        repaired_map.insert("isRepaired".to_string(), Value::Bool(true));
+        repaired_map.insert("repairedAt".to_string(), Value::String(now_rfc3339.clone()));
+        repaired_map.insert(
+            "repairedReason".to_string(),
+            Value::String(repair_reason.clone()),
+        );
+        if let Some(ref actor) = performed_by {
+            repaired_map.insert("correctedBy".to_string(), Value::String(actor.clone()));
+        }
+        repaired_map.insert(
+            "lastCorrection".to_string(),
+            serde_json::json!({
+                "reason": repair_reason,
+                "repairedAt": now_rfc3339,
+                "repairedBy": performed_by,
+                "changedFields": changed_fields,
+            }),
+        );
         repaired_map.insert("auditHistory".to_string(), Value::Array(audit_history));
         if let Some(items_val) = patch_obj.get("items") {
             let items_slice = items_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -6657,22 +6775,23 @@ pub async fn delete_bill(
     };
 
     let cancel_blocked = {
+        let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
         let cache = s_data.cache.read().await;
-        crate::settings::load_settings_from_cache(&cache).and_then(|app_settings| {
-            if !app_settings.receipts.cancellation.enabled {
-                return None;
+        match crate::settings::load_settings_for_tenant_from_cache(&cache, &tenant_ctx) {
+            Some(app_settings) if app_settings.receipts.cancellation.enabled => {
+                let check = crate::settings::check_receipt_cancellation(
+                    &app_settings.receipts.cancellation,
+                    &resource,
+                    Utc::now(),
+                );
+                if check.allowed {
+                    None
+                } else {
+                    Some(check)
+                }
             }
-            let check = crate::settings::check_receipt_cancellation(
-                &app_settings.receipts.cancellation,
-                &resource,
-                Utc::now(),
-            );
-            if check.allowed {
-                None
-            } else {
-                Some(check)
-            }
-        })
+            _ => None,
+        }
     };
 
     if let Some(check) = cancel_blocked {
@@ -8390,14 +8509,14 @@ mod tests {
             let _ = server_io.flush().await;
 
             let mut next_id: i32 = 500;
-            let mut bill_seqs: HashMap<(Vec<u8>, Vec<u8>, Vec<u8>), i32> = HashMap::new();
+            let mut bill_seqs: HashMap<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), i32> = HashMap::new();
             let mut stmt_returning: std::collections::HashMap<String, bool> =
                 std::collections::HashMap::new();
             let mut stmt_bill_seq: std::collections::HashMap<String, bool> =
                 std::collections::HashMap::new();
             let mut portal_returning: std::collections::HashMap<String, bool> =
                 std::collections::HashMap::new();
-            let mut portal_bill_seq: std::collections::HashMap<String, Option<(Vec<u8>, Vec<u8>, Vec<u8>, i32)>> =
+            let mut portal_bill_seq: std::collections::HashMap<String, Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, i32)>> =
                 std::collections::HashMap::new();
             let mut resp_buf: Vec<u8> = Vec::new();
 
@@ -8443,10 +8562,10 @@ mod tests {
                             let is_bill_seq = stmt_bill_seq.get(&stmt_name).copied().unwrap_or(false);
                             let is_ret = stmt_returning.get(&stmt_name).copied().unwrap_or(false);
                             if is_bill_seq {
-                                // ParameterDescription ('t', count=4, TEXT=25, TEXT=25, TEXT=25, INT4=23)
+                                // ParameterDescription ('t', count=5, TEXT=25, TEXT=25, TEXT=25, TEXT=25, INT4=23)
                                 resp_buf.extend_from_slice(&[
-                                    b't', 0, 0, 0, 22, 0, 4, 0, 0, 0, 25, 0, 0, 0, 25, 0, 0, 0,
-                                    25, 0, 0, 0, 23,
+                                    b't', 0, 0, 0, 26, 0, 5, 0, 0, 0, 25, 0, 0, 0, 25, 0, 0, 0,
+                                    25, 0, 0, 0, 25, 0, 0, 0, 23,
                                 ]);
                                 // RowDescription ('T', 1 field "last_seq\0", INT4=23, fmt=1 binary)
                                 let col_name = b"last_seq\0";
@@ -8519,13 +8638,14 @@ mod tests {
                             let p0 = p_vecs.first().cloned().unwrap_or_default();
                             let p1 = p_vecs.get(1).cloned().unwrap_or_default();
                             let p2 = p_vecs.get(2).cloned().unwrap_or_default();
+                            let p3 = p_vecs.get(3).cloned().unwrap_or_default();
                             let floor = p_vecs
-                                .get(3)
+                                .get(4)
                                 .filter(|b| b.len() >= 4)
                                 .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
                                 .unwrap_or(0)
                                 .max(0);
-                            portal_bill_seq.insert(portal_name, Some((p0, p1, p2, floor)));
+                            portal_bill_seq.insert(portal_name, Some((p0, p1, p2, p3, floor)));
                         } else {
                             portal_bill_seq.insert(portal_name, None);
                         }
@@ -8535,10 +8655,10 @@ mod tests {
                     b'E' => {
                         let mut pos = 0;
                         let portal_name = read_cstr_local(&body, &mut pos);
-                        if let Some(Some((p0, p1, p2, floor))) =
+                        if let Some(Some((p0, p1, p2, p3, floor))) =
                             portal_bill_seq.get(&portal_name).cloned()
                         {
-                            let entry = bill_seqs.entry((p0, p1, p2)).or_insert(0);
+                            let entry = bill_seqs.entry((p0, p1, p2, p3)).or_insert(0);
                             let next = (*entry).max(floor) + 1;
                             *entry = next;
                             let val_bytes = next.to_be_bytes();
@@ -14994,7 +15114,7 @@ mod tests {
             assert_eq!(body["error"]["code"], "UNALLOWED_REPAIR_FIELDS");
         }
 
-        // Missing or blank reason -> 400 REPAIR_REASON_REQUIRED
+        // Missing or blank reason -> 422 REASON_REQUIRED
         for no_reason in [
             json!({ "paymentMethod": "eSewa" }),
             json!({ "paymentMethod": "eSewa", "reason": "   " }),
@@ -15009,9 +15129,9 @@ mod tests {
                     .to_request(),
             )
             .await;
-            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
             let body: Value = actix_test::read_body_json(resp).await;
-            assert_eq!(body["error"]["code"], "REPAIR_REASON_REQUIRED");
+            assert_eq!(body["error"]["code"], "REASON_REQUIRED");
         }
 
         // Empty payload, periodEnd < periodStart, and invalid items -> 400
@@ -15272,7 +15392,12 @@ mod tests {
                     "schemaVersion": 1,
                     "sanghCode": "LB",
                     "sanghBranch": tenant_1,
-                    "fiscalYear": { "activeFiscalYears": ["2083/2084"] }
+                    "fiscalYear": {
+                        "activeFiscalYears": ["2083/2084"],
+                        "billingAccess": {
+                            "nextYear": { "fiscalYear": "2084/85", "status": "OPEN" }
+                        }
+                    }
                 })),
                 external_content: None,
                 sangh_branch: Some(tenant_1.to_string()),
@@ -15645,13 +15770,40 @@ mod tests {
         let j_br3: Value = actix_test::read_body_json(r_br3).await;
         assert_eq!(j_br3["inner_content"]["receiptNumber"], "BR3.1");
 
+        // 7. New fiscal year (2084/85) in SAME Tenant 1, Branch MAIN, BillingEntity 10 -> starts fresh at MAIN.1!
+        let mut next_fy_bill = make_bill(
+            "5001",
+            "BA-1-KHA-5001",
+            tenant_1,
+            json!({ "id": "1", "name": "Main Branch", "BranchCode": "MAIN" }),
+            "10",
+            "2027-10-01",
+            None,
+        );
+        if let Some(obj) = next_fy_bill.inner_content.as_mut().and_then(Value::as_object_mut) {
+            obj.insert("fiscalYear".to_string(), Value::String("2084/85".to_string()));
+        }
+        let r_fy_next = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/bills/create?forced=true")
+                .insert_header(("Authorization", format!("Bearer {admin_t1_tok}")))
+                .set_json(next_fy_bill)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(r_fy_next.status(), StatusCode::CREATED);
+        let j_fy_next: Value = actix_test::read_body_json(r_fy_next).await;
+        assert_eq!(j_fy_next["inner_content"]["receiptNumber"], "MAIN.1");
+
         // Verify exact sequence state stored inside MockDbState
         let guard = db_state.lock().await;
         assert_eq!(
             guard.bill_receipt_sequences.get(&(
                 "loadboard-sthaniya".to_string(),
                 "MAIN".to_string(),
-                "10".to_string()
+                "10".to_string(),
+                "2083/84".to_string(),
             )),
             Some(&51)
         );
@@ -15659,7 +15811,17 @@ mod tests {
             guard.bill_receipt_sequences.get(&(
                 "loadboard-sthaniya".to_string(),
                 "MAIN".to_string(),
-                "20".to_string()
+                "10".to_string(),
+                "2084/85".to_string(),
+            )),
+            Some(&1)
+        );
+        assert_eq!(
+            guard.bill_receipt_sequences.get(&(
+                "loadboard-sthaniya".to_string(),
+                "MAIN".to_string(),
+                "20".to_string(),
+                "2083/84".to_string(),
             )),
             Some(&1)
         );
@@ -15667,7 +15829,8 @@ mod tests {
             guard.bill_receipt_sequences.get(&(
                 "loadboard-sthaniya".to_string(),
                 "BR2".to_string(),
-                "10".to_string()
+                "10".to_string(),
+                "2083/84".to_string(),
             )),
             Some(&2)
         );
@@ -15675,7 +15838,8 @@ mod tests {
             guard.bill_receipt_sequences.get(&(
                 "loadboard-sthaniya".to_string(),
                 "BR3".to_string(),
-                "10".to_string()
+                "10".to_string(),
+                "2083/84".to_string(),
             )),
             Some(&1)
         );
@@ -15683,7 +15847,8 @@ mod tests {
             guard.bill_receipt_sequences.get(&(
                 "pokhara-sangh".to_string(),
                 "MAIN".to_string(),
-                "10".to_string()
+                "10".to_string(),
+                "2083/84".to_string(),
             )),
             Some(&1)
         );

@@ -199,6 +199,11 @@ pub async fn calculate_vat_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    crate::views::ensure_cache_buckets_loaded(
+        &s_data,
+        &[ResourceName::BillResource, ResourceName::BillingRuleResource],
+    )
+    .await;
     let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
@@ -215,6 +220,11 @@ pub async fn evaluate_vehicle_arrears_handler(
 ) -> HttpResponse {
     let vehicle = path.into_inner();
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    crate::views::ensure_cache_buckets_loaded(
+        &s_data,
+        &[ResourceName::BillResource, ResourceName::BillingRuleResource],
+    )
+    .await;
     let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
@@ -250,6 +260,11 @@ pub async fn evaluate_linked_fees_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    crate::views::ensure_cache_buckets_loaded(
+        &s_data,
+        &[ResourceName::BillResource, ResourceName::BillingRuleResource],
+    )
+    .await;
     let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
@@ -291,9 +306,15 @@ pub async fn evaluate_linked_fees_handler(
             Vec::new()
         };
 
+    let canon_fy = payload
+        .fiscal_year
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(narayani_date::canonical_fiscal_year_short);
     let result = evaluate_linked_fee_rules(
         &settings.billing.linked_fee_rules,
-        payload.fiscal_year.as_deref(),
+        canon_fy.as_deref(),
         &requested,
         &vehicle_bills,
         &billing_rules,

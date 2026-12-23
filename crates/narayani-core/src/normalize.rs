@@ -167,6 +167,92 @@ pub fn normalize_vehicle_alnum_upper(raw: &str) -> String {
     out
 }
 
+/// Natural alphanumeric comparator that compares ASCII/Devanagari digit runs by
+/// numeric value (`"MAIN.2" < "MAIN.10"`, `"ALP-BR1-2" < "ALP-BR1-10"`) and
+/// non-digit segments case-insensitively. Empty strings sort first in ascending order.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let a_norm = if a.is_ascii() {
+        std::borrow::Cow::Borrowed(a.trim())
+    } else {
+        std::borrow::Cow::Owned(normalize_ascii_digits(a.trim()))
+    };
+    let b_norm = if b.is_ascii() {
+        std::borrow::Cow::Borrowed(b.trim())
+    } else {
+        std::borrow::Cow::Owned(normalize_ascii_digits(b.trim()))
+    };
+
+    if a_norm.is_empty() && b_norm.is_empty() {
+        return Ordering::Equal;
+    }
+    if a_norm.is_empty() {
+        return Ordering::Less;
+    }
+    if b_norm.is_empty() {
+        return Ordering::Greater;
+    }
+
+    let mut ai = a_norm.chars().peekable();
+    let mut bi = b_norm.chars().peekable();
+
+    while let (Some(&ac), Some(&bc)) = (ai.peek(), bi.peek()) {
+        let a_dig = ac.is_ascii_digit();
+        let b_dig = bc.is_ascii_digit();
+        if a_dig && b_dig {
+            let mut a_buf = String::new();
+            while let Some(&c) = ai.peek() {
+                if c.is_ascii_digit() {
+                    a_buf.push(c);
+                    ai.next();
+                } else {
+                    break;
+                }
+            }
+            let mut b_buf = String::new();
+            while let Some(&c) = bi.peek() {
+                if c.is_ascii_digit() {
+                    b_buf.push(c);
+                    bi.next();
+                } else {
+                    break;
+                }
+            }
+            let a_trim = a_buf.trim_start_matches('0');
+            let b_trim = b_buf.trim_start_matches('0');
+            let num_ord = a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim));
+            if num_ord != Ordering::Equal {
+                return num_ord;
+            }
+            // Equal numeric value (e.g. "02" vs "2"): tie-break by raw digit length.
+            let len_ord = a_buf.len().cmp(&b_buf.len());
+            if len_ord != Ordering::Equal {
+                return len_ord;
+            }
+        } else {
+            let ord = ac
+                .to_lowercase()
+                .cmp(bc.to_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ai.next();
+            bi.next();
+        }
+    }
+
+    match (ai.peek(), bi.peek()) {
+        (None, None) => a_norm.cmp(&b_norm),
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        _ => Ordering::Equal,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +292,18 @@ mod tests {
         );
         assert!(crate::sangh_branch_token_matches("Loadboard sthaniya", "loadboard-sthaniya"));
         assert!(!crate::sangh_branch_token_matches("", "loadboard-sthaniya"));
+    }
+
+    #[test]
+    fn test_natural_cmp() {
+        use std::cmp::Ordering;
+        assert_eq!(natural_cmp("MAIN.2", "MAIN.10"), Ordering::Less);
+        assert_eq!(natural_cmp("MAIN.10", "MAIN.2"), Ordering::Greater);
+        assert_eq!(natural_cmp("ALP-BR1-2", "ALP-BR1-10"), Ordering::Less);
+        assert_eq!(natural_cmp("MAIN.२", "MAIN.10"), Ordering::Less);
+        assert_eq!(natural_cmp("", "ALP-BR1-1"), Ordering::Less);
+        assert_eq!(natural_cmp("ALP-BR1-1", ""), Ordering::Greater);
+        assert_eq!(natural_cmp("main.2", "MAIN.2"), Ordering::Greater);
     }
 
     #[test]

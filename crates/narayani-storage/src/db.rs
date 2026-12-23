@@ -490,9 +490,23 @@ pub fn create_tables_ddl_for_resources(resources: &[ResourceName]) -> Vec<String
              tenant_slug TEXT NOT NULL,\
              branch_code TEXT NOT NULL,\
              billing_entity_id TEXT NOT NULL,\
+             fiscal_year TEXT NOT NULL DEFAULT '',\
              last_seq INTEGER NOT NULL DEFAULT 0,\
-             PRIMARY KEY (tenant_slug, branch_code, billing_entity_id)\
-         );"
+             PRIMARY KEY (tenant_slug, branch_code, billing_entity_id, fiscal_year)\
+         );\
+         ALTER TABLE bill_receipt_sequences ADD COLUMN IF NOT EXISTS fiscal_year TEXT NOT NULL DEFAULT '';\
+         DO $$ BEGIN \
+             IF EXISTS (\
+                 SELECT 1 FROM pg_constraint c \
+                 JOIN pg_class t ON c.conrelid = t.oid \
+                 WHERE t.relname = 'bill_receipt_sequences' \
+                   AND c.contype = 'p' \
+                   AND array_length(c.conkey, 1) < 4 \
+             ) THEN \
+                 ALTER TABLE bill_receipt_sequences DROP CONSTRAINT bill_receipt_sequences_pkey; \
+                 ALTER TABLE bill_receipt_sequences ADD PRIMARY KEY (tenant_slug, branch_code, billing_entity_id, fiscal_year); \
+             END IF; \
+         END $$;"
             .to_string(),
     );
     statements.push(
@@ -2729,6 +2743,7 @@ impl Database {
         tenant_slug: &str,
         branch_code: &str,
         billing_entity_id: &str,
+        fiscal_year: &str,
         floor_seq: i32,
     ) -> Result<i32, DbError> {
         let t_slug = tenant_slug.trim().to_ascii_lowercase();
@@ -2739,6 +2754,7 @@ impl Database {
         } else {
             e_raw.to_ascii_uppercase()
         };
+        let fy_key = narayani_date::canonical_fiscal_year_short(fiscal_year.trim());
         let floor = floor_seq.max(0);
 
         let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
@@ -2746,12 +2762,12 @@ impl Database {
             let row = conn
                 .client()
                 .query_one(
-                    "INSERT INTO bill_receipt_sequences (tenant_slug, branch_code, billing_entity_id, last_seq) \
-                     VALUES ($1, $2, $3, $4::int4 + 1) \
-                     ON CONFLICT (tenant_slug, branch_code, billing_entity_id) \
-                     DO UPDATE SET last_seq = GREATEST(bill_receipt_sequences.last_seq, $4::int4) + 1 \
+                    "INSERT INTO bill_receipt_sequences (tenant_slug, branch_code, billing_entity_id, fiscal_year, last_seq) \
+                     VALUES ($1, $2, $3, $4, $5::int4 + 1) \
+                     ON CONFLICT (tenant_slug, branch_code, billing_entity_id, fiscal_year) \
+                     DO UPDATE SET last_seq = GREATEST(bill_receipt_sequences.last_seq, $5::int4) + 1 \
                      RETURNING last_seq;",
-                    &[&t_slug, &b_key, &e_key, &floor],
+                    &[&t_slug, &b_key, &e_key, &fy_key, &floor],
                 )
                 .await?;
             Ok(row.get(0))

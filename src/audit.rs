@@ -90,6 +90,8 @@ pub enum AuditAction {
     PermissionUpdate,
     SmsSend,
     AccessDenied,
+    PasswordResetRequest,
+    PasswordReset,
 }
 
 impl AuditAction {
@@ -108,6 +110,8 @@ impl AuditAction {
             Self::PermissionUpdate => "PERMISSION_UPDATE",
             Self::SmsSend => "SMS_SEND",
             Self::AccessDenied => "ACCESS_DENIED",
+            Self::PasswordResetRequest => "PASSWORD_RESET_REQUEST",
+            Self::PasswordReset => "PASSWORD_RESET",
         }
     }
 
@@ -133,6 +137,8 @@ impl AuditAction {
             "permissionupdate" => Some(Self::PermissionUpdate),
             "smssend" => Some(Self::SmsSend),
             "accessdenied" => Some(Self::AccessDenied),
+            "passwordresetrequest" => Some(Self::PasswordResetRequest),
+            "passwordreset" => Some(Self::PasswordReset),
             _ => None,
         }
     }
@@ -298,6 +304,13 @@ pub fn is_sensitive_key(key: &str) -> bool {
             | "access_token"
             | "refresh_token"
             | "client_secret"
+            | "otp"
+            | "resettoken"
+            | "reset_token"
+            | "newpassword"
+            | "new_password"
+            | "confirmpassword"
+            | "confirm_password"
     ) || lower.ends_with("password")
         || lower.ends_with("secret")
         || lower.ends_with("token")

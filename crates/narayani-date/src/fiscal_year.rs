@@ -196,8 +196,8 @@ fn parse_ymd_parts_from_ascii(s: &str) -> Option<(i32, u32, u32)> {
     let trimmed = s.trim();
     let bytes = trimmed.as_bytes();
     if bytes.len() >= 10
-        && (bytes[4] == b'-' || bytes[4] == b'/')
-        && (bytes[7] == b'-' || bytes[7] == b'/')
+        && (bytes[4] == b'-' || bytes[4] == b'/' || bytes[4] == b'.')
+        && (bytes[7] == b'-' || bytes[7] == b'/' || bytes[7] == b'.')
         && (bytes.len() == 10 || bytes[10] == b'T' || bytes[10] == b' ')
     {
         let year = parse_ascii_digits_u32(&bytes[0..4])? as i32;
@@ -210,16 +210,49 @@ fn parse_ymd_parts_from_ascii(s: &str) -> Option<(i32, u32, u32)> {
     }
 
     let date_part = trimmed.split(&['T', ' '][..]).next()?;
-    let mut parts = date_part.split(&['-', '/'][..]);
-    let year: i32 = parts.next()?.trim().parse().ok()?;
-    let month: u32 = parts.next()?.trim().parse().ok()?;
-    let day: u32 = parts.next()?.trim().parse().ok()?;
+    let mut parts = date_part.split(&['-', '/', '.'][..]);
+    let p0: i32 = parts.next()?.trim().parse().ok()?;
+    let p1: u32 = parts.next()?.trim().parse().ok()?;
+    let p2: i32 = parts.next()?.trim().parse().ok()?;
+
+    // Support DD-MM-YYYY / DD/MM/YYYY / DD.MM.YYYY when first token is day and third is 4-digit year.
+    let (year, month, day) = if (1..=31).contains(&p0) && p2 >= 1900 {
+        (p2, p1, p0 as u32)
+    } else {
+        (p0, p1, u32::try_from(p2).ok()?)
+    };
 
     if !(1..=12).contains(&month) || !(1..=32).contains(&day) {
         return None;
     }
 
     Some((year, month, day))
+}
+
+/// Converts a Gregorian `NaiveDate` to BS `(year, month, day)` using the compact calendar table.
+pub fn ad_to_bs_ymd(ad: NaiveDate) -> Option<(i32, u32, u32)> {
+    let iso = ad.format("%Y-%m-%d").to_string();
+    ad_date_str_to_bs_ymd(&iso)
+}
+
+/// Parses an AD or BS date string and returns `(ad_yyyy_mm_dd, bs_yyyy_mm_dd)`.
+/// Years `>= 2050` are treated as BS and converted BS->AD; years `< 2050` are treated as AD and converted AD->BS.
+pub fn normalize_doc_date_pair(raw: &str) -> Option<(String, String)> {
+    let (y, m, d) = parse_ymd_parts(raw)?;
+    if y >= 2050 {
+        let bs_str = format!("{:04}-{:02}-{:02}", y, m, d);
+        let ad_date = bs_ymd_to_naive_date_fallback(y, m, d)?;
+        let ad_str = ad_date.format("%Y-%m-%d").to_string();
+        Some((ad_str, bs_str))
+    } else if (1950..2050).contains(&y) {
+        let ad_date = NaiveDate::from_ymd_opt(y, m, d)?;
+        let ad_str = ad_date.format("%Y-%m-%d").to_string();
+        let (by, bm, bd) = ad_to_bs_ymd(ad_date)?;
+        let bs_str = format!("{:04}-{:02}-{:02}", by, bm, bd);
+        Some((ad_str, bs_str))
+    } else {
+        None
+    }
 }
 
 pub fn parse_ymd_parts(raw: &str) -> Option<(i32, u32, u32)> {

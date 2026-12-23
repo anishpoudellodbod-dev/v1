@@ -69,7 +69,7 @@ async fn login_inner(
             .as_ref()
             .and_then(|ic| ic.get("password"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|stored| stored == pw),
+            .is_some_and(|stored| narayani_auth::verify_password(pw, stored)),
         None => true,
     });
 
@@ -162,7 +162,7 @@ async fn login_inner(
         }
     };
 
-    if supplied_password != stored_password {
+    if !narayani_auth::verify_password(supplied_password, stored_password) {
         let reason = "Email or password is incorrect.";
         let body = crate::permissions::build_unauthorized_body(
             "INVALID_CREDENTIALS",
@@ -604,6 +604,311 @@ fn extract_allowed_routes_from_user_and_perm(
         .and_then(|v| parse_allowed_routes_array(Some(v)))
 }
 
+#[derive(Deserialize, Debug, Clone)]
+pub struct ForgotPasswordRequest {
+    pub email: String,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetPasswordRequest {
+    pub email: String,
+    pub token: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResetTokenRecord {
+    token_hash: String,
+    user_id: i32,
+    expires_at: i64,
+    used: bool,
+}
+
+#[derive(Default)]
+struct PasswordResetStore {
+    by_email: std::collections::HashMap<String, ResetTokenRecord>,
+    rate_limit: std::collections::HashMap<String, Vec<i64>>,
+    #[cfg(test)]
+    last_plain_token: std::collections::HashMap<String, String>,
+}
+
+static PASSWORD_RESET_STORE: std::sync::OnceLock<std::sync::Mutex<PasswordResetStore>> =
+    std::sync::OnceLock::new();
+
+fn password_reset_store() -> &'static std::sync::Mutex<PasswordResetStore> {
+    PASSWORD_RESET_STORE.get_or_init(|| std::sync::Mutex::new(PasswordResetStore::default()))
+}
+
+const RESET_TOKEN_TTL_SECS: i64 = 15 * 60;
+const RESET_RATE_LIMIT_WINDOW_SECS: i64 = 15 * 60;
+const RESET_RATE_LIMIT_MAX_PER_WINDOW: usize = 5;
+
+#[cfg(test)]
+pub fn peek_last_test_reset_token(email: &str) -> Option<String> {
+    let key = email.trim().to_ascii_lowercase();
+    password_reset_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.last_plain_token.get(&key).cloned())
+}
+
+pub async fn forgot_password(
+    payload: web::Json<ForgotPasswordRequest>,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let started_at = std::time::Instant::now();
+    let generic_resp = HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "message": "If an account exists for this email, password reset instructions have been sent.",
+        "tokenRequired": true
+    }));
+
+    let email_trimmed = payload.email.trim().to_string();
+    if email_trimmed.is_empty() {
+        return generic_resp;
+    }
+    let email_lower = email_trimmed.to_ascii_lowercase();
+    let now = chrono::Utc::now().timestamp();
+
+    let user_opt = {
+        let cached = s_data.cache.read().await.get_login_user_by_email(&email_lower);
+        match cached {
+            Some(u) => Some(u),
+            None => s_data
+                .db
+                .find_user_by_email(&email_trimmed)
+                .await
+                .ok()
+                .flatten(),
+        }
+    };
+
+    let Some(user) = user_opt else {
+        return generic_resp;
+    };
+    let Some(user_id) = user.id else {
+        return generic_resp;
+    };
+
+    let plain_token = match narayani_auth::generate_reset_token() {
+        Ok(t) => t,
+        Err(_) => return generic_resp,
+    };
+    let token_hash = narayani_auth::hash_reset_token(&plain_token);
+
+    let allowed = {
+        let mut guard = match password_reset_store().lock() {
+            Ok(g) => g,
+            Err(_) => return generic_resp,
+        };
+        let hits = guard.rate_limit.entry(email_lower.clone()).or_default();
+        hits.retain(|&ts| now - ts <= RESET_RATE_LIMIT_WINDOW_SECS);
+        if hits.len() >= RESET_RATE_LIMIT_MAX_PER_WINDOW {
+            false
+        } else {
+            hits.push(now);
+            guard.by_email.insert(
+                email_lower.clone(),
+                ResetTokenRecord {
+                    token_hash,
+                    user_id,
+                    expires_at: now + RESET_TOKEN_TTL_SECS,
+                    used: false,
+                },
+            );
+            #[cfg(test)]
+            guard
+                .last_plain_token
+                .insert(email_lower.clone(), plain_token.clone());
+            true
+        }
+    };
+
+    if !allowed {
+        return generic_resp;
+    }
+
+    if let Some(phone) = user.inner_content.as_ref().and_then(|ic| {
+        ic.get("phone")
+            .or_else(|| ic.get("mobile"))
+            .or_else(|| ic.get("contactNumber"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    }) {
+        let tenant_ctx = narayani_core::extract_sangh_branch_from_resource(&user)
+            .map(|b| narayani_core::TenantContext::tenant(b))
+            .unwrap_or_else(|| narayani_core::TenantContext::super_admin(None));
+        let setting_sms =
+            crate::sms::find_sms_notification_settings_in_server_data_for_tenant(&s_data, &tenant_ctx)
+                .await;
+        let cfg = crate::sms::SmsConfig::from_setting_or_env(setting_sms.as_ref());
+        if cfg.enabled && !cfg.api_key.trim().is_empty() {
+            let msg = format!(
+                "Your password reset code is: {}. It expires in 15 minutes.",
+                plain_token
+            );
+            let _ = crate::sms::SmsClient::new(cfg)
+                .send_raw(&phone, &msg, None)
+                .await;
+        }
+    }
+
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: None,
+        category: crate::audit::AuditCategory::Auth,
+        action: crate::audit::AuditAction::PasswordResetRequest,
+        status_code: 200,
+        started_at: Some(started_at),
+        resource_name: Some("UserResource".to_string()),
+        resource_id: Some(user_id.to_string()),
+        summary: format!("Password reset requested for {}", email_lower),
+        actor_email_override: Some(email_lower),
+        actor_user_id_override: Some(user_id),
+        method_override: Some("POST"),
+        path_override: Some("/api/v1/auth/forgot-password"),
+        ..Default::default()
+    });
+
+    generic_resp
+}
+
+pub async fn reset_password(
+    payload: web::Json<ResetPasswordRequest>,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let started_at = std::time::Instant::now();
+    let email_trimmed = payload.email.trim().to_string();
+    let email_lower = email_trimmed.to_ascii_lowercase();
+    let token_trimmed = payload.token.trim();
+
+    if email_lower.is_empty() || token_trimmed.is_empty() || payload.new_password.len() < 6 {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "success": false,
+            "code": "INVALID_RESET_REQUEST",
+            "message": "Valid email, reset token, and newPassword (min 6 characters) are required."
+        }));
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let supplied_hash = narayani_auth::hash_reset_token(token_trimmed);
+    let verified_user_id = {
+        let mut guard = match password_reset_store().lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "success": false,
+                    "message": "Reset store unavailable"
+                }));
+            }
+        };
+        let Some(rec) = guard.by_email.get_mut(&email_lower) else {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "success": false,
+                "code": "INVALID_OR_EXPIRED_RESET_TOKEN",
+                "message": "Reset token is invalid or has expired."
+            }));
+        };
+        if rec.used
+            || now > rec.expires_at
+            || !narayani_auth::constant_time_eq_str(&rec.token_hash, &supplied_hash)
+        {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "success": false,
+                "code": "INVALID_OR_EXPIRED_RESET_TOKEN",
+                "message": "Reset token is invalid or has expired."
+            }));
+        }
+        rec.used = true;
+        rec.user_id
+    };
+
+    let mut user_res = match s_data
+        .db
+        .read_resource(narayani_core::ResourceName::UserResource, verified_user_id)
+        .await
+    {
+        Ok(u) if u.id.is_some() => u,
+        _ => match s_data.cache.read().await.get_login_user_by_email(&email_lower) {
+            Some(u) => u,
+            None => {
+                return HttpResponse::NotFound().json(serde_json::json!({
+                    "success": false,
+                    "code": "USER_NOT_FOUND",
+                    "message": "User account not found."
+                }));
+            }
+        },
+    };
+
+    let hashed_pw = match narayani_auth::hash_password_pbkdf2(&payload.new_password) {
+        Ok(h) => h,
+        Err(err) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "success": false,
+                "message": format!("Failed to hash password: {err}")
+            }));
+        }
+    };
+
+    if let Some(ref mut ic) = user_res.inner_content {
+        if let Some(map) = ic.as_object_mut() {
+            map.insert("password".to_string(), serde_json::Value::String(hashed_pw));
+        }
+    }
+
+    if let Err(err) = s_data
+        .db
+        .update_resource(
+            narayani_core::ResourceName::UserResource,
+            verified_user_id,
+            &user_res,
+        )
+        .await
+    {
+        return HttpResponse::InternalServerError().json(serde_json::json!({
+            "success": false,
+            "message": format!("Failed to update user password: {err:?}")
+        }));
+    }
+
+    {
+        let mut cache = s_data.cache.write().await;
+        cache.upsert_user_in_directory(user_res.clone());
+        cache.write(
+            narayani_core::ResourceName::UserResource,
+            verified_user_id,
+            user_res,
+        );
+    }
+
+    crate::access::revoke_user_sessions_before(verified_user_id, now);
+    let _ = crate::access::destroy_permission_on_logout(&s_data, Some(verified_user_id), None).await;
+
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: None,
+        category: crate::audit::AuditCategory::Auth,
+        action: crate::audit::AuditAction::PasswordReset,
+        status_code: 200,
+        started_at: Some(started_at),
+        resource_name: Some("UserResource".to_string()),
+        resource_id: Some(verified_user_id.to_string()),
+        summary: format!("Password reset completed for {}", email_lower),
+        actor_email_override: Some(email_lower),
+        actor_user_id_override: Some(verified_user_id),
+        method_override: Some("POST"),
+        path_override: Some("/api/v1/auth/reset-password"),
+        ..Default::default()
+    });
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "message": "Password reset successfully"
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,6 +1207,124 @@ mod tests {
         assert!(claims.has_all_branches());
         assert!(claims.allows_route("/api/integrations/lodbod/v1/vehicles/billing-details"));
         assert!(!claims.allows_route("/api/v1/dashboard/statistics"));
+    }
+
+    #[actix_web::test]
+    async fn test_forgot_and_reset_password_pbkdf2_single_use_and_session_revocation() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            narayani_core::ResourceName::UserResource,
+            narayani_core::DatabaseResource {
+                id: Some(77),
+                resource_name: Some(narayani_core::ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "resetuser@example.com",
+                    "name": "Reset User",
+                    "password": "oldpassword123",
+                    "role": "USER",
+                    "sanghBranch": "Branch A",
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch A".to_string()),
+            },
+        );
+        let (s_data, _) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+
+        // 1. Login with old plaintext password works and captures pre-reset JWT
+        let login_old = login(
+            web::Json(LoginCredentials {
+                email: "resetuser@example.com".to_string(),
+                password: Some("oldpassword123".to_string()),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(login_old.status(), actix_web::http::StatusCode::OK);
+        let old_body: serde_json::Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(login_old.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        let old_claims = auth::verify_jwt(old_body["token"].as_str().unwrap()).unwrap();
+
+        // 2. Unknown & known emails both return non-enumerating 200 OK
+        let fp_unknown = forgot_password(
+            web::Json(ForgotPasswordRequest {
+                email: "nonexistent@example.com".to_string(),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(fp_unknown.status(), actix_web::http::StatusCode::OK);
+
+        let fp_known = forgot_password(
+            web::Json(ForgotPasswordRequest {
+                email: "resetuser@example.com".to_string(),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(fp_known.status(), actix_web::http::StatusCode::OK);
+        let token = peek_last_test_reset_token("resetuser@example.com").expect("token generated");
+
+        // 3. Reset password succeeds, stores PBKDF2 hash, revokes prior JWT
+        let rp = reset_password(
+            web::Json(ResetPasswordRequest {
+                email: "resetuser@example.com".to_string(),
+                token: token.clone(),
+                new_password: "newStrongPassword!9".to_string(),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(rp.status(), actix_web::http::StatusCode::OK);
+        assert!(crate::access::is_user_session_revoked(
+            old_claims.user_id,
+            old_claims.iat
+        ));
+
+        let stored_pw = s_data
+            .cache
+            .read()
+            .await
+            .read(narayani_core::ResourceName::UserResource, 77)
+            .and_then(|u| u.inner_content)
+            .and_then(|ic| ic.get("password").and_then(serde_json::Value::as_str).map(String::from))
+            .unwrap();
+        assert!(stored_pw.starts_with("pbkdf2_sha256$"));
+
+        // 4. Token reuse is rejected
+        let rp_reuse = reset_password(
+            web::Json(ResetPasswordRequest {
+                email: "resetuser@example.com".to_string(),
+                token,
+                new_password: "anotherPassword!1".to_string(),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(rp_reuse.status(), actix_web::http::StatusCode::BAD_REQUEST);
+
+        // 5. Old password rejected, new password accepted
+        let login_fail = login(
+            web::Json(LoginCredentials {
+                email: "resetuser@example.com".to_string(),
+                password: Some("oldpassword123".to_string()),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(login_fail.status(), actix_web::http::StatusCode::UNAUTHORIZED);
+
+        let login_ok = login(
+            web::Json(LoginCredentials {
+                email: "resetuser@example.com".to_string(),
+                password: Some("newStrongPassword!9".to_string()),
+            }),
+            s_data,
+        )
+        .await;
+        assert_eq!(login_ok.status(), actix_web::http::StatusCode::OK);
     }
 }
 

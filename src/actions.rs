@@ -1187,6 +1187,34 @@ async fn update_inner(
 
     let tenant_ctx = resolve_request_tenant_context(req, &s_data).await;
 
+    if resource_name == ResourceName::BillingEntityResource
+        || resource_name == ResourceName::VehicleCategoryResource
+        || resource_name == ResourceName::SettingResource
+    {
+        if is_legacy && !is_admin(req) {
+            let res_label = format!("{:?}", resource_name);
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[Roles::Admin, Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some(&res_label),
+                Some(crate::permissions::action::UPDATE),
+                Some(&format!(
+                    "Updating {} requires Admin or SuperAdmin access.",
+                    res_label
+                )),
+            );
+            return (
+                crate::permissions::forbidden_response(body),
+                Some(format!("Non-Admin update {} rejected", res_label)),
+                None,
+                None,
+                false,
+                audit_required,
+            );
+        }
+    }
+
     if resource_name == ResourceName::PermissionResource {
         if is_legacy && !is_super_admin(req) {
             let body = crate::permissions::build_role_denied_body(
@@ -2293,6 +2321,34 @@ async fn write_inner(
     );
 
     let tenant_ctx = resolve_request_tenant_context(req, &s_data).await;
+
+    if resource_name == ResourceName::BillingEntityResource
+        || resource_name == ResourceName::VehicleCategoryResource
+        || resource_name == ResourceName::SettingResource
+    {
+        if is_legacy && !is_admin(req) {
+            let res_label = format!("{:?}", resource_name);
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(req).as_deref(),
+                &[Roles::Admin, Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some(&res_label),
+                Some(crate::permissions::action::CREATE),
+                Some(&format!(
+                    "Creating {} requires Admin or SuperAdmin access.",
+                    res_label
+                )),
+            );
+            return (
+                crate::permissions::forbidden_response(body),
+                None,
+                Some(format!("Non-Admin create {} rejected", res_label)),
+                None,
+                false,
+                audit_required,
+            );
+        }
+    }
 
     if resource_name == ResourceName::PermissionResource {
         if is_legacy && !is_super_admin(req) {
@@ -5268,10 +5324,17 @@ pub async fn write_batch(
                                 raw_rcp,
                                 &b_code,
                             ) {
+                                let b_fy = b_inner
+                                    .get("fiscalYear")
+                                    .or_else(|| b_inner.get("fiscalYearId"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(|s| narayani_date::canonical_fiscal_year_short(s.trim()))
+                                    .unwrap_or_default();
                                 cache.record_bill_receipt_sequence(
                                     &tenant_slug,
                                     &b_code,
                                     &b_entity,
+                                    &b_fy,
                                     seq,
                                 );
                             }
@@ -5555,7 +5618,7 @@ mod tests {
             external_content: None,
             sangh_branch: None,
         };
-        let req = actix_web::test::TestRequest::default().to_http_request();
+        let req = make_req_with_role(Some(crate::roles::Roles::Admin));
 
         let resp = update(
             web::Path::from((ResourceName::SettingResource, 42)),

@@ -549,21 +549,17 @@ fn pv_matches_tqms_precheck(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !narayani_core::is_all_branches_token(s))
     {
-        if let Some(ref top) = pv.top_sangh_branch {
-            if !narayani_core::sangh_branch_list_matches(top, q_branch)
-                && !contains_case_insensitive(top, q_branch)
-            {
-                return false;
-            }
-        } else {
-            let owner_branch = pv.owners.iter().any(|o| {
-                !o.sangh_branch.is_empty()
-                    && (narayani_core::sangh_branch_list_matches(&o.sangh_branch, q_branch)
-                        || contains_case_insensitive(&o.sangh_branch, q_branch))
-            });
-            if !owner_branch {
-                return false;
-            }
+        let top_match = pv.top_sangh_branch.as_deref().is_some_and(|top| {
+            narayani_core::sangh_branch_list_matches(top, q_branch)
+                || contains_case_insensitive(top, q_branch)
+        });
+        let owner_branch = pv.owners.iter().any(|o| {
+            !o.sangh_branch.is_empty()
+                && (narayani_core::sangh_branch_list_matches(&o.sangh_branch, q_branch)
+                    || contains_case_insensitive(&o.sangh_branch, q_branch))
+        });
+        if !top_match && !owner_branch {
+            return false;
         }
     }
 
@@ -1194,7 +1190,7 @@ fn apply_unbilled_tqms_profile_update(existing_inner: &Value, tqms_clean: &Value
             .or_else(|| tqms_clean.get("vehicleTypeId"));
         let vt_changed = old_vt != new_vt || old_vtid != new_vtid;
 
-        for key in ["VehicleType", "VehicleTypeId", "Owners", "Registration"] {
+        for key in ["VehicleType", "VehicleTypeId", "Owners", "Registration", "SanghBranch", "sanghBranch"] {
             if let Some(val) = tqms_clean.get(key).filter(|v| !v.is_null()) {
                 map.insert(key.to_string(), val.clone());
                 if let Some(cp) = map
@@ -1217,6 +1213,7 @@ fn apply_unbilled_tqms_profile_update(existing_inner: &Value, tqms_clean: &Value
             }
         }
     }
+    let _ = narayani_core::sync_vehicle_sangh_branch_from_owners(&mut updated);
     updated
 }
 
@@ -1488,6 +1485,8 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
                 if !matches.is_empty() {
                     let raw_snapshot = clean_tqms_vehicle_value(item);
                     let mut clean_item = raw_snapshot.clone();
+                    let matches_copy = matches.clone();
+                    let raw_snapshot_for_branches = raw_snapshot.clone();
                     for existing in matches {
                         if let Some(existing_inner) = existing.inner_content.as_ref() {
                             let is_protected = is_vehicle_protected_for_sync(
@@ -1576,11 +1575,44 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
                             }
                         }
                     }
-                    None
+                    let mut missing_branch_copies: Vec<Value> = Vec::new();
+                    if let Some(raw_sb) = narayani_core::extract_sangh_branch_from_value(&raw_snapshot_for_branches) {
+                        let expected_branches = narayani_core::split_sangh_branches(&raw_sb);
+                        if expected_branches.len() > 1 {
+                            for br in expected_branches {
+                                let br_slug = narayani_core::normalize_tenant_slug(&br);
+                                let already_exists = matches_copy.iter().any(|m| {
+                                    narayani_core::extract_sangh_branch_from_resource(m)
+                                        .is_some_and(|existing_sb| {
+                                            narayani_core::split_sangh_branches(&existing_sb)
+                                                .iter()
+                                                .any(|eb| {
+                                                    narayani_core::normalize_tenant_slug(eb)
+                                                        == br_slug
+                                                })
+                                        })
+                                });
+                                if !already_exists {
+                                    let mut clone_item = raw_snapshot_for_branches.clone();
+                                    if let Some(obj) = clone_item.as_object_mut() {
+                                        obj.insert("SanghBranch".to_string(), Value::String(br.clone()));
+                                        obj.insert("sanghBranch".to_string(), Value::String(br));
+                                    }
+                                    missing_branch_copies.push(clone_item);
+                                }
+                            }
+                        }
+                    }
+                    if missing_branch_copies.is_empty() {
+                        None
+                    } else {
+                        Some(missing_branch_copies)
+                    }
                 } else {
-                    Some(clean_tqms_vehicle_value(item))
+                    Some(vec![clean_tqms_vehicle_value(item)])
                 }
             })
+            .flatten()
             .collect()
     };
 
@@ -4385,6 +4417,12 @@ fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route
             "startBs",
             "StartDateBs",
             "startDateBs",
+            "StartDateBS",
+            "startDateBS",
+            "DateFromBS",
+            "dateFromBS",
+            "DateFromBs",
+            "dateFromBs",
             "IssuedDateBs",
             "issuedDateBs",
             "IssueDateBs",
@@ -4404,6 +4442,9 @@ fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route
             "startDate",
             "StartDateAd",
             "startDateAd",
+            "StartDateAD",
+            "DateFrom",
+            "dateFrom",
             "IssuedDate",
             "issuedDate",
             "IssueDate",
@@ -4414,14 +4455,79 @@ fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route
     ) {
         map.insert("StartAd".to_string(), Value::String(v));
     }
-    if let Some(v) = non_empty_val_str(&val, &["ExpiryBs", "expiryBs", "ExpiryDateBs", "expiryDateBs"]) {
+    if let Some(v) = non_empty_val_str(
+        &val,
+        &[
+            "ExpiryBs",
+            "expiryBs",
+            "ExpiryDateBs",
+            "expiryDateBs",
+            "ExpiryDateBS",
+            "expiryDateBS",
+            "ValidUntilBS",
+            "ValidUntilBs",
+            "validUntilBS",
+            "validUntilBs",
+            "DateToBS",
+            "dateToBS",
+            "DateToBs",
+            "dateToBs",
+        ],
+    ) {
         map.insert("ExpiryBs".to_string(), Value::String(v));
     }
     if let Some(v) = non_empty_val_str(
         &val,
-        &["ExpiryAd", "expiryAd", "ExpiryDate", "expiryDate", "validUntil", "ValidUntil"],
+        &[
+            "ExpiryAd",
+            "expiryAd",
+            "ExpiryDateAd",
+            "expiryDateAd",
+            "ExpiryDateAD",
+            "ExpiryDate",
+            "expiryDate",
+            "validUntil",
+            "ValidUntil",
+            "DateTo",
+            "dateTo",
+            "ValidTo",
+            "validTo",
+            "RenewExpiryDate",
+            "renewExpiryDate",
+            "ExpireDate",
+            "expireDate",
+            "EndDate",
+            "endDate",
+            "Expiry",
+            "expiry",
+            "DocumentExpiryDate",
+            "documentExpiryDate",
+        ],
     ) {
         map.insert("ExpiryAd".to_string(), Value::String(v));
+    }
+    // Cross-fill AD <-> BS pairs whenever either date is present.
+    if let Some(raw_start) = map
+        .get("StartAd")
+        .or_else(|| map.get("StartBs"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        if let Some((ad, bs)) = narayani_date::normalize_doc_date_pair(&raw_start) {
+            map.entry("StartAd".to_string()).or_insert(Value::String(ad));
+            map.entry("StartBs".to_string()).or_insert(Value::String(bs));
+        }
+    }
+    if let Some(raw_exp) = map
+        .get("ExpiryAd")
+        .or_else(|| map.get("ExpiryBs"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        if let Some((ad, bs)) = narayani_date::normalize_doc_date_pair(&raw_exp) {
+            map.entry("ExpiryAd".to_string()).or_insert(Value::String(ad));
+            map.entry("ExpiryBs".to_string()).or_insert(Value::String(bs));
+        }
     }
     if include_company {
         if let Some(v) = non_empty_val_str(
@@ -4478,10 +4584,32 @@ fn merge_doc_section(target: &mut Value, incoming: &Value) {
 
 pub fn extract_normalized_compliance_from_vehicle(inner: &Value) -> Value {
     let comp = inner.get("Compliance").or_else(|| inner.get("compliance"));
-    let ins_raw = comp.and_then(|c| c.get("Insurance").or_else(|| c.get("insurance")));
-    let bb_raw = comp.and_then(|c| c.get("Bluebook").or_else(|| c.get("bluebook")));
-    let cp_raw = comp.and_then(|c| c.get("CheckPass").or_else(|| c.get("checkPass")));
-    let rp_raw = comp.and_then(|c| c.get("RoutePermit").or_else(|| c.get("routePermit")));
+    let ins_raw = comp.and_then(|c| {
+        c.get("Insurance")
+            .or_else(|| c.get("insurance"))
+            .or_else(|| c.get("बिमा"))
+    });
+    let bb_raw = comp.and_then(|c| {
+        c.get("Bluebook")
+            .or_else(|| c.get("BlueBook"))
+            .or_else(|| c.get("bluebook"))
+            .or_else(|| c.get("billbook"))
+            .or_else(|| c.get("ब्लुबुक"))
+    });
+    let cp_raw = comp.and_then(|c| {
+        c.get("CheckPass")
+            .or_else(|| c.get("JanchPass"))
+            .or_else(|| c.get("checkPass"))
+            .or_else(|| c.get("check_pass"))
+            .or_else(|| c.get("fitness"))
+            .or_else(|| c.get("जाँचपास"))
+    });
+    let rp_raw = comp.and_then(|c| {
+        c.get("RoutePermit")
+            .or_else(|| c.get("routePermit"))
+            .or_else(|| c.get("route_permit"))
+            .or_else(|| c.get("रुट"))
+    });
 
     json!({
         "insurance": normalize_doc_entry(ins_raw, true, false),
@@ -4603,7 +4731,7 @@ pub fn merge_tqms_details_and_documents_to_compliance(
             .or_else(|| docs_val.as_array());
         if let Some(arr) = items {
             for doc in arr {
-                let dtype = non_empty_val_str(
+                let dtype_raw = non_empty_val_str(
                     doc,
                     &[
                         "DocumentType",
@@ -4620,17 +4748,25 @@ pub fn merge_tqms_details_and_documents_to_compliance(
                         "category",
                     ],
                 )
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .replace([' ', '_', '-'], "");
+                .unwrap_or_default();
+                let dtype = dtype_raw
+                    .to_ascii_lowercase()
+                    .replace([' ', '_', '-'], "");
                 let (section_key, inc_comp, inc_route) =
-                    if dtype.contains("insurance") || dtype.contains("bima") {
+                    if dtype.contains("insurance") || dtype.contains("bima") || dtype_raw.contains("बिमा") {
                         ("insurance", true, false)
-                    } else if dtype.contains("bluebook") {
+                    } else if dtype.contains("bluebook") || dtype.contains("billbook") || dtype_raw.contains("ब्लुबुक") {
                         ("bluebook", false, false)
-                    } else if dtype.contains("checkpass") || dtype.contains("janchpass") {
+                    } else if dtype.contains("checkpass")
+                        || dtype.contains("janchpass")
+                        || dtype.contains("fitness")
+                        || dtype_raw.contains("जाँचपास")
+                    {
                         ("checkPass", false, false)
-                    } else if dtype.contains("routepermit") || dtype.contains("permit") {
+                    } else if dtype.contains("routepermit")
+                        || dtype.contains("permit")
+                        || dtype_raw.contains("रुट")
+                    {
                         ("routePermit", false, true)
                     } else {
                         continue;
@@ -4688,13 +4824,16 @@ pub fn extract_compliance_expiry_and_status(
     };
     let display = non_empty_val_str(sec, &["ExpiryBs", "expiryBs", "ExpiryAd", "expiryAd"])
         .unwrap_or_default();
-    let parse_src = non_empty_val_str(sec, &["ExpiryAd", "expiryAd", "ExpiryBs", "expiryBs"])
-        .unwrap_or_default();
-    let parsed = if parse_src.is_empty() {
-        None
-    } else {
-        narayani_date::parse_naive_date_converting_bs_to_ad(&parse_src)
-    };
+    let ad_src = non_empty_val_str(sec, &["ExpiryAd", "expiryAd"]);
+    let bs_src = non_empty_val_str(sec, &["ExpiryBs", "expiryBs"]);
+    let parsed = ad_src
+        .as_deref()
+        .and_then(narayani_date::parse_naive_date_converting_bs_to_ad)
+        .or_else(|| {
+            bs_src
+                .as_deref()
+                .and_then(narayani_date::parse_naive_date_converting_bs_to_ad)
+        });
     let status = match parsed {
         Some(exp) if exp < today => "expired",
         Some(_) => "valid",
@@ -5349,16 +5488,19 @@ pub async fn batch_vehicle_compliance(
         let norm = narayani_core::normalize_vehicle_number(plate).unwrap_or_default();
         let cached =
             get_cached_compliance_for_plate_scoped(&s_data, plate, tenant_ctx.sangh_branch());
-        let merged = merge_tqms_details_and_documents_to_compliance(
+        let mut combined = merge_tqms_details_and_documents_to_compliance(
             local_by_plate.get(&norm),
             None,
             None,
         );
-        let combined = if let Some(ref c) = cached {
-            merge_tqms_details_and_documents_to_compliance(Some(c), None, None)
-        } else {
-            merged
-        };
+        if let Some(ref c) = cached {
+            let c_norm = merge_tqms_details_and_documents_to_compliance(Some(c), None, None);
+            for key in ["insurance", "bluebook", "checkPass", "routePermit"] {
+                if let (Some(dst), Some(src)) = (combined.get_mut(key), c_norm.get(key)) {
+                    merge_doc_section(dst, src);
+                }
+            }
+        }
         if !has_sufficient_document_compliance(&combined, &doc_view) {
             missing_plates.push(plate.clone());
         }
@@ -5428,7 +5570,20 @@ pub async fn get_vehicle_details(
                 .filter(|e| e.is_fresh(TQMS_DETAILS_DOC_TTL))
                 .map(|e| e.payload.clone())
         };
-        if let Some(res) = cached {
+        if let Some(mut res) = cached {
+            if !tenant_ctx.is_unrestricted_all_branches() {
+                if res.get("Data").is_some() {
+                    if let Some(data_obj) = res.get_mut("Data") {
+                        scope_vehicle_sangh_branches_for_tenant(data_obj, &tenant_ctx);
+                    }
+                } else if res.get("data").is_some() {
+                    if let Some(data_obj) = res.get_mut("data") {
+                        scope_vehicle_sangh_branches_for_tenant(data_obj, &tenant_ctx);
+                    }
+                } else {
+                    scope_vehicle_sangh_branches_for_tenant(&mut res, &tenant_ctx);
+                }
+            }
             return crate::http_cache::json_value_response_with_cache_control(
                 &req,
                 &format!("tqms/details/{}/{}", k.1, k.2),
@@ -5480,11 +5635,25 @@ pub async fn get_vehicle_details(
                 .await;
             }
 
+            let mut out_res = res;
+            if !tenant_ctx.is_unrestricted_all_branches() {
+                if out_res.get("Data").is_some() {
+                    if let Some(data_obj) = out_res.get_mut("Data") {
+                        scope_vehicle_sangh_branches_for_tenant(data_obj, &tenant_ctx);
+                    }
+                } else if out_res.get("data").is_some() {
+                    if let Some(data_obj) = out_res.get_mut("data") {
+                        scope_vehicle_sangh_branches_for_tenant(data_obj, &tenant_ctx);
+                    }
+                } else {
+                    scope_vehicle_sangh_branches_for_tenant(&mut out_res, &tenant_ctx);
+                }
+            }
             crate::http_cache::json_value_response_with_cache_control(
                 &req,
                 &format!("tqms/details/{normalized}"),
                 "private, max-age=60",
-                &res,
+                &out_res,
             )
         }
         Err(e) => HttpResponse::InternalServerError()
@@ -5908,6 +6077,8 @@ fn merge_local_metadata(fresh: &mut Value, existing_inner: &Value) {
             "blacklistedBy",
             "blacklistSource",
             "blacklistRemovalReason",
+            "unblacklistedAt",
+            "unblacklistedBy",
             "displacedReason",
             "displacedAt",
             "displacedBy",

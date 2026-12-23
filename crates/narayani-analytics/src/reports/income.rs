@@ -175,19 +175,38 @@ pub(crate) fn filter_and_sort_income<'a>(
         .map(|arc| arc.as_ref())
         .collect();
 
+    let has_explicit_dates = query
+        .date_from
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || query
+            .date_to
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
     let sort_by = query
         .sort_by
         .as_deref()
         .map(str::trim)
         .unwrap_or("paymentDate");
-    let sort_asc = query
+    let sort_asc = match query
         .sort_dir
         .as_deref()
-        .is_some_and(|d| d.trim().eq_ignore_ascii_case("asc"));
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(d) => d.eq_ignore_ascii_case("asc"),
+        None => has_explicit_dates,
+    };
 
     matched.sort_by(|a, b| {
         let ord = match sort_by {
-            "receiptNumber" => a.receipt_number.cmp(&b.receipt_number),
+            "receiptNumber" => narayani_core::natural_cmp(&a.receipt_number, &b.receipt_number)
+                .then_with(|| a.receipt_id.cmp(&b.receipt_id)),
+            "billingDate" => a
+                .billing_date
+                .cmp(&b.billing_date)
+                .then_with(|| narayani_core::natural_cmp(&a.receipt_number, &b.receipt_number))
+                .then_with(|| a.receipt_id.cmp(&b.receipt_id)),
             "customerName" => a.customer_name.cmp(&b.customer_name),
             "receiptTotal" => a
                 .total_amount
@@ -196,6 +215,7 @@ pub(crate) fn filter_and_sort_income<'a>(
             _ => a
                 .payment_date
                 .cmp(&b.payment_date)
+                .then_with(|| narayani_core::natural_cmp(&a.receipt_number, &b.receipt_number))
                 .then_with(|| a.receipt_id.cmp(&b.receipt_id)),
         };
         if sort_asc {

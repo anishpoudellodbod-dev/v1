@@ -127,11 +127,14 @@ impl Claims {
     }
 }
 
-/// TTL-pruned revoked token store mapping revoked JWT strings (or `jti`s) to their unix `exp`.
+/// TTL-pruned revoked token store mapping revoked JWT strings (or `jti`s) to their unix `exp`,
+/// plus per-user `revoked_before` timestamps to invalidate all active sessions on password reset.
 #[derive(Debug, Default)]
 pub struct RevokedTokenStore {
     entries: RwLock<HashMap<Box<str>, i64>>,
     approx_len: AtomicUsize,
+    revoked_before_by_user_id: RwLock<HashMap<i32, i64>>,
+    has_user_revocations: AtomicUsize,
 }
 
 impl RevokedTokenStore {
@@ -139,7 +142,37 @@ impl RevokedTokenStore {
         Self {
             entries: RwLock::new(HashMap::new()),
             approx_len: AtomicUsize::new(0),
+            revoked_before_by_user_id: RwLock::new(HashMap::new()),
+            has_user_revocations: AtomicUsize::new(0),
         }
+    }
+
+    pub fn revoke_user_sessions_before(&self, user_id: i32, unix_ts: i64) {
+        let mut guard = self
+            .revoked_before_by_user_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(user_id).or_insert(unix_ts);
+        if unix_ts > *entry {
+            *entry = unix_ts;
+        }
+        self.has_user_revocations
+            .store(guard.len(), Ordering::Release);
+        evict_user_from_verified_jwt_cache(user_id);
+    }
+
+    pub fn is_user_revoked(&self, user_id: Option<i32>, token_iat: i64) -> bool {
+        if self.has_user_revocations.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let Some(uid) = user_id else {
+            return false;
+        };
+        let guard = self
+            .revoked_before_by_user_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&uid).is_some_and(|&cutoff| token_iat <= cutoff)
     }
 
     pub fn revoke_with_exp(&self, token: &str, exp: Option<i64>) {
@@ -507,6 +540,18 @@ fn verified_jwt_shard(token: &str) -> &'static RwLock<HashMap<Box<str>, Claims>>
     token.hash(&mut hasher);
     let idx = (hasher.finish() as usize) & (JWT_CACHE_SHARDS - 1);
     &shards[idx].0
+}
+
+/// Removes all cached verified JWTs belonging to `user_id` across every shard.
+pub fn evict_user_from_verified_jwt_cache(user_id: i32) {
+    let Some(shards) = VERIFIED_JWT_CACHE.get() else {
+        return;
+    };
+    for shard in shards.iter() {
+        if let Ok(mut guard) = shard.0.write() {
+            guard.retain(|_, claims| claims.user_id != Some(user_id));
+        }
+    }
 }
 
 pub fn verify_jwt(token: &str) -> Result<Claims, JwtError> {

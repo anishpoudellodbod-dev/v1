@@ -16,6 +16,8 @@ pub struct CallerBranchContext {
     pub assigned_branch_name: Option<String>,
     pub assigned_branch_lower: Option<String>,
     pub allowed_branch_ids: Vec<String>,
+    pub allowed_branch_names_lower: Vec<String>,
+    pub policy_branch_scope: Option<String>,
 }
 
 pub fn resolve_caller_branch_context(
@@ -87,13 +89,18 @@ pub fn resolve_caller_branch_context(
 
     if let Some(user_res) = matched_user {
         if let Some(inner) = user_res.inner_content.as_ref() {
-            branch_id = narayani_core::extract_string_or_int(inner.get("branchId")).or_else(|| {
-                inner
-                    .get("branch")
-                    .and_then(|b| narayani_core::extract_string_or_int(b.get("id")))
-            });
+            branch_id = narayani_core::extract_string_or_int(inner.get("branchId"))
+                .or_else(|| narayani_core::extract_string_or_int(inner.get("branch_id")))
+                .or_else(|| narayani_core::extract_string_or_int(inner.get("BranchId")))
+                .or_else(|| {
+                    inner
+                        .get("branch")
+                        .and_then(|b| narayani_core::extract_string_or_int(b.get("id")))
+                });
             branch_name = inner
                 .get("branchName")
+                .or_else(|| inner.get("branch_name"))
+                .or_else(|| inner.get("BranchName"))
                 .or_else(|| inner.get("branch").and_then(|b| b.get("name")))
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -141,12 +148,19 @@ pub fn resolve_caller_branch_context(
         assigned_branch_name: branch_name,
         assigned_branch_lower: branch_lower,
         allowed_branch_ids: Vec::new(),
+        allowed_branch_names_lower: Vec::new(),
+        policy_branch_scope: None,
     }
 }
 
 impl CallerBranchContext {
     pub fn effective_branch_lower(&self, requested_branch: Option<&str>) -> Option<String> {
-        if !self.is_admin {
+        if !self.is_admin
+            && !matches!(
+                self.policy_branch_scope.as_deref(),
+                Some("ALL_BRANCHES" | "SPECIFIC_BRANCHES")
+            )
+        {
             return Some(
                 self.assigned_branch_lower
                     .clone()
@@ -162,7 +176,12 @@ impl CallerBranchContext {
     }
 
     pub fn effective_branch_display(&self, requested_branch: Option<&str>) -> Option<String> {
-        if !self.is_admin {
+        if !self.is_admin
+            && !matches!(
+                self.policy_branch_scope.as_deref(),
+                Some("ALL_BRANCHES" | "SPECIFIC_BRANCHES")
+            )
+        {
             return self.assigned_branch_name.clone();
         }
         let req = requested_branch.map(str::trim).unwrap_or("");
@@ -192,12 +211,30 @@ impl CallerBranchContext {
             let policy_match = self.allowed_branch_ids.iter().any(|bid| {
                 (!r.branch_id.is_empty() && r.branch_id.eq_ignore_ascii_case(bid.trim()))
                     || (!r.branch_name_lower.is_empty() && r.branch_name_lower == normalize_key(bid))
+            }) || self.allowed_branch_names_lower.iter().any(|bn| {
+                !r.branch_name_lower.is_empty() && r.branch_name_lower == bn.as_str()
             });
             if !policy_match {
                 return false;
             }
         }
         if !self.is_admin {
+            if self.policy_branch_scope.as_deref() == Some("ALL_BRANCHES") {
+                let Some(target) = effective_lower else {
+                    return true;
+                };
+                return r.branch_name_lower == target
+                    || (!r.branch_id.is_empty() && r.branch_id.eq_ignore_ascii_case(target));
+            }
+            if self.policy_branch_scope.as_deref() == Some("SPECIFIC_BRANCHES")
+                && !self.allowed_branch_ids.is_empty()
+            {
+                let Some(target) = effective_lower else {
+                    return true;
+                };
+                return r.branch_name_lower == target
+                    || (!r.branch_id.is_empty() && r.branch_id.eq_ignore_ascii_case(target));
+            }
             let name_match = self
                 .assigned_branch_lower
                 .as_deref()

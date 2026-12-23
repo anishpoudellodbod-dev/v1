@@ -8,12 +8,12 @@ pub mod tenant;
 
 pub use bill::{
     extract_bill_total_amount, extract_bill_vehicle, extract_bill_vehicle_type, is_bill_ignored,
-    resolve_bill_status, BillStatusInfo,
+    is_vehicle_blacklisted, resolve_bill_status, BillStatusInfo,
 };
 pub use category::{CanonicalCategory, VehicleCategoryLookup};
 pub use normalize::{
-    extract_string_or_int, normalize_ascii_digits, normalize_key, normalize_vehicle_alnum_upper,
-    normalize_vehicle_number, normalize_vehicle_search,
+    extract_string_or_int, natural_cmp, normalize_ascii_digits, normalize_key,
+    normalize_vehicle_alnum_upper, normalize_vehicle_number, normalize_vehicle_search,
 };
 pub use resource::{
     extract_branch_code, extract_branch_name, extract_setting_sangh_code, extract_user_email,

@@ -654,16 +654,15 @@ pub async fn send_template_sms(
 ) -> HttpResponse {
     let started_at = Instant::now();
     if http_req.extensions().get::<crate::auth::Claims>().is_some() {
-        if let Some(denied_body) = crate::permissions::enforce_request_permission(
+        let outcome = crate::permissions::enforce_request_permission(
             &http_req,
             &s_data,
             "SettingResource",
             crate::permissions::action::MANAGE_SMS,
             crate::permissions::extract_branch_id_from_req(&http_req),
         )
-        .await
-        .denied_body()
-        {
+        .await;
+        if let Some(denied_body) = outcome.denied_body() {
             return HttpResponse::Forbidden().json(serde_json::json!({
                 "success": false,
                 "error": denied_body.message,
@@ -673,6 +672,22 @@ pub async fn send_template_sms(
                 "supportContact": denied_body.support_contact,
                 "supportGuidance": denied_body.support_guidance
             }));
+        }
+        if matches!(outcome, crate::permissions::PermissionCheckOutcome::FallbackLegacy)
+            && !http_req
+                .extensions()
+                .get::<crate::auth::Claims>()
+                .is_some_and(|c| c.role.is_admin_or_above())
+        {
+            let denied = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(&http_req).as_deref(),
+                &[crate::roles::Roles::Admin, crate::roles::Roles::SuperAdmin],
+                Some(format!("{} {}", http_req.method(), http_req.path())),
+                Some("SettingResource"),
+                Some(crate::permissions::action::MANAGE_SMS),
+                Some("Sending SMS requires Admin/SuperAdmin or SettingResource:MANAGE_SMS permission."),
+            );
+            return crate::permissions::forbidden_response(denied);
         }
     }
     let tpl = template.into_inner();
@@ -761,16 +776,15 @@ pub async fn send_raw_sms(
 ) -> HttpResponse {
     let started_at = Instant::now();
     if http_req.extensions().get::<crate::auth::Claims>().is_some() {
-        if let Some(denied_body) = crate::permissions::enforce_request_permission(
+        let outcome = crate::permissions::enforce_request_permission(
             &http_req,
             &s_data,
             "SettingResource",
             crate::permissions::action::MANAGE_SMS,
             crate::permissions::extract_branch_id_from_req(&http_req),
         )
-        .await
-        .denied_body()
-        {
+        .await;
+        if let Some(denied_body) = outcome.denied_body() {
             return HttpResponse::Forbidden().json(serde_json::json!({
                 "success": false,
                 "error": denied_body.message,
@@ -780,6 +794,22 @@ pub async fn send_raw_sms(
                 "supportContact": denied_body.support_contact,
                 "supportGuidance": denied_body.support_guidance
             }));
+        }
+        if matches!(outcome, crate::permissions::PermissionCheckOutcome::FallbackLegacy)
+            && !http_req
+                .extensions()
+                .get::<crate::auth::Claims>()
+                .is_some_and(|c| c.role.is_admin_or_above())
+        {
+            let denied = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(&http_req).as_deref(),
+                &[crate::roles::Roles::Admin, crate::roles::Roles::SuperAdmin],
+                Some(format!("{} {}", http_req.method(), http_req.path())),
+                Some("SettingResource"),
+                Some(crate::permissions::action::MANAGE_SMS),
+                Some("Sending SMS requires Admin/SuperAdmin or SettingResource:MANAGE_SMS permission."),
+            );
+            return crate::permissions::forbidden_response(denied);
         }
     }
     let body = req.into_inner();
@@ -921,16 +951,15 @@ pub async fn send_bulk_vehicle_sms(
 ) -> HttpResponse {
     let started_at = Instant::now();
     if http_req.extensions().get::<crate::auth::Claims>().is_some() {
-        if let Some(denied_body) = crate::permissions::enforce_request_permission(
+        let outcome = crate::permissions::enforce_request_permission(
             &http_req,
             &s_data,
             "SettingResource",
             crate::permissions::action::MANAGE_SMS,
             crate::permissions::extract_branch_id_from_req(&http_req),
         )
-        .await
-        .denied_body()
-        {
+        .await;
+        if let Some(denied_body) = outcome.denied_body() {
             return HttpResponse::Forbidden().json(serde_json::json!({
                 "success": false,
                 "error": denied_body.message,
@@ -940,6 +969,22 @@ pub async fn send_bulk_vehicle_sms(
                 "supportContact": denied_body.support_contact,
                 "supportGuidance": denied_body.support_guidance
             }));
+        }
+        if matches!(outcome, crate::permissions::PermissionCheckOutcome::FallbackLegacy)
+            && !http_req
+                .extensions()
+                .get::<crate::auth::Claims>()
+                .is_some_and(|c| c.role.is_admin_or_above())
+        {
+            let denied = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(&http_req).as_deref(),
+                &[crate::roles::Roles::Admin, crate::roles::Roles::SuperAdmin],
+                Some(format!("{} {}", http_req.method(), http_req.path())),
+                Some("SettingResource"),
+                Some(crate::permissions::action::MANAGE_SMS),
+                Some("Sending SMS requires Admin/SuperAdmin or SettingResource:MANAGE_SMS permission."),
+            );
+            return crate::permissions::forbidden_response(denied);
         }
     }
 

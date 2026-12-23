@@ -3685,3 +3685,120 @@ async fn perf_profiler_latency_and_throughput_benchmark() {
     let _ = srv_task.await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[actix_web::test]
+async fn test_bills_list_etag_304_fast_path_under_50ms() {
+    let (s_data, tmp_dir) = setup_offline_server(120, 40, 300, 40).await;
+    let upload_cfg = FileUploadConfig::new(&tmp_dir);
+    let app = init_all_routes_service!(s_data, upload_cfg);
+
+    // Seed a branch-restricted Role::User (assigned only to branch 1)
+    {
+        let mut cache = s_data.cache.write().await;
+        cache.write(
+            ResourceName::UserResource,
+            99,
+            DatabaseResource {
+                id: Some(99),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "id": 99,
+                    "name": "Restricted User",
+                    "email": "restricted99@narayani.test",
+                    "role": "Cashier",
+                    "status": "ACTIVE",
+                    "branchId": "1",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "sthaniyaBranches": ["Loadboard sthaniya"]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+    }
+
+    let admin_tok = auth::create_jwt_with_tenant_context(
+        "user2@narayani.test",
+        &Roles::Admin,
+        Some(2),
+        Some("Admin".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+    )
+    .unwrap();
+    let user99_tok = auth::create_jwt_with_tenant_context(
+        "restricted99@narayani.test",
+        &Roles::User,
+        Some(99),
+        Some("Cashier".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+    )
+    .unwrap();
+
+    // 1. Initial GET -> 200 OK with ETag
+    let r1 = web_test::call_service(
+        &app,
+        web_test::TestRequest::get()
+            .uri("/api/v1/bills/list?page=1&pageSize=20")
+            .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let etag = r1
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("bills/list must return ETag")
+        .to_string();
+
+    // 2. Conditional GET with matching If-None-Match -> 304 Not Modified in < 50ms
+    let t0 = Instant::now();
+    let r2 = web_test::call_service(
+        &app,
+        web_test::TestRequest::get()
+            .uri("/api/v1/bills/list?page=1&pageSize=20")
+            .insert_header(("Authorization", format!("Bearer {admin_tok}")))
+            .insert_header(("If-None-Match", etag.as_str()))
+            .to_request(),
+    )
+    .await;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+    assert!(
+        elapsed_ms < 50.0,
+        "ETag 304 fast path took {elapsed_ms:.2}ms (expected < 50ms)"
+    );
+
+    // 3. Unauthorized branch filter MUST return 403 BRANCH_SCOPE_DENIED even with matching ETag
+    let r_user_ok = web_test::call_service(
+        &app,
+        web_test::TestRequest::get()
+            .uri("/api/v1/bills/list?page=1&pageSize=20")
+            .insert_header(("Authorization", format!("Bearer {user99_tok}")))
+            .to_request(),
+    )
+    .await;
+    let user_etag = r_user_ok
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(&etag)
+        .to_string();
+
+    let r_denied = web_test::call_service(
+        &app,
+        web_test::TestRequest::get()
+            .uri("/api/v1/bills/list?branch=999&page=1&pageSize=20")
+            .insert_header(("Authorization", format!("Bearer {user99_tok}")))
+            .insert_header(("If-None-Match", user_etag.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(r_denied.status(), StatusCode::FORBIDDEN);
+    let denied_body: Value = web_test::read_body_json(r_denied).await;
+    assert_eq!(denied_body["code"], "BRANCH_SCOPE_DENIED");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

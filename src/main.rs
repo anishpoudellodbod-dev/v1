@@ -380,6 +380,22 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
         serde_json::json!({ "headers": { "Authorization": "Bearer <token>" } }),
         serde_json::json!({ "success": true, "message": "Logged out successfully" }),
     );
+    push_route(
+        &mut routes,
+        "POST",
+        "/api/v1/auth/forgot-password",
+        "Public",
+        serde_json::json!({ "body": { "email": "user@example.com" } }),
+        serde_json::json!({ "success": true, "message": "...", "tokenRequired": true }),
+    );
+    push_route(
+        &mut routes,
+        "POST",
+        "/api/v1/auth/reset-password",
+        "Public",
+        serde_json::json!({ "body": { "email": "user@example.com", "token": "<token>", "newPassword": "<password>" } }),
+        serde_json::json!({ "success": true, "message": "Password reset successfully" }),
+    );
 
     // Dashboard & Members
     push_route(
@@ -2994,7 +3010,9 @@ async fn main() -> std::io::Result<()> {
             .service(
                 web::scope("/api/v1/auth")
                     .route("/login", web::post().to(login::login))
-                    .route("/logout", web::post().to(access::logout)),
+                    .route("/logout", web::post().to(access::logout))
+                    .route("/forgot-password", web::post().to(login::forgot_password))
+                    .route("/reset-password", web::post().to(login::reset_password)),
             )
             .service(
                 web::scope("/api/v1/access")

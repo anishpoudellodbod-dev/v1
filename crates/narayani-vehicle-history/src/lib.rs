@@ -227,6 +227,12 @@ pub fn extract_vehicle_tags(inner: &Value) -> Vec<String> {
             .and_then(|m| m.get("tags"))
             .and_then(Value::as_array),
         inner.get("tags").and_then(Value::as_array),
+        inner
+            .pointer("/operationalMetadata/managementTags")
+            .and_then(Value::as_array),
+        inner
+            .pointer("/operationalMetadata/customTags")
+            .and_then(Value::as_array),
     ]
     .into_iter()
     .flatten()
@@ -234,6 +240,12 @@ pub fn extract_vehicle_tags(inner: &Value) -> Vec<String> {
         for tag in arr.iter().filter_map(Value::as_str) {
             push_unique_str(&mut tags, tag);
         }
+    }
+    if let Some(mgmt) = inner
+        .pointer("/operationalMetadata/managementTag")
+        .and_then(Value::as_str)
+    {
+        push_unique_str(&mut tags, mgmt);
     }
     tags
 }
@@ -1706,6 +1718,21 @@ impl VehicleHistorySearchIndex {
             }
         }
 
+        let mut accumulated_vids_lc: HashSet<String> = HashSet::new();
+        for &slot in &queue {
+            for vl in &self.entries[slot].vids_lower {
+                if !vl.is_empty() {
+                    accumulated_vids_lc.insert(vl.clone());
+                }
+            }
+        }
+        let vids_compatible = |acc: &HashSet<String>, entry_vids: &[String]| -> bool {
+            if acc.is_empty() || entry_vids.is_empty() {
+                return true;
+            }
+            entry_vids.iter().any(|ev| !ev.is_empty() && acc.contains(ev))
+        };
+
         while let Some(slot) = queue.pop() {
             let e = &self.entries[slot];
             if let Some(ref uid) = e.vehicle_uid {
@@ -1735,6 +1762,9 @@ impl VehicleHistorySearchIndex {
                 matched_vehicle_ids.insert(vid.clone());
             }
             for vl in &e.vids_lower {
+                if !vl.is_empty() {
+                    accumulated_vids_lc.insert(vl.clone());
+                }
                 if let Some(slots) = self.by_vid_lower.get(vl) {
                     for &ns in slots {
                         if seen_slots.insert(ns) {
@@ -1748,7 +1778,9 @@ impl VehicleHistorySearchIndex {
                     let nl = norm.to_ascii_lowercase();
                     if let Some(slots) = self.by_norm_lower.get(&nl) {
                         for &ns in slots {
-                            if seen_slots.insert(ns) {
+                            if vids_compatible(&accumulated_vids_lc, &self.entries[ns].vids_lower)
+                                && seen_slots.insert(ns)
+                            {
                                 queue.push(ns);
                             }
                         }
@@ -1761,7 +1793,11 @@ impl VehicleHistorySearchIndex {
                         let nl = n.to_ascii_lowercase();
                         if let Some(slots) = self.by_norm_lower.get(&nl) {
                             for &ns in slots {
-                                if seen_slots.insert(ns) {
+                                if vids_compatible(
+                                    &accumulated_vids_lc,
+                                    &self.entries[ns].vids_lower,
+                                ) && seen_slots.insert(ns)
+                                {
                                     queue.push(ns);
                                 }
                             }
@@ -1772,7 +1808,9 @@ impl VehicleHistorySearchIndex {
                     let cl = canon.to_ascii_lowercase();
                     if let Some(slots) = self.by_canon_lower.get(&cl) {
                         for &ns in slots {
-                            if seen_slots.insert(ns) {
+                            if vids_compatible(&accumulated_vids_lc, &self.entries[ns].vids_lower)
+                                && seen_slots.insert(ns)
+                            {
                                 queue.push(ns);
                             }
                         }
@@ -1837,13 +1875,21 @@ impl VehicleHistorySearchIndex {
                 vids.insert(v_clean);
             }
         }
+        let vids_compatible = |acc: &HashSet<String>, entry_vids: &[String]| -> bool {
+            if acc.is_empty() || entry_vids.is_empty() {
+                return true;
+            }
+            entry_vids.iter().any(|ev| !ev.is_empty() && acc.contains(ev))
+        };
         if let Some(p) = plate.map(str::trim).filter(|s| !s.is_empty()) {
             let p_ascii = ascii_digits_cow(p);
             if let Some(norm) = normalize_vehicle_number(p_ascii.as_ref()) {
                 let nl = norm.to_ascii_lowercase();
                 if let Some(slots) = self.by_norm_lower.get(&nl) {
                     for &s in slots {
-                        if seen_slots.insert(s) {
+                        if vids_compatible(&vids, &self.entries[s].vids_lower)
+                            && seen_slots.insert(s)
+                        {
                             queue.push(s);
                         }
                     }
@@ -1854,7 +1900,9 @@ impl VehicleHistorySearchIndex {
                 let cl = canon.to_ascii_lowercase();
                 if let Some(slots) = self.by_canon_lower.get(&cl) {
                     for &s in slots {
-                        if seen_slots.insert(s) {
+                        if vids_compatible(&vids, &self.entries[s].vids_lower)
+                            && seen_slots.insert(s)
+                        {
                             queue.push(s);
                         }
                     }
@@ -1877,7 +1925,9 @@ impl VehicleHistorySearchIndex {
                 if db_ids.insert(did) {
                     if let Some(slots) = self.by_db_id.get(&did) {
                         for &ns in slots {
-                            if seen_slots.insert(ns) {
+                            if vids_compatible(&vids, &self.entries[ns].vids_lower)
+                                && seen_slots.insert(ns)
+                            {
                                 queue.push(ns);
                             }
                         }
@@ -1900,7 +1950,9 @@ impl VehicleHistorySearchIndex {
                     let nl = n.to_ascii_lowercase();
                     if let Some(slots) = self.by_norm_lower.get(&nl) {
                         for &ns in slots {
-                            if seen_slots.insert(ns) {
+                            if vids_compatible(&vids, &self.entries[ns].vids_lower)
+                                && seen_slots.insert(ns)
+                            {
                                 queue.push(ns);
                             }
                         }
@@ -1913,7 +1965,9 @@ impl VehicleHistorySearchIndex {
                         let nl = n.to_ascii_lowercase();
                         if let Some(slots) = self.by_norm_lower.get(&nl) {
                             for &ns in slots {
-                                if seen_slots.insert(ns) {
+                                if vids_compatible(&vids, &self.entries[ns].vids_lower)
+                                    && seen_slots.insert(ns)
+                                {
                                     queue.push(ns);
                                 }
                             }
@@ -1924,7 +1978,9 @@ impl VehicleHistorySearchIndex {
                     let cl = c.to_ascii_lowercase();
                     if let Some(slots) = self.by_canon_lower.get(&cl) {
                         for &ns in slots {
-                            if seen_slots.insert(ns) {
+                            if vids_compatible(&vids, &self.entries[ns].vids_lower)
+                                && seen_slots.insert(ns)
+                            {
                                 queue.push(ns);
                             }
                         }
@@ -2037,13 +2093,29 @@ impl VehicleHistorySearchIndex {
                 }
             }
         }
+        let req_vid_lc = vid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|v| ascii_digits_cow(v).to_ascii_lowercase());
+        let plate_slot_compatible = |e: &HistoryChainIdentity| -> bool {
+            let Some(ref rv) = req_vid_lc else {
+                return true;
+            };
+            if e.vids_lower.is_empty() {
+                return true;
+            }
+            e.vids_lower.iter().any(|ev| ev == rv)
+        };
         for p in plates {
             if let Some(norm) = normalize_vehicle_number(p) {
                 let nl = norm.to_ascii_lowercase();
                 if let Some(slots) = self.by_norm_lower.get(&nl) {
                     for &s in slots {
                         let e = &self.entries[s];
-                        if e.norms.iter().any(|en| en == &norm) && Self::effective_uid(e).is_some() {
+                        if plate_slot_compatible(e)
+                            && e.norms.iter().any(|en| en == &norm)
+                            && Self::effective_uid(e).is_some()
+                        {
                             return Some(s);
                         }
                     }
@@ -2054,7 +2126,8 @@ impl VehicleHistorySearchIndex {
                 if let Some(slots) = self.by_canon_lower.get(&cl) {
                     for &s in slots {
                         let e = &self.entries[s];
-                        if e.canonical_keys.iter().any(|ec| ec == &canon)
+                        if plate_slot_compatible(e)
+                            && e.canonical_keys.iter().any(|ec| ec == &canon)
                             && Self::effective_uid(e).is_some()
                         {
                             return Some(s);
@@ -2966,15 +3039,37 @@ impl VehicleAliasMap {
         }
     }
 
-    /// Resolves `(vehicle_id, vehicle_number)` in strict priority order:
-    /// 1. `previousVehicleIds`, 2. `previousVehicleNumbers`, 3. `VehicleId`, 4. `VehicleNumber`, 5. canonical plate.
+    /// Resolves `(vehicle_id, vehicle_number)` in strict identity-first priority order:
+    /// 1. `previousVehicleIds`, 2. `VehicleId`, 3. `previousVehicleNumbers` (VID-compatible),
+    /// 4. `VehicleNumber` (VID-compatible), 5. canonical plate (VID-compatible).
+    /// Distinct non-empty `VehicleId`s are NEVER merged through a shared plate string.
     pub fn resolve(
         &self,
         vehicle_id: Option<&str>,
         vehicle_number: Option<&str>,
     ) -> Option<ResolvedVehicleAlias<'_>> {
-        if let Some(vid) = vehicle_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let key = vid.to_ascii_lowercase();
+        let req_vid = vehicle_id.map(str::trim).filter(|s| !s.is_empty());
+        let req_vid_lc = req_vid.map(|v| ascii_digits_cow(v).to_ascii_lowercase());
+        let target_compatible = |target: &VehicleAliasTarget| -> bool {
+            let Some(ref rv) = req_vid_lc else {
+                return true;
+            };
+            let has_target_vid = !target.vehicle_id.trim().is_empty()
+                || !target.previous_vehicle_ids.is_empty();
+            if !has_target_vid {
+                return true;
+            }
+            if !target.vehicle_id.trim().is_empty()
+                && ascii_digits_cow(target.vehicle_id.trim()).to_ascii_lowercase() == *rv
+            {
+                return true;
+            }
+            target
+                .previous_vehicle_ids
+                .iter()
+                .any(|pid| ascii_digits_cow(pid.trim()).to_ascii_lowercase() == *rv)
+        };
+        if let Some(ref key) = req_vid_lc {
             if let Some(target) = self.by_prev_vehicle_id.get(key.as_str()) {
                 return Some(ResolvedVehicleAlias {
                     target,
@@ -2982,19 +3077,6 @@ impl VehicleAliasMap {
                     is_previous: true,
                 });
             }
-        }
-        let plate_norm = vehicle_number.and_then(normalize_vehicle_number);
-        if let Some(ref norm) = plate_norm {
-            if let Some(target) = self.by_prev_plate_norm.get(norm.as_str()) {
-                return Some(ResolvedVehicleAlias {
-                    target,
-                    source: AliasMatchSource::PreviousVehicleNumber,
-                    is_previous: true,
-                });
-            }
-        }
-        if let Some(vid) = vehicle_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let key = vid.to_ascii_lowercase();
             if let Some(target) = self.by_curr_vehicle_id.get(key.as_str()) {
                 return Some(ResolvedVehicleAlias {
                     target,
@@ -3003,22 +3085,36 @@ impl VehicleAliasMap {
                 });
             }
         }
+        let plate_norm = vehicle_number.and_then(normalize_vehicle_number);
         if let Some(ref norm) = plate_norm {
             if let Some(target) = self.by_curr_plate_norm.get(norm.as_str()) {
-                return Some(ResolvedVehicleAlias {
-                    target,
-                    source: AliasMatchSource::CurrentVehicleNumber,
-                    is_previous: false,
-                });
+                if target_compatible(target) {
+                    return Some(ResolvedVehicleAlias {
+                        target,
+                        source: AliasMatchSource::CurrentVehicleNumber,
+                        is_previous: false,
+                    });
+                }
+            }
+            if let Some(target) = self.by_prev_plate_norm.get(norm.as_str()) {
+                if target_compatible(target) {
+                    return Some(ResolvedVehicleAlias {
+                        target,
+                        source: AliasMatchSource::PreviousVehicleNumber,
+                        is_previous: true,
+                    });
+                }
             }
         }
         if let Some(canon) = vehicle_number.and_then(narayani_plate::canonical_normalized_key) {
             if let Some(target) = self.by_curr_canonical_norm.get(canon.as_str()) {
-                return Some(ResolvedVehicleAlias {
-                    target,
-                    source: AliasMatchSource::CanonicalVehicleNumber,
-                    is_previous: false,
-                });
+                if target_compatible(target) {
+                    return Some(ResolvedVehicleAlias {
+                        target,
+                        source: AliasMatchSource::CanonicalVehicleNumber,
+                        is_previous: false,
+                    });
+                }
             }
         }
         None
@@ -3038,8 +3134,8 @@ type LatestNumberEntry = RankedEntry<String>;
 pub struct VehicleHistoryCurrentTagsIndex {
     by_db_id: HashMap<i32, RankedEntry<Vec<String>>>,
     by_vehicle_id: HashMap<String, RankedEntry<Vec<String>>>,
-    by_norm_number: HashMap<String, RankedEntry<Vec<String>>>,
-    by_canonical_number: HashMap<String, RankedEntry<Vec<String>>>,
+    by_norm_number: HashMap<String, Vec<RankedEntry<Vec<String>>>>,
+    by_canonical_number: HashMap<String, Vec<RankedEntry<Vec<String>>>>,
 }
 
 impl Default for VehicleHistoryCurrentTagsIndex {
@@ -3059,8 +3155,8 @@ impl Default for VehicleHistoryCurrentTagsIndex {
 pub struct VehicleHistoryLatestNumberIndex {
     by_db_id: HashMap<i32, LatestNumberEntry>,
     by_vehicle_id: HashMap<String, LatestNumberEntry>,
-    by_norm_number: HashMap<String, LatestNumberEntry>,
-    by_canonical_number: HashMap<String, LatestNumberEntry>,
+    by_norm_number: HashMap<String, Vec<LatestNumberEntry>>,
+    by_canonical_number: HashMap<String, Vec<LatestNumberEntry>>,
     latest_by_hist_id: HashMap<i32, String>,
 }
 
@@ -3263,11 +3359,47 @@ fn collect_history_index_keys(
     (db_ids, vids, norm_nums, canonical_keys)
 }
 
+fn known_vids_compatible(a: &[String], b: &[String]) -> bool {
+    a.is_empty() || b.is_empty() || a.iter().any(|va| b.iter().any(|vb| vb == va))
+}
+
+fn insert_best_plate_entry<T: Clone>(
+    map: &mut HashMap<String, Vec<RankedEntry<T>>>,
+    key: String,
+    candidate: &RankedEntry<T>,
+    overwrite_same_rank: bool,
+) {
+    let entries = map.entry(key).or_default();
+    if let Some(existing) = entries.iter_mut().find(|e| {
+        if e.known_vids.is_empty() && candidate.known_vids.is_empty() {
+            true
+        } else if e.known_vids.is_empty() || candidate.known_vids.is_empty() {
+            false
+        } else {
+            e.known_vids == candidate.known_vids
+                || e.known_vids
+                    .iter()
+                    .any(|kv| candidate.known_vids.iter().any(|cv| cv == kv))
+        }
+    }) {
+        let keep_existing = if overwrite_same_rank {
+            existing.rank > candidate.rank
+        } else {
+            existing.rank >= candidate.rank
+        };
+        if !keep_existing {
+            *existing = candidate.clone();
+        }
+    } else {
+        entries.push(candidate.clone());
+    }
+}
+
 fn insert_indexed_entry<T: Clone>(
     by_db_id: &mut HashMap<i32, RankedEntry<T>>,
     by_vehicle_id: &mut HashMap<String, RankedEntry<T>>,
-    by_norm_number: &mut HashMap<String, RankedEntry<T>>,
-    by_canonical_number: &mut HashMap<String, RankedEntry<T>>,
+    by_norm_number: &mut HashMap<String, Vec<RankedEntry<T>>>,
+    by_canonical_number: &mut HashMap<String, Vec<RankedEntry<T>>>,
     inner: &Value,
     extra_plate: Option<&str>,
     entry: &RankedEntry<T>,
@@ -3287,7 +3419,7 @@ fn insert_indexed_entry<T: Clone>(
     for norm in norm_nums {
         let key = norm.trim();
         if !key.is_empty() {
-            insert_best_entry(
+            insert_best_plate_entry(
                 by_norm_number,
                 if key.len() == norm.len() {
                     norm
@@ -3302,7 +3434,7 @@ fn insert_indexed_entry<T: Clone>(
     for canon in canonical_keys {
         let key = canon.trim();
         if !key.is_empty() {
-            insert_best_entry(
+            insert_best_plate_entry(
                 by_canonical_number,
                 if key.len() == canon.len() {
                     canon
@@ -3319,8 +3451,8 @@ fn insert_indexed_entry<T: Clone>(
 fn lookup_best_ranked<'a, T>(
     by_db_id: &'a HashMap<i32, RankedEntry<T>>,
     by_vehicle_id: &'a HashMap<String, RankedEntry<T>>,
-    by_norm_number: &'a HashMap<String, RankedEntry<T>>,
-    by_canonical_number: &'a HashMap<String, RankedEntry<T>>,
+    by_norm_number: &'a HashMap<String, Vec<RankedEntry<T>>>,
+    by_canonical_number: &'a HashMap<String, Vec<RankedEntry<T>>>,
     db_id: Option<i32>,
     vehicle_id: Option<&str>,
     vehicle_number: Option<&str>,
@@ -3355,18 +3487,22 @@ fn lookup_best_ranked<'a, T>(
     if let Some(raw_num) = vehicle_number.map(str::trim).filter(|s| !s.is_empty()) {
         let ascii_num = ascii_digits_cow(raw_num);
         if let Some(norm) = normalize_vehicle_number(ascii_num.as_ref()) {
-            pick_higher_rank(
-                &mut best,
-                by_norm_number.get(&norm).filter(|e| plate_entry_compatible(e)),
-            );
+            if let Some(entries) = by_norm_number.get(&norm) {
+                for e in entries {
+                    if plate_entry_compatible(e) {
+                        pick_higher_rank(&mut best, Some(e));
+                    }
+                }
+            }
         }
         if let Some(canon) = narayani_plate::canonical_normalized_key(ascii_num.as_ref()) {
-            pick_higher_rank(
-                &mut best,
-                by_canonical_number
-                    .get(&canon)
-                    .filter(|e| plate_entry_compatible(e)),
-            );
+            if let Some(entries) = by_canonical_number.get(&canon) {
+                for e in entries {
+                    if plate_entry_compatible(e) {
+                        pick_higher_rank(&mut best, Some(e));
+                    }
+                }
+            }
         }
     }
     best
@@ -3391,10 +3527,16 @@ impl VehicleHistoryCurrentTagsIndex {
         let Some((tags, rank)) = extract_current_tags_and_rank(res) else {
             return;
         };
+        let (_, raw_vids, _, _) = collect_history_index_keys(inner, None);
+        let known_vids: Vec<String> = raw_vids
+            .into_iter()
+            .map(|v| ascii_digits_cow(v.trim()).to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .collect();
         let entry = RankedEntry {
             rank,
             value: tags,
-            known_vids: Vec::new(),
+            known_vids,
         };
         insert_indexed_entry(
             &mut self.by_db_id,
@@ -3518,22 +3660,42 @@ impl VehicleHistoryLatestNumberIndex {
         let had_same_latest = latest_norm
             .as_ref()
             .and_then(|n| self.by_norm_number.get(n))
-            .is_some_and(|e| normalize_vehicle_number(&e.value).as_ref() == latest_norm.as_ref())
+            .is_some_and(|list| {
+                list.iter().any(|e| {
+                    known_vids_compatible(&e.known_vids, &entry.known_vids)
+                        && normalize_vehicle_number(&e.value).as_ref() == latest_norm.as_ref()
+                })
+            })
             || latest_canon
                 .as_ref()
                 .and_then(|c| self.by_canonical_number.get(c))
-                .is_some_and(|e| {
-                    narayani_plate::canonical_normalized_key(&e.value).as_ref()
-                        == latest_canon.as_ref()
+                .is_some_and(|list| {
+                    list.iter().any(|e| {
+                        known_vids_compatible(&e.known_vids, &entry.known_vids)
+                            && narayani_plate::canonical_normalized_key(&e.value).as_ref()
+                                == latest_canon.as_ref()
+                    })
                 });
         let has_outgoing_hop = latest_norm
             .as_ref()
             .and_then(|n| self.by_norm_number.get(n))
-            .is_some_and(|e| e.value != entry.value && e.rank >= entry.rank)
+            .is_some_and(|list| {
+                list.iter().any(|e| {
+                    known_vids_compatible(&e.known_vids, &entry.known_vids)
+                        && e.value != entry.value
+                        && e.rank >= entry.rank
+                })
+            })
             || latest_canon
                 .as_ref()
                 .and_then(|c| self.by_canonical_number.get(c))
-                .is_some_and(|e| e.value != entry.value && e.rank >= entry.rank);
+                .is_some_and(|list| {
+                    list.iter().any(|e| {
+                        known_vids_compatible(&e.known_vids, &entry.known_vids)
+                            && e.value != entry.value
+                            && e.rank >= entry.rank
+                    })
+                });
         insert_indexed_entry(
             &mut self.by_db_id,
             &mut self.by_vehicle_id,
@@ -3572,13 +3734,13 @@ impl VehicleHistoryLatestNumberIndex {
                 vids.push(vid.clone());
             }
         }
-        for (norm, entry) in &self.by_norm_number {
-            if pred(&entry.value) {
+        for (norm, entries) in &self.by_norm_number {
+            if entries.iter().any(|entry| pred(&entry.value)) {
                 plates.push(norm.clone());
             }
         }
-        for (canon, entry) in &self.by_canonical_number {
-            if pred(&entry.value) {
+        for (canon, entries) in &self.by_canonical_number {
+            if entries.iter().any(|entry| pred(&entry.value)) {
                 plates.push(canon.clone());
             }
         }
@@ -3586,8 +3748,8 @@ impl VehicleHistoryLatestNumberIndex {
     }
 
     fn resolve_chain_target<'a>(
-        by_norm_number: &'a HashMap<String, LatestNumberEntry>,
-        by_canonical_number: &'a HashMap<String, LatestNumberEntry>,
+        by_norm_number: &'a HashMap<String, Vec<LatestNumberEntry>>,
+        by_canonical_number: &'a HashMap<String, Vec<LatestNumberEntry>>,
         start: &'a LatestNumberEntry,
     ) -> Option<&'a str> {
         let mut current = start;
@@ -3596,10 +3758,22 @@ impl VehicleHistoryLatestNumberIndex {
         for step in 0..8 {
             let mut next_best: Option<&LatestNumberEntry> = None;
             if let Some(norm) = normalize_vehicle_number(&current.value) {
-                pick_higher_rank(&mut next_best, by_norm_number.get(&norm));
+                if let Some(entries) = by_norm_number.get(&norm) {
+                    for cand in entries {
+                        if known_vids_compatible(&current.known_vids, &cand.known_vids) {
+                            pick_higher_rank(&mut next_best, Some(cand));
+                        }
+                    }
+                }
             }
             if let Some(canon) = narayani_plate::canonical_normalized_key(&current.value) {
-                pick_higher_rank(&mut next_best, by_canonical_number.get(&canon));
+                if let Some(entries) = by_canonical_number.get(&canon) {
+                    for cand in entries {
+                        if known_vids_compatible(&current.known_vids, &cand.known_vids) {
+                            pick_higher_rank(&mut next_best, Some(cand));
+                        }
+                    }
+                }
             }
             let Some(cand) = next_best else {
                 break;
@@ -3608,13 +3782,7 @@ impl VehicleHistoryLatestNumberIndex {
                 break;
             }
             // Item 9: Do not transitively hop across chains belonging to disjoint VehicleIds.
-            if !current.known_vids.is_empty()
-                && !cand.known_vids.is_empty()
-                && !current
-                    .known_vids
-                    .iter()
-                    .any(|kv| cand.known_vids.iter().any(|cv| cv == kv))
-            {
+            if !known_vids_compatible(&current.known_vids, &cand.known_vids) {
                 break;
             }
             let cand_norm = normalize_vehicle_number(&cand.value)
@@ -3659,29 +3827,41 @@ impl VehicleHistoryLatestNumberIndex {
                 entry.value = resolved.to_string();
             }
         }
-        let mut norm_updates: Vec<(String, String)> = Vec::new();
-        for (k, entry) in &self.by_norm_number {
-            if let Some(resolved) =
-                Self::resolve_chain_target(&self.by_norm_number, &self.by_canonical_number, entry)
-            {
-                norm_updates.push((k.clone(), resolved.to_string()));
+        let mut norm_updates: Vec<(String, usize, String)> = Vec::new();
+        for (k, entries) in &self.by_norm_number {
+            for (i, entry) in entries.iter().enumerate() {
+                if let Some(resolved) = Self::resolve_chain_target(
+                    &self.by_norm_number,
+                    &self.by_canonical_number,
+                    entry,
+                ) {
+                    norm_updates.push((k.clone(), i, resolved.to_string()));
+                }
             }
         }
-        let mut canon_updates: Vec<(String, String)> = Vec::new();
-        for (k, entry) in &self.by_canonical_number {
-            if let Some(resolved) =
-                Self::resolve_chain_target(&self.by_norm_number, &self.by_canonical_number, entry)
-            {
-                canon_updates.push((k.clone(), resolved.to_string()));
+        let mut canon_updates: Vec<(String, usize, String)> = Vec::new();
+        for (k, entries) in &self.by_canonical_number {
+            for (i, entry) in entries.iter().enumerate() {
+                if let Some(resolved) = Self::resolve_chain_target(
+                    &self.by_norm_number,
+                    &self.by_canonical_number,
+                    entry,
+                ) {
+                    canon_updates.push((k.clone(), i, resolved.to_string()));
+                }
             }
         }
-        for (k, val) in norm_updates {
-            if let Some(e) = self.by_norm_number.get_mut(&k) {
+        for (k, i, val) in norm_updates {
+            if let Some(e) = self.by_norm_number.get_mut(&k).and_then(|v| v.get_mut(i)) {
                 e.value = val;
             }
         }
-        for (k, val) in canon_updates {
-            if let Some(e) = self.by_canonical_number.get_mut(&k) {
+        for (k, i, val) in canon_updates {
+            if let Some(e) = self
+                .by_canonical_number
+                .get_mut(&k)
+                .and_then(|v| v.get_mut(i))
+            {
                 e.value = val;
             }
         }
@@ -4393,5 +4573,72 @@ mod tests {
             idx.resolve_latest_vehicle_number(Some(200), Some("QA-V9B"), Some("KA-9-BA-0204")),
             None
         );
+
+        // Even when vehicle B also has its own history on KA-9-BA-0204 with a newer rank or tags,
+        // both chains stay isolated per VehicleId across latest-number, tags, search, and alias indexes.
+        let mut chain_b = VehicleHistoryChain::new("VHIST-B".to_string());
+        let old_b = json!({ "VehicleId": "QA-V9B", "VehicleNumber": "KA-9-BA-0204", "tags": ["displaced"] });
+        let new_b = json!({ "VehicleId": "QA-V9B", "VehicleNumber": "KA-9-BA-0204", "tags": ["vip"] });
+        chain_b.prepend_node(
+            VehicleChangeType::Update,
+            Some(200),
+            Some(&old_b),
+            Some(&new_b),
+            None,
+            None,
+        );
+        let h_b = DatabaseResource {
+            id: Some(2),
+            resource_name: Some(ResourceName::VehicleHistoryResource),
+            inner_content: Some(chain_b.to_json_value()),
+            external_content: None,
+            sangh_branch: Some("qa-e2e-sandbox".to_string()),
+        };
+
+        let idx_both = VehicleHistoryLatestNumberIndex::build([&h_a, &h_b]);
+        assert_eq!(
+            idx_both.resolve_latest_vehicle_number(Some(100), Some("QA-V9A"), Some("KA-9-BA-0204")),
+            Some("KA-9-BA-0205")
+        );
+        assert_eq!(
+            idx_both.resolve_latest_vehicle_number(Some(200), Some("QA-V9B"), Some("KA-9-BA-0204")),
+            Some("KA-9-BA-0204")
+        );
+
+        let tags_idx = VehicleHistoryCurrentTagsIndex::build([&h_a, &h_b]);
+        assert_eq!(
+            tags_idx.resolve_history_current_tags(Some(100), Some("QA-V9A"), Some("KA-9-BA-0204")),
+            Some(Vec::<String>::new())
+        );
+        assert_eq!(
+            tags_idx.resolve_history_current_tags(Some(200), Some("QA-V9B"), Some("KA-9-BA-0204")),
+            Some(vec!["vip".to_string()])
+        );
+
+        let search_idx = VehicleHistorySearchIndex::build([&h_a, &h_b]);
+        let exp_a = search_idx.expand_query("QA-V9A");
+        assert!(exp_a.matched_vehicle_ids.contains("QA-V9A"));
+        assert!(!exp_a.matched_vehicle_ids.contains("QA-V9B"));
+        let exp_b = search_idx.expand_query("QA-V9B");
+        assert!(exp_b.matched_vehicle_ids.contains("QA-V9B"));
+        assert!(!exp_b.matched_vehicle_ids.contains("QA-V9A"));
+
+        let v_a = DatabaseResource {
+            id: Some(100),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(new_a),
+            external_content: None,
+            sangh_branch: Some("qa-e2e-sandbox".to_string()),
+        };
+        let v_b = DatabaseResource {
+            id: Some(200),
+            resource_name: Some(ResourceName::VehicleResource),
+            inner_content: Some(new_b),
+            external_content: None,
+            sangh_branch: Some("qa-e2e-sandbox".to_string()),
+        };
+        let alias_map = VehicleAliasMap::build([&v_a, &v_b], [&h_a, &h_b]);
+        let resolved_b = alias_map.resolve(Some("QA-V9B"), Some("KA-9-BA-0204"));
+        assert!(resolved_b.is_some_and(|r| r.target.vehicle_id == "QA-V9B"));
     }
 }

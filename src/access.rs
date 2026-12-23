@@ -28,6 +28,17 @@ pub fn is_token_revoked(token: &str) -> bool {
     revoked_tokens_store().is_revoked(token)
 }
 
+/// Revokes all JWTs issued for `user_id` at or before `unix_ts`.
+pub fn revoke_user_sessions_before(user_id: i32, unix_ts: i64) {
+    revoked_tokens_store().revoke_user_sessions_before(user_id, unix_ts);
+    narayani_auth::evict_user_from_verified_jwt_cache(user_id);
+}
+
+/// Returns true if the user's sessions issued at or before `token_iat` were revoked.
+pub fn is_user_session_revoked(user_id: Option<i32>, token_iat: i64) -> bool {
+    revoked_tokens_store().is_user_revoked(user_id, token_iat)
+}
+
 pub trait PermissionErrorHttpExt {
     fn to_http_response(&self) -> HttpResponse;
 }
@@ -1960,7 +1971,7 @@ pub(crate) mod test_helpers {
         pub rls_history: Vec<(String, String)>,
         pub member_number_sequences: BTreeMap<(String, String), i32>,
         pub member_number_assignments: BTreeMap<(String, String), (String, String, i32, String)>,
-        pub bill_receipt_sequences: BTreeMap<(String, String, String), i32>,
+        pub bill_receipt_sequences: BTreeMap<(String, String, String, String), i32>,
         pub vehicle_distinct_links:
             BTreeMap<(String, String), (String, Option<String>, Option<String>, Option<String>, Option<String>)>,
         pub idempotency_keys: BTreeMap<(String, String, String), (String, i32, Value)>,
@@ -2638,7 +2649,7 @@ pub(crate) mod test_helpers {
                                         push_pg_msg(
                                             &mut resp_buf,
                                             b't',
-                                            &build_param_desc(&[25, 25, 25, 23]),
+                                            &build_param_desc(&[25, 25, 25, 25, 23]),
                                         );
                                         push_pg_msg(
                                             &mut resp_buf,
@@ -3614,8 +3625,13 @@ pub(crate) mod test_helpers {
                                         .and_then(|p| p.as_ref())
                                         .map(|b| String::from_utf8_lossy(b).to_string())
                                         .unwrap_or_default();
-                                    let floor = params
+                                    let fy_key = params
                                         .get(3)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let floor = params
+                                        .get(4)
                                         .and_then(|p| p.as_ref())
                                         .filter(|b| b.len() >= 4)
                                         .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
@@ -3623,7 +3639,7 @@ pub(crate) mod test_helpers {
                                         .max(0);
                                     let entry = st
                                         .bill_receipt_sequences
-                                        .entry((t_slug, b_code, e_key))
+                                        .entry((t_slug, b_code, e_key, fy_key))
                                         .or_insert(0);
                                     let next = (*entry).max(floor) + 1;
                                     *entry = next;

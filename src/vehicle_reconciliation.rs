@@ -478,6 +478,24 @@ pub fn extract_operational_metadata(inner: &Value) -> Value {
             .map(Value::String)
             .unwrap_or(Value::Null),
     );
+    out.insert(
+        "blacklistRemovalReason".to_string(),
+        pick_str("blacklistRemovalReason")
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    out.insert(
+        "unblacklistedAt".to_string(),
+        pick_str("unblacklistedAt")
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    out.insert(
+        "unblacklistedBy".to_string(),
+        pick_str("unblacklistedBy")
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
     out.insert("attachments".to_string(), Value::Array(attachments));
     out.insert(
         "insuranceAttachments".to_string(),
@@ -519,11 +537,11 @@ pub fn sync_operational_metadata_mirrors(inner: &mut Value, op: &Value) {
     for t in collect_string_array(op.get("customTags")) {
         push_tag(&t);
     }
-    if is_displaced {
-        push_tag("displaced");
-    }
     if is_blacklisted {
         push_tag("blacklisted");
+    }
+    if is_displaced {
+        push_tag("displaced");
     }
 
     let mut meta_map = map
@@ -546,6 +564,9 @@ pub fn sync_operational_metadata_mirrors(inner: &mut Value, op: &Value) {
         "blacklistedAt",
         "blacklistedBy",
         "blacklistSource",
+        "blacklistRemovalReason",
+        "unblacklistedAt",
+        "unblacklistedBy",
     ] {
         if let Some(v) = op.get(key) {
             if v.is_null() {
@@ -553,6 +574,40 @@ pub fn sync_operational_metadata_mirrors(inner: &mut Value, op: &Value) {
             } else {
                 meta_map.insert(key.to_string(), v.clone());
             }
+        }
+    }
+    if !is_blacklisted {
+        for stale_k in [
+            "blacklistedReason",
+            "blacklistedAt",
+            "blacklistedBy",
+            "blacklistSource",
+        ] {
+            map.remove(stale_k);
+        }
+        if let Some(Value::Array(top_tags)) = map.get_mut("tags") {
+            top_tags.retain(|v| {
+                !v.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("blacklisted"))
+            });
+        }
+    }
+    if !is_displaced {
+        for stale_k in [
+            "is_displaced",
+            "displacedReason",
+            "displacedAt",
+            "displacedBy",
+        ] {
+            map.remove(stale_k);
+        }
+        if let Some(Value::Array(top_tags)) = map.get_mut("tags") {
+            top_tags.retain(|v| {
+                !v.as_str().is_some_and(|s| {
+                    let t = s.trim();
+                    t.eq_ignore_ascii_case("displaced") || t == "विस्थापित"
+                })
+            });
         }
     }
     map.insert("metadata".to_string(), Value::Object(meta_map));
@@ -3298,6 +3353,37 @@ pub async fn commit_vehicle_reconciliation(
                 }
                 if let Some(am) = after_inner.as_object_mut() {
                     am.insert("Owners".to_string(), owners.clone());
+                    if let Some(first_o) = owners.as_array().and_then(|a| a.first()) {
+                        let o_name = first_o.get("Name").or_else(|| first_o.get("name")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                        let o_phone = first_o.get("Phone").or_else(|| first_o.get("phone")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                        let o_addr = first_o.get("Address").or_else(|| first_o.get("address")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                        let o_email = first_o.get("Email").or_else(|| first_o.get("email")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                        if !o_name.is_empty() {
+                            am.insert("ownerName".to_string(), Value::String(o_name.to_string()));
+                            am.insert("OwnerName".to_string(), Value::String(o_name.to_string()));
+                        } else {
+                            am.remove("ownerName");
+                            am.remove("OwnerName");
+                        }
+                        if !o_phone.is_empty() {
+                            am.insert("phone".to_string(), Value::String(o_phone.to_string()));
+                            am.insert("ownerPhone".to_string(), Value::String(o_phone.to_string()));
+                        } else {
+                            am.remove("phone");
+                            am.remove("ownerPhone");
+                        }
+                        if !o_addr.is_empty() {
+                            am.insert("address".to_string(), Value::String(o_addr.to_string()));
+                        } else {
+                            am.remove("address");
+                        }
+                        if !o_email.is_empty() {
+                            am.insert("email".to_string(), Value::String(o_email.to_string()));
+                        } else {
+                            am.remove("email");
+                        }
+                        am.remove("sanchalakName");
+                    }
                 }
             }
         }
@@ -3368,6 +3454,37 @@ pub async fn commit_vehicle_reconciliation(
             if should_update_owners {
                 if let Some(owners) = tqms_snap.get("Owners").or_else(|| tqms_snap.get("owners")) {
                     map.insert("Owners".to_string(), owners.clone());
+                    if let Some(first_o) = owners.as_array().and_then(|a| a.first()) {
+                        let o_name = first_o.get("Name").or_else(|| first_o.get("name")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                        let o_phone = first_o.get("Phone").or_else(|| first_o.get("phone")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                        let o_addr = first_o.get("Address").or_else(|| first_o.get("address")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                        let o_email = first_o.get("Email").or_else(|| first_o.get("email")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                        if !o_name.is_empty() {
+                            map.insert("ownerName".to_string(), Value::String(o_name.to_string()));
+                            map.insert("OwnerName".to_string(), Value::String(o_name.to_string()));
+                        } else {
+                            map.remove("ownerName");
+                            map.remove("OwnerName");
+                        }
+                        if !o_phone.is_empty() {
+                            map.insert("phone".to_string(), Value::String(o_phone.to_string()));
+                            map.insert("ownerPhone".to_string(), Value::String(o_phone.to_string()));
+                        } else {
+                            map.remove("phone");
+                            map.remove("ownerPhone");
+                        }
+                        if !o_addr.is_empty() {
+                            map.insert("address".to_string(), Value::String(o_addr.to_string()));
+                        } else {
+                            map.remove("address");
+                        }
+                        if !o_email.is_empty() {
+                            map.insert("email".to_string(), Value::String(o_email.to_string()));
+                        } else {
+                            map.remove("email");
+                        }
+                        map.remove("sanchalakName");
+                    }
                 }
             }
         };
@@ -3975,6 +4092,8 @@ pub struct PatchTagsRequest {
     pub management_tag: Option<String>,
     #[serde(alias = "custom_tags")]
     pub custom_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
     #[serde(alias = "expected_version")]
     pub expected_version: Option<i64>,
 }
@@ -4004,6 +4123,7 @@ pub async fn patch_vehicle_tags(
     {
         return resp;
     }
+    let actor = actor_email_from_req(&req);
     apply_orthogonal_patch(
         &req,
         &s_data,
@@ -4026,11 +4146,41 @@ pub async fn patch_vehicle_tags(
                         "managementTag must be 'swoyam', 'sangh', or null".to_string(),
                     ));
                 }
-            } else {
-                op_map.insert("managementTag".to_string(), Value::Null);
-                op_map.insert("managementTags".to_string(), json!([]));
             }
-            if let Some(ref custom) = input.custom_tags {
+            let effective_tags = input.custom_tags.as_ref().or(input.tags.as_ref());
+            if let Some(custom) = effective_tags {
+                let wants_blacklisted = custom
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case("blacklisted"));
+                let was_blacklisted = op_map
+                    .get("isBlacklisted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if wants_blacklisted && !was_blacklisted && input.tags.is_some() {
+                    op_map.insert("isBlacklisted".to_string(), Value::Bool(true));
+                    op_map.insert(
+                        "blacklistedAt".to_string(),
+                        Value::String(Utc::now().to_rfc3339()),
+                    );
+                    if let Some(ref a) = actor {
+                        op_map.insert("blacklistedBy".to_string(), Value::String(a.clone()));
+                    }
+                    if op_map
+                        .get("blacklistedReason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(|s| s.is_empty())
+                    {
+                        op_map.insert(
+                            "blacklistedReason".to_string(),
+                            Value::String("Blacklisted via tags".to_string()),
+                        );
+                    }
+                    op_map.insert(
+                        "blacklistSource".to_string(),
+                        Value::String("billing-tags".to_string()),
+                    );
+                }
                 let filtered: Vec<Value> = custom
                     .iter()
                     .map(|s| s.trim())
@@ -4071,23 +4221,11 @@ pub async fn patch_vehicle_displacement(
 ) -> HttpResponse {
     let id = path.into_inner();
     let input = payload.into_inner();
-    if input.is_displaced
-        && input
-            .reason
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(|s| s.is_empty())
-    {
-        return json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "DISPLACEMENT_REASON_REQUIRED",
-            "reason is required when isDisplaced is true",
-        );
-    }
     if input.is_displaced {
+        let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
         let displaced_enabled = {
             let cache = s_data.cache.read().await;
-            crate::settings::is_displaced_tagging_enabled_in_cache(&cache)
+            crate::settings::is_displaced_tagging_enabled_for_tenant_in_cache(&cache, &tenant_ctx)
         };
         if !displaced_enabled {
             let denied = crate::permissions::build_feature_denied_body(
@@ -4115,7 +4253,7 @@ pub async fn patch_vehicle_displacement(
         return resp;
     }
     let actor = actor_email_from_req(&req);
-    apply_orthogonal_patch(
+    let resp = apply_orthogonal_patch(
         &req,
         &s_data,
         id,
@@ -4124,9 +4262,15 @@ pub async fn patch_vehicle_displacement(
         |_, op_map| {
             op_map.insert("isDisplaced".to_string(), Value::Bool(input.is_displaced));
             if input.is_displaced {
+                let effective_reason = input
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("प्रयोगकर्ताद्वारा विस्थापित");
                 op_map.insert(
                     "displacedReason".to_string(),
-                    Value::String(input.reason.clone().unwrap_or_default().trim().to_string()),
+                    Value::String(effective_reason.to_string()),
                 );
                 op_map.insert(
                     "displacedAt".to_string(),
@@ -4143,7 +4287,80 @@ pub async fn patch_vehicle_displacement(
             Ok(())
         },
     )
-    .await
+    .await;
+
+    if !input.is_displaced && resp.status() == StatusCode::OK {
+        let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+        let to_update: Vec<(i32, DatabaseResource)> = {
+            let cache = s_data.cache.read().await;
+            let Some(v_res) = cache.read_ref(ResourceName::VehicleResource, id) else {
+                return resp;
+            };
+            let v_inner = v_res.inner_content.as_ref();
+            let v_id = v_inner
+                .and_then(|ic| {
+                    narayani_core::extract_string_or_int(ic.get("VehicleId"))
+                        .or_else(|| narayani_core::extract_string_or_int(ic.get("vehicleId")))
+                })
+                .map(|s| s.to_ascii_lowercase());
+            let v_norm = v_inner
+                .and_then(|ic| {
+                    ic.get("VehicleNumber")
+                        .or_else(|| ic.get("vehicleNumber"))
+                        .and_then(Value::as_str)
+                })
+                .and_then(narayani_core::normalize_vehicle_number);
+            let members = cache
+                .read_all_scoped(ResourceName::MemberResource, &tenant_ctx)
+                .unwrap_or_default();
+            members
+                .into_iter()
+                .filter_map(|m| {
+                    let mid = m.id?;
+                    let ic = m.inner_content.as_ref()?;
+                    let m_disp = ic
+                        .get("isDisplaced")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !m_disp {
+                        return None;
+                    }
+                    let m_vid = narayani_core::extract_string_or_int(ic.get("vehicleId"))
+                        .or_else(|| narayani_core::extract_string_or_int(ic.get("VehicleId")))
+                        .map(|s| s.to_ascii_lowercase());
+                    let m_norm = ic
+                        .get("vehicleNumber")
+                        .or_else(|| ic.get("VehicleNumber"))
+                        .and_then(Value::as_str)
+                        .and_then(narayani_core::normalize_vehicle_number);
+                    let matched = (v_id.is_some() && v_id == m_vid)
+                        || (v_norm.is_some() && v_norm == m_norm);
+                    if !matched {
+                        return None;
+                    }
+                    let mut updated_m = m.clone();
+                    if let Some(map) = updated_m.inner_content.as_mut().and_then(Value::as_object_mut) {
+                        map.insert("isDisplaced".to_string(), Value::Bool(false));
+                        map.insert("displacedReason".to_string(), Value::Null);
+                    }
+                    Some((mid, updated_m))
+                })
+                .collect()
+        };
+        for (mid, updated_m) in to_update {
+            let _ = s_data
+                .db
+                .update_resource(ResourceName::MemberResource, mid, &updated_m)
+                .await;
+            s_data
+                .cache
+                .write()
+                .await
+                .write(ResourceName::MemberResource, mid, updated_m);
+        }
+    }
+
+    resp
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -4165,17 +4382,21 @@ pub async fn patch_vehicle_blacklist(
 ) -> HttpResponse {
     let id = path.into_inner();
     let input = payload.into_inner();
-    if input.is_blacklisted
-        && input
-            .reason
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(|s| s.is_empty())
+    if input
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|s| s.is_empty())
     {
+        let msg = if input.is_blacklisted {
+            "reason is required when isBlacklisted is true"
+        } else {
+            "reason is required when removing a vehicle from blacklist"
+        };
         return json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "BLACKLIST_REASON_REQUIRED",
-            "reason is required when isBlacklisted is true",
+            "REASON_REQUIRED",
+            msg,
         );
     }
     let branch_id = crate::permissions::extract_branch_id_from_req(&req);
@@ -4245,10 +4466,22 @@ pub async fn patch_vehicle_blacklist(
                     op_map.insert("blacklistedBy".to_string(), Value::String(a.clone()));
                 }
             } else {
+                let removal_reason = input.reason.clone().unwrap_or_default().trim().to_string();
                 op_map.insert("blacklistedReason".to_string(), Value::Null);
                 op_map.insert("blacklistedAt".to_string(), Value::Null);
                 op_map.insert("blacklistedBy".to_string(), Value::Null);
                 op_map.insert("blacklistSource".to_string(), Value::Null);
+                op_map.insert(
+                    "blacklistRemovalReason".to_string(),
+                    Value::String(removal_reason),
+                );
+                op_map.insert(
+                    "unblacklistedAt".to_string(),
+                    Value::String(Utc::now().to_rfc3339()),
+                );
+                if let Some(ref a) = actor {
+                    op_map.insert("unblacklistedBy".to_string(), Value::String(a.clone()));
+                }
             }
             Ok(())
         },
@@ -4395,6 +4628,49 @@ where
         .on_resource_mutated(ResourceName::VehicleResource, id, Some(updated_res), false)
         .await;
 
+    let hist_reason = match patch_kind {
+        "blacklist" => {
+            if updated_op
+                .get("isBlacklisted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                updated_op
+                    .get("blacklistedReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "PATCH blacklist".to_string())
+            } else {
+                updated_op
+                    .get("blacklistRemovalReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "PATCH unblacklist".to_string())
+            }
+        }
+        "displacement" => {
+            if updated_op
+                .get("isDisplaced")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                updated_op
+                    .get("displacedReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "PATCH displacement".to_string())
+            } else {
+                "Removed displacement".to_string()
+            }
+        }
+        _ => format!("PATCH {patch_kind}"),
+    };
     let actor = actor_email_from_req(req);
     let _ = crate::vehicle_history::record_vehicle_change_scoped(
         s_data,
@@ -4403,7 +4679,7 @@ where
         Some(&before_inner),
         Some(&after_inner),
         actor,
-        Some(format!("PATCH {patch_kind}")),
+        Some(hist_reason),
         Some(&uid),
         existing.sangh_branch.as_deref(),
     )
@@ -4709,12 +4985,15 @@ pub(crate) fn prepare_vehicle_update_inner(
             .get("operationalMetadata")
             .is_some_and(Value::is_object);
         let has_legacy_meta = incoming_inner.get("metadata").is_some_and(Value::is_object);
-        let has_legacy_bl = incoming_inner.get("isBlacklisted").is_some();
+        let has_legacy_bl = incoming_inner.get("isBlacklisted").is_some()
+            || incoming_inner.pointer("/metadata/isBlacklisted").is_some();
+        let has_legacy_tags = incoming_inner.pointer("/metadata/tags").is_some()
+            || incoming_inner.get("tags").is_some();
 
         let existing_op = extract_operational_metadata(&ex_inner);
-        let final_op = if has_explicit_op {
+        let mut final_op = if has_explicit_op {
             extract_operational_metadata(incoming_inner)
-        } else if has_legacy_meta || has_legacy_bl {
+        } else if has_legacy_meta || has_legacy_bl || has_legacy_tags {
             let mut combined = existing_op.clone();
             let inc_op = extract_operational_metadata(incoming_inner);
             if let (Some(dst), Some(src)) = (combined.as_object_mut(), inc_op.as_object()) {
@@ -4724,15 +5003,49 @@ pub(crate) fn prepare_vehicle_update_inner(
                             .pointer("/metadata/smsPhone")
                             .or_else(|| incoming_inner.get("smsPhone"))
                             .is_some(),
-                        "isBlacklisted" | "blacklistedAt" | "blacklistedBy" | "blacklistedReason"
+                        "isBlacklisted" => has_legacy_bl
+                            || has_legacy_tags
+                            || incoming_inner.pointer("/metadata/blacklistedAt").is_some()
+                            || incoming_inner.pointer("/metadata/blacklistedReason").is_some(),
+                        "blacklistedAt" | "blacklistedBy" | "blacklistedReason"
                         | "blacklistSource" => has_legacy_bl
                             || incoming_inner.pointer("/metadata/blacklistedAt").is_some()
                             || incoming_inner.pointer("/metadata/blacklistedReason").is_some(),
-                        "isDisplaced" | "displacedAt" | "displacedBy" | "displacedReason" => {
+                        "isDisplaced" => has_legacy_tags
+                            || incoming_inner.pointer("/metadata/isDisplaced").is_some()
+                            || incoming_inner.pointer("/metadata/displacedAt").is_some(),
+                        "displacedAt" | "displacedBy" | "displacedReason" => {
                             incoming_inner.pointer("/metadata/isDisplaced").is_some()
                                 || incoming_inner.pointer("/metadata/displacedAt").is_some()
                         }
-                        "tags" => incoming_inner.pointer("/metadata/tags").is_some(),
+                        "managementTag" => has_legacy_tags
+                            || incoming_inner
+                                .pointer("/metadata/managementTag")
+                                .or_else(|| incoming_inner.get("managementTag"))
+                                .is_some(),
+                        "managementTags" => has_legacy_tags
+                            || incoming_inner
+                                .pointer("/metadata/managementTags")
+                                .or_else(|| incoming_inner.get("managementTags"))
+                                .is_some(),
+                        "customTags" => has_legacy_tags
+                            || incoming_inner
+                                .pointer("/metadata/customTags")
+                                .or_else(|| incoming_inner.get("customTags"))
+                                .is_some(),
+                        "blacklistRemovalReason" => incoming_inner
+                            .pointer("/metadata/blacklistRemovalReason")
+                            .or_else(|| incoming_inner.get("blacklistRemovalReason"))
+                            .is_some(),
+                        "unblacklistedAt" => incoming_inner
+                            .pointer("/metadata/unblacklistedAt")
+                            .or_else(|| incoming_inner.get("unblacklistedAt"))
+                            .is_some(),
+                        "unblacklistedBy" => incoming_inner
+                            .pointer("/metadata/unblacklistedBy")
+                            .or_else(|| incoming_inner.get("unblacklistedBy"))
+                            .is_some(),
+                        "tags" => has_legacy_tags,
                         _ => true,
                     };
                     if should_copy {
@@ -4742,8 +5055,90 @@ pub(crate) fn prepare_vehicle_update_inner(
             }
             combined
         } else {
-            existing_op
+            existing_op.clone()
         };
+
+        let was_bl = existing_op
+            .get("isBlacklisted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let now_bl = final_op
+            .get("isBlacklisted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let actor_opt = actor_email_from_req(req);
+        if let Some(op_map) = final_op.as_object_mut() {
+            if !was_bl && now_bl {
+                if op_map
+                    .get("blacklistedAt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty())
+                {
+                    op_map.insert(
+                        "blacklistedAt".to_string(),
+                        Value::String(Utc::now().to_rfc3339()),
+                    );
+                }
+                if op_map
+                    .get("blacklistedBy")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty())
+                {
+                    if let Some(ref a) = actor_opt {
+                        op_map.insert("blacklistedBy".to_string(), Value::String(a.clone()));
+                    }
+                }
+                if op_map
+                    .get("blacklistedReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty())
+                {
+                    op_map.insert(
+                        "blacklistedReason".to_string(),
+                        Value::String("Blacklisted via update".to_string()),
+                    );
+                }
+                if op_map
+                    .get("blacklistSource")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty())
+                {
+                    op_map.insert(
+                        "blacklistSource".to_string(),
+                        Value::String("billing-update".to_string()),
+                    );
+                }
+            } else if was_bl && now_bl {
+                for keep_k in ["blacklistedAt", "blacklistedBy", "blacklistedReason", "blacklistSource"] {
+                    if op_map
+                        .get(keep_k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(|s| s.is_empty())
+                    {
+                        if let Some(prev_v) = existing_op.get(keep_k).filter(|v| !v.is_null()) {
+                            op_map.insert(keep_k.to_string(), prev_v.clone());
+                        }
+                    }
+                }
+            } else if was_bl && !now_bl {
+                op_map.insert("blacklistedReason".to_string(), Value::Null);
+                op_map.insert("blacklistedAt".to_string(), Value::Null);
+                op_map.insert("blacklistedBy".to_string(), Value::Null);
+                op_map.insert("blacklistSource".to_string(), Value::Null);
+                op_map.insert(
+                    "unblacklistedAt".to_string(),
+                    Value::String(Utc::now().to_rfc3339()),
+                );
+                if let Some(ref a) = actor_opt {
+                    op_map.insert("unblacklistedBy".to_string(), Value::String(a.clone()));
+                }
+            }
+        }
 
         if let Some(map) = incoming_inner.as_object_mut() {
             map.insert("vehicleUid".to_string(), Value::String(immutable_uid));
@@ -6027,6 +6422,7 @@ mod tests {
             web::Json(PatchTagsRequest {
                 management_tag: Some("swoyam".into()),
                 custom_tags: None,
+                tags: None,
                 expected_version: Some(1),
             }),
             req_with_claims(web_test::TestRequest::patch(), admin.clone()),
@@ -6040,6 +6436,7 @@ mod tests {
             web::Json(PatchTagsRequest {
                 management_tag: Some("invalid-tag".into()),
                 custom_tags: None,
+                tags: None,
                 expected_version: Some(2),
             }),
             req_with_claims(web_test::TestRequest::patch(), admin.clone()),
@@ -6053,6 +6450,7 @@ mod tests {
             web::Json(PatchTagsRequest {
                 management_tag: Some("swoyam".into()),
                 custom_tags: Some(vec!["vip".into()]),
+                tags: None,
                 expected_version: Some(2),
             }),
             req_with_claims(web_test::TestRequest::patch(), admin.clone()),
@@ -6061,8 +6459,8 @@ mod tests {
         .await;
         assert_eq!(r_tags.status(), StatusCode::OK);
 
-        // 3. displacement (missing reason -> 422, valid -> 200 (3 -> 4))
-        let r_disp_422 = patch_vehicle_displacement(
+        // 3. displacement (missing reason defaults to Nepali default -> 200 (3 -> 4), valid -> 200 (4 -> 5))
+        let r_disp_default = patch_vehicle_displacement(
             web::Path::from(70),
             web::Json(PatchDisplacementRequest {
                 is_displaced: true,
@@ -6073,14 +6471,24 @@ mod tests {
             s_data.clone(),
         )
         .await;
-        assert_eq!(r_disp_422.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(r_disp_default.status(), StatusCode::OK);
+        let disp_default_body: Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(r_disp_default.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            disp_default_body["operationalMetadata"]["displacedReason"],
+            "प्रयोगकर्ताद्वारा विस्थापित"
+        );
 
         let r_disp = patch_vehicle_displacement(
             web::Path::from(70),
             web::Json(PatchDisplacementRequest {
                 is_displaced: true,
                 reason: Some("Sold out".into()),
-                expected_version: Some(3),
+                expected_version: Some(4),
             }),
             req_with_claims(web_test::TestRequest::patch(), admin.clone()),
             s_data.clone(),
@@ -6088,13 +6496,13 @@ mod tests {
         .await;
         assert_eq!(r_disp.status(), StatusCode::OK);
 
-        // 4. blacklist (4 -> 5)
+        // 4. blacklist (5 -> 6)
         let r_bl = patch_vehicle_blacklist(
             web::Path::from(70),
             web::Json(PatchBlacklistRequest {
                 is_blacklisted: true,
                 reason: Some("Overdue penalty".into()),
-                expected_version: Some(4),
+                expected_version: Some(5),
             }),
             req_with_claims(web_test::TestRequest::patch(), admin.clone()),
             s_data.clone(),
@@ -6102,13 +6510,13 @@ mod tests {
         .await;
         assert_eq!(r_bl.status(), StatusCode::OK);
 
-        // 5. attachments (invalid kind -> 422, valid "attachments" -> 200 (5 -> 6))
+        // 5. attachments (invalid kind -> 422, valid "attachments" -> 200 (6 -> 7))
         let r_att_422 = patch_vehicle_attachments(
             web::Path::from(70),
             web::Json(PatchAttachmentsRequest {
                 kind: "invalidKind".into(),
                 files: json!([]),
-                expected_version: Some(5),
+                expected_version: Some(6),
             }),
             req_with_claims(web_test::TestRequest::patch(), admin.clone()),
             s_data.clone(),
@@ -6121,7 +6529,7 @@ mod tests {
             web::Json(PatchAttachmentsRequest {
                 kind: "attachments".into(),
                 files: json!([{ "url": "/files/bb.pdf" }]),
-                expected_version: Some(5),
+                expected_version: Some(6),
             }),
             req_with_claims(web_test::TestRequest::patch(), admin),
             s_data.clone(),
@@ -6132,7 +6540,7 @@ mod tests {
         let cache = s_data.cache.read().await;
         let saved = cache.read(ResourceName::VehicleResource, 70).unwrap();
         let inner = saved.inner_content.as_ref().unwrap();
-        assert_eq!(inner["version"], 6);
+        assert_eq!(inner["version"], 7);
         assert_eq!(inner["operationalMetadata"]["smsPhone"], "9841223344");
         assert_eq!(inner["operationalMetadata"]["isDisplaced"], true);
         assert_eq!(inner["operationalMetadata"]["isBlacklisted"], true);

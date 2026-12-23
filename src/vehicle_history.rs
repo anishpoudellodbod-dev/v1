@@ -388,6 +388,7 @@ pub async fn record_vehicle_change_scoped(
     {
         let mut cache = s_data.cache.write().await;
         cache.write(ResourceName::VehicleHistoryResource, created_id, new_res.clone());
+        cache.ensure_history_fresh();
     }
     s_data.after_cache_mutated(
         ResourceName::VehicleHistoryResource,

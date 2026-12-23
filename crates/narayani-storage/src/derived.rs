@@ -526,7 +526,11 @@ pub struct ProjectedVehicle {
     pub is_blacklisted: bool,
     pub has_valid_plate: bool,
     pub has_tqms_registration: bool,
+    pub has_real_tqms_vid: bool,
     pub is_placeholder_other: bool,
+    pub owners_all_placeholder: bool,
+    pub branch_is_placeholder: bool,
+    pub all_sangh_branches: Vec<String>,
     pub vehicle_uid: Option<String>,
     pub is_merged: bool,
     pub raw_vehicle_id_exact: Option<String>,
@@ -1200,9 +1204,40 @@ impl ProjectedVehicle {
             || projected_owners
                 .iter()
                 .all(|o| is_placeholder_other_owner(&o.name));
-        let branch_is_placeholder = sangh_branch_opt
-            .as_deref()
-            .is_none_or(is_placeholder_other_owner);
+        let mut all_sangh_branches: Vec<String> = Vec::new();
+        if let Some(ref sb) = sangh_branch_opt {
+            for tok in split_sangh_branches(sb) {
+                let t = tok.trim();
+                if !t.is_empty() && !all_sangh_branches.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                    all_sangh_branches.push(t.to_string());
+                }
+            }
+        }
+        if let Some(ref tsb) = top_sangh_branch {
+            for tok in split_sangh_branches(tsb) {
+                let t = tok.trim();
+                if !t.is_empty() && !all_sangh_branches.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                    all_sangh_branches.push(t.to_string());
+                }
+            }
+        }
+        for o in &projected_owners {
+            if !o.sangh_branch.trim().is_empty() {
+                for tok in split_sangh_branches(&o.sangh_branch) {
+                    let t = tok.trim();
+                    if !t.is_empty() && !all_sangh_branches.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        all_sangh_branches.push(t.to_string());
+                    }
+                }
+            }
+        }
+        let branch_is_placeholder = if all_sangh_branches.is_empty() {
+            true
+        } else {
+            all_sangh_branches
+                .iter()
+                .all(|b| is_placeholder_other_owner(b))
+        };
         let is_placeholder_other = owners_all_placeholder || branch_is_placeholder;
         let vehicle_uid = inner
             .get("vehicleUid")
@@ -1267,7 +1302,11 @@ impl ProjectedVehicle {
             is_blacklisted,
             has_valid_plate,
             has_tqms_registration,
+            has_real_tqms_vid,
             is_placeholder_other,
+            owners_all_placeholder,
+            branch_is_placeholder,
+            all_sangh_branches,
             vehicle_uid,
             is_merged,
             raw_vehicle_id_exact,
@@ -1557,16 +1596,29 @@ impl VehicleReadIndex {
         }
 
         let mut tenant_keys: Vec<String> = Vec::new();
-        if let Some(ref sb) = pv.sangh_branch_opt {
-            for tok in split_sangh_branches(sb) {
-                let slug = normalize_tenant_slug(&tok);
-                let key = if slug.is_empty() {
-                    tok.trim().to_ascii_lowercase()
-                } else {
-                    slug
-                };
-                if !key.is_empty() && !tenant_keys.contains(&key) {
-                    tenant_keys.push(key);
+        for sb in &pv.all_sangh_branches {
+            let slug = normalize_tenant_slug(sb);
+            let key = if slug.is_empty() {
+                sb.trim().to_ascii_lowercase()
+            } else {
+                slug
+            };
+            if !key.is_empty() && !tenant_keys.contains(&key) {
+                tenant_keys.push(key);
+            }
+        }
+        if tenant_keys.is_empty() {
+            if let Some(ref sb) = pv.sangh_branch_opt {
+                for tok in split_sangh_branches(sb) {
+                    let slug = normalize_tenant_slug(&tok);
+                    let key = if slug.is_empty() {
+                        tok.trim().to_ascii_lowercase()
+                    } else {
+                        slug
+                    };
+                    if !key.is_empty() && !tenant_keys.contains(&key) {
+                        tenant_keys.push(key);
+                    }
                 }
             }
         }
@@ -1704,34 +1756,51 @@ impl VehicleReadIndex {
                 }
             }
         }
-        if let Some(ref sb) = pv.sangh_branch_opt {
-            for tok in split_sangh_branches(sb) {
-                let slug = normalize_tenant_slug(&tok);
-                let key = if slug.is_empty() {
-                    tok.trim().to_ascii_lowercase()
-                } else {
-                    slug
-                };
-                if !key.is_empty() {
-                    if pv.vehicle_type_id.is_some() && !pv.tqms_vehicle_type_lower.is_empty() {
-                        if let Some(tmap) = self.type_id_by_name_by_tenant.get_mut(&key) {
-                            if let Some(vec) = tmap.get_mut(&pv.tqms_vehicle_type_lower) {
-                                remove_type_id_sorted(vec, db_id);
-                                if vec.is_empty() {
-                                    tmap.remove(&pv.tqms_vehicle_type_lower);
-                                }
-                            }
-                            if tmap.is_empty() {
-                                self.type_id_by_name_by_tenant.remove(&key);
-                            }
+        let mut tenant_keys: Vec<String> = Vec::new();
+        for sb in &pv.all_sangh_branches {
+            let slug = normalize_tenant_slug(sb);
+            let key = if slug.is_empty() {
+                sb.trim().to_ascii_lowercase()
+            } else {
+                slug
+            };
+            if !key.is_empty() && !tenant_keys.contains(&key) {
+                tenant_keys.push(key);
+            }
+        }
+        if tenant_keys.is_empty() {
+            if let Some(ref sb) = pv.sangh_branch_opt {
+                for tok in split_sangh_branches(sb) {
+                    let slug = normalize_tenant_slug(&tok);
+                    let key = if slug.is_empty() {
+                        tok.trim().to_ascii_lowercase()
+                    } else {
+                        slug
+                    };
+                    if !key.is_empty() && !tenant_keys.contains(&key) {
+                        tenant_keys.push(key);
+                    }
+                }
+            }
+        }
+        for key in tenant_keys {
+            if pv.vehicle_type_id.is_some() && !pv.tqms_vehicle_type_lower.is_empty() {
+                if let Some(tmap) = self.type_id_by_name_by_tenant.get_mut(&key) {
+                    if let Some(vec) = tmap.get_mut(&pv.tqms_vehicle_type_lower) {
+                        remove_type_id_sorted(vec, db_id);
+                        if vec.is_empty() {
+                            tmap.remove(&pv.tqms_vehicle_type_lower);
                         }
                     }
-                    if let Some(v) = self.by_tenant_slug.get_mut(&key) {
-                        remove_slot_sorted_by_db_id(v, slot, db_id, &self.vehicles);
-                        if v.is_empty() {
-                            self.by_tenant_slug.remove(&key);
-                        }
+                    if tmap.is_empty() {
+                        self.type_id_by_name_by_tenant.remove(&key);
                     }
+                }
+            }
+            if let Some(v) = self.by_tenant_slug.get_mut(&key) {
+                remove_slot_sorted_by_db_id(v, slot, db_id, &self.vehicles);
+                if v.is_empty() {
+                    self.by_tenant_slug.remove(&key);
                 }
             }
         }
@@ -2300,11 +2369,18 @@ impl DerivedReadIndexes {
         &self,
         tenant_slug: Option<&str>,
     ) -> &VehicleHistoryCurrentTagsIndex {
-        if let Some(slug) = tenant_slug.map(normalize_tenant_slug).filter(|s| !s.is_empty()) {
-            return self
-                .history_current_tags_by_tenant
-                .get(&slug)
-                .unwrap_or(&self.history_current_tags_unscoped);
+        if let Some(raw) = tenant_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            let tokens = split_sangh_branches(raw);
+            if tokens.len() > 1 {
+                return &self.history_current_tags;
+            }
+            let slug = normalize_tenant_slug(tokens.first().map(String::as_str).unwrap_or(raw));
+            if !slug.is_empty() {
+                return self
+                    .history_current_tags_by_tenant
+                    .get(&slug)
+                    .unwrap_or(&self.history_current_tags_unscoped);
+            }
         }
         &self.history_current_tags
     }

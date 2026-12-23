@@ -167,6 +167,14 @@ pub struct PaidExpiredArrearsSettings {
         deserialize_with = "deserialize_opt_string_id"
     )]
     pub billing_rule_id: Option<String>,
+    #[serde(
+        rename = "feeHeadId",
+        alias = "fee_head_id",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_id"
+    )]
+    pub fee_head_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -907,15 +915,15 @@ pub fn bill_matches_vehicle(
 }
 
 fn extract_bill_canonical_fiscal_year(inner: &Value) -> Option<String> {
-    if let Some(period_fy) = extract_bill_period_start_fiscal_year(inner) {
-        return Some(period_fy);
-    }
     if let Some(explicit) =
         extract_string_or_int(inner.get("fiscalYear")).or_else(|| extract_string_or_int(inner.get("fiscalYearId")))
     {
         if parse_fiscal_year_start(&explicit).is_some() {
             return Some(explicit);
         }
+    }
+    if let Some(period_fy) = extract_bill_period_start_fiscal_year(inner) {
+        return Some(period_fy);
     }
     extract_bill_inferred_fiscal_year(inner)
 }
@@ -926,17 +934,31 @@ fn resolve_fee_head_id_for_billing_rule(
 ) -> Option<String> {
     let target = rule_id.trim();
     for rule in billing_rules {
-        if rule.id.map(|id| id.to_string()).as_deref() == Some(target) {
-            if let Some(inner) = rule.inner_content.as_ref() {
-                if let Some(fid) = extract_string_or_int(
-                    inner.pointer("/feeHead/id").or_else(|| inner.get("feeHeadId")),
-                ) {
-                    return Some(fid);
-                }
+        let Some(inner) = rule.inner_content.as_ref() else {
+            continue;
+        };
+        let id_matches = rule.id.map(|id| id.to_string()).as_deref() == Some(target)
+            || extract_string_or_int(inner.get("id")).as_deref() == Some(target);
+        if id_matches {
+            if let Some(fid) = extract_string_or_int(
+                inner
+                    .pointer("/feeHead/id")
+                    .or_else(|| inner.get("feeHeadId"))
+                    .or_else(|| inner.get("fee_head_id")),
+            ) {
+                return Some(fid);
             }
         }
     }
     None
+}
+
+fn extract_item_fee_head_id(item: &Value) -> Option<String> {
+    extract_string_or_int(
+        item.get("feeHeadId")
+            .or_else(|| item.get("fee_head_id"))
+            .or_else(|| item.pointer("/feeHead/id")),
+    )
 }
 
 fn bill_item_matches_rule(
@@ -949,13 +971,9 @@ fn bill_item_matches_rule(
     if item_rule_id.as_deref() == Some(target_rule_id.trim()) {
         return true;
     }
-    if item_rule_id.is_none() {
-        if let Some(fid) = target_fee_head_id {
-            let item_fid =
-                extract_string_or_int(item.get("feeHeadId").or_else(|| item.get("fee_head_id")));
-            if item_fid.as_deref() == Some(fid) {
-                return true;
-            }
+    if let Some(fid) = target_fee_head_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if extract_item_fee_head_id(item).as_deref() == Some(fid) {
+            return true;
         }
     }
     false
@@ -1056,10 +1074,7 @@ pub fn evaluate_vehicle_arrears(
                     .and_then(Value::as_array)
                     .is_some_and(|items| {
                         items.iter().any(|item| {
-                            let item_fid = extract_string_or_int(
-                                item.get("feeHeadId").or_else(|| item.get("fee_head_id")),
-                            );
-                            if item_fid.as_deref() == Some(fid.trim()) {
+                            if extract_item_fee_head_id(item).as_deref() == Some(fid.trim()) {
                                 return true;
                             }
                             extract_string_or_int(
@@ -1120,7 +1135,11 @@ pub fn evaluate_vehicle_arrears(
     // 2. paidExpired
     let paid_expired = if arrears.paid_expired.enabled {
         let rule_id = arrears.paid_expired.billing_rule_id.as_deref();
-        let fee_head_id = rule_id.and_then(|rid| resolve_fee_head_id_for_billing_rule(rid, billing_rules));
+        let fee_head_id = arrears
+            .paid_expired
+            .fee_head_id
+            .clone()
+            .or_else(|| rule_id.and_then(|rid| resolve_fee_head_id_for_billing_rule(rid, billing_rules)));
         let mut latest_date: Option<NaiveDate> = None;
         let mut latest_raw: Option<String> = None;
         let mut matching_bill_ids = Vec::new();
@@ -1130,8 +1149,8 @@ pub fn evaluate_vehicle_arrears(
                 continue;
             };
 
-            let rule_matches = match rule_id {
-                Some(rid) => inner
+            let rule_matches = match (rule_id, fee_head_id.as_deref()) {
+                (Some(rid), _) => inner
                     .get("items")
                     .and_then(Value::as_array)
                     .is_some_and(|items| {
@@ -1139,7 +1158,23 @@ pub fn evaluate_vehicle_arrears(
                             .iter()
                             .any(|item| bill_item_matches_rule(item, rid, fee_head_id.as_deref()))
                     }),
-                None => true,
+                (None, Some(fid)) => inner
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items.iter().any(|item| {
+                            if extract_item_fee_head_id(item).as_deref() == Some(fid.trim()) {
+                                return true;
+                            }
+                            extract_string_or_int(
+                                item.get("ruleId").or_else(|| item.get("billingRuleId")),
+                            )
+                            .and_then(|rid| resolve_fee_head_id_for_billing_rule(&rid, billing_rules))
+                            .as_deref()
+                                == Some(fid.trim())
+                        })
+                    }),
+                (None, None) => true,
             };
 
             if !rule_matches {
@@ -1224,10 +1259,7 @@ pub fn extract_requested_fee_head_ids_from_items(
 ) -> Vec<String> {
     let mut ids = Vec::with_capacity(items.len());
     for item in items {
-        if let Some(fid) = extract_string_or_int(
-            item.get("feeHeadId")
-                .or_else(|| item.get("fee_head_id")),
-        ) {
+        if let Some(fid) = extract_item_fee_head_id(item) {
             ids.push(fid);
         } else if let Some(rid) =
             extract_string_or_int(item.get("ruleId").or_else(|| item.get("billingRuleId")))
@@ -1265,10 +1297,7 @@ fn bill_paid_fee_head_in_fiscal_year(
             continue;
         };
         for item in items {
-            if let Some(fid) = extract_string_or_int(
-                item.get("feeHeadId")
-                    .or_else(|| item.get("fee_head_id")),
-            ) {
+            if let Some(fid) = extract_item_fee_head_id(item) {
                 if fid == target_fee_head_id.trim() {
                     return true;
                 }
@@ -1332,7 +1361,18 @@ pub fn evaluate_linked_fee_rules(
         };
     }
 
-    let req_set: HashSet<&str> = requested_fee_head_ids.iter().map(|s| s.trim()).collect();
+    let mut req_set: HashSet<String> = HashSet::new();
+    for raw in requested_fee_head_ids {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        req_set.insert(t.to_string());
+        if let Some(resolved_fid) = resolve_fee_head_id_for_billing_rule(t, billing_rules) {
+            req_set.insert(resolved_fid);
+        }
+    }
+    let req_set: HashSet<&str> = req_set.iter().map(String::as_str).collect();
     let mut missing_linked_fee_heads = Vec::new();
     let mut satisfied_linked_fee_heads = Vec::new();
     let mut skipped_already_paid_fee_heads = Vec::new();

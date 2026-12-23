@@ -148,17 +148,43 @@ pub fn compute_filter_options(
     settings: &AppSettings,
 ) -> FilterOptionsResponse {
     // 1. branches (scoped to caller tenant/branch)
-    let branches: Vec<String> = if !caller.is_admin {
+    let branches: Vec<String> = if !caller.is_admin
+        && !matches!(
+            caller.policy_branch_scope.as_deref(),
+            Some("ALL_BRANCHES" | "SPECIFIC_BRANCHES")
+        )
+    {
         caller.assigned_branch_name.iter().cloned().collect()
     } else {
         let mut seen_b: HashSet<String> = HashSet::new();
         let mut out_b: Vec<String> = Vec::new();
-        if caller.is_super_admin || caller.all_branches {
-            for b in index.branches_by_id.values() {
-                let trimmed = b.name.trim();
-                if !trimmed.is_empty() && trimmed != "—" && seen_b.insert(b.name_lower.clone()) {
-                    out_b.push(trimmed.to_string());
+        let allowed_tenant_opt = (!caller.is_super_admin && !caller.all_branches)
+            .then_some(caller.tenant_sangh_branch.as_deref())
+            .flatten();
+        for b in index.all_branches.iter() {
+            if !b.is_active {
+                continue;
+            }
+            if let Some(allowed_t) = allowed_tenant_opt {
+                if !b.sangh_branch.trim().is_empty()
+                    && !narayani_core::sangh_branch_list_matches(allowed_t, &b.sangh_branch)
+                {
+                    continue;
                 }
+            }
+            if !caller.is_super_admin && !caller.allowed_branch_ids.is_empty() {
+                let ok = caller.allowed_branch_ids.iter().any(|ab| {
+                    b.id.eq_ignore_ascii_case(ab.trim())
+                        || b.name_lower == normalize_key(ab)
+                        || (!b.code.is_empty() && b.code.eq_ignore_ascii_case(ab.trim()))
+                });
+                if !ok {
+                    continue;
+                }
+            }
+            let trimmed = b.name.trim();
+            if !trimmed.is_empty() && trimmed != "—" && seen_b.insert(b.name_lower.clone()) {
+                out_b.push(trimmed.to_string());
             }
         }
         for r in index.receipts.values() {
@@ -405,7 +431,28 @@ pub fn compute_filter_options(
     let effective_branch_lower = caller.effective_branch_lower(query.branch.as_deref());
     let selected_branch_id: Option<String> = effective_branch_lower
         .as_deref()
-        .and_then(|bl| index.branches_by_name_lower.get(bl).map(|b| b.id.clone()));
+        .and_then(|bl| index.branches_by_name_lower.get(bl).map(|b| b.id.clone()))
+        .or_else(|| caller.assigned_branch_id.clone());
+
+    let tenant_branch_ids: HashSet<String> =
+        if !caller.is_super_admin && !caller.all_branches {
+            if let Some(ref allowed_t) = caller.tenant_sangh_branch {
+                index
+                    .all_branches
+                    .iter()
+                    .filter(|b| {
+                        !b.id.is_empty()
+                            && !b.sangh_branch.trim().is_empty()
+                            && narayani_core::sangh_branch_list_matches(allowed_t, &b.sangh_branch)
+                    })
+                    .map(|b| b.id.clone())
+                    .collect()
+            } else {
+                HashSet::new()
+            }
+        } else {
+            HashSet::new()
+        };
 
     let mut users_seen: HashSet<String> = HashSet::new();
     let mut email_aliases: HashSet<String> = HashSet::new();
@@ -443,14 +490,44 @@ pub fn compute_filter_options(
 
     for u in extra_users {
         if !caller.is_super_admin && !caller.all_branches {
+            if let Some(inner) = u.inner_content.as_ref() {
+                let role_s = inner.get("role").and_then(Value::as_str).unwrap_or("");
+                let email_s = inner
+                    .get("email")
+                    .or_else(|| inner.get("username"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if inner
+                    .get("isSuperAdmin")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || role_s.eq_ignore_ascii_case("SUPERADMIN")
+                    || role_s.eq_ignore_ascii_case("SUPER_ADMIN")
+                    || email_s.eq_ignore_ascii_case("superadmin@narayanisangh.com")
+                {
+                    continue;
+                }
+            }
             if let Some(ref allowed_t) = caller.tenant_sangh_branch {
                 let (u_branches, u_all) = narayani_core::extract_user_sthaniya_branches(u);
-                let tenant_ok = u_all
-                    || u_branches
-                        .iter()
-                        .any(|b| narayani_core::sangh_branch_list_matches(allowed_t, b))
+                let u_bid = u
+                    .inner_content
+                    .as_ref()
+                    .and_then(|inner| {
+                        extract_string_or_int(inner.get("branchId")).or_else(|| {
+                            inner
+                                .get("branch")
+                                .and_then(|b| extract_string_or_int(b.get("id")))
+                        })
+                    })
+                    .unwrap_or_default();
+                let tenant_ok = u_branches
+                    .iter()
+                    .any(|b| narayani_core::sangh_branch_list_matches(allowed_t, b))
                     || narayani_core::extract_sangh_branch_from_resource(u)
-                        .is_some_and(|b| narayani_core::sangh_branch_list_matches(allowed_t, &b));
+                        .is_some_and(|b| narayani_core::sangh_branch_list_matches(allowed_t, &b))
+                    || (!u_bid.is_empty() && tenant_branch_ids.contains(&u_bid))
+                    || (u_all && u_branches.is_empty() && !u_bid.is_empty() && tenant_branch_ids.contains(&u_bid));
                 if !tenant_ok {
                     continue;
                 }
@@ -495,6 +572,23 @@ pub fn compute_filter_options(
     }
     if extra_users.is_empty() {
         for u in &index.users {
+            if !caller.is_super_admin && !caller.all_branches {
+                if u.is_super_admin {
+                    continue;
+                }
+                if let Some(ref allowed_t) = caller.tenant_sangh_branch {
+                    let tenant_ok = u
+                        .sthaniya_branches
+                        .iter()
+                        .any(|b| narayani_core::sangh_branch_list_matches(allowed_t, b))
+                        || (!u.sangh_branch.trim().is_empty()
+                            && narayani_core::sangh_branch_list_matches(allowed_t, &u.sangh_branch))
+                        || (!u.branch_id.is_empty() && tenant_branch_ids.contains(&u.branch_id));
+                    if !tenant_ok {
+                        continue;
+                    }
+                }
+            }
             push_user_record(
                 &u.name,
                 &u.email,

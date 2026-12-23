@@ -93,6 +93,16 @@ pub struct ProjectedReceipt {
     pub paid_at: String,
     pub created_at: String,
     pub last_printed_at: Option<String>,
+    #[serde(default)]
+    pub is_repaired: bool,
+    #[serde(default)]
+    pub repaired_at: Option<String>,
+    #[serde(default)]
+    pub repaired_reason: Option<String>,
+    #[serde(default)]
+    pub corrected_by: Option<String>,
+    #[serde(default)]
+    pub last_correction: Option<Value>,
     pub items: Vec<ProjectedReceiptItem>,
 }
 
@@ -120,6 +130,12 @@ pub struct BranchDef {
     pub name: String,
     pub name_lower: String,
     pub code: String,
+    #[serde(default)]
+    pub sangh_branch: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default = "default_true")]
+    pub is_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +146,18 @@ pub struct UserDef {
     pub email: String,
     pub branch_id: String,
     pub branch_name: String,
+    #[serde(default)]
+    pub sangh_branch: String,
+    #[serde(default)]
+    pub sthaniya_branches: Vec<String>,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub is_super_admin: bool,
+    #[serde(default)]
+    pub all_branches: bool,
+    #[serde(default)]
+    pub status: String,
 }
 
 fn s_opt(v: Option<&Value>) -> String {
@@ -251,7 +279,13 @@ impl ProjectedReceipt {
         let branch_name_lower = normalize_key(&branch_name);
         let sangh_branch = extract_sangh_branch_from_resource(res).unwrap_or_default();
 
-        let raw_receipt_num = s_opt(inner.get("receiptNumber").or_else(|| inner.get("billNumber")));
+        let raw_receipt_num = s_opt(
+            inner
+                .get("receiptNumber")
+                .or_else(|| inner.get("receiptNo"))
+                .or_else(|| inner.get("billNumber"))
+                .or_else(|| inner.get("ReceiptNumber")),
+        );
         let receipt_number = if !raw_receipt_num.is_empty() {
             raw_receipt_num
         } else if !branch_code.is_empty() {
@@ -269,19 +303,61 @@ impl ProjectedReceipt {
         let fiscal_year_canonical = canonical_fiscal_year_short(&fy_display);
 
         let created_by_obj = inner.get("createdBy");
+        let created_by_str = created_by_obj
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
         let created_by_id = created_by_obj
-            .and_then(|c| extract_string_or_int(c.get("id")))
+            .and_then(|c| {
+                if c.is_object() {
+                    extract_string_or_int(c.get("id"))
+                } else {
+                    None
+                }
+            })
             .or_else(|| extract_string_or_int(inner.get("createdById")))
+            .or_else(|| extract_string_or_int(inner.get("createdByUserId")))
             .or_else(|| extract_string_or_int(inner.get("userId")))
             .unwrap_or_default();
         let created_by_name = created_by_obj
-            .map(|c| s_opt(c.get("name")))
+            .and_then(|c| {
+                if c.is_object() {
+                    let n = s_opt(c.get("name").or_else(|| c.get("fullName")));
+                    (!n.is_empty()).then_some(n)
+                } else {
+                    None
+                }
+            })
             .unwrap_or_default()
             .if_empty_then(|| s_opt(inner.get("userName")))
-            .if_empty_then(|| s_opt(inner.get("createdByName")));
+            .if_empty_then(|| s_opt(inner.get("createdByName")))
+            .if_empty_then(|| s_opt(inner.get("performedBy")))
+            .if_empty_then(|| {
+                if !created_by_str.is_empty() && !created_by_str.contains('@') {
+                    created_by_str.clone()
+                } else {
+                    String::new()
+                }
+            });
         let created_by_username = created_by_obj
-            .map(|c| s_opt(c.get("username").or_else(|| c.get("email"))))
-            .unwrap_or_default();
+            .and_then(|c| {
+                if c.is_object() {
+                    let u = s_opt(c.get("username").or_else(|| c.get("email")));
+                    (!u.is_empty()).then_some(u)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+            .if_empty_then(|| {
+                if !created_by_str.is_empty() {
+                    created_by_str.clone()
+                } else {
+                    String::new()
+                }
+            });
 
         let (vid_opt, vnum_opt) = extract_bill_vehicle(inner);
         let vehicle_id = vid_opt.unwrap_or_default();
@@ -411,7 +487,14 @@ impl ProjectedReceipt {
         let payment_date_raw = s_opt(inner.get("paymentDate"));
         let billing_date_raw = s_opt(inner.get("billingDate"));
         let period_start_raw = s_opt(inner.get("periodStart"));
-        let period_end_raw = s_opt(inner.get("periodEnd").or_else(|| inner.get("validUntil")));
+        let period_end_raw = s_opt(
+            inner
+                .get("periodEnd")
+                .or_else(|| inner.get("validUntil"))
+                .or_else(|| inner.get("expiryDate"))
+                .or_else(|| inner.get("validUpto"))
+                .or_else(|| inner.get("validTo")),
+        );
         let created_at = res
             .external_content
             .as_ref()
@@ -503,6 +586,8 @@ impl ProjectedReceipt {
         let vat_amount = f64_opt(inner.get("vatAmount"));
         let total_amount = inner
             .get("total")
+            .or_else(|| inner.get("totalAmount"))
+            .or_else(|| inner.get("grandTotal"))
             .or_else(|| inner.get("amount"))
             .map(|v| f64_opt(Some(v)))
             .unwrap_or(subtotal);
@@ -527,6 +612,129 @@ impl ProjectedReceipt {
                     }
                 })
             });
+
+        let last_repair_entry = inner
+            .get("auditHistory")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().rev().find(|entry| {
+                    entry
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|act| {
+                            act.eq_ignore_ascii_case("REPAIRED")
+                                || act.eq_ignore_ascii_case("CORRECTED")
+                                || act.eq_ignore_ascii_case("AMENDED")
+                        })
+                })
+            });
+        let last_amendment_entry = inner
+            .get("amendments")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last());
+        let top_last_corr = inner.get("lastCorrection").filter(|v| v.is_object());
+        let repaired_flag_top = inner
+            .get("isRepaired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || inner
+                .get("isAmended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || inner
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("AMENDED"));
+        let is_repaired = repaired_flag_top
+            || top_last_corr.is_some()
+            || last_repair_entry.is_some()
+            || last_amendment_entry.is_some();
+
+        let repaired_at = top_last_corr
+            .and_then(|lc| {
+                lc.get("repairedAt")
+                    .or_else(|| lc.get("at"))
+                    .or_else(|| lc.get("timestamp"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| inner.get("repairedAt").and_then(Value::as_str))
+            .or_else(|| {
+                last_repair_entry
+                    .and_then(|e| e.get("at").or_else(|| e.get("timestamp")).and_then(Value::as_str))
+            })
+            .or_else(|| {
+                last_amendment_entry
+                    .and_then(|e| e.get("at").or_else(|| e.get("repairedAt")).and_then(Value::as_str))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let repaired_reason = top_last_corr
+            .and_then(|lc| lc.get("reason").and_then(Value::as_str))
+            .or_else(|| {
+                inner
+                    .get("repairedReason")
+                    .or_else(|| inner.get("correctionReason"))
+                    .or_else(|| inner.get("amendReason"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                last_repair_entry
+                    .and_then(|e| e.get("reason").or_else(|| e.get("note")).and_then(Value::as_str))
+            })
+            .or_else(|| {
+                last_amendment_entry
+                    .and_then(|e| e.get("reason").or_else(|| e.get("note")).and_then(Value::as_str))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let corrected_by = top_last_corr
+            .and_then(|lc| {
+                lc.get("repairedBy")
+                    .or_else(|| lc.get("correctedBy"))
+                    .or_else(|| lc.get("by"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                inner
+                    .get("correctedBy")
+                    .or_else(|| inner.get("repairedBy"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                last_repair_entry.and_then(|e| {
+                    e.get("by")
+                        .or_else(|| e.get("userName"))
+                        .or_else(|| e.get("actor"))
+                        .and_then(Value::as_str)
+                })
+            })
+            .or_else(|| {
+                last_amendment_entry.and_then(|e| {
+                    e.get("by")
+                        .or_else(|| e.get("repairedBy"))
+                        .and_then(Value::as_str)
+                })
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let last_correction = if let Some(lc) = top_last_corr {
+            Some(lc.clone())
+        } else if is_repaired {
+            Some(serde_json::json!({
+                "reason": repaired_reason,
+                "repairedAt": repaired_at,
+                "repairedBy": corrected_by,
+            }))
+        } else {
+            None
+        };
 
         let mut items = Vec::new();
         if let Some(arr) = inner.get("items").and_then(Value::as_array) {
@@ -605,6 +813,11 @@ impl ProjectedReceipt {
             paid_at,
             created_at,
             last_printed_at,
+            is_repaired,
+            repaired_at,
+            repaired_reason,
+            corrected_by,
+            last_correction,
             items,
         })
     }
@@ -632,6 +845,7 @@ pub struct ReportIndex {
     pub categories_ordered: Vec<String>,
     pub branches_by_id: HashMap<Box<str>, BranchDef>,
     pub branches_by_name_lower: HashMap<Box<str>, BranchDef>,
+    pub all_branches: Vec<BranchDef>,
     pub users: Vec<UserDef>,
     pub all_fiscal_years: Vec<String>,
 }
@@ -1144,6 +1358,7 @@ impl ReportIndex {
     ) {
         self.branches_by_id.clear();
         self.branches_by_name_lower.clear();
+        self.all_branches.clear();
         self.users.clear();
         self.fee_heads_by_fy.clear();
         self.all_fee_heads.clear();
@@ -1154,11 +1369,13 @@ impl ReportIndex {
             let Some(inner) = b.inner_content.as_ref() else {
                 continue;
             };
-            let bid = b
-                .id
-                .map(|x| x.to_string())
-                .or_else(|| extract_string_or_int(inner.get("id")))
-                .unwrap_or_default();
+            let outer_id = b.id.map(|x| x.to_string()).unwrap_or_default();
+            let inner_id = extract_string_or_int(inner.get("id")).unwrap_or_default();
+            let bid = if !outer_id.is_empty() {
+                outer_id.clone()
+            } else {
+                inner_id.clone()
+            };
             let name = s_opt(inner.get("name").or_else(|| inner.get("branchName")));
             if name.is_empty() {
                 continue;
@@ -1169,17 +1386,38 @@ impl ReportIndex {
                     .or_else(|| inner.get("branchCode"))
                     .or_else(|| inner.get("code")),
             );
+            let sangh_branch = extract_sangh_branch_from_resource(b).unwrap_or_default();
+            let status = s_opt(inner.get("status"));
+            let is_active = if status.is_empty() {
+                inner
+                    .get("isActive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+            } else {
+                !status.eq_ignore_ascii_case("INACTIVE")
+                    && !status.eq_ignore_ascii_case("DISABLED")
+                    && !status.eq_ignore_ascii_case("DELETED")
+            };
             let def = BranchDef {
                 id: bid.clone(),
                 name_lower: normalize_key(&name),
                 name,
                 code,
+                sangh_branch,
+                status,
+                is_active,
             };
             if !def.id.is_empty() {
-                self.branches_by_id.insert(def.id.as_str().into(), def.clone());
+                self.branches_by_id
+                    .insert(def.id.as_str().into(), def.clone());
+            }
+            if !inner_id.is_empty() && inner_id != def.id {
+                self.branches_by_id
+                    .insert(inner_id.as_str().into(), def.clone());
             }
             self.branches_by_name_lower
-                .insert(def.name_lower.as_str().into(), def);
+                .insert(def.name_lower.as_str().into(), def.clone());
+            self.all_branches.push(def);
         }
 
         for u in users {
@@ -1211,12 +1449,58 @@ impl ReportIndex {
                     branch_name = bdef.name.clone();
                 }
             }
+            let sangh_branch = extract_sangh_branch_from_resource(u).unwrap_or_default();
+            let mut sthaniya_branches = Vec::new();
+            if let Some(arr) = inner
+                .get("sthaniyaBranches")
+                .or_else(|| inner.get("sanghBranches"))
+                .and_then(Value::as_array)
+            {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        let t = s.trim();
+                        if !t.is_empty() && !sthaniya_branches.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                            sthaniya_branches.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            if !sangh_branch.is_empty() {
+                for tok in split_sangh_branches(&sangh_branch) {
+                    if !tok.is_empty()
+                        && !sthaniya_branches
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&tok))
+                    {
+                        sthaniya_branches.push(tok);
+                    }
+                }
+            }
+            let role = s_opt(inner.get("role"));
+            let is_super_admin = inner
+                .get("isSuperAdmin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || role.eq_ignore_ascii_case("SUPERADMIN")
+                || role.eq_ignore_ascii_case("SUPER_ADMIN")
+                || email.eq_ignore_ascii_case("superadmin@narayanisangh.com");
+            let all_branches = inner
+                .get("allBranches")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let status = s_opt(inner.get("status"));
             self.users.push(UserDef {
                 id: uid,
                 name,
                 email,
                 branch_id,
                 branch_name,
+                sangh_branch,
+                sthaniya_branches,
+                role,
+                is_super_admin,
+                all_branches,
+                status,
             });
         }
 

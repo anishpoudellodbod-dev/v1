@@ -177,6 +177,19 @@ where
             }
         };
 
+        if crate::access::is_user_session_revoked(claims.user_id, claims.iat) {
+            let err = MiddlewareAuthError {
+                status: StatusCode::UNAUTHORIZED,
+                body: permissions::build_unauthorized_body(
+                    "SESSION_REVOKED",
+                    "Session has been revoked due to password reset or security action.",
+                    Some(endpoint_str()),
+                    "valid non-revoked Bearer token",
+                ),
+            };
+            return Box::pin(async move { Err(Error::from(err)) });
+        }
+
         if !claims.allows_route(req.path()) {
             let current_role = claims.effective_role_name();
             let allowed = claims.allowed_routes.clone().unwrap_or_default();

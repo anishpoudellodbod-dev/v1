@@ -209,13 +209,18 @@ pub fn matches_status_filter(
         None => !exclude_cancelled_by_default || !is_receipt_cancelled_status(&r.status),
         Some(s) if s.eq_ignore_ascii_case("all") => true,
         Some(s) => {
-            let wanted = s.to_ascii_uppercase();
             let actual = r.status.trim().to_ascii_uppercase();
-            if wanted == "CANCELLED" || wanted == "CANCELED" {
-                actual == "CANCELLED" || actual == "CANCELED"
-            } else {
-                actual == wanted
-            }
+            let actual_is_cancelled = is_receipt_cancelled_status(&actual);
+            s.split(',').map(str::trim).filter(|t| !t.is_empty()).any(|tok| {
+                let wanted = tok.to_ascii_uppercase();
+                match wanted.as_str() {
+                    "ALL" => true,
+                    "CANCELLED" | "CANCELED" => actual_is_cancelled,
+                    "PAID" | "ACTIVE" | "VALID" => !actual_is_cancelled && r.is_paid,
+                    "REPAIRED" => r.is_repaired,
+                    _ => actual == wanted,
+                }
+            })
         }
     }
 }

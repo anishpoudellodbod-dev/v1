@@ -50,8 +50,10 @@ pub struct Cache {
     pub member_number_assignments: HashMap<(String, String), String>,
     /// Independent serial sequence counters keyed by `(sangh_code_upper, branch_code_upper)`.
     pub member_number_sequences: HashMap<(String, String), i32>,
-    /// Independent bill receipt sequence counters keyed by `(tenant_slug_lower, branch_code_upper, billing_entity_id_upper)`.
-    pub bill_receipt_sequences: HashMap<(String, String, String), i32>,
+    /// Independent bill receipt sequence counters keyed by `(tenant_slug_lower, branch_code_upper, billing_entity_id_upper, fiscal_year_short)`.
+    pub bill_receipt_sequences: HashMap<(String, String, String, String), i32>,
+    /// Monotonically incremented whenever `member_number_assignments` is mutated (for O(1) ETag).
+    pub member_number_assignments_version: u64,
     /// Persisted distinct-vehicle links keyed by `(tenant_slug_lower, pair_hash)`.
     pub vehicle_distinct_links: HashMap<(String, String), (String, Option<String>, Option<String>)>,
     /// 24-hour idempotency response mirror keyed by `(tenant_slug_lower, endpoint, idempotency_key)`.
@@ -113,6 +115,7 @@ impl Default for Cache {
             member_number_assignments: HashMap::new(),
             member_number_sequences: HashMap::new(),
             bill_receipt_sequences: HashMap::new(),
+            member_number_assignments_version: 0,
             vehicle_distinct_links: HashMap::new(),
             idempotency_cache: HashMap::new(),
             member_number_backfill_fp: String::new(),
@@ -301,6 +304,7 @@ impl Cache {
         } else {
             self.user_directory_raw.push(user);
         }
+        self.bump_version(Some(ResourceName::UserResource));
         self.refresh_user_directory_from_raw();
     }
 
@@ -309,8 +313,14 @@ impl Cache {
         let before = self.user_directory_raw.len();
         self.user_directory_raw.retain(|u| u.id != Some(id));
         if self.user_directory_raw.len() != before {
+            self.bump_version(Some(ResourceName::UserResource));
             self.refresh_user_directory_from_raw();
         }
+    }
+
+    #[inline]
+    pub fn member_number_assignments_version(&self) -> u64 {
+        self.member_number_assignments_version
     }
 
     #[inline]
@@ -1454,6 +1464,8 @@ impl Cache {
         {
             self.member_number_assignments
                 .insert((t_key, new_trimmed.to_string()), moved.clone());
+            self.member_number_assignments_version =
+                self.member_number_assignments_version.wrapping_add(1);
             return Some(moved);
         }
         None
@@ -1473,8 +1485,15 @@ impl Cache {
         let s_key = sangh_code.trim().to_ascii_uppercase();
         let b_key = branch_code.trim().to_ascii_uppercase();
         if !t_key.is_empty() && !v_key.is_empty() && !member_number.trim().is_empty() {
-            self.member_number_assignments
-                .insert((t_key, v_key), member_number);
+            let changed = self
+                .member_number_assignments
+                .insert((t_key, v_key), member_number.clone())
+                .as_deref()
+                != Some(member_number.as_str());
+            if changed {
+                self.member_number_assignments_version =
+                    self.member_number_assignments_version.wrapping_add(1);
+            }
         }
         if !s_key.is_empty() && !b_key.is_empty() && seq > 0 {
             let entry = self.member_number_sequences.entry((s_key, b_key)).or_insert(0);
@@ -1544,6 +1563,8 @@ impl Cache {
         if !target_key.is_empty() {
             self.member_number_assignments
                 .insert((t_key, target_key), assigned.clone());
+            self.member_number_assignments_version =
+                self.member_number_assignments_version.wrapping_add(1);
         }
         assigned
     }
@@ -1553,6 +1574,7 @@ impl Cache {
         tenant_slug: &str,
         branch_code: &str,
         billing_entity_id: &str,
+        fiscal_year: &str,
         seq: i32,
     ) {
         let t_key = tenant_slug.trim().to_ascii_lowercase();
@@ -1563,9 +1585,10 @@ impl Cache {
         } else {
             e_raw.to_ascii_uppercase()
         };
+        let fy_key = narayani_date::canonical_fiscal_year_short(fiscal_year.trim());
         let entry = self
             .bill_receipt_sequences
-            .entry((t_key, b_key, e_key))
+            .entry((t_key, b_key, e_key, fy_key))
             .or_insert(0);
         if seq > *entry {
             *entry = seq;
@@ -1577,6 +1600,7 @@ impl Cache {
         tenant_slug: &str,
         branch_code: &str,
         billing_entity_id: &str,
+        fiscal_year: &str,
         floor_seq: i32,
     ) -> i32 {
         let t_key = tenant_slug.trim().to_ascii_lowercase();
@@ -1587,9 +1611,10 @@ impl Cache {
         } else {
             e_raw.to_ascii_uppercase()
         };
+        let fy_key = narayani_date::canonical_fiscal_year_short(fiscal_year.trim());
         let entry = self
             .bill_receipt_sequences
-            .entry((t_key, b_key, e_key))
+            .entry((t_key, b_key, e_key, fy_key))
             .or_insert(0);
         let next = (*entry).max(floor_seq.max(0)) + 1;
         *entry = next;
@@ -1729,8 +1754,17 @@ impl Cache {
                                                     .or_else(|| Some(normalize_tenant_slug(&sb)))
                                             })
                                             .unwrap_or_default();
-                                        self.bill_receipt_sequences.retain(|(t, b, _), v| {
-                                            !(t == &t_slug && b == &branch_upper && *v < seq)
+                                        let fy_key = inner
+                                            .get("fiscalYear")
+                                            .or_else(|| inner.get("fiscalYearId"))
+                                            .and_then(Value::as_str)
+                                            .map(|s| narayani_date::canonical_fiscal_year_short(s.trim()))
+                                            .unwrap_or_default();
+                                        self.bill_receipt_sequences.retain(|(t, b, _, fy), v| {
+                                            !(t == &t_slug
+                                                && b == &branch_upper
+                                                && (fy_key.is_empty() || fy == &fy_key)
+                                                && *v < seq)
                                         });
                                     }
                                 }

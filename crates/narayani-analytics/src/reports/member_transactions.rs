@@ -95,6 +95,8 @@ pub struct MemberTransactionRow {
     pub billing_date: String,
     pub period_start: String,
     pub period_end: String,
+    #[serde(default, rename = "validUntil")]
+    pub valid_until: String,
     pub billing_months: i32,
     pub payment_method: String,
     pub branch_name: String,
@@ -1045,7 +1047,9 @@ pub fn compute_member_transactions_with_context(
     let vk_trimmed = vehicle_key.trim();
     let vk_norm = normalize_vehicle_number(vk_trimmed).unwrap_or_default();
 
-    let resolved = aliases.resolve(Some(vk_trimmed), Some(vk_trimmed));
+    let resolved = aliases
+        .resolve(Some(vk_trimmed), None)
+        .or_else(|| aliases.resolve(None, Some(vk_trimmed)));
     let mut match_ids: HashSet<String> = HashSet::new();
     let mut match_norms: HashSet<String> = HashSet::new();
     if !vk_trimmed.is_empty() {
@@ -1142,13 +1146,21 @@ pub fn compute_member_transactions_with_context(
         }
     }
 
-    let candidate_receipt_ids =
-        index.receipt_ids_for_vehicle_keys(&match_ids, &HashSet::new(), &match_norms);
+    let candidate_receipt_ids = index.receipt_ids_for_vehicle_and_uids(
+        &search_expansion.matched_vehicle_uids,
+        &match_ids,
+        &search_expansion.matched_db_ids,
+        &match_norms,
+    );
 
     let mut matched_receipts: Vec<&ProjectedReceipt> = candidate_receipt_ids
         .into_iter()
         .filter_map(|id| index.receipts.get(&id))
-        .filter(|r| !r.billing_type.eq_ignore_ascii_case("GENERAL") && caller.matches_receipt(r, None))
+        .filter(|r| {
+            !r.is_ignored
+                && !r.billing_type.eq_ignore_ascii_case("GENERAL")
+                && caller.matches_receipt(r, None)
+        })
         .map(|arc| arc.as_ref())
         .collect();
 
@@ -1204,7 +1216,9 @@ pub fn compute_member_transactions_with_context(
             last_period_start_ref = Some(r.period_start_str.as_str());
         }
         if !is_cancelled && !r.period_end_str.is_empty() {
-            last_period_end_ref = Some(r.period_end_str.as_str());
+            if last_period_end_ref.is_none_or(|prev| r.period_end_str.as_str() > prev) {
+                last_period_end_ref = Some(r.period_end_str.as_str());
+            }
         }
         if resolved_owner.is_empty() && !r.customer_name.is_empty() {
             resolved_owner = r.customer_name.clone();
@@ -1256,6 +1270,7 @@ pub fn compute_member_transactions_with_context(
             billing_date: r.billing_date_str.clone(),
             period_start: r.period_start_str.clone(),
             period_end: r.period_end_str.clone(),
+            valid_until: r.period_end_str.clone(),
             billing_months: r.billing_months,
             payment_method: r.payment_method.clone(),
             branch_name: r.branch_name.clone(),
@@ -1986,7 +2001,9 @@ pub fn compute_member_transactions_prebuilt(
     let vk_trimmed = vehicle_key.trim();
     let vk_norm = normalize_vehicle_number(vk_trimmed).unwrap_or_default();
 
-    let resolved = aliases.resolve(Some(vk_trimmed), Some(vk_trimmed));
+    let resolved = aliases
+        .resolve(Some(vk_trimmed), None)
+        .or_else(|| aliases.resolve(None, Some(vk_trimmed)));
     let mut match_ids: HashSet<String> = HashSet::new();
     let mut match_norms: HashSet<String> = HashSet::new();
     if !vk_trimmed.is_empty() {
@@ -2140,12 +2157,20 @@ pub fn compute_member_transactions_prebuilt(
         }
     }
 
-    let candidate_receipt_ids =
-        index.receipt_ids_for_vehicle_keys(&match_ids, &HashSet::new(), &match_norms);
+    let candidate_receipt_ids = index.receipt_ids_for_vehicle_and_uids(
+        &search_expansion.matched_vehicle_uids,
+        &match_ids,
+        &search_expansion.matched_db_ids,
+        &match_norms,
+    );
     let mut matched_receipts: Vec<&ProjectedReceipt> = candidate_receipt_ids
         .into_iter()
         .filter_map(|id| index.receipts.get(&id))
-        .filter(|r| !r.billing_type.eq_ignore_ascii_case("GENERAL") && caller.matches_receipt(r, None))
+        .filter(|r| {
+            !r.is_ignored
+                && !r.billing_type.eq_ignore_ascii_case("GENERAL")
+                && caller.matches_receipt(r, None)
+        })
         .map(|arc| arc.as_ref())
         .collect();
 
@@ -2202,7 +2227,9 @@ pub fn compute_member_transactions_prebuilt(
             last_period_start_ref = Some(r.period_start_str.as_str());
         }
         if !is_cancelled && !r.period_end_str.is_empty() {
-            last_period_end_ref = Some(r.period_end_str.as_str());
+            if last_period_end_ref.is_none_or(|prev| r.period_end_str.as_str() > prev) {
+                last_period_end_ref = Some(r.period_end_str.as_str());
+            }
         }
         if resolved_owner.is_empty() && !r.customer_name.is_empty() {
             resolved_owner = r.customer_name.clone();
@@ -2254,6 +2281,7 @@ pub fn compute_member_transactions_prebuilt(
             billing_date: r.billing_date_str.clone(),
             period_start: r.period_start_str.clone(),
             period_end: r.period_end_str.clone(),
+            valid_until: r.period_end_str.clone(),
             billing_months: r.billing_months,
             payment_method: r.payment_method.clone(),
             branch_name: r.branch_name.clone(),

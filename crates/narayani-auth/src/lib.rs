@@ -1,12 +1,17 @@
 pub mod jwt;
 pub mod legacy;
+pub mod password;
 pub mod policy;
 
 pub use jwt::{
     create_jwt_with_context, create_jwt_with_role, create_jwt_with_role_and_user_id,
     create_jwt_with_tenant_and_routes, create_jwt_with_tenant_context,
-    create_jwt_with_tenant_routes_and_branch, verify_jwt, Claims, LoginCredentials, LoginResponse,
-    RevokedTokenStore,
+    create_jwt_with_tenant_routes_and_branch, evict_user_from_verified_jwt_cache, verify_jwt,
+    Claims, LoginCredentials, LoginResponse, RevokedTokenStore,
+};
+pub use password::{
+    constant_time_eq_str, generate_reset_token, hash_password_pbkdf2, hash_reset_token,
+    verify_password,
 };
 pub use legacy::{
     extract_permission_user_id, extract_sangh_branch, normalize_optional_branch,
