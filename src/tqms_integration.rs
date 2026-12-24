@@ -181,6 +181,35 @@ pub fn extract_vehicle_documents_data(docs_val: &Value) -> Value {
     json!([])
 }
 
+fn is_doc_like_or_non_vehicle_object(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    const DOC_KEYS: &[&str] = &[
+        "DocumentType",
+        "documentType",
+        "DocumentUrl",
+        "documentUrl",
+        "DownloadUrl",
+        "downloadUrl",
+        "ExpiryBs",
+        "expiryBs",
+        "ExpiryAd",
+        "expiryAd",
+        "FileUrl",
+        "fileUrl",
+        "Url",
+        "url",
+    ];
+    if DOC_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return true;
+    }
+    !obj.contains_key("VehicleNumber")
+        && !obj.contains_key("vehicleNumber")
+        && !obj.contains_key("VehicleId")
+        && !obj.contains_key("vehicleId")
+}
+
 fn has_syncable_documents_payload(val: &Value) -> bool {
     if is_negative_tqms_payload(val) {
         return false;
@@ -200,13 +229,29 @@ fn has_syncable_documents_payload(val: &Value) -> bool {
     if obj.contains_key("Paging") || obj.contains_key("paging") {
         return false;
     }
-    for arr_key in ["Documents", "documents", "Items", "items"] {
+    for arr_key in [
+        "Documents",
+        "documents",
+        "Items",
+        "items",
+        "VehicleDocuments",
+        "vehicleDocuments",
+        "Files",
+        "files",
+    ] {
         if obj
             .get(arr_key)
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty())
         {
             return true;
+        }
+    }
+    for nested_key in ["Data", "data"] {
+        if let Some(arr) = obj.get(nested_key).and_then(Value::as_array) {
+            if !arr.is_empty() && arr.iter().any(is_doc_like_or_non_vehicle_object) {
+                return true;
+            }
         }
     }
     for sec_key in [
@@ -3955,11 +4000,18 @@ fn take_vehicles(response: &mut Value) -> Result<Vec<Value>> {
     }
 }
 
+struct PreparedVehicleSync {
+    new_vehicles: Vec<DatabaseResource>,
+    vehicles_to_update: Vec<(i32, DatabaseResource)>,
+    unchanged_for_cache: Vec<(i32, DatabaseResource)>,
+    doc_targets: Vec<VehicleDocSyncTarget>,
+}
+
 /// Shared helper to fetch from TQMS, expand per sanghBranch, diff against existing DB records,
-/// and return `(new_vehicles, vehicles_to_update)`.
+/// and return `PreparedVehicleSync` containing new, updated, unchanged rows and doc sync targets.
 async fn prepare_new_vehicles_for_sync(
     s_data: &ServerData,
-) -> Result<(Vec<DatabaseResource>, Vec<(i32, DatabaseResource)>, Vec<String>), HttpResponse> {
+) -> Result<PreparedVehicleSync, HttpResponse> {
     let db = &s_data.db;
     let vehicles = get_all_vehicles_tqms_with_client(&s_data.tqms_client)
         .await
@@ -3988,16 +4040,33 @@ async fn prepare_new_vehicles_for_sync(
     let mut claimed_db_ids: HashSet<i32> = HashSet::new();
     let mut new_vehicles = Vec::new();
     let mut vehicles_to_update = Vec::new();
-    let mut all_plates: Vec<String> = Vec::new();
-    let mut seen_plates: HashSet<String> = HashSet::new();
+    let mut unchanged_for_cache = Vec::new();
+    let mut doc_targets: Vec<VehicleDocSyncTarget> = Vec::new();
+    let mut doc_target_idx_by_norm: HashMap<String, usize> = HashMap::new();
 
     for vehicle in vehicles {
-        if let Some(plate) = extract_raw_vehicle_num(&vehicle) {
+        let target_idx = extract_raw_vehicle_num(&vehicle).and_then(|plate| {
             let norm = normalize_vehicle_num(plate);
-            if !norm.is_empty() && seen_plates.insert(norm) {
-                all_plates.push(plate.to_string());
+            if norm.is_empty() {
+                return None;
             }
-        }
+            let vid = extract_vehicle_id_str(&vehicle);
+            if let Some(&idx) = doc_target_idx_by_norm.get(&norm) {
+                if doc_targets[idx].vehicle_id.is_none() {
+                    doc_targets[idx].vehicle_id = vid;
+                }
+                Some(idx)
+            } else {
+                let idx = doc_targets.len();
+                doc_targets.push(VehicleDocSyncTarget {
+                    plate: plate.to_string(),
+                    vehicle_id: vid,
+                    target_db_ids: Vec::new(),
+                });
+                doc_target_idx_by_norm.insert(norm, idx);
+                Some(idx)
+            }
+        });
         let variants = expand_tqms_vehicle_by_sangh_branches(&vehicle);
         let all_target_slugs: HashSet<String> = variants
             .iter()
@@ -4029,6 +4098,11 @@ async fn prepare_new_vehicles_for_sync(
                     (existing_res.id, existing_res.inner_content.as_ref())
                 {
                     claimed_db_ids.insert(existing_id);
+                    if let Some(idx) = target_idx {
+                        if !doc_targets[idx].target_db_ids.contains(&existing_id) {
+                            doc_targets[idx].target_db_ids.push(existing_id);
+                        }
+                    }
                     if is_vehicle_protected_for_sync(
                         existing_inner,
                         &billed_uids,
@@ -4051,6 +4125,8 @@ async fn prepare_new_vehicles_for_sync(
                                     sangh_branch: existing_res.sangh_branch.clone(),
                                 },
                             ));
+                        } else {
+                            unchanged_for_cache.push((existing_id, existing_res));
                         }
                         continue;
                     }
@@ -4100,6 +4176,8 @@ async fn prepare_new_vehicles_for_sync(
                                 sangh_branch: resolved_branch,
                             },
                         ));
+                    } else {
+                        unchanged_for_cache.push((existing_id, existing_res));
                     }
                     continue;
                 }
@@ -4122,7 +4200,66 @@ async fn prepare_new_vehicles_for_sync(
         new_vehicles.len(),
         vehicles_to_update.len()
     );
-    Ok((new_vehicles, vehicles_to_update, all_plates))
+    Ok(PreparedVehicleSync {
+        new_vehicles,
+        vehicles_to_update,
+        unchanged_for_cache,
+        doc_targets,
+    })
+}
+
+async fn ensure_unchanged_vehicles_in_cache(
+    s_data: &ServerData,
+    unchanged: Vec<(i32, DatabaseResource)>,
+) {
+    if unchanged.is_empty() {
+        return;
+    }
+    let mut cache = s_data.cache.write().await;
+    for (id, res) in unchanged {
+        if cache.read(VehicleResource, id).is_none() {
+            cache.write(VehicleResource, id, res);
+        }
+    }
+}
+
+fn attach_created_ids_to_doc_targets<'a>(
+    doc_targets: &mut [VehicleDocSyncTarget],
+    created: impl IntoIterator<Item = (i32, &'a DatabaseResource)>,
+) {
+    if doc_targets.is_empty() {
+        return;
+    }
+    let mut by_norm: HashMap<String, usize> = HashMap::with_capacity(doc_targets.len());
+    let mut by_vid: HashMap<String, usize> = HashMap::with_capacity(doc_targets.len());
+    for (idx, t) in doc_targets.iter().enumerate() {
+        let norm = normalize_vehicle_num(&t.plate);
+        if !norm.is_empty() {
+            by_norm.entry(norm).or_insert(idx);
+        }
+        if let Some(ref vid) = t.vehicle_id {
+            let v = vid.trim();
+            if !v.is_empty() {
+                by_vid.entry(v.to_ascii_lowercase()).or_insert(idx);
+            }
+        }
+    }
+    for (id, res) in created {
+        let Some(inner) = res.inner_content.as_ref() else {
+            continue;
+        };
+        let norm = extract_vehicle_norm_num(inner);
+        let vid_lower = extract_vehicle_id_str(inner).map(|s| s.to_ascii_lowercase());
+        let matched_idx = (!norm.is_empty())
+            .then(|| by_norm.get(&norm).copied())
+            .flatten()
+            .or_else(|| vid_lower.as_deref().and_then(|v| by_vid.get(v).copied()));
+        if let Some(idx) = matched_idx {
+            if !doc_targets[idx].target_db_ids.contains(&id) {
+                doc_targets[idx].target_db_ids.push(id);
+            }
+        }
+    }
 }
 
 async fn apply_vehicle_updates_to_db_and_cache(
@@ -4176,19 +4313,21 @@ pub async fn get_vehicle_from_tqms(s_data: web::Data<Arc<ServerData>>) -> HttpRe
 
 pub async fn sync_vehicles_tqms(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
     let db = &s_data.db;
-    let (db_vehicles, vehicles_to_update, all_plates) = match prepare_new_vehicles_for_sync(&s_data).await {
+    let mut prepared = match prepare_new_vehicles_for_sync(&s_data).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
 
-    let updated_count = match apply_vehicle_updates_to_db_and_cache(&s_data, &vehicles_to_update).await {
-        Ok(n) => n,
-        Err(msg) => return HttpResponse::InternalServerError().body(msg),
-    };
+    let updated_count =
+        match apply_vehicle_updates_to_db_and_cache(&s_data, &prepared.vehicles_to_update).await {
+            Ok(n) => n,
+            Err(msg) => return HttpResponse::InternalServerError().body(msg),
+        };
+    ensure_unchanged_vehicles_in_cache(&s_data, prepared.unchanged_for_cache).await;
 
-    if db_vehicles.is_empty() {
+    if prepared.new_vehicles.is_empty() {
         let docs_queued =
-            enqueue_vehicle_documents_sync_batch(s_data.get_ref(), &all_plates, None);
+            enqueue_vehicle_documents_sync_targets_for_sync(s_data.get_ref(), &prepared.doc_targets);
         let msg = if updated_count > 0 {
             format!("Updated {updated_count} existing vehicle(s); no new vehicles to create")
         } else {
@@ -4203,13 +4342,22 @@ pub async fn sync_vehicles_tqms(s_data: web::Data<Arc<ServerData>>) -> HttpRespo
     }
 
     // Clone only the new delta so we can populate the cache directly with the returned IDs
-    let cache_vehicles = db_vehicles.clone();
+    let cache_vehicles = prepared.new_vehicles.clone();
 
-    match db.batch_create_resources(VehicleResource, db_vehicles).await {
+    match db
+        .batch_create_resources(VehicleResource, prepared.new_vehicles)
+        .await
+    {
         Ok(ids) => {
+            attach_created_ids_to_doc_targets(
+                &mut prepared.doc_targets,
+                ids.iter().copied().zip(cache_vehicles.iter()),
+            );
             update_vehicle_cache(&s_data, ids, cache_vehicles).await;
-            let docs_queued =
-                enqueue_vehicle_documents_sync_batch(s_data.get_ref(), &all_plates, None);
+            let docs_queued = enqueue_vehicle_documents_sync_targets_for_sync(
+                s_data.get_ref(),
+                &prepared.doc_targets,
+            );
             HttpResponse::Ok().json(json!({
                 "success": "true",
                 "message": "Vehicles synced successfully",
@@ -4234,19 +4382,21 @@ pub async fn sync_vehicle_tqms_concurrency_limited(
 ) -> HttpResponse {
     let concurrency = concurrency.into_inner().max(1);
 
-    let (db_vehicles, vehicles_to_update, all_plates) = match prepare_new_vehicles_for_sync(&s_data).await {
+    let mut prepared = match prepare_new_vehicles_for_sync(&s_data).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
 
-    let updated_count = match apply_vehicle_updates_to_db_and_cache(&s_data, &vehicles_to_update).await {
-        Ok(n) => n,
-        Err(msg) => return HttpResponse::InternalServerError().body(msg),
-    };
+    let updated_count =
+        match apply_vehicle_updates_to_db_and_cache(&s_data, &prepared.vehicles_to_update).await {
+            Ok(n) => n,
+            Err(msg) => return HttpResponse::InternalServerError().body(msg),
+        };
+    ensure_unchanged_vehicles_in_cache(&s_data, prepared.unchanged_for_cache).await;
 
-    if db_vehicles.is_empty() {
+    if prepared.new_vehicles.is_empty() {
         let docs_queued =
-            enqueue_vehicle_documents_sync_batch(s_data.get_ref(), &all_plates, None);
+            enqueue_vehicle_documents_sync_targets_for_sync(s_data.get_ref(), &prepared.doc_targets);
         let msg = if updated_count > 0 {
             format!("Updated {updated_count} existing vehicle(s); no new vehicles to create")
         } else {
@@ -4265,7 +4415,7 @@ pub async fn sync_vehicle_tqms_concurrency_limited(
 
     // Process in chunks of `concurrency` using `batch_create_resources`, falling back
     // to individual creation only if a chunk fails, and updating the cache along the way.
-    let synced_entries: Vec<(i32, DatabaseResource)> = stream::iter(db_vehicles)
+    let synced_entries: Vec<(i32, DatabaseResource)> = stream::iter(prepared.new_vehicles)
         .map(|vehicle| {
             let db = s_data.db.clone();
             let successful = successful.clone();
@@ -4291,6 +4441,10 @@ pub async fn sync_vehicle_tqms_concurrency_limited(
         .await;
 
     if !synced_entries.is_empty() {
+        attach_created_ids_to_doc_targets(
+            &mut prepared.doc_targets,
+            synced_entries.iter().map(|(id, res)| (*id, res)),
+        );
         let mut cache = s_data.cache.write().await;
         for (id, mut resource) in synced_entries {
             resource.id = Some(id);
@@ -4298,7 +4452,8 @@ pub async fn sync_vehicle_tqms_concurrency_limited(
         }
     }
 
-    let docs_queued = enqueue_vehicle_documents_sync_batch(s_data.get_ref(), &all_plates, None);
+    let docs_queued =
+        enqueue_vehicle_documents_sync_targets_for_sync(s_data.get_ref(), &prepared.doc_targets);
 
     HttpResponse::Ok().json(json!({
         "success": true,
@@ -4716,6 +4871,10 @@ pub fn merge_tqms_details_and_documents_to_compliance(
             }
         }
 
+        let has_paging = docs_val.pointer("/Data/Paging").is_some()
+            || docs_val.pointer("/Data/paging").is_some()
+            || docs_val.pointer("/data/Paging").is_some()
+            || docs_val.pointer("/data/paging").is_some();
         let items = docs_val
             .pointer("/Data")
             .and_then(Value::as_array)
@@ -4724,10 +4883,20 @@ pub fn merge_tqms_details_and_documents_to_compliance(
             .or_else(|| docs_val.pointer("/Data/documents").and_then(Value::as_array))
             .or_else(|| docs_val.pointer("/Data/Items").and_then(Value::as_array))
             .or_else(|| docs_val.pointer("/Data/items").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/Data/VehicleDocuments").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/Data/vehicleDocuments").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/Data/Files").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/Data/files").and_then(Value::as_array))
+            .or_else(|| (!has_paging).then(|| docs_val.pointer("/Data/Data").and_then(Value::as_array)).flatten())
             .or_else(|| docs_val.pointer("/data/Documents").and_then(Value::as_array))
             .or_else(|| docs_val.pointer("/data/documents").and_then(Value::as_array))
             .or_else(|| docs_val.pointer("/data/Items").and_then(Value::as_array))
             .or_else(|| docs_val.pointer("/data/items").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/data/VehicleDocuments").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/data/vehicleDocuments").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/data/Files").and_then(Value::as_array))
+            .or_else(|| docs_val.pointer("/data/files").and_then(Value::as_array))
+            .or_else(|| (!has_paging).then(|| docs_val.pointer("/data/data").and_then(Value::as_array)).flatten())
             .or_else(|| docs_val.as_array());
         if let Some(arr) = items {
             for doc in arr {
@@ -4891,12 +5060,22 @@ static DOC_SYNC_FAILED: AtomicU64 = AtomicU64::new(0);
 static DOC_SYNC_SKIPPED_FRESH: AtomicU64 = AtomicU64::new(0);
 static DOC_SYNC_DROPPED: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Debug)]
+struct VehicleDocSyncTarget {
+    plate: String,
+    vehicle_id: Option<String>,
+    target_db_ids: Vec<i32>,
+}
+
 struct VehicleDocSyncJob {
     s_data: Arc<ServerData>,
     plate: String,
     cache_key: TqmsCacheKey,
     #[allow(dead_code)]
     tenant_branch: Option<String>,
+    vehicle_id: Option<String>,
+    target_db_ids: Vec<i32>,
+    force_refresh: bool,
 }
 
 struct VehicleDocSyncWorkerHandle {
@@ -4972,32 +5151,82 @@ pub fn vehicle_doc_sync_worker_stats() -> VehicleDocSyncStats {
     }
 }
 
-pub fn enqueue_vehicle_documents_sync_batch(
+fn enqueue_vehicle_documents_sync_targets_on_channel(
+    tx: &tokio::sync::mpsc::Sender<VehicleDocSyncJob>,
+    in_flight: &Arc<std::sync::Mutex<HashSet<TqmsCacheKey>>>,
     s_data: &Arc<ServerData>,
-    plates: &[String],
+    targets: &[VehicleDocSyncTarget],
     tenant_branch: Option<&str>,
+    force_refresh: bool,
+    allow_overflow_feeder: bool,
 ) -> usize {
-    if plates.is_empty() || s_data.tqms_client.base_url_key().is_none() {
+    if targets.is_empty() || s_data.tqms_client.base_url_key().is_none() {
         return 0;
     }
 
-    let (tx, in_flight) = get_or_start_vehicle_doc_sync_worker();
-    let mut enqueued_count = 0usize;
-
-    for plate in plates {
-        let trimmed = plate.trim();
+    // Deduplicate targets by cache key within this batch, merging DB IDs and first vehicle_id.
+    let mut deduped: Vec<(TqmsCacheKey, VehicleDocSyncTarget)> = Vec::with_capacity(targets.len());
+    let mut idx_by_key: HashMap<TqmsCacheKey, usize> = HashMap::with_capacity(targets.len());
+    for t in targets {
+        let trimmed = t.plate.trim();
         if trimmed.is_empty() {
             continue;
         }
         let Some(cache_key) = tqms_cache_key_scoped(s_data, trimmed, None) else {
             continue;
         };
+        if let Some(&idx) = idx_by_key.get(&cache_key) {
+            let entry = &mut deduped[idx].1;
+            if entry.vehicle_id.is_none() {
+                entry.vehicle_id = t
+                    .vehicle_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            for &db_id in &t.target_db_ids {
+                if !entry.target_db_ids.contains(&db_id) {
+                    entry.target_db_ids.push(db_id);
+                }
+            }
+        } else {
+            let idx = deduped.len();
+            let vid = t
+                .vehicle_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut db_ids = Vec::with_capacity(t.target_db_ids.len());
+            for &db_id in &t.target_db_ids {
+                if !db_ids.contains(&db_id) {
+                    db_ids.push(db_id);
+                }
+            }
+            idx_by_key.insert(cache_key.clone(), idx);
+            deduped.push((
+                cache_key,
+                VehicleDocSyncTarget {
+                    plate: trimmed.to_string(),
+                    vehicle_id: vid,
+                    target_db_ids: db_ids,
+                },
+            ));
+        }
+    }
 
-        if let Ok(comp_guard) = tqms_compliance_cache().try_read() {
-            if let Some(entry) = comp_guard.get(&cache_key) {
-                if entry.is_fresh() && (entry.is_negative || entry.documents.is_some()) {
-                    DOC_SYNC_SKIPPED_FRESH.fetch_add(1, Ordering::Relaxed);
-                    continue;
+    let mut enqueued_count = 0usize;
+    let mut overflow_jobs: Vec<VehicleDocSyncJob> = Vec::new();
+
+    for (cache_key, target) in deduped {
+        if !force_refresh {
+            if let Ok(comp_guard) = tqms_compliance_cache().try_read() {
+                if let Some(entry) = comp_guard.get(&cache_key) {
+                    if entry.is_fresh() && (entry.is_negative || entry.documents.is_some()) {
+                        DOC_SYNC_SKIPPED_FRESH.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                 }
             }
         }
@@ -5011,15 +5240,25 @@ pub fn enqueue_vehicle_documents_sync_batch(
 
         let job = VehicleDocSyncJob {
             s_data: Arc::clone(s_data),
-            plate: trimmed.to_string(),
+            plate: target.plate,
             cache_key: cache_key.clone(),
             tenant_branch: tenant_branch.map(str::to_string),
+            vehicle_id: target.vehicle_id,
+            target_db_ids: target.target_db_ids,
+            force_refresh,
         };
 
         match tx.try_send(job) {
             Ok(()) => {
                 DOC_SYNC_ENQUEUED.fetch_add(1, Ordering::Relaxed);
                 enqueued_count += 1;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(full_job))
+                if allow_overflow_feeder =>
+            {
+                DOC_SYNC_ENQUEUED.fetch_add(1, Ordering::Relaxed);
+                enqueued_count += 1;
+                overflow_jobs.push(full_job);
             }
             Err(_) => {
                 let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -5029,7 +5268,70 @@ pub fn enqueue_vehicle_documents_sync_batch(
         }
     }
 
+    if !overflow_jobs.is_empty() {
+        let feeder_tx = tx.clone();
+        let feeder_in_flight = Arc::clone(in_flight);
+        tokio::spawn(async move {
+            for job in overflow_jobs {
+                let key = job.cache_key.clone();
+                if feeder_tx.send(job).await.is_err() {
+                    let mut set = feeder_in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    set.remove(&key);
+                    DOC_SYNC_DROPPED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+
     enqueued_count
+}
+
+fn enqueue_vehicle_documents_sync_targets_for_sync(
+    s_data: &Arc<ServerData>,
+    targets: &[VehicleDocSyncTarget],
+) -> usize {
+    if targets.is_empty() || s_data.tqms_client.base_url_key().is_none() {
+        return 0;
+    }
+    let (tx, in_flight) = get_or_start_vehicle_doc_sync_worker();
+    enqueue_vehicle_documents_sync_targets_on_channel(
+        &tx,
+        &in_flight,
+        s_data,
+        targets,
+        None,
+        true,
+        true,
+    )
+}
+
+pub fn enqueue_vehicle_documents_sync_batch(
+    s_data: &Arc<ServerData>,
+    plates: &[String],
+    tenant_branch: Option<&str>,
+) -> usize {
+    if plates.is_empty() || s_data.tqms_client.base_url_key().is_none() {
+        return 0;
+    }
+
+    let targets: Vec<VehicleDocSyncTarget> = plates
+        .iter()
+        .map(|p| VehicleDocSyncTarget {
+            plate: p.clone(),
+            vehicle_id: None,
+            target_db_ids: Vec::new(),
+        })
+        .collect();
+    let (tx, in_flight) = get_or_start_vehicle_doc_sync_worker();
+    enqueue_vehicle_documents_sync_targets_on_channel(
+        &tx,
+        &in_flight,
+        s_data,
+        &targets,
+        tenant_branch,
+        false,
+        false,
+    )
 }
 
 struct InFlightGuard {
@@ -5071,7 +5373,7 @@ async fn sync_single_vehicle_documents(
         key: job.cache_key.clone(),
     };
 
-    {
+    if !job.force_refresh {
         let comp_guard = tqms_compliance_cache().read().await;
         if let Some(entry) = comp_guard.get(&job.cache_key) {
             if entry.is_fresh() && (entry.is_negative || entry.documents.is_some()) {
@@ -5081,16 +5383,34 @@ async fn sync_single_vehicle_documents(
         }
     }
 
-    let docs_val = match job
+    let first_attempt = job
         .s_data
         .tqms_client
         .get_vehicle_documents_with_timeout(&job.plate, TQMS_DOC_SYNC_TIMEOUT)
-        .await
-    {
+        .await;
+    let docs_val = match first_attempt {
         Ok(v) => v,
-        Err(_) => {
-            DOC_SYNC_FAILED.fetch_add(1, Ordering::Relaxed);
-            return;
+        Err(err) => {
+            let msg = format!("{err:#}");
+            let is_non_retryable =
+                msg.contains("HTTP status 400") || msg.contains("HTTP status 404");
+            if is_non_retryable {
+                DOC_SYNC_FAILED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match job
+                .s_data
+                .tqms_client
+                .get_vehicle_documents_with_timeout(&job.plate, TQMS_DOC_SYNC_TIMEOUT)
+                .await
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    DOC_SYNC_FAILED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
         }
     };
 
@@ -5189,24 +5509,62 @@ async fn sync_single_vehicle_documents(
 
     let target_norm = normalize_vehicle_num(&job.plate);
     let target_canon = crate::vehicle_number::canonical_normalized_key(&job.plate);
+    let target_vid_clean = job
+        .vehicle_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let matching_vehicles: Vec<(i32, Value)> = {
         let cache = job.s_data.cache.read().await;
-        cache
-            .read_all(VehicleResource)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|res| {
-                let db_id = res.id?;
-                let inner = res.inner_content.as_ref()?;
-                let norm_match = !target_norm.is_empty()
-                    && extract_vehicle_norm_num(inner) == target_norm;
-                let canon_match = target_canon
-                    .as_deref()
-                    .is_some_and(|ck| extract_canonical_norm_num(inner).as_deref() == Some(ck));
-                (norm_match || canon_match)
-                    .then(|| (db_id, extract_normalized_compliance_from_vehicle(inner)))
-            })
-            .collect()
+        let mut by_id: Vec<(i32, Value)> = Vec::new();
+        if !job.target_db_ids.is_empty() {
+            let mut seen_ids = HashSet::with_capacity(job.target_db_ids.len());
+            for &db_id in &job.target_db_ids {
+                if !seen_ids.insert(db_id) {
+                    continue;
+                }
+                if let Some(inner) = cache
+                    .read(VehicleResource, db_id)
+                    .and_then(|r| r.inner_content)
+                {
+                    by_id.push((db_id, extract_normalized_compliance_from_vehicle(&inner)));
+                }
+            }
+        }
+        if !by_id.is_empty() {
+            by_id
+        } else {
+            cache
+                .read_all(VehicleResource)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|res| {
+                    let db_id = res.id?;
+                    let inner = res.inner_content.as_ref()?;
+                    let norm_match = !target_norm.is_empty()
+                        && extract_vehicle_norm_num(inner) == target_norm;
+                    let canon_match = target_canon
+                        .as_deref()
+                        .is_some_and(|ck| extract_canonical_norm_num(inner).as_deref() == Some(ck));
+                    let snapshot_match = inner.get("tqmsSnapshot").is_some_and(|snap| {
+                        (!target_norm.is_empty() && extract_vehicle_norm_num(snap) == target_norm)
+                            || target_canon.as_deref().is_some_and(|ck| {
+                                extract_canonical_norm_num(snap).as_deref() == Some(ck)
+                            })
+                    });
+                    let vid_match = target_vid_clean.is_some_and(|tv| {
+                        extract_vehicle_id_str(inner)
+                            .is_some_and(|iv| iv.trim().eq_ignore_ascii_case(tv))
+                            || inner
+                                .get("tqmsVehicleId")
+                                .and_then(Value::as_str)
+                                .is_some_and(|iv| iv.trim().eq_ignore_ascii_case(tv))
+                    });
+                    (norm_match || canon_match || snapshot_match || vid_match)
+                        .then(|| (db_id, extract_normalized_compliance_from_vehicle(inner)))
+                })
+                .collect()
+        }
     };
 
     if !matching_vehicles.is_empty() {
@@ -5256,22 +5614,30 @@ pub async fn hydrate_vehicle_compliance_and_documents_batch_scoped(
                 continue;
             }
             if let Some(key) = tqms_cache_key_scoped(s_data, trimmed, tenant_branch) {
-                if let Some(entry) = guard.get(&key) {
-                    if entry.is_fresh() {
-                        if entry.is_negative {
-                            continue;
-                        }
-                        if entry.documents.is_some() {
-                            out.insert(
-                                trimmed.to_string(),
-                                HydratedVehicleCompliance {
-                                    compliance: entry.compliance.clone(),
-                                    documents: entry.documents.clone(),
-                                },
-                            );
-                            continue;
-                        }
+                let all_key = (tenant_branch.is_some() && key.1 != "all")
+                    .then(|| (key.0.clone(), "all".to_string(), key.2.clone()));
+                let fresh_entry = guard
+                    .get(&key)
+                    .filter(|e| e.is_fresh() && (e.is_negative || e.documents.is_some()))
+                    .or_else(|| {
+                        all_key.as_ref().and_then(|ak| {
+                            guard
+                                .get(ak)
+                                .filter(|e| e.is_fresh() && (e.is_negative || e.documents.is_some()))
+                        })
+                    });
+                if let Some(entry) = fresh_entry {
+                    if entry.is_negative {
+                        continue;
                     }
+                    out.insert(
+                        trimmed.to_string(),
+                        HydratedVehicleCompliance {
+                            compliance: entry.compliance.clone(),
+                            documents: entry.documents.clone(),
+                        },
+                    );
+                    continue;
                 }
                 plates_by_norm
                     .entry(key.2.clone())
@@ -5324,17 +5690,27 @@ pub async fn hydrate_vehicle_compliance_and_documents_batch_scoped(
             );
         }
         if let Some(ref docs) = doc_opt {
+            let doc_entry = CachedTtlPayload {
+                payload: docs.clone(),
+                fetched_at: now,
+                is_negative: is_negative_tqms_payload(docs),
+            };
             insert_bounded_cache(
                 &mut doc_cache,
                 key.clone(),
-                CachedTtlPayload {
-                    payload: docs.clone(),
-                    fetched_at: now,
-                    is_negative: is_negative_tqms_payload(docs),
-                },
+                doc_entry.clone(),
                 |e| e.is_fresh(TQMS_DETAILS_DOC_TTL),
                 |e| e.fetched_at,
             );
+            if key.1 != "all" {
+                insert_bounded_cache(
+                    &mut doc_cache,
+                    (key.0.clone(), "all".to_string(), key.2.clone()),
+                    doc_entry,
+                    |e| e.is_fresh(TQMS_DETAILS_DOC_TTL),
+                    |e| e.fetched_at,
+                );
+            }
         }
         let is_negative = det_opt.is_none() && doc_opt.is_none();
         let existing_entry = comp_cache
@@ -5352,18 +5728,28 @@ pub async fn hydrate_vehicle_compliance_and_documents_batch_scoped(
             det_opt.as_ref(),
             doc_opt.as_ref(),
         );
+        let comp_entry = CachedComplianceEntry {
+            compliance: merged.clone(),
+            documents: docs_data.clone(),
+            fetched_at: now,
+            is_negative,
+        };
         insert_bounded_cache(
             &mut comp_cache,
             key.clone(),
-            CachedComplianceEntry {
-                compliance: merged.clone(),
-                documents: docs_data.clone(),
-                fetched_at: now,
-                is_negative,
-            },
+            comp_entry.clone(),
             |e| e.is_fresh(),
             |e| e.fetched_at,
         );
+        if key.1 != "all" {
+            insert_bounded_cache(
+                &mut comp_cache,
+                (key.0.clone(), "all".to_string(), key.2.clone()),
+                comp_entry,
+                |e| e.is_fresh(),
+                |e| e.fetched_at,
+            );
+        }
         COMPLIANCE_CACHE_VERSION.fetch_add(1, Ordering::Relaxed);
 
         if is_negative {
@@ -6429,12 +6815,24 @@ async fn sync_stream_batch(
     let streamed_vehicles: Vec<StreamedVehicleItem> =
         ordered_slots.into_iter().flatten().collect();
 
-    let batch_plates: Vec<String> = streamed_vehicles
+    let batch_targets: Vec<VehicleDocSyncTarget> = streamed_vehicles
         .iter()
         .filter(|item| item.sync_status != "failed")
-        .filter_map(|item| extract_raw_vehicle_num(&item.vehicle).map(str::to_string))
+        .filter_map(|item| {
+            let plate = item
+                .vehicle
+                .get("tqmsSnapshot")
+                .and_then(extract_raw_vehicle_num)
+                .or_else(|| extract_raw_vehicle_num(&item.vehicle))?;
+            Some(VehicleDocSyncTarget {
+                plate: plate.to_string(),
+                vehicle_id: extract_vehicle_id_str(&item.vehicle),
+                target_db_ids: item.id.into_iter().collect(),
+            })
+        })
         .collect();
-    let documents_sync_queued = enqueue_vehicle_documents_sync_batch(s_data, &batch_plates, None);
+    let documents_sync_queued =
+        enqueue_vehicle_documents_sync_targets_for_sync(s_data, &batch_targets);
 
     BatchSyncOutcome {
         created,
@@ -10486,5 +10884,568 @@ mod tests {
             !tqms_arr.iter().any(|v| v["VehicleId"] == 39521),
             "foreign TQMS vehicle must be excluded"
         );
+    }
+
+    #[actix_web::test]
+    async fn test_tqms_sync_syncs_vehicle_documents_for_new_existing_uncached_and_protected_vehicles() {
+        use crate::access::test_helpers::{create_mock_server_data_with_state, MockDbState};
+        use actix_web::{http::StatusCode, test, App};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock TQMS sync listener");
+        let addr = listener.local_addr().unwrap();
+
+        let doc_calls = Arc::new(AtomicUsize::new(0));
+        let doc_calls_srv = Arc::clone(&doc_calls);
+
+        let search_body = json!({
+            "Code": 200,
+            "Message": "Success",
+            "Data": {
+                "Data": [
+                    {
+                        "VehicleId": 97701,
+                        "VehicleNumber": "NA-7-KHA-7701",
+                        "NormalizedVehicleNumber": "NA7KHA7701",
+                        "VehicleType": "Truck",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{
+                            "Name": "New Multi Branch Owner",
+                            "OwnerId": 7701,
+                            "SanghBranch": "Loadboard sthaniya, One Truck Sthaniya"
+                        }]
+                    },
+                    {
+                        "VehicleId": 97702,
+                        "VehicleNumber": "NA-7-KHA-7702",
+                        "NormalizedVehicleNumber": "NA7KHA7702",
+                        "VehicleType": "Tipper",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{
+                            "Name": "Unchanged Uncached Owner",
+                            "OwnerId": 7702,
+                            "SanghBranch": "Loadboard sthaniya"
+                        }]
+                    },
+                    {
+                        "VehicleId": 97703,
+                        "VehicleNumber": "NA-7-KHA-7703-NEW",
+                        "NormalizedVehicleNumber": "NA7KHA7703NEW",
+                        "VehicleType": "Bus",
+                        "Registration": { "Status": "ACTIVE" },
+                        "Owners": [{
+                            "Name": "Protected Changed Owner",
+                            "OwnerId": 7703,
+                            "SanghBranch": "Loadboard sthaniya"
+                        }]
+                    }
+                ],
+                "Paging": { "Page": 1, "PageSize": 50, "TotalItems": 3, "TotalPages": 1 }
+            }
+        })
+        .to_string();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let doc_calls_conn = Arc::clone(&doc_calls_srv);
+                let s_body = search_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/documents") {
+                        doc_calls_conn.fetch_add(1, Ordering::SeqCst);
+                        let (company, expiry) = if first_line.contains("7701") {
+                            ("Neco 7701", "2084-01-01")
+                        } else if first_line.contains("7702") {
+                            ("Shikhar 7702", "2084-02-02")
+                        } else {
+                            ("Sagarmatha 7703", "2084-03-03")
+                        };
+                        json!({
+                            "Code": 200,
+                            "Message": "Success",
+                            "Data": [{
+                                "DocumentType": "Insurance",
+                                "Company": company,
+                                "StartBs": "2083-01-01",
+                                "ExpiryBs": expiry,
+                                "DocumentUrl": format!("https://tqms.example/{expiry}.pdf")
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        s_body
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut db_state = MockDbState::default();
+        // Pre-existing unchanged vehicle ONLY in DB (NOT in cache)
+        db_state.tables.insert(
+            "vehicleresource".to_string(),
+            vec![
+                DatabaseResource {
+                    id: Some(7002),
+                    resource_name: Some(VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 97702,
+                        "VehicleNumber": "NA-7-KHA-7702",
+                        "NormalizedVehicleNumber": "NA7KHA7702",
+                        "VehicleType": "Tipper",
+                        "Registration": { "Status": "ACTIVE" },
+                        "SanghBranch": "Loadboard sthaniya",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Owners": [{
+                            "Name": "Unchanged Uncached Owner",
+                            "OwnerId": 7702,
+                            "SanghBranch": "Loadboard sthaniya"
+                        }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+                // Pre-existing billed/protected vehicle whose TQMS plate changed
+                DatabaseResource {
+                    id: Some(7003),
+                    resource_name: Some(VehicleResource),
+                    inner_content: Some(json!({
+                        "VehicleId": 97703,
+                        "VehicleNumber": "NA-7-KHA-7703-OLD",
+                        "NormalizedVehicleNumber": "NA7KHA7703OLD",
+                        "VehicleType": "Bus",
+                        "Registration": { "Status": "ACTIVE" },
+                        "SanghBranch": "Loadboard sthaniya",
+                        "sanghBranch": "Loadboard sthaniya",
+                        "Owners": [{
+                            "Name": "Protected Changed Owner",
+                            "OwnerId": 7703,
+                            "SanghBranch": "Loadboard sthaniya"
+                        }]
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            ],
+        );
+        db_state.tables.insert(
+            "billresource".to_string(),
+            vec![DatabaseResource {
+                id: Some(9001),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "vehicleId": "97703",
+                    "vehicleNumber": "NA-7-KHA-7703-OLD",
+                    "status": "PAID"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }],
+        );
+        db_state.next_ids.insert("vehicleresource".to_string(), 7010);
+
+        let (base_data, db_state_arc) = create_mock_server_data_with_state(db_state).await;
+        let custom_state = web::Data::new(Arc::new(ServerData {
+            db: base_data.db.clone(),
+            tqms_client: Arc::new(TQMSClient::with_base_url_and_token(
+                format!("http://{addr}"),
+                "test-tqms-token".to_string(),
+            )),
+            cache: base_data.cache.clone(),
+        }));
+
+        // Pre-seed a fresh negative cache entry for NA-7-KHA-7702 to prove /tqms/sync force-refreshes it
+        {
+            let neg_key = tqms_cache_key_scoped(&custom_state, "NA-7-KHA-7702", None).unwrap();
+            let mut comp_cache = tqms_compliance_cache().write().await;
+            comp_cache.insert(
+                neg_key,
+                CachedComplianceEntry {
+                    compliance: json!({
+                        "insurance": {},
+                        "bluebook": {},
+                        "checkPass": {},
+                        "routePermit": {},
+                    }),
+                    documents: None,
+                    fetched_at: Instant::now(),
+                    is_negative: true,
+                },
+            );
+        }
+
+        let app = test::init_service(
+            App::new()
+                .app_data(custom_state.clone())
+                .route("/api/v1/tqms/sync", web::get().to(sync_vehicles_tqms))
+                .route(
+                    "/api/v1/tqms/vehicle_documents/{vehicle_number}",
+                    web::get().to(get_vehicle_documents),
+                )
+                .route(
+                    "/api/v1/tqms/vehicles/batch-compliance",
+                    web::post().to(batch_vehicle_compliance),
+                ),
+        )
+        .await;
+
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/api/v1/tqms/sync").to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sync_body: Value = test::read_body_json(resp).await;
+        assert_eq!(sync_body["documentsSyncQueued"], 3);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let d1 = get_cached_documents_for_plate(&custom_state, "NA-7-KHA-7701").is_some();
+            let d2 = get_cached_documents_for_plate(&custom_state, "NA-7-KHA-7702").is_some();
+            let d3 = get_cached_documents_for_plate(&custom_state, "NA-7-KHA-7703-NEW").is_some();
+            let idle = vehicle_doc_sync_worker_stats().in_flight == 0;
+            if d1 && d2 && d3 && idle {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for tqms/sync doc worker (d1={d1}, d2={d2}, d3={d3}, idle={idle})"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert_eq!(doc_calls.load(Ordering::SeqCst), 3);
+
+        // Verify ALL 4 DB rows (2 branches of 7701, unchanged uncached 7702, protected 7703)
+        // have Compliance, vehicleDocuments, and vehicleDocumentsSyncedAt persisted.
+        {
+            let guard = db_state_arc.lock().await;
+            let rows = guard.tables.get("vehicleresource").unwrap();
+            assert_eq!(rows.len(), 4);
+            for row in rows {
+                let inner = row.inner_content.as_ref().unwrap();
+                let ext = row.external_content.as_ref().expect("external_content persisted");
+                assert_eq!(
+                    ext["vehicleDocuments"].as_array().unwrap().len(),
+                    1,
+                    "vehicle {:?} missing persisted documents",
+                    row.id
+                );
+                assert!(
+                    ext["vehicleDocumentsSyncedAt"].as_str().is_some_and(|s| !s.is_empty()),
+                    "vehicle {:?} missing vehicleDocumentsSyncedAt",
+                    row.id
+                );
+                let vid = extract_vehicle_id_str(inner).unwrap_or_default();
+                let expected_company = match vid.as_str() {
+                    "97701" => "Neco 7701",
+                    "97702" => "Shikhar 7702",
+                    "97703" => "Sagarmatha 7703",
+                    other => panic!("unexpected vehicle id {other}"),
+                };
+                assert_eq!(inner["Compliance"]["insurance"]["Company"], expected_company);
+                if vid == "97703" {
+                    assert_eq!(inner["VehicleNumber"], "NA-7-KHA-7703-OLD");
+                    assert_eq!(inner["tqmsSnapshot"]["VehicleNumber"], "NA-7-KHA-7703-NEW");
+                }
+            }
+        }
+
+        // Verify cache also has all 4 rows with persisted Compliance & vehicleDocuments
+        {
+            let cache_r = custom_state.cache.read().await;
+            let rows = cache_r.read_all(VehicleResource).unwrap();
+            assert_eq!(rows.len(), 4);
+            for row in rows {
+                let ext = row.external_content.as_ref().unwrap();
+                assert_eq!(ext["vehicleDocuments"].as_array().unwrap().len(), 1);
+                assert!(
+                    row.inner_content.as_ref().unwrap()["Compliance"]["insurance"]["Company"]
+                        .as_str()
+                        .is_some()
+                );
+            }
+        }
+
+        // Downstream routes serve synced documents/compliance from cache with 0 extra TQMS doc calls
+        let docs_resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/tqms/vehicle_documents/NA-7-KHA-7702")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(docs_resp.status(), StatusCode::OK);
+        let docs_json: Value = test::read_body_json(docs_resp).await;
+        assert_eq!(docs_json["Data"][0]["Company"], "Shikhar 7702");
+
+        let batch_resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/tqms/vehicles/batch-compliance")
+                .insert_header(("X-Sangh-Branch", "Loadboard sthaniya"))
+                .set_json(json!({
+                    "vehicleNumbers": ["NA-7-KHA-7701", "NA-7-KHA-7702"],
+                    "documentType": "insurance"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+        let batch_json: Value = test::read_body_json(batch_resp).await;
+        assert_eq!(
+            batch_json["items"]["NA-7-KHA-7701"]["compliance"]["insurance"]["Company"],
+            "Neco 7701"
+        );
+        assert_eq!(
+            batch_json["items"]["NA-7-KHA-7702"]["compliance"]["insurance"]["Company"],
+            "Shikhar 7702"
+        );
+        assert_eq!(
+            batch_json["items"]["NA-7-KHA-7702"]["vehicleDocuments"][0]["Company"],
+            "Shikhar 7702"
+        );
+        assert_eq!(
+            doc_calls.load(Ordering::SeqCst),
+            3,
+            "downstream reads must hit cache without re-fetching TQMS"
+        );
+
+        server_task.abort();
+    }
+
+    #[actix_web::test]
+    async fn test_tqms_sync_concurrency_limited_syncs_vehicle_documents_with_nested_data_payload() {
+        use crate::access::test_helpers::{create_mock_server_data_with_state, MockDbState};
+        use actix_web::{http::StatusCode, test, App};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock TQMS concurrency sync listener");
+        let addr = listener.local_addr().unwrap();
+
+        let search_body = json!({
+            "Code": 200,
+            "Message": "Success",
+            "Data": {
+                "Data": [{
+                    "VehicleId": 98801,
+                    "VehicleNumber": "NA-8-KHA-8801",
+                    "NormalizedVehicleNumber": "NA8KHA8801",
+                    "VehicleType": "Truck",
+                    "Registration": { "Status": "ACTIVE" },
+                    "Owners": [{ "Name": "Nested Docs Owner", "SanghBranch": "Loadboard sthaniya" }]
+                }],
+                "Paging": { "Page": 1, "PageSize": 50, "TotalItems": 1, "TotalPages": 1 }
+            }
+        })
+        .to_string();
+
+        let nested_docs_body = json!({
+            "Code": 200,
+            "Message": "Success",
+            "Data": {
+                "Data": [{
+                    "DocumentType": "Insurance",
+                    "Company": "Himalayan",
+                    "ExpiryBs": "2084-09-01",
+                    "DocumentUrl": "https://tqms.example/ins.pdf"
+                }]
+            }
+        })
+        .to_string();
+
+        assert!(has_syncable_documents_payload(
+            &serde_json::from_str::<Value>(&nested_docs_body).unwrap()
+        ));
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let s_body = search_body.clone();
+                let d_body = nested_docs_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/documents") {
+                        d_body
+                    } else {
+                        s_body
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (base_data, db_state_arc) = create_mock_server_data_with_state(MockDbState::default()).await;
+        let custom_state = web::Data::new(Arc::new(ServerData {
+            db: base_data.db.clone(),
+            tqms_client: Arc::new(TQMSClient::with_base_url_and_token(
+                format!("http://{addr}"),
+                "test-tqms-token".to_string(),
+            )),
+            cache: base_data.cache.clone(),
+        }));
+
+        let app = test::init_service(
+            App::new()
+                .app_data(custom_state.clone())
+                .route(
+                    "/api/v1/tqms/sync/{concurency}",
+                    web::get().to(sync_vehicle_tqms_concurrency_limited),
+                ),
+        )
+        .await;
+
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/tqms/sync/2")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = test::read_body_json(resp).await;
+        assert_eq!(body["documentsSyncQueued"], 1);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let ready = get_cached_compliance_for_plate(&custom_state, "NA-8-KHA-8801")
+                .is_some_and(|c| c["insurance"]["Company"] == "Himalayan");
+            let idle = vehicle_doc_sync_worker_stats().in_flight == 0;
+            if ready && idle {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for sync/{{concurrency}} doc worker"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        {
+            let cache_r = custom_state.cache.read().await;
+            let row = cache_r.read_all(VehicleResource).unwrap().into_iter().next().unwrap();
+            assert_eq!(
+                row.inner_content.as_ref().unwrap()["Compliance"]["insurance"]["Company"],
+                "Himalayan"
+            );
+            assert_eq!(
+                row.inner_content.as_ref().unwrap()["Compliance"]["insurance"]["ExpiryBs"],
+                "2084-09-01"
+            );
+            assert_eq!(
+                row.external_content.as_ref().unwrap()["vehicleDocuments"]["Data"][0]["Company"],
+                "Himalayan"
+            );
+        }
+        {
+            let guard = db_state_arc.lock().await;
+            let row = &guard.tables.get("vehicleresource").unwrap()[0];
+            assert_eq!(
+                row.inner_content.as_ref().unwrap()["Compliance"]["insurance"]["Company"],
+                "Himalayan"
+            );
+            assert_eq!(
+                row.external_content.as_ref().unwrap()["vehicleDocuments"]["Data"][0]["Company"],
+                "Himalayan"
+            );
+        }
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_tqms_sync_overflow_feeder_enqueues_all_plates_without_dropping() {
+        let (base_data, _) =
+            crate::access::test_helpers::create_mock_server_data_with_state(
+                crate::access::test_helpers::MockDbState::default(),
+            )
+            .await;
+        let s_data = Arc::new(ServerData {
+            db: base_data.db.clone(),
+            tqms_client: Arc::new(TQMSClient::with_base_url_and_token(
+                "http://127.0.0.1:1".to_string(),
+                "test-token".to_string(),
+            )),
+            cache: base_data.cache.clone(),
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VehicleDocSyncJob>(2);
+        let in_flight = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let targets: Vec<VehicleDocSyncTarget> = (1..=10)
+            .map(|i| VehicleDocSyncTarget {
+                plate: format!("NA-9-KHA-{:04}", 9000 + i),
+                vehicle_id: Some((99000 + i).to_string()),
+                target_db_ids: vec![i],
+            })
+            .collect();
+
+        let enqueued = enqueue_vehicle_documents_sync_targets_on_channel(
+            &tx,
+            &in_flight,
+            &s_data,
+            &targets,
+            None,
+            true,
+            true,
+        );
+        assert_eq!(enqueued, 10);
+
+        let mut received_plates = Vec::new();
+        for _ in 0..10 {
+            let job = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timed out receiving overflow job")
+                .expect("channel closed unexpectedly");
+            let key = job.cache_key.clone();
+            received_plates.push(job.plate.clone());
+            let _guard = InFlightGuard {
+                in_flight: Arc::clone(&in_flight),
+                key,
+            };
+        }
+
+        assert_eq!(received_plates.len(), 10);
+        for i in 1..=10 {
+            let expected = format!("NA-9-KHA-{:04}", 9000 + i);
+            assert!(received_plates.contains(&expected), "missing {expected}");
+        }
+        assert!(in_flight.lock().unwrap().is_empty());
     }
 }
