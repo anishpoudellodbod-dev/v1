@@ -14,3 +14,5 @@
 /code_deploy.*
 /logrotate-*
 /haproxy-*
+/scripts/migration-key
+/scripts/migrate_vps.bash
