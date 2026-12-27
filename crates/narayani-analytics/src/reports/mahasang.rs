@@ -1,22 +1,24 @@
 use super::common::{
     build_resolved_fee_head_names, candidate_branch_lower, fee_head_matches_caller_or_shared,
     is_receipt_cancelled_status, item_matches_fee_head_cross_fy, matches_payment_method_filter,
-    matches_status_filter, paginate, resolve_fee_head_target_labels, round2, DateBasis,
-    DateRangeFilter, PaginationMeta,
+    matches_status_filter, paginate, resolve_fee_head_target_labels, round2,
+    scan_candidate_receipts, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
 use chrono::NaiveDate;
 use narayani_core::{
-    normalize_key, normalize_vehicle_number, normalize_vehicle_search, TenantContext,
+    normalize_key, normalize_key_cow, normalize_vehicle_number_cow, normalize_vehicle_search,
+    normalize_vehicle_search_cow, TenantContext,
 };
 use narayani_date::canonical_fiscal_year_short;
-use narayani_plate::canonical_normalized_key;
+use narayani_plate::canonical_normalized_key_stack;
 use narayani_settings::AppSettings;
 use narayani_storage::{FeeHeadDef, ReportIndex};
 use narayani_vehicle_history::{
     pick_preferred_display_vehicle_number, VehicleAliasMap, VehicleHistoryLatestNumberIndex,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -175,19 +177,36 @@ fn non_empty_trimmed_str(s: &str) -> Option<&str> {
     (!t.is_empty() && t != "—").then_some(t)
 }
 
+#[inline]
 fn plate_in_set(plate: &str, set: &HashSet<String>) -> bool {
-    normalize_vehicle_number(plate).is_some_and(|n| set.contains(&n))
-        || canonical_normalized_key(plate).is_some_and(|c| set.contains(&c))
+    let norm_hit = normalize_vehicle_number_cow(plate)
+        .is_some_and(|n| set.contains(n.as_ref()));
+    if norm_hit {
+        return true;
+    }
+    let mut stack_buf = [0u8; 32];
+    canonical_normalized_key_stack(plate, &mut stack_buf).is_some_and(|c| set.contains(c))
 }
 
+#[inline]
 fn canonical_or_norm_plate_key(plate: &str) -> Option<String> {
     let t = plate.trim();
     if t.is_empty() {
         return None;
     }
-    canonical_normalized_key(t)
-        .or_else(|| normalize_vehicle_number(t))
-        .map(|k| format!("plate:{k}"))
+    let mut stack_buf = [0u8; 32];
+    if let Some(canon) = canonical_normalized_key_stack(t, &mut stack_buf) {
+        let mut out = String::with_capacity(6 + canon.len());
+        out.push_str("plate:");
+        out.push_str(canon);
+        return Some(out);
+    }
+    normalize_vehicle_number_cow(t).map(|k| {
+        let mut out = String::with_capacity(6 + k.len());
+        out.push_str("plate:");
+        out.push_str(k.as_ref());
+        out
+    })
 }
 
 fn push_unique_identity_key(keys: &mut Vec<String>, key: String) {
@@ -201,10 +220,11 @@ fn push_unique_plate(plates: &mut Vec<String>, plate: &str) {
     if t.is_empty() || t == "—" {
         return;
     }
-    let t_norm = normalize_vehicle_number(t);
+    let t_norm = normalize_vehicle_number_cow(t);
     if !plates.iter().any(|existing| {
         existing.eq_ignore_ascii_case(t)
-            || (t_norm.is_some() && normalize_vehicle_number(existing) == t_norm)
+            || (t_norm.is_some()
+                && normalize_vehicle_number_cow(existing).as_deref() == t_norm.as_deref())
     }) {
         plates.push(t.to_string());
     }
@@ -311,7 +331,7 @@ pub fn build_mahasang_rows_with_context(
             .filter(|s| !s.is_empty())
             .collect(),
     };
-    let vt_set: Option<HashSet<String>> = if effective_vtypes.is_empty() {
+    let vt_set: Option<FxHashSet<String>> = if effective_vtypes.is_empty() {
         None
     } else {
         Some(effective_vtypes.into_iter().collect())
@@ -380,13 +400,14 @@ pub fn build_mahasang_rows_with_context(
                 .flatten()
         });
     let cand_branch = candidate_branch_lower(caller, eff_branch_for_caller.as_deref(), index);
-    let cand_ids =
-        index.candidate_ids_vec(candidate_tenant, effective_fy.as_deref(), cand_branch, None, None);
-    let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<narayani_storage::ProjectedReceipt>>> =
-        match &cand_ids {
-            Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
-            None => Box::new(index.receipts.values()),
-        };
+    let scan = scan_candidate_receipts(
+        index,
+        candidate_tenant,
+        effective_fy.as_deref(),
+        cand_branch,
+        None,
+        None,
+    );
 
     let active_sets = if has_explicit_dates {
         None
@@ -401,8 +422,10 @@ pub fn build_mahasang_rows_with_context(
         }
     };
 
-    let mut candidates: Vec<FilteredMahasangReceipt<'_>> = Vec::new();
-    for r in iter_receipts {
+    let mut candidates: Vec<FilteredMahasangReceipt<'_>> =
+        Vec::with_capacity(scan.len_hint().min(4096));
+    let mut ibuf = itoa::Buffer::new();
+    for r in scan.into_iter() {
         if !req_status_is_cancelled && (r.is_ignored || is_receipt_cancelled_status(&r.status)) {
             continue;
         }
@@ -525,13 +548,17 @@ pub fn build_mahasang_rows_with_context(
             })
             .or_else(|| {
                 ctx.valid_bill_cache_by_plate.and_then(|m| {
+                    let mut stack_buf = [0u8; 32];
                     [raw_plate_candidate, r.vehicle_number.as_str()]
                         .into_iter()
                         .filter(|p| !p.is_empty())
                         .find_map(|p| {
-                            normalize_vehicle_number(p)
-                                .and_then(|n| m.get(&n))
-                                .or_else(|| canonical_normalized_key(p).and_then(|c| m.get(&c)))
+                            normalize_vehicle_number_cow(p)
+                                .and_then(|n| m.get(n.as_ref()))
+                                .or_else(|| {
+                                    canonical_normalized_key_stack(p, &mut stack_buf)
+                                        .and_then(|c| m.get(c))
+                                })
                                 .map(String::as_str)
                         })
                 })
@@ -572,7 +599,7 @@ pub fn build_mahasang_rows_with_context(
             let vt_norm_cow = if resolved_vt == r.vehicle_type && !r.vehicle_type_norm.is_empty() {
                 std::borrow::Cow::Borrowed(r.vehicle_type_norm.as_str())
             } else {
-                std::borrow::Cow::Owned(normalize_key(resolved_vt))
+                normalize_key_cow(resolved_vt)
             };
             if !set.contains(vt_norm_cow.as_ref()) {
                 continue;
@@ -597,7 +624,11 @@ pub fn build_mahasang_rows_with_context(
             );
         }
         if let Some(db_id) = target_db_id.filter(|&id| id > 0) {
-            push_unique_identity_key(&mut identity_keys, format!("db:{db_id}"));
+            let ds = ibuf.format(db_id);
+            let mut k = String::with_capacity(3 + ds.len());
+            k.push_str("db:");
+            k.push_str(ds);
+            push_unique_identity_key(&mut identity_keys, k);
         }
         if let Some(vid) = vid_lookup.map(str::trim).filter(|s| !s.is_empty() && *s != "0") {
             push_unique_identity_key(&mut identity_keys, format!("vid:{}", vid.to_ascii_lowercase()));
@@ -649,7 +680,11 @@ pub fn build_mahasang_rows_with_context(
             };
 
         if identity_keys.is_empty() {
-            identity_keys.push(format!("rcpt:{}", r.receipt_id));
+            let rs = ibuf.format(r.receipt_id);
+            let mut k = String::with_capacity(5 + rs.len());
+            k.push_str("rcpt:");
+            k.push_str(rs);
+            identity_keys.push(k);
         }
 
         let first_date = match basis {
@@ -675,7 +710,7 @@ pub fn build_mahasang_rows_with_context(
     }
 
     let mut uf = DisjointSet::new(candidates.len());
-    let cand_vids: Vec<HashSet<String>> = candidates
+    let cand_vids: Vec<FxHashSet<String>> = candidates
         .iter()
         .map(|cand| {
             cand.identity_keys
@@ -684,9 +719,9 @@ pub fn build_mahasang_rows_with_context(
                 .collect()
         })
         .collect();
-    let mut comp_vids: Vec<HashSet<String>> = cand_vids.clone();
-    let mut key_to_indices: HashMap<String, Vec<usize>> =
-        HashMap::with_capacity(candidates.len() * 2);
+    let mut comp_vids: Vec<FxHashSet<String>> = cand_vids.clone();
+    let mut key_to_indices: FxHashMap<String, Vec<usize>> =
+        FxHashMap::with_capacity_and_hasher(candidates.len() * 2, Default::default());
     for (i, cand) in candidates.iter().enumerate() {
         for key in &cand.identity_keys {
             let is_plate_key = !key.starts_with("vid:")
@@ -716,8 +751,8 @@ pub fn build_mahasang_rows_with_context(
         }
     }
 
-    let mut components: Vec<(usize, Vec<usize>)> = Vec::new();
-    let mut root_to_comp: HashMap<usize, usize> = HashMap::new();
+    let mut components: Vec<(usize, Vec<usize>)> = Vec::with_capacity(candidates.len());
+    let mut root_to_comp: FxHashMap<usize, usize> = FxHashMap::default();
     for i in 0..candidates.len() {
         let root = uf.find(i);
         if let Some(&comp_idx) = root_to_comp.get(&root) {
@@ -892,14 +927,14 @@ pub fn build_mahasang_rows_with_context(
             })
             .unwrap_or_default();
 
-        let final_vnum_norm = normalize_vehicle_number(&final_vehicle_number);
+        let final_vnum_norm = normalize_vehicle_number_cow(&final_vehicle_number);
         let mut by_first_order = comp_indices.clone();
         by_first_order.sort_by_key(|&i| candidates[i].first_rank);
 
         let previous_vehicle_number = by_first_order
             .iter()
             .filter_map(|&i| non_empty_trimmed_str(&candidates[i].r.vehicle_number))
-            .find(|p| normalize_vehicle_number(p) != final_vnum_norm)
+            .find(|p| normalize_vehicle_number_cow(p).as_deref() != final_vnum_norm.as_deref())
             .map(str::to_string)
             .or_else(|| {
                 comp_indices
@@ -908,7 +943,8 @@ pub fn build_mahasang_rows_with_context(
                     .flat_map(|&i| candidates[i].target_prev_numbers.iter().rev())
                     .find(|p| {
                         non_empty_trimmed_str(p).is_some()
-                            && normalize_vehicle_number(p) != final_vnum_norm
+                            && normalize_vehicle_number_cow(p).as_deref()
+                                != final_vnum_norm.as_deref()
                     })
                     .cloned()
             })
@@ -969,7 +1005,7 @@ pub fn build_mahasang_rows_with_context(
             all_notes,
             all_plates,
             row: MahasangRow {
-                id: latest_r.receipt_id.to_string(),
+                id: ibuf.format(latest_r.receipt_id).to_string(),
                 vehicle_number: final_vehicle_number,
                 previous_vehicle_number,
                 vehicle_type: final_vehicle_type,
@@ -995,49 +1031,52 @@ pub fn build_mahasang_rows_with_context(
         });
     }
 
-    let mut matched: Vec<VehicleAggregate> = aggregates
-        .into_iter()
-        .filter(|agg| {
-            let Some(ref sq) = search_q else {
-                return true;
-            };
-            (!agg.row.vehicle_number.is_empty() && normalize_key(&agg.row.vehicle_number).contains(sq))
-                || (!agg.row.previous_vehicle_number.is_empty()
-                    && normalize_key(&agg.row.previous_vehicle_number).contains(sq))
-                || agg
-                    .all_plates
-                    .iter()
-                    .any(|p| !p.is_empty() && normalize_key(p).contains(sq))
-                || (!agg.row.owner_name.is_empty() && normalize_key(&agg.row.owner_name).contains(sq))
-                || (!agg.row.operator_name.is_empty()
-                    && normalize_key(&agg.row.operator_name).contains(sq))
-                || (!agg.row.owner_phone.is_empty()
-                    && normalize_key(&agg.row.owner_phone).contains(sq))
-                || (!agg.row.receipt_number.is_empty()
-                    && normalize_key(&agg.row.receipt_number).contains(sq))
-                || agg
-                    .all_receipt_numbers
-                    .iter()
-                    .any(|rn| !rn.is_empty() && normalize_key(rn).contains(sq))
-                || (!agg.row.vehicle_type.is_empty()
-                    && normalize_key(&agg.row.vehicle_type).contains(sq))
-                || (!agg.row.note.is_empty() && normalize_key(&agg.row.note).contains(sq))
-                || agg
-                    .all_notes
-                    .iter()
-                    .any(|n| !n.is_empty() && normalize_key(n).contains(sq))
-                || search_plate.as_ref().is_some_and(|sp| {
-                    (!agg.row.vehicle_number.is_empty()
-                        && normalize_vehicle_search(&agg.row.vehicle_number).contains(sp))
-                        || (!agg.row.previous_vehicle_number.is_empty()
-                            && normalize_vehicle_search(&agg.row.previous_vehicle_number).contains(sp))
-                        || agg
-                            .all_plates
-                            .iter()
-                            .any(|p| !p.is_empty() && normalize_vehicle_search(p).contains(sp))
-                })
-        })
-        .collect();
+    let mut matched: Vec<VehicleAggregate> = if let Some(ref sq) = search_q {
+        aggregates
+            .into_iter()
+            .filter(|agg| {
+                (!agg.row.vehicle_number.is_empty()
+                    && normalize_key_cow(&agg.row.vehicle_number).contains(sq))
+                    || (!agg.row.previous_vehicle_number.is_empty()
+                        && normalize_key_cow(&agg.row.previous_vehicle_number).contains(sq))
+                    || agg
+                        .all_plates
+                        .iter()
+                        .any(|p| !p.is_empty() && normalize_key_cow(p).contains(sq))
+                    || (!agg.row.owner_name.is_empty()
+                        && normalize_key_cow(&agg.row.owner_name).contains(sq))
+                    || (!agg.row.operator_name.is_empty()
+                        && normalize_key_cow(&agg.row.operator_name).contains(sq))
+                    || (!agg.row.owner_phone.is_empty()
+                        && normalize_key_cow(&agg.row.owner_phone).contains(sq))
+                    || (!agg.row.receipt_number.is_empty()
+                        && normalize_key_cow(&agg.row.receipt_number).contains(sq))
+                    || agg
+                        .all_receipt_numbers
+                        .iter()
+                        .any(|rn| !rn.is_empty() && normalize_key_cow(rn).contains(sq))
+                    || (!agg.row.vehicle_type.is_empty()
+                        && normalize_key_cow(&agg.row.vehicle_type).contains(sq))
+                    || (!agg.row.note.is_empty() && normalize_key_cow(&agg.row.note).contains(sq))
+                    || agg
+                        .all_notes
+                        .iter()
+                        .any(|n| !n.is_empty() && normalize_key_cow(n).contains(sq))
+                    || search_plate.as_ref().is_some_and(|sp| {
+                        (!agg.row.vehicle_number.is_empty()
+                            && normalize_vehicle_search_cow(&agg.row.vehicle_number).contains(sp))
+                            || (!agg.row.previous_vehicle_number.is_empty()
+                                && normalize_vehicle_search_cow(&agg.row.previous_vehicle_number)
+                                    .contains(sp))
+                            || agg.all_plates.iter().any(|p| {
+                                !p.is_empty() && normalize_vehicle_search_cow(p).contains(sp)
+                            })
+                    })
+            })
+            .collect()
+    } else {
+        aggregates
+    };
 
     let sort_asc = match req
         .sort_dir

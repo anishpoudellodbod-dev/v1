@@ -18,6 +18,30 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_to_bytes_stack<'a>(hex: &str, buf: &'a mut [u8; 64]) -> Option<&'a [u8]> {
+    let trimmed = hex.trim().as_bytes();
+    if trimmed.len() % 2 != 0 || trimmed.len() / 2 > buf.len() {
+        return None;
+    }
+    let out_len = trimmed.len() / 2;
+    for i in 0..out_len {
+        let hi = hex_nibble(trimmed[i * 2])?;
+        let lo = hex_nibble(trimmed[i * 2 + 1])?;
+        buf[i] = (hi << 4) | lo;
+    }
+    Some(&buf[..out_len])
+}
+
 fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
     let trimmed = hex.trim();
     if trimmed.len() % 2 != 0 {
@@ -27,15 +51,16 @@ fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
     let mut i = 0;
     while i < bytes.len() {
-        let hi = (bytes[i] as char).to_digit(16)?;
-        let lo = (bytes[i + 1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
         i += 2;
     }
     Some(out)
 }
 
 /// Constant-time string comparison.
+#[inline]
 pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -92,6 +117,21 @@ pub fn verify_password(supplied: &str, stored: &str) -> bool {
         let Some(iters) = iters_str.parse::<u32>().ok().and_then(NonZeroU32::new) else {
             return false;
         };
+        let mut salt_buf = [0u8; 64];
+        let mut expected_buf = [0u8; 64];
+        if let (Some(salt), Some(expected)) = (
+            hex_to_bytes_stack(salt_hex, &mut salt_buf),
+            hex_to_bytes_stack(hash_hex, &mut expected_buf),
+        ) {
+            return pbkdf2::verify(
+                pbkdf2::PBKDF2_HMAC_SHA256,
+                iters,
+                salt,
+                supplied.as_bytes(),
+                expected,
+            )
+            .is_ok();
+        }
         let Some(salt) = hex_to_bytes(salt_hex) else {
             return false;
         };

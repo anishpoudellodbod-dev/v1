@@ -1,12 +1,12 @@
+use crate::branch_registry::build_logo_xobject_body;
 use crate::fontasy::{
     fontasy_from_unicode, split_script_segments, ParsedTtfFont, ScriptSegment, FONTASY_TTF_BYTES,
 };
-use crate::helvetica_metrics::{encode_winansi_hex, measure_helvetica};
+use crate::helvetica_metrics::{measure_helvetica, write_winansi_hex_into};
 use crate::nepali_format::to_nepali_digits;
 use crate::receipt_data::ReceiptRenderData;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use std::fmt::Write as _;
 use std::io::Write as _;
 
 const PAGE_WIDTH: f64 = 595.276;
@@ -73,34 +73,36 @@ fn wrap_mixed_text(text: &str, max_width: f64, size_pt: f64, bold: bool) -> Vec<
         return vec![trimmed.to_string()];
     }
 
-    let mut lines = Vec::new();
-    let mut current = String::new();
+    let mut lines = Vec::with_capacity(4);
+    let mut current = String::with_capacity(trimmed.len().min(96));
 
     for word in trimmed.split_whitespace() {
-        let candidate = if current.is_empty() {
-            word.to_string()
+        let prev_len = current.len();
+        if prev_len == 0 {
+            current.push_str(word);
         } else {
-            format!("{current} {word}")
-        };
-        if measure_mixed_text(&candidate, size_pt, bold) <= max_width {
-            current = candidate;
-        } else if current.is_empty() {
+            current.push(' ');
+            current.push_str(word);
+        }
+        if measure_mixed_text(&current, size_pt, bold) <= max_width {
+            continue;
+        }
+        current.truncate(prev_len);
+        if current.is_empty() {
             // Single oversized token: split character-by-character.
             let mut chunk = String::new();
             for ch in word.chars() {
-                let mut next = chunk.clone();
-                next.push(ch);
-                if measure_mixed_text(&next, size_pt, bold) > max_width && !chunk.is_empty() {
-                    lines.push(chunk);
-                    chunk = ch.to_string();
-                } else {
-                    chunk = next;
+                let c_prev = chunk.len();
+                chunk.push(ch);
+                if measure_mixed_text(&chunk, size_pt, bold) > max_width && c_prev > 0 {
+                    chunk.truncate(c_prev);
+                    lines.push(std::mem::take(&mut chunk));
+                    chunk.push(ch);
                 }
             }
             current = chunk;
         } else {
-            lines.push(current);
-            current = word.to_string();
+            lines.push(std::mem::replace(&mut current, word.to_string()));
         }
     }
 
@@ -113,18 +115,82 @@ fn wrap_mixed_text(text: &str, max_width: f64, size_pt: f64, bold: bool) -> Vec<
     lines
 }
 
-fn pt(v: f64) -> String {
-    let rounded = (v * 1_000_000.0).round() / 1_000_000.0;
-    if (rounded.fract()).abs() < 1e-6 {
-        format!("{}", rounded.round() as i64)
-    } else {
-        let s = format!("{rounded:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+#[inline]
+fn write_pt(out: &mut Vec<u8>, v: f64) {
+    if !v.is_finite() || v.abs() > 1e12 {
+        let _ = write!(out, "{v}");
+        return;
     }
+    let scaled = (v * 1_000_000.0).round() as i64;
+    if scaled == 0 {
+        out.push(b'0');
+        return;
+    }
+    if scaled < 0 {
+        out.push(b'-');
+    }
+    let abs = scaled.unsigned_abs();
+    let int_part = abs / 1_000_000;
+    let frac_part = (abs % 1_000_000) as u32;
+    let mut ibuf = itoa::Buffer::new();
+    out.extend_from_slice(ibuf.format(int_part).as_bytes());
+    if frac_part == 0 {
+        return;
+    }
+    let mut frac = [
+        b'0' + (frac_part / 100_000) as u8,
+        b'0' + ((frac_part / 10_000) % 10) as u8,
+        b'0' + ((frac_part / 1_000) % 10) as u8,
+        b'0' + ((frac_part / 100) % 10) as u8,
+        b'0' + ((frac_part / 10) % 10) as u8,
+        b'0' + (frac_part % 10) as u8,
+    ];
+    let mut len = 6usize;
+    while len > 0 && frac[len - 1] == b'0' {
+        len -= 1;
+    }
+    if len > 0 {
+        out.push(b'.');
+        out.extend_from_slice(&frac[..len]);
+    }
+    let _ = &mut frac;
+}
+
+#[cfg(test)]
+fn pt(v: f64) -> String {
+    let mut buf = Vec::with_capacity(16);
+    write_pt(&mut buf, v);
+    // SAFETY: `write_pt` emits only ASCII bytes.
+    unsafe { String::from_utf8_unchecked(buf) }
+}
+
+fn write_rg_and_tf(
+    stream: &mut Vec<u8>,
+    rgb: (f64, f64, f64),
+    font_res: &[u8],
+    size_pt: f64,
+    x: f64,
+    y: f64,
+) {
+    stream.extend_from_slice(b"q\nBT\n");
+    write_pt(stream, rgb.0);
+    stream.push(b' ');
+    write_pt(stream, rgb.1);
+    stream.push(b' ');
+    write_pt(stream, rgb.2);
+    stream.extend_from_slice(b" rg\n");
+    stream.extend_from_slice(font_res);
+    stream.push(b' ');
+    write_pt(stream, size_pt);
+    stream.extend_from_slice(b" Tf\n1 0 0 1 ");
+    write_pt(stream, x);
+    stream.push(b' ');
+    write_pt(stream, y);
+    stream.extend_from_slice(b" Tm\n<");
 }
 
 fn draw_mixed_text(
-    stream: &mut String,
+    stream: &mut Vec<u8>,
     text: &str,
     anchor_x: f64,
     baseline_y: f64,
@@ -147,29 +213,16 @@ fn draw_mixed_text(
     for seg in segments {
         match seg {
             PreparedSegment::Fontasy { fontasy, width_pt } => {
-                let hex = ttf.encode_identity_h_hex(&fontasy);
-                let _ = writeln!(
-                    stream,
-                    "q\nBT\n{} {} {} rg\n/F3 {} Tf\n1 0 0 1 {} {} Tm\n<{hex}> Tj\nET\nQ",
-                    pt(rgb.0),
-                    pt(rgb.1),
-                    pt(rgb.2),
-                    pt(size_pt),
-                    pt(cursor_x),
-                    pt(baseline_y),
-                );
+                write_rg_and_tf(stream, rgb, b"/F3", size_pt, cursor_x, baseline_y);
+                let hex_start = stream.len();
+                ttf.write_identity_h_hex_into(&fontasy, stream);
+                let hex_end = stream.len();
+                stream.extend_from_slice(b"> Tj\nET\nQ\n");
                 if bold {
                     // Fontasy TTF has a single Regular weight; subtle faux-bold pass matches sample PDF headers.
-                    let _ = writeln!(
-                        stream,
-                        "q\nBT\n{} {} {} rg\n/F3 {} Tf\n1 0 0 1 {} {} Tm\n<{hex}> Tj\nET\nQ",
-                        pt(rgb.0),
-                        pt(rgb.1),
-                        pt(rgb.2),
-                        pt(size_pt),
-                        pt(cursor_x + 0.3),
-                        pt(baseline_y),
-                    );
+                    write_rg_and_tf(stream, rgb, b"/F3", size_pt, cursor_x + 0.3, baseline_y);
+                    stream.extend_from_within(hex_start..hex_end);
+                    stream.extend_from_slice(b"> Tj\nET\nQ\n");
                 }
                 cursor_x += width_pt;
             }
@@ -178,48 +231,46 @@ fn draw_mixed_text(
                 bold,
                 width_pt,
             } => {
-                let hex = encode_winansi_hex(&text);
-                let font_res = if bold { "/F2" } else { "/F1" };
-                let _ = writeln!(
-                    stream,
-                    "q\nBT\n{} {} {} rg\n{font_res} {} Tf\n1 0 0 1 {} {} Tm\n<{hex}> Tj\nET\nQ",
-                    pt(rgb.0),
-                    pt(rgb.1),
-                    pt(rgb.2),
-                    pt(size_pt),
-                    pt(cursor_x),
-                    pt(baseline_y),
-                );
+                let font_res: &[u8] = if bold { b"/F2" } else { b"/F1" };
+                write_rg_and_tf(stream, rgb, font_res, size_pt, cursor_x, baseline_y);
+                write_winansi_hex_into(&text, stream);
+                stream.extend_from_slice(b"> Tj\nET\nQ\n");
                 cursor_x += width_pt;
             }
         }
     }
 }
 
-fn draw_line(stream: &mut String, x1: f64, y1: f64, x2: f64, y2: f64, line_width: f64) {
-    let _ = writeln!(
-        stream,
-        "q\n0.12 0.12 0.12 RG\n{} w\n[] 0 d\n{} {} m\n{} {} l\nS\nQ",
-        pt(line_width),
-        pt(x1),
-        pt(y1),
-        pt(x2),
-        pt(y2)
-    );
+fn draw_line(stream: &mut Vec<u8>, x1: f64, y1: f64, x2: f64, y2: f64, line_width: f64) {
+    stream.extend_from_slice(b"q\n0.12 0.12 0.12 RG\n");
+    write_pt(stream, line_width);
+    stream.extend_from_slice(b" w\n[] 0 d\n");
+    write_pt(stream, x1);
+    stream.push(b' ');
+    write_pt(stream, y1);
+    stream.extend_from_slice(b" m\n");
+    write_pt(stream, x2);
+    stream.push(b' ');
+    write_pt(stream, y2);
+    stream.extend_from_slice(b" l\nS\nQ\n");
 }
 
-fn draw_rect(stream: &mut String, x: f64, bottom_y: f64, w: f64, h: f64, line_width: f64) {
-    let _ = writeln!(
-        stream,
-        "q\n0.12 0.12 0.12 RG\n{} w\n[] 0 d\n1 0 0 1 {} {} cm\n0 0 m\n0 {} l\n{} {} l\n{} 0 l\nh\nS\nQ",
-        pt(line_width),
-        pt(x),
-        pt(bottom_y),
-        pt(h),
-        pt(w),
-        pt(h),
-        pt(w)
-    );
+fn draw_rect(stream: &mut Vec<u8>, x: f64, bottom_y: f64, w: f64, h: f64, line_width: f64) {
+    stream.extend_from_slice(b"q\n0.12 0.12 0.12 RG\n");
+    write_pt(stream, line_width);
+    stream.extend_from_slice(b" w\n[] 0 d\n1 0 0 1 ");
+    write_pt(stream, x);
+    stream.push(b' ');
+    write_pt(stream, bottom_y);
+    stream.extend_from_slice(b" cm\n0 0 m\n0 ");
+    write_pt(stream, h);
+    stream.extend_from_slice(b" l\n");
+    write_pt(stream, w);
+    stream.push(b' ');
+    write_pt(stream, h);
+    stream.extend_from_slice(b" l\n");
+    write_pt(stream, w);
+    stream.extend_from_slice(b" 0 l\nh\nS\nQ\n");
 }
 
 fn compress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -248,17 +299,27 @@ pub fn render_narayani_receipt_pdf(
     data: &ReceiptRenderData,
     logo_jpeg: Option<(&[u8], u32, u32)>,
 ) -> Result<Vec<u8>, String> {
-    let (bytes, _) = render_narayani_receipt_pdf_inner(data, logo_jpeg)?;
+    let (bytes, _) = render_narayani_receipt_pdf_inner(data, logo_jpeg, None)?;
+    Ok(bytes)
+}
+
+pub(crate) fn render_narayani_receipt_pdf_with_cached_xobject(
+    data: &ReceiptRenderData,
+    logo_jpeg: Option<(&[u8], u32, u32)>,
+    cached_logo_xobject: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let (bytes, _) = render_narayani_receipt_pdf_inner(data, logo_jpeg, cached_logo_xobject)?;
     Ok(bytes)
 }
 
 fn render_narayani_receipt_pdf_inner(
     data: &ReceiptRenderData,
     logo_jpeg: Option<(&[u8], u32, u32)>,
+    cached_logo_xobject: Option<&[u8]>,
 ) -> Result<(Vec<u8>, PdfLayoutMetrics), String> {
     // Render body content (header -> remarks box) first so we can dynamically expand
     // page height whenever many rows would collide with the footer signatures.
-    let mut body_stream = String::with_capacity(16 * 1024);
+    let mut body_stream: Vec<u8> = Vec::with_capacity(16 * 1024);
 
     // ================= HEADER (top 419.528 -> 334.251) =================
     if let Some(ref reg) = data.registration_number {
@@ -284,14 +345,15 @@ fn render_narayani_receipt_pdf_inner(
         let logo_x = 47.219048 + (max_dim - draw_w) / 2.0;
         let box_bottom = 345.527559;
         let logo_y = box_bottom + (max_dim - draw_h) / 2.0;
-        let _ = writeln!(
-            body_stream,
-            "q\n1 0 0 1 {} {} cm\n{} 0 0 {} 0 0 cm\n/Im1 Do\nQ",
-            pt(logo_x),
-            pt(logo_y),
-            pt(draw_w),
-            pt(draw_h)
-        );
+        body_stream.extend_from_slice(b"q\n1 0 0 1 ");
+        write_pt(&mut body_stream, logo_x);
+        body_stream.push(b' ');
+        write_pt(&mut body_stream, logo_y);
+        body_stream.extend_from_slice(b" cm\n");
+        write_pt(&mut body_stream, draw_w);
+        body_stream.extend_from_slice(b" 0 0 ");
+        write_pt(&mut body_stream, draw_h);
+        body_stream.extend_from_slice(b" 0 0 cm\n/Im1 Do\nQ\n");
     }
 
     // Top-right contact numbers box (x = 495.20)
@@ -1008,11 +1070,11 @@ fn render_narayani_receipt_pdf_inner(
     let page_height = PAGE_HEIGHT + extra_h;
     let sig_line_y = MIN_SIG_LINE_Y;
 
-    let mut stream = String::with_capacity(body_stream.len() + 2048);
+    let mut stream: Vec<u8> = Vec::with_capacity(body_stream.len() + 2048);
 
     // 1. Optional VOID watermark behind foreground content (with /GS_VOID 0.55 alpha)
     if data.is_voided {
-        stream.push_str("q\n/GS_VOID gs\n");
+        stream.extend_from_slice(b"q\n/GS_VOID gs\n");
         draw_mixed_text(
             &mut stream,
             "रद्द",
@@ -1023,16 +1085,18 @@ fn render_narayani_receipt_pdf_inner(
             TextAlign::Center,
             (0.68, 0.68, 0.68),
         );
-        stream.push_str("Q\n");
+        stream.extend_from_slice(b"Q\n");
     }
 
     // 2. Body shifted up by `extra_h` only when page height expanded
     if extra_h > 0.0 {
-        let _ = writeln!(stream, "q\n1 0 0 1 0 {} cm", pt(extra_h));
-        stream.push_str(&body_stream);
-        stream.push_str("Q\n");
+        stream.extend_from_slice(b"q\n1 0 0 1 0 ");
+        write_pt(&mut stream, extra_h);
+        stream.extend_from_slice(b" cm\n");
+        stream.extend_from_slice(&body_stream);
+        stream.extend_from_slice(b"Q\n");
     } else {
-        stream.push_str(&body_stream);
+        stream.extend_from_slice(&body_stream);
     }
 
     // 3. Footer & Signatures anchored cleanly at the bottom of the page
@@ -1091,7 +1155,7 @@ fn render_narayani_receipt_pdf_inner(
         INK_MUTED,
     );
 
-    let bytes = assemble_pdf_document(stream.as_bytes(), logo_jpeg, page_height)?;
+    let bytes = assemble_pdf_document(&stream, logo_jpeg, cached_logo_xobject, page_height)?;
     Ok((
         bytes,
         PdfLayoutMetrics {
@@ -1104,9 +1168,12 @@ fn render_narayani_receipt_pdf_inner(
 }
 
 struct StaticPdfFontAssets {
-    tounicode_cmap: Vec<u8>,
-    compressed_font: Vec<u8>,
-    widths_str: String,
+    compressed_font_len: usize,
+    cid_dict_bytes: Vec<u8>,
+    desc_dict_logo_bytes: Vec<u8>,
+    desc_dict_no_logo_bytes: Vec<u8>,
+    obj9_body: Vec<u8>,
+    obj_font_body: Vec<u8>,
 }
 
 impl StaticPdfFontAssets {
@@ -1118,15 +1185,68 @@ impl StaticPdfFontAssets {
                 let ttf = ParsedTtfFont::shared();
                 let tounicode_cmap = compress_zlib(&ttf.build_tounicode_cmap())?;
                 let compressed_font = compress_zlib(FONTASY_TTF_BYTES)?;
-                let mut widths_str = String::from("[ 0 [ ");
+                let mut ibuf = itoa::Buffer::new();
+
+                let mut cid_dict_bytes = Vec::with_capacity(ttf.widths_1000.len() * 8 + 256);
+                cid_dict_bytes.extend_from_slice(
+                    b"<< /Type /Font /Subtype /CIDFontType2 /CIDToGIDMap /Identity /BaseFont /FONTASYHIMALITTNORMAL /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 8 0 R /W [ 0 [ ",
+                );
                 for w in &ttf.widths_1000 {
-                    let _ = write!(widths_str, "{} ", pt(*w));
+                    write_pt(&mut cid_dict_bytes, *w);
+                    cid_dict_bytes.push(b' ');
                 }
-                widths_str.push_str("] ]");
+                cid_dict_bytes.extend_from_slice(b"] ] >>");
+
+                let scale = 1000.0 / (ttf.units_per_em.max(1) as f64);
+                let build_desc_dict = |font_file_obj_num: usize| -> Vec<u8> {
+                    let mut d = Vec::with_capacity(320);
+                    d.extend_from_slice(b"<< /Type /FontDescriptor /FontName /FONTASYHIMALITTNORMAL /Flags 4 /FontBBox [");
+                    write_pt(&mut d, (ttf.bbox[0] as f64) * scale);
+                    d.push(b' ');
+                    write_pt(&mut d, (ttf.bbox[1] as f64) * scale);
+                    d.push(b' ');
+                    write_pt(&mut d, (ttf.bbox[2] as f64) * scale);
+                    d.push(b' ');
+                    write_pt(&mut d, (ttf.bbox[3] as f64) * scale);
+                    d.extend_from_slice(b"] /ItalicAngle 0 /Ascent ");
+                    write_pt(&mut d, (ttf.ascent as f64) * scale);
+                    d.extend_from_slice(b" /Descent ");
+                    write_pt(&mut d, (ttf.descent as f64) * scale);
+                    d.extend_from_slice(b" /CapHeight ");
+                    write_pt(&mut d, (ttf.ascent as f64) * scale);
+                    d.extend_from_slice(b" /XHeight 0 /StemV 0 /FontFile2 ");
+                    let mut b = itoa::Buffer::new();
+                    d.extend_from_slice(b.format(font_file_obj_num).as_bytes());
+                    d.extend_from_slice(b" 0 R >>");
+                    d
+                };
+                let desc_dict_logo_bytes = build_desc_dict(12);
+                let desc_dict_no_logo_bytes = build_desc_dict(11);
+
+                let mut obj9_body = Vec::with_capacity(tounicode_cmap.len() + 96);
+                obj9_body.extend_from_slice(b"<< /Filter /FlateDecode /Length ");
+                obj9_body.extend_from_slice(ibuf.format(tounicode_cmap.len()).as_bytes());
+                obj9_body.extend_from_slice(b" >>\nstream\n");
+                obj9_body.extend_from_slice(&tounicode_cmap);
+                obj9_body.extend_from_slice(b"\nendstream");
+
+                let compressed_font_len = compressed_font.len();
+                let mut obj_font_body = Vec::with_capacity(compressed_font_len + 128);
+                obj_font_body.extend_from_slice(b"<< /Filter /FlateDecode /Length ");
+                obj_font_body.extend_from_slice(ibuf.format(compressed_font_len).as_bytes());
+                obj_font_body.extend_from_slice(b" /Length1 ");
+                obj_font_body.extend_from_slice(ibuf.format(FONTASY_TTF_BYTES.len()).as_bytes());
+                obj_font_body.extend_from_slice(b" >>\nstream\n");
+                obj_font_body.extend_from_slice(&compressed_font);
+                obj_font_body.extend_from_slice(b"\nendstream");
+
                 Ok(StaticPdfFontAssets {
-                    tounicode_cmap,
-                    compressed_font,
-                    widths_str,
+                    compressed_font_len,
+                    cid_dict_bytes,
+                    desc_dict_logo_bytes,
+                    desc_dict_no_logo_bytes,
+                    obj9_body,
+                    obj_font_body,
                 })
             })
             .as_ref()
@@ -1134,35 +1254,43 @@ impl StaticPdfFontAssets {
     }
 }
 
+#[inline]
+fn push_pdf_obj(pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, num: usize, body: &[u8]) {
+    offsets.push(pdf.len());
+    let mut ibuf = itoa::Buffer::new();
+    pdf.extend_from_slice(ibuf.format(num).as_bytes());
+    pdf.extend_from_slice(b" 0 obj\n");
+    pdf.extend_from_slice(body);
+    pdf.extend_from_slice(b"\nendobj\n");
+}
+
 fn assemble_pdf_document(
     content_stream: &[u8],
     logo_jpeg: Option<(&[u8], u32, u32)>,
+    cached_logo_xobject: Option<&[u8]>,
     page_height: f64,
 ) -> Result<Vec<u8>, String> {
-    let ttf = ParsedTtfFont::shared();
     let assets = StaticPdfFontAssets::shared()?;
     let compressed_content = compress_zlib(content_stream)?;
-    let tounicode_cmap = &assets.tounicode_cmap;
-    let compressed_font = &assets.compressed_font;
-    let widths_str = &assets.widths_str;
+    let mut ibuf = itoa::Buffer::new();
 
-    let has_logo = logo_jpeg.is_some();
+    let has_logo = cached_logo_xobject.is_some() || logo_jpeg.is_some();
     let font_file_obj_num = if has_logo { 12 } else { 11 };
+    let logo_extra = cached_logo_xobject
+        .map(|b| b.len())
+        .or_else(|| logo_jpeg.map(|(j, _, _)| j.len() + 160))
+        .unwrap_or(0);
 
-    let mut pdf: Vec<u8> = Vec::with_capacity(compressed_font.len() + 64 * 1024);
+    let mut pdf: Vec<u8> = Vec::with_capacity(
+        assets.compressed_font_len + compressed_content.len() + logo_extra + 16 * 1024,
+    );
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
-    let mut offsets: Vec<usize> = vec![0]; // 1-based later
-
-    let push_obj = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, num: usize, body: &[u8]| {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
-        pdf.extend_from_slice(body);
-        pdf.extend_from_slice(b"\nendobj\n");
-    };
+    let mut offsets: Vec<usize> = Vec::with_capacity(14);
+    offsets.push(0); // 1-based later
 
     // 1: Catalog
-    push_obj(
+    push_pdf_obj(
         &mut pdf,
         &mut offsets,
         1,
@@ -1170,7 +1298,7 @@ fn assemble_pdf_document(
     );
 
     // 2: Pages
-    push_obj(
+    push_pdf_obj(
         &mut pdf,
         &mut offsets,
         2,
@@ -1178,20 +1306,21 @@ fn assemble_pdf_document(
     );
 
     // 3: Page
-    let xobject_dict = if has_logo {
-        " /XObject << /Im1 11 0 R >>"
-    } else {
-        ""
-    };
-    let page_dict = format!(
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R >>{xobject_dict} /ExtGState << /GS_VOID << /Type /ExtGState /ca 0.55 >> >> >> /Contents 10 0 R >>",
-        pt(PAGE_WIDTH),
-        pt(page_height)
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ");
+    write_pt(&mut pdf, PAGE_WIDTH);
+    pdf.push(b' ');
+    write_pt(&mut pdf, page_height);
+    pdf.extend_from_slice(b"] /Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R >>");
+    if has_logo {
+        pdf.extend_from_slice(b" /XObject << /Im1 11 0 R >>");
+    }
+    pdf.extend_from_slice(
+        b" /ExtGState << /GS_VOID << /Type /ExtGState /ca 0.55 >> >> >> /Contents 10 0 R >>\nendobj\n",
     );
-    push_obj(&mut pdf, &mut offsets, 3, page_dict.as_bytes());
 
     // 4: Helvetica
-    push_obj(
+    push_pdf_obj(
         &mut pdf,
         &mut offsets,
         4,
@@ -1199,7 +1328,7 @@ fn assemble_pdf_document(
     );
 
     // 5: Helvetica-Bold
-    push_obj(
+    push_pdf_obj(
         &mut pdf,
         &mut offsets,
         5,
@@ -1207,7 +1336,7 @@ fn assemble_pdf_document(
     );
 
     // 6: Fontasy Type0
-    push_obj(
+    push_pdf_obj(
         &mut pdf,
         &mut offsets,
         6,
@@ -1215,82 +1344,58 @@ fn assemble_pdf_document(
     );
 
     // 7: CIDFontType2
-    let cid_dict = format!(
-        "<< /Type /Font /Subtype /CIDFontType2 /CIDToGIDMap /Identity /BaseFont /FONTASYHIMALITTNORMAL /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 8 0 R /W {widths_str} >>"
-    );
-    push_obj(&mut pdf, &mut offsets, 7, cid_dict.as_bytes());
+    push_pdf_obj(&mut pdf, &mut offsets, 7, &assets.cid_dict_bytes);
 
     // 8: FontDescriptor
-    let scale = 1000.0 / (ttf.units_per_em.max(1) as f64);
-    let desc_dict = format!(
-        "<< /Type /FontDescriptor /FontName /FONTASYHIMALITTNORMAL /Flags 4 /FontBBox [{} {} {} {}] /ItalicAngle 0 /Ascent {} /Descent {} /CapHeight {} /XHeight 0 /StemV 0 /FontFile2 {font_file_obj_num} 0 R >>",
-        pt((ttf.bbox[0] as f64) * scale),
-        pt((ttf.bbox[1] as f64) * scale),
-        pt((ttf.bbox[2] as f64) * scale),
-        pt((ttf.bbox[3] as f64) * scale),
-        pt((ttf.ascent as f64) * scale),
-        pt((ttf.descent as f64) * scale),
-        pt((ttf.ascent as f64) * scale),
-    );
-    push_obj(&mut pdf, &mut offsets, 8, desc_dict.as_bytes());
+    let desc_bytes = if has_logo {
+        &assets.desc_dict_logo_bytes
+    } else {
+        &assets.desc_dict_no_logo_bytes
+    };
+    push_pdf_obj(&mut pdf, &mut offsets, 8, desc_bytes);
 
     // 9: ToUnicode CMap stream
-    let mut obj9 = format!(
-        "<< /Filter /FlateDecode /Length {} >>\nstream\n",
-        tounicode_cmap.len()
-    )
-    .into_bytes();
-    obj9.extend_from_slice(&tounicode_cmap);
-    obj9.extend_from_slice(b"\nendstream");
-    push_obj(&mut pdf, &mut offsets, 9, &obj9);
+    push_pdf_obj(&mut pdf, &mut offsets, 9, &assets.obj9_body);
 
     // 10: Content stream
-    let mut obj10 = format!(
-        "<< /Filter /FlateDecode /Length {} >>\nstream\n",
-        compressed_content.len()
-    )
-    .into_bytes();
-    obj10.extend_from_slice(&compressed_content);
-    obj10.extend_from_slice(b"\nendstream");
-    push_obj(&mut pdf, &mut offsets, 10, &obj10);
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(b"10 0 obj\n<< /Filter /FlateDecode /Length ");
+    pdf.extend_from_slice(ibuf.format(compressed_content.len()).as_bytes());
+    pdf.extend_from_slice(b" >>\nstream\n");
+    pdf.extend_from_slice(&compressed_content);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
     // 11: Logo Image (optional)
-    if let Some((jpeg, w, h)) = logo_jpeg {
-        let mut obj11 = format!(
-            "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
-            jpeg.len()
-        )
-        .into_bytes();
-        obj11.extend_from_slice(jpeg);
-        obj11.extend_from_slice(b"\nendstream");
-        push_obj(&mut pdf, &mut offsets, 11, &obj11);
+    if let Some(xobj_body) = cached_logo_xobject {
+        push_pdf_obj(&mut pdf, &mut offsets, 11, xobj_body);
+    } else if let Some((jpeg, w, h)) = logo_jpeg {
+        let xobj_body = build_logo_xobject_body(jpeg, w, h);
+        push_pdf_obj(&mut pdf, &mut offsets, 11, &xobj_body);
     }
 
     // 12 (or 11): FontFile2 stream
-    let mut obj_font = format!(
-        "<< /Filter /FlateDecode /Length {} /Length1 {} >>\nstream\n",
-        compressed_font.len(),
-        FONTASY_TTF_BYTES.len()
-    )
-    .into_bytes();
-    obj_font.extend_from_slice(&compressed_font);
-    obj_font.extend_from_slice(b"\nendstream");
-    push_obj(&mut pdf, &mut offsets, font_file_obj_num, &obj_font);
+    push_pdf_obj(&mut pdf, &mut offsets, font_file_obj_num, &assets.obj_font_body);
 
     // Cross-reference table
     let xref_offset = pdf.len();
     let total_objs = offsets.len();
-    pdf.extend_from_slice(format!("xref\n0 {total_objs}\n").as_bytes());
-    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    pdf.extend_from_slice(b"xref\n0 ");
+    pdf.extend_from_slice(ibuf.format(total_objs).as_bytes());
+    pdf.extend_from_slice(b"\n0000000000 65535 f \n");
     for &off in &offsets[1..] {
-        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        let mut entry = *b"0000000000 00000 n \n";
+        let mut n = off;
+        for pos in (0..10).rev() {
+            entry[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        pdf.extend_from_slice(&entry);
     }
-    pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
-        )
-        .as_bytes(),
-    );
+    pdf.extend_from_slice(b"trailer\n<< /Size ");
+    pdf.extend_from_slice(ibuf.format(total_objs).as_bytes());
+    pdf.extend_from_slice(b" /Root 1 0 R >>\nstartxref\n");
+    pdf.extend_from_slice(ibuf.format(xref_offset).as_bytes());
+    pdf.extend_from_slice(b"\n%%EOF\n");
 
     Ok(pdf)
 }
@@ -1299,6 +1404,7 @@ fn assemble_pdf_document(
 mod tests {
     use super::*;
     use crate::branch_registry::BranchReceiptTemplate;
+    use crate::helvetica_metrics::encode_winansi_hex;
     use crate::PdfRenderJob;
     use flate2::read::ZlibDecoder;
     use std::io::Read;
@@ -1364,7 +1470,7 @@ mod tests {
             &branding,
         );
         let (bytes, metrics) =
-            render_narayani_receipt_pdf_inner(&data, None).expect("render PDF with VAT");
+            render_narayani_receipt_pdf_inner(&data, None, None).expect("render PDF with VAT");
         assert!((metrics.page_height - PAGE_HEIGHT).abs() < 1e-6);
         assert_eq!(metrics.extra_h, 0.0);
         assert!(metrics.rem_box_bottom >= metrics.sig_line_y + 20.0 - 1e-4);
@@ -1421,7 +1527,7 @@ mod tests {
                 &branding,
             );
             let (bytes, metrics) =
-                render_narayani_receipt_pdf_inner(&data, None).expect("render tall PDF");
+                render_narayani_receipt_pdf_inner(&data, None, None).expect("render tall PDF");
             assert!(
                 metrics.page_height > PAGE_HEIGHT,
                 "expected expanded page height for {row_count} rows, got {}",
@@ -1458,5 +1564,15 @@ mod tests {
             );
             assert!(stream.contains("103.0895"));
         }
+    }
+
+    #[test]
+    fn test_write_pt_matches_fixed_point_formatting() {
+        assert_eq!(pt(0.0), "0");
+        assert_eq!(pt(-0.0), "0");
+        assert_eq!(pt(1.0), "1");
+        assert_eq!(pt(595.276), "595.276");
+        assert_eq!(pt(16.914286), "16.914286");
+        assert_eq!(pt(-12.340000), "-12.34");
     }
 }

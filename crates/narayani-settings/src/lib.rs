@@ -1,17 +1,17 @@
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Utc};
 use narayani_core::{
-    extract_bill_vehicle, extract_string_or_int, is_bill_ignored, normalize_vehicle_number,
+    extract_bill_vehicle, extract_string_or_int, is_bill_ignored, normalize_vehicle_number_cow,
     DatabaseResource, SettingSmsTemplate,
 };
 use narayani_date::{
-    ad_date_str_to_bs_ymd, extract_bill_inferred_fiscal_year,
-    extract_bill_period_start_fiscal_year, format_bs_fiscal_year_full, parse_fiscal_year_start,
+    ad_to_bs_ymd, extract_bill_inferred_fiscal_year, extract_bill_period_start_fiscal_year,
+    format_bs_fiscal_year_full, format_ymd_into, parse_fiscal_year_start,
     parse_naive_date_converting_bs_to_ad, DEFAULT_FISCAL_YEAR_START,
 };
+use rustc_hash::FxHashSet;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
 
 fn default_true() -> bool {
     true
@@ -588,6 +588,7 @@ impl AppSettings {
     }
 }
 
+#[inline]
 pub fn is_structured_setting_object(inner: &Value) -> bool {
     let Some(map) = inner.as_object() else {
         return false;
@@ -813,6 +814,7 @@ pub struct VatCalculationResult {
     pub vat_billing_entity_ids: Vec<String>,
 }
 
+#[inline]
 fn round2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
 }
@@ -832,16 +834,17 @@ pub fn calculate_vat(vat: &VatSettings, items: &[Value], discount: f64) -> VatCa
             .unwrap_or(0.0);
         subtotal += amount;
 
-        let entity_id = extract_string_or_int(
-            item.get("billingEntityId")
-                .or_else(|| item.get("billing_entity_id")),
-        );
         if vat.enabled {
+            let entity_id = extract_string_or_int(
+                item.get("billingEntityId")
+                    .or_else(|| item.get("billing_entity_id")),
+            );
             if let Some(ref eid) = entity_id {
+                let eid_t = eid.trim();
                 if vat
                     .billing_entity_ids
                     .iter()
-                    .any(|allowed| allowed.trim() == eid.trim())
+                    .any(|allowed| allowed.trim() == eid_t)
                 {
                     taxable_subtotal += amount;
                 }
@@ -880,6 +883,7 @@ pub fn calculate_vat(vat: &VatSettings, items: &[Value], discount: f64) -> VatCa
 // Shared Vehicle / Date / Bill Matching Helpers
 // =========================================================================
 
+#[inline]
 fn fiscal_years_canonically_match(a: &str, b: &str) -> bool {
     let ta = a.trim();
     let tb = b.trim();
@@ -892,6 +896,7 @@ fn fiscal_years_canonically_match(a: &str, b: &str) -> bool {
     }
 }
 
+#[inline]
 pub fn bill_matches_vehicle(
     inner: &Value,
     target_id: Option<&str>,
@@ -905,9 +910,9 @@ pub fn bill_matches_vehicle(
     }
     if let (Some(tnorm), Some(bnum)) = (
         target_norm_num,
-        v_num.and_then(normalize_vehicle_number),
+        v_num.and_then(normalize_vehicle_number_cow),
     ) {
-        if bnum == tnorm {
+        if bnum.as_ref() == tnorm {
             return true;
         }
     }
@@ -933,11 +938,12 @@ fn resolve_fee_head_id_for_billing_rule(
     billing_rules: &[&DatabaseResource],
 ) -> Option<String> {
     let target = rule_id.trim();
+    let target_i32 = target.parse::<i32>().ok();
     for rule in billing_rules {
         let Some(inner) = rule.inner_content.as_ref() else {
             continue;
         };
-        let id_matches = rule.id.map(|id| id.to_string()).as_deref() == Some(target)
+        let id_matches = (target_i32.is_some() && rule.id == target_i32)
             || extract_string_or_int(inner.get("id")).as_deref() == Some(target);
         if id_matches {
             if let Some(fid) = extract_string_or_int(
@@ -1021,7 +1027,33 @@ pub fn evaluate_vehicle_arrears(
     billing_rules: &[&DatabaseResource],
     current_date_ad: NaiveDate,
 ) -> ArrearsEvaluationResult {
-    let target_norm = vehicle_number.and_then(normalize_vehicle_number);
+    if !arrears.monthly_paid.enabled && !arrears.paid_expired.enabled {
+        return ArrearsEvaluationResult {
+            has_arrears: false,
+            monthly_paid: MonthlyPaidArrearsResult {
+                enabled: false,
+                fiscal_year: arrears.monthly_paid.fiscal_year.clone(),
+                billing_rule_id: arrears.monthly_paid.billing_rule_id.clone(),
+                paid_months: 0,
+                remaining_months: 0,
+                is_paid_in_fiscal_year: false,
+                is_fully_paid_12_months: true,
+                has_arrears: false,
+                matching_bill_ids: Vec::new(),
+            },
+            paid_expired: PaidExpiredArrearsResult {
+                enabled: false,
+                billing_rule_id: arrears.paid_expired.billing_rule_id.clone(),
+                has_paid_history: false,
+                latest_period_end: None,
+                is_expired: false,
+                matching_bill_ids: Vec::new(),
+            },
+        };
+    }
+
+    let target_norm = vehicle_number.and_then(normalize_vehicle_number_cow);
+    let target_norm_ref = target_norm.as_deref();
     let vehicle_bills: Vec<&DatabaseResource> = bills
         .iter()
         .copied()
@@ -1030,7 +1062,7 @@ pub fn evaluate_vehicle_arrears(
                 .as_ref()
                 .is_some_and(|inner| {
                     !is_bill_ignored(inner)
-                        && bill_matches_vehicle(inner, vehicle_id, target_norm.as_deref())
+                        && bill_matches_vehicle(inner, vehicle_id, target_norm_ref)
                 })
         })
         .collect();
@@ -1141,7 +1173,6 @@ pub fn evaluate_vehicle_arrears(
             .clone()
             .or_else(|| rule_id.and_then(|rid| resolve_fee_head_id_for_billing_rule(rid, billing_rules)));
         let mut latest_date: Option<NaiveDate> = None;
-        let mut latest_raw: Option<String> = None;
         let mut matching_bill_ids = Vec::new();
 
         for bill in &vehicle_bills {
@@ -1190,7 +1221,6 @@ pub fn evaluate_vehicle_arrears(
                     if let Some(parsed) = parse_naive_date_converting_bs_to_ad(raw) {
                         if latest_date.is_none_or(|prev| parsed > prev) {
                             latest_date = Some(parsed);
-                            latest_raw = Some(parsed.format("%Y-%m-%d").to_string());
                         }
                         break;
                     }
@@ -1198,6 +1228,11 @@ pub fn evaluate_vehicle_arrears(
             }
         }
 
+        let latest_raw = latest_date.map(|d| {
+            let mut s = String::with_capacity(10);
+            format_ymd_into(d.year(), d.month(), d.day(), &mut s);
+            s
+        });
         let has_paid_history = !matching_bill_ids.is_empty();
         let is_expired = has_paid_history && latest_date.is_some_and(|d| d < current_date_ad);
 
@@ -1320,6 +1355,7 @@ fn resolve_fee_head_name_by_id(
     billing_rules: &[&DatabaseResource],
 ) -> Option<String> {
     let target = fee_head_id.trim();
+    let target_i32 = target.parse::<i32>().ok();
     for rule in billing_rules {
         let Some(inner) = rule.inner_content.as_ref() else {
             continue;
@@ -1328,7 +1364,8 @@ fn resolve_fee_head_name_by_id(
             .get("resourceType")
             .and_then(Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("FEE_HEAD"))
-            && rule.id.map(|id| id.to_string()).as_deref() == Some(target)
+            && target_i32.is_some()
+            && rule.id == target_i32
         {
             if let Some(name) = inner.get("name").and_then(Value::as_str) {
                 return Some(name.to_string());
@@ -1361,7 +1398,7 @@ pub fn evaluate_linked_fee_rules(
         };
     }
 
-    let mut req_set: HashSet<String> = HashSet::new();
+    let mut req_set: FxHashSet<String> = FxHashSet::default();
     for raw in requested_fee_head_ids {
         let t = raw.trim();
         if t.is_empty() {
@@ -1372,7 +1409,7 @@ pub fn evaluate_linked_fee_rules(
             req_set.insert(resolved_fid);
         }
     }
-    let req_set: HashSet<&str> = req_set.iter().map(String::as_str).collect();
+    let req_set: FxHashSet<&str> = req_set.iter().map(String::as_str).collect();
     let mut missing_linked_fee_heads = Vec::new();
     let mut satisfied_linked_fee_heads = Vec::new();
     let mut skipped_already_paid_fee_heads = Vec::new();
@@ -1513,6 +1550,30 @@ fn extract_bill_receipt_timestamp(bill: &DatabaseResource) -> Option<DateTime<Ut
     None
 }
 
+#[cold]
+#[inline(never)]
+fn expired_cancellation_reason(hours: u64, elapsed_secs: i64) -> String {
+    format!(
+        "Receipt cancellation window of {} hours has expired ({:.2}h elapsed)",
+        hours,
+        elapsed_secs as f64 / 3600.0
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn missing_timestamp_cancellation_check(window_hours: u64) -> ReceiptCancellationCheck {
+    ReceiptCancellationCheck {
+        enabled: true,
+        allowed: false,
+        window_hours,
+        elapsed_hours: None,
+        remaining_seconds: Some(0),
+        receipt_timestamp: None,
+        reason: "Receipt timestamp missing; cannot verify cancellation window".to_string(),
+    }
+}
+
 pub fn check_receipt_cancellation(
     cfg: &ReceiptCancellationSettings,
     bill: &DatabaseResource,
@@ -1536,15 +1597,7 @@ pub fn check_receipt_cancellation(
     }
 
     let Some(ts) = receipt_ts else {
-        return ReceiptCancellationCheck {
-            enabled: true,
-            allowed: false,
-            window_hours: cfg.hours,
-            elapsed_hours: None,
-            remaining_seconds: Some(0),
-            receipt_timestamp: None,
-            reason: "Receipt timestamp missing; cannot verify cancellation window".to_string(),
-        };
+        return missing_timestamp_cancellation_check(cfg.hours);
     };
 
     let elapsed = now.signed_duration_since(ts);
@@ -1571,11 +1624,7 @@ pub fn check_receipt_cancellation(
             elapsed_hours: Some(elapsed_hours),
             remaining_seconds: Some(0),
             receipt_timestamp: receipt_ts_str,
-            reason: format!(
-                "Receipt cancellation window of {} hours has expired ({:.2}h elapsed)",
-                cfg.hours,
-                elapsed_secs as f64 / 3600.0
-            ),
+            reason: expired_cancellation_reason(cfg.hours, elapsed_secs),
         }
     }
 }
@@ -1616,8 +1665,9 @@ pub fn evaluate_insurance_eligibility(
         };
     }
 
-    let target_norm = vehicle_number.and_then(normalize_vehicle_number);
-    let mut paid_set: HashSet<String> = HashSet::new();
+    let target_norm = vehicle_number.and_then(normalize_vehicle_number_cow);
+    let target_norm_ref = target_norm.as_deref();
+    let mut paid_set: FxHashSet<String> = FxHashSet::default();
 
     for bill in bills {
         let Some(inner) = bill.inner_content.as_ref() else {
@@ -1626,7 +1676,7 @@ pub fn evaluate_insurance_eligibility(
         if is_bill_ignored(inner) {
             continue;
         }
-        if !bill_matches_vehicle(inner, vehicle_id, target_norm.as_deref()) {
+        if !bill_matches_vehicle(inner, vehicle_id, target_norm_ref) {
             continue;
         }
         if let Some(target_fy) = fiscal_year {
@@ -1702,9 +1752,10 @@ pub fn evaluate_insurance_eligibility(
 // Domain 6: Fiscal Year Selector & Billing Access
 // =========================================================================
 
+#[inline]
 pub fn current_bs_fiscal_year_start_year() -> i32 {
-    let today_str = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
-    if let Some((bs_year, bs_month, _)) = ad_date_str_to_bs_ymd(&today_str) {
+    let today = chrono::Local::now().date_naive();
+    if let Some((bs_year, bs_month, _)) = ad_to_bs_ymd(today) {
         let computed = if bs_month >= 4 { bs_year } else { bs_year - 1 };
         computed.max(DEFAULT_FISCAL_YEAR_START)
     } else {
@@ -1877,6 +1928,7 @@ where
     None
 }
 
+#[inline]
 pub fn format_bs_fiscal_year_short(start_year: i32) -> String {
     format!("{}/{:02}", start_year, (start_year + 1) % 100)
 }
@@ -1896,7 +1948,7 @@ pub fn generate_fiscal_year_selector(
     let start = current_bs_start_year - (selector.years_back as i32);
     let end = current_bs_start_year + (selector.years_forward as i32);
 
-    let archived_start_years: HashSet<i32> = selector
+    let archived_start_years: FxHashSet<i32> = selector
         .archived_years
         .iter()
         .filter_map(|y| parse_fiscal_year_start(y))

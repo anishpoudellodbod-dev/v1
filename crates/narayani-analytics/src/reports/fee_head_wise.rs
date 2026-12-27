@@ -2,16 +2,17 @@ use super::common::{
     build_resolved_fee_head_names, candidate_branch_lower, fee_head_matches_caller,
     is_receipt_cancelled_status, item_matches_fee_head, matches_payment_method_filter,
     matches_status_filter, paginate_slice, resolve_receipt_display_vehicle_number, round2,
-    DateBasis, DateRangeFilter, PaginationMeta,
+    scan_candidate_receipts, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
-use narayani_core::{normalize_key, DatabaseResource};
+use narayani_core::{normalize_key, normalize_key_cow, DatabaseResource};
 use narayani_date::{ad_date_str_to_bs_ymd, canonical_fiscal_year_short};
 use narayani_storage::{FeeHeadDef, ProjectedReceipt, ProjectedReceiptItem, ReportIndex};
 use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -111,7 +112,7 @@ pub fn compute_fee_head_wise_report_with_latest_plates(
 
 fn resolve_fee_head_item_key<'a>(
     item: &'a ProjectedReceiptItem,
-    known_by_norm_name: &'a HashMap<String, String>,
+    known_by_norm_name: &'a FxHashMap<String, String>,
 ) -> &'a str {
     if !item.fee_head_id.is_empty() {
         item.fee_head_id.as_str()
@@ -159,7 +160,7 @@ fn compute_fee_head_wise_core(
         .filter(|fh| fee_head_matches_caller(fh, caller))
         .collect();
 
-    let mut known_by_id: HashMap<&str, &FeeHeadDef> = HashMap::new();
+    let mut known_by_id: FxHashMap<&str, &FeeHeadDef> = FxHashMap::default();
     for &fh in &tenant_all_heads {
         if fh.id.is_empty() {
             continue;
@@ -187,7 +188,7 @@ fn compute_fee_head_wise_core(
         }
     }
 
-    let mut configured_map: HashMap<String, (FeeHeadColumnDto, &str)> = HashMap::new();
+    let mut configured_map: FxHashMap<String, (FeeHeadColumnDto, &str)> = FxHashMap::default();
     match target_fy_for_heads.as_deref() {
         Some(fy) => {
             if let Some(list) = index.fee_heads_by_fy.get(fy) {
@@ -257,7 +258,8 @@ fn compute_fee_head_wise_core(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    let mut known_by_norm_name: HashMap<String, String> = HashMap::new();
+    let mut known_by_norm_name: FxHashMap<String, String> =
+        FxHashMap::with_capacity_and_hasher(configured_fee_heads.len() + known_by_id.len(), Default::default());
     for fh in &configured_fee_heads {
         let nk = normalize_key(&fh.name);
         if !nk.is_empty() {
@@ -310,56 +312,58 @@ fn compute_fee_head_wise_core(
         .then_some(caller.tenant_sangh_branch.as_deref())
         .flatten();
     let cand_branch = candidate_branch_lower(caller, eff_branch.as_deref(), index);
-    let cand_ids =
-        index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), cand_branch, None, None);
-    let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
-        Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
-        None => Box::new(index.receipts.values()),
-    };
+    let scan = scan_candidate_receipts(
+        index,
+        candidate_tenant,
+        fy_canon.as_deref(),
+        cand_branch,
+        None,
+        None,
+    );
 
-    let mut matched: Vec<&ProjectedReceipt> = iter_receipts
-        .filter(|r| {
-            // Unconditionally exclude cancelled and audit-ignored bills from rows and totals
-            if is_receipt_cancelled_status(&r.status) || r.is_ignored {
-                return false;
+    let mut matched: Vec<&ProjectedReceipt> = Vec::with_capacity(scan.len_hint().min(4096));
+    for r in scan.into_iter() {
+        // Unconditionally exclude cancelled and audit-ignored bills from rows and totals
+        if is_receipt_cancelled_status(&r.status) || r.is_ignored {
+            continue;
+        }
+        if !matches_status_filter(r, query.status.as_deref(), true) {
+            continue;
+        }
+        if !matches_payment_method_filter(r, query.payment_method.as_deref()) {
+            continue;
+        }
+        if let Some(ref bt) = bill_type_filter {
+            if !r.billing_type.trim().eq_ignore_ascii_case(bt) {
+                continue;
             }
-            if !matches_status_filter(r, query.status.as_deref(), true) {
-                return false;
+        }
+        if let Some(ref fy) = fy_canon {
+            if r.fiscal_year_canonical != *fy {
+                continue;
             }
-            if !matches_payment_method_filter(r, query.payment_method.as_deref()) {
-                return false;
+        }
+        if !caller.matches_receipt(r, eff_branch.as_deref()) {
+            continue;
+        }
+        if let Some(ref um) = user_match {
+            if !um.matches(r) {
+                continue;
             }
-            if let Some(ref bt) = bill_type_filter {
-                if !r.billing_type.trim().eq_ignore_ascii_case(bt) {
-                    return false;
-                }
+        }
+        if let (Some(fh), Some(ref fhn)) = (fh_filter, &fh_filter_norm) {
+            if !r
+                .items
+                .iter()
+                .any(|i| item_matches_fee_head(i, fh, fhn, &resolved_names_by_id))
+            {
+                continue;
             }
-            if let Some(ref fy) = fy_canon {
-                if r.fiscal_year_canonical != *fy {
-                    return false;
-                }
-            }
-            if !caller.matches_receipt(r, eff_branch.as_deref()) {
-                return false;
-            }
-            if let Some(ref um) = user_match {
-                if !um.matches(r) {
-                    return false;
-                }
-            }
-            if let (Some(fh), Some(ref fhn)) = (fh_filter, &fh_filter_norm) {
-                if !r
-                    .items
-                    .iter()
-                    .any(|i| item_matches_fee_head(i, fh, fhn, &resolved_names_by_id))
-                {
-                    return false;
-                }
-            }
-            dr.matches_receipt(r, basis, false)
-        })
-        .map(|arc| arc.as_ref())
-        .collect();
+        }
+        if dr.matches_receipt(r, basis, false) {
+            matched.push(r);
+        }
+    }
 
     let has_explicit_dates = query
         .date_from
@@ -402,7 +406,7 @@ fn compute_fee_head_wise_core(
     });
 
     // Include any fee heads appearing in matched receipts not already in configured_fee_heads
-    let mut cfg_ids: HashMap<String, usize> = configured_fee_heads
+    let mut cfg_ids: FxHashMap<String, usize> = configured_fee_heads
         .iter()
         .enumerate()
         .map(|(i, c)| (c.id.clone(), i))
@@ -464,7 +468,7 @@ fn compute_fee_head_wise_core(
         .filter(|fh| {
             let matches_filter = match (&fh_filter, &fh_filter_norm) {
                 (Some(raw), Some(norm)) => {
-                    fh.id == *raw || normalize_key(&fh.name) == *norm
+                    fh.id == *raw || normalize_key_cow(&fh.name).as_ref() == norm.as_str()
                 }
                 _ => true,
             };
@@ -490,6 +494,8 @@ fn compute_fee_head_wise_core(
     };
 
     let mut rows: Vec<FeeHeadWiseRow> = Vec::with_capacity(page_slice.len());
+    let mut cat_cache: FxHashMap<&str, String> = FxHashMap::default();
+    let mut ibuf = itoa::Buffer::new();
     for &r in page_slice {
         let mut row_amounts: BTreeMap<String, f64> = BTreeMap::new();
         for item in &r.items {
@@ -510,10 +516,17 @@ fn compute_fee_head_wise_core(
         let net_excl_vat = round2((r.total_amount - r.vat_amount).max(0.0));
         let r_total = if r.is_paid { net_excl_vat } else { 0.0 };
         let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
-        let billing_category = index
-            .resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
+        let billing_category = cat_cache
+            .entry(r.vehicle_type.as_str())
+            .or_insert_with(|| {
+                index.resolve_category_for_tenant(
+                    caller.tenant_sangh_branch.as_deref(),
+                    &r.vehicle_type,
+                )
+            })
+            .clone();
         rows.push(FeeHeadWiseRow {
-            receipt_id: r.receipt_id.to_string(),
+            receipt_id: ibuf.format(r.receipt_id).to_string(),
             receipt_number: r.receipt_number.clone(),
             billing_date: r.billing_date_str.clone(),
             vehicle_number: r.vehicle_number.clone(),

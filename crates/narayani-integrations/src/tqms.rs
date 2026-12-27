@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use narayani_core::normalize_ascii_digits;
+use narayani_core::ascii_digits_cow;
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -220,7 +220,7 @@ impl TQMSClient {
     /// Creates an offline client that never performs startup network probes or reads env vars.
     pub fn offline() -> Self {
         Self {
-            http: Client::new(),
+            http: build_tqms_http_client(Duration::from_secs(10)),
             base_url: None,
             auth: Arc::new(RwLock::new(TokenState {
                 token: None,
@@ -289,7 +289,7 @@ impl TQMSClient {
     async fn get_json_segments_with_timeout(
         &self,
         segments: &[&str],
-        query: Option<&[(&str, String)]>,
+        query: Option<&[(&str, &str)]>,
         timeout: Option<Duration>,
     ) -> Result<Value> {
         let base_url = self.base_url()?;
@@ -297,7 +297,7 @@ impl TQMSClient {
         let mut token = self.ensure_token().await?;
 
         for attempt in 0..2u8 {
-            let mut req = self.http.get(url.clone()).bearer_auth(&token);
+            let mut req = self.http.get(url.as_str()).bearer_auth(&token);
             if let Some(q) = query {
                 req = req.query(q);
             }
@@ -330,9 +330,13 @@ impl TQMSClient {
     }
 
     pub async fn get_vehicle_details(&self, vehicle_number: &str) -> Result<Value> {
-        let normalized = normalize_ascii_digits(vehicle_number);
-        self.get_json_segments_with_timeout(&["api", "v1", "cts", "vehicle", &normalized], None, None)
-            .await
+        let normalized = ascii_digits_cow(vehicle_number);
+        self.get_json_segments_with_timeout(
+            &["api", "v1", "cts", "vehicle", normalized.as_ref()],
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn get_vehicle_details_with_timeout(
@@ -340,9 +344,9 @@ impl TQMSClient {
         vehicle_number: &str,
         timeout: Duration,
     ) -> Result<Value> {
-        let normalized = normalize_ascii_digits(vehicle_number);
+        let normalized = ascii_digits_cow(vehicle_number);
         self.get_json_segments_with_timeout(
-            &["api", "v1", "cts", "vehicle", &normalized],
+            &["api", "v1", "cts", "vehicle", normalized.as_ref()],
             None,
             Some(timeout),
         )
@@ -350,9 +354,9 @@ impl TQMSClient {
     }
 
     pub async fn get_vehicle_documents(&self, vehicle_number: &str) -> Result<Value> {
-        let normalized = normalize_ascii_digits(vehicle_number);
+        let normalized = ascii_digits_cow(vehicle_number);
         self.get_json_segments_with_timeout(
-            &["api", "v1", "cts", "vehicle", &normalized, "documents"],
+            &["api", "v1", "cts", "vehicle", normalized.as_ref(), "documents"],
             None,
             None,
         )
@@ -364,9 +368,9 @@ impl TQMSClient {
         vehicle_number: &str,
         timeout: Duration,
     ) -> Result<Value> {
-        let normalized = normalize_ascii_digits(vehicle_number);
+        let normalized = ascii_digits_cow(vehicle_number);
         self.get_json_segments_with_timeout(
-            &["api", "v1", "cts", "vehicle", &normalized, "documents"],
+            &["api", "v1", "cts", "vehicle", normalized.as_ref(), "documents"],
             None,
             Some(timeout),
         )
@@ -374,9 +378,9 @@ impl TQMSClient {
     }
 
     pub async fn validate_vehicles(&self, vehicle_number: &str) -> Result<Value> {
-        let normalized = normalize_ascii_digits(vehicle_number);
+        let normalized = ascii_digits_cow(vehicle_number);
         self.get_json_segments_with_timeout(
-            &["api", "v1", "cts", "vehicle", &normalized, "validate"],
+            &["api", "v1", "cts", "vehicle", normalized.as_ref(), "validate"],
             None,
             None,
         )
@@ -391,22 +395,24 @@ impl TQMSClient {
         let normalized_vehicle_number = params
             .vehicle_number
             .as_deref()
-            .map(normalize_ascii_digits)
-            .unwrap_or_default();
+            .map(ascii_digits_cow)
+            .unwrap_or(std::borrow::Cow::Borrowed(""));
+        let mut page_buf = itoa::Buffer::new();
+        let mut size_buf = itoa::Buffer::new();
+        let page_str = page_buf.format(params.page.unwrap_or(1));
+        let size_str = size_buf.format(params.page_size.unwrap_or(20));
+        let owner_str = params.owner_name.as_deref().unwrap_or("");
+        let branch_str = params.sangh_branch.as_deref().unwrap_or("");
+        let status_str = params.status.as_ref().map_or("", Status::as_str);
+
         // Properly URL-encodes parameters (spaces, Nepali script, symbols, etc.)
         let query = [
-            ("page", params.page.unwrap_or(1).to_string()),
-            ("pageSize", params.page_size.unwrap_or(20).to_string()),
-            ("vehicleNumber", normalized_vehicle_number),
-            ("ownerName", params.owner_name.unwrap_or_default()),
-            ("sanghBranch", params.sangh_branch.unwrap_or_default()),
-            (
-                "status",
-                params
-                    .status
-                    .map(|s| s.as_str().to_owned())
-                    .unwrap_or_default(),
-            ),
+            ("page", page_str),
+            ("pageSize", size_str),
+            ("vehicleNumber", normalized_vehicle_number.as_ref()),
+            ("ownerName", owner_str),
+            ("sanghBranch", branch_str),
+            ("status", status_str),
         ];
 
         self.get_json_segments_with_timeout(

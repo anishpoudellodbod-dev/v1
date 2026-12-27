@@ -43,6 +43,14 @@ unicode-normalization = "0.1.26"
 rust_xlsxwriter = "0.105.0"
 csv = "1.4.0"
 flate2 = "1.1.11"
+rustc-hash = "2.1.4"
+itoa = "1.0.18"
+ryu = "1.0.23"
+parking_lot = "0.12.5"
+smallvec = "1.16.4"
+compact_str = "0.8.2"
+crossbeam-utils = "0.8.23"
+mimalloc = "0.1.52"
 narayani-core = { path = "crates/narayani-core" }
 narayani-plate = { path = "crates/narayani-plate" }
 narayani-date = { path = "crates/narayani-date" }
@@ -94,9 +102,36 @@ narayani-billing.workspace = true
 narayani-analytics.workspace = true
 narayani-file-upload.workspace = true
 narayani-pdf-pubsub.workspace = true
+rustc-hash.workspace = true
+itoa.workspace = true
+ryu.workspace = true
+parking_lot.workspace = true
+smallvec.workspace = true
+compact_str.workspace = true
+crossbeam-utils.workspace = true
+flate2.workspace = true
+libc = "0.2.191"
+mimalloc = { workspace = true, optional = true }
+dhat = { version = "0.3.3", optional = true }
+
+[features]
+default = []
+mimalloc-alloc = ["dep:mimalloc"]
+alloc-metrics = []
+dhat-heap = ["dep:dhat"]
 
 [dev-dependencies]
 libc = "0.2.191"
+criterion = "0.8.2"
+hdrhistogram = "7.6.0"
+dhat = "0.3.3"
+rustc-hash.workspace = true
+itoa.workspace = true
+ryu.workspace = true
+
+[[bench]]
+name = "hot_paths"
+harness = false
 
 [profile.dev]
 debug = "line-tables-only"
@@ -109,6 +144,11 @@ debug = 0
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1 
+codegen-units = 1
+
+[profile.release-fat]
+inherits = "release"
+lto = "fat"
+strip = "symbols"
 [build]
 rustflags = ["-C", "symbol-mangling-version=v0"]

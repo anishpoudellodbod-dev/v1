@@ -137,9 +137,15 @@ impl ToString for ResourceName {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn panic_unknown_resource_name(s: &str) -> ! {
+    panic!("Unknown resource name: {}", s)
+}
+
 impl From<&str> for ResourceName {
     fn from(s: &str) -> Self {
-        Self::from_str_case_insensitive(s).unwrap_or_else(|| panic!("Unknown resource name: {}", s))
+        Self::from_str_case_insensitive(s).unwrap_or_else(|| panic_unknown_resource_name(s))
     }
 }
 
@@ -220,27 +226,32 @@ pub fn extract_branch_name(inner: &serde_json::Value) -> Option<String> {
     extract_trimmed_non_empty_str(inner, &["name", "Name", "branchName", "BranchName"])
 }
 
+#[cold]
+#[inline(never)]
+fn branch_payload_err(msg: &'static str) -> Result<(), String> {
+    Err(msg.to_string())
+}
+
 /// Validates required fields on a `BranchResource.inner_content` payload for create/update:
 /// requires a non-empty `code` and a non-null, non-empty `billingEntityIds` array of valid IDs.
 pub fn validate_branch_resource_payload(inner: &serde_json::Value) -> Result<(), String> {
     if !inner.is_object() {
-        return Err("BranchResource inner_content must be a JSON object".to_string());
+        return branch_payload_err("BranchResource inner_content must be a JSON object");
     }
     if extract_branch_code(inner).is_none() {
-        return Err("BranchResource requires a non-empty 'code'".to_string());
+        return branch_payload_err("BranchResource requires a non-empty 'code'");
     }
     let entities_val = inner
         .get("billingEntityIds")
         .or_else(|| inner.get("billing_entity_ids"));
     let Some(arr) = entities_val.and_then(serde_json::Value::as_array) else {
-        return Err(
-            "BranchResource requires a non-null, non-empty 'billingEntityIds' array".to_string(),
+        return branch_payload_err(
+            "BranchResource requires a non-null, non-empty 'billingEntityIds' array",
         );
     };
     if arr.is_empty() {
-        return Err(
-            "BranchResource 'billingEntityIds' cannot be empty; at least one billing entity ID is required"
-                .to_string(),
+        return branch_payload_err(
+            "BranchResource 'billingEntityIds' cannot be empty; at least one billing entity ID is required",
         );
     }
     let all_valid = arr.iter().all(|v| match v {
@@ -249,9 +260,8 @@ pub fn validate_branch_resource_payload(inner: &serde_json::Value) -> Result<(),
         _ => false,
     });
     if !all_valid {
-        return Err(
-            "BranchResource 'billingEntityIds' must contain valid non-empty billing entity IDs"
-                .to_string(),
+        return branch_payload_err(
+            "BranchResource 'billingEntityIds' must contain valid non-empty billing entity IDs",
         );
     }
     Ok(())

@@ -1,15 +1,22 @@
-use crate::report_index::ReportIndex;
+use crate::report_index::{ReportIndex, StringInterner};
+use compact_str::CompactString;
+use narayani_auth::{
+    is_super_admin_role, normalize_tenant_id, resolve_effective_policy,
+    synthesize_safe_role_baseline, EffectivePermissionPolicy, RolePermissionResource,
+    UserPermissionOverrideResource, PLATFORM_SUPER_ADMIN_ROLE,
+};
 use narayani_core::{
-    extract_branch_code, extract_branch_name, extract_sangh_branch_from_resource,
-    extract_setting_sangh_code, extract_string_or_int, extract_user_sthaniya_branches,
-    normalize_ascii_digits, normalize_key, normalize_tenant_slug, normalize_vehicle_alnum_upper,
-    normalize_vehicle_number, normalize_vehicle_search, primary_sangh_branch, split_sangh_branches,
-    DatabaseResource, TenantContext, VehicleCategoryLookup,
+    ascii_digits_cow, extract_branch_code, extract_branch_name,
+    extract_sangh_branch_from_resource, extract_setting_sangh_code, extract_string_or_int,
+    extract_user_sthaniya_branches, normalize_ascii_digits, normalize_key, normalize_key_cow,
+    normalize_tenant_slug, normalize_vehicle_alnum_upper, normalize_vehicle_number_cow,
+    normalize_vehicle_search, primary_sangh_branch, split_sangh_branches, DatabaseResource,
+    ResourceName, TenantContext, VehicleCategoryLookup,
 };
 use narayani_date::{
     format_bs_fiscal_year_full, FiscalYearConfig, DEFAULT_FISCAL_YEAR_START,
 };
-use narayani_plate::canonical_normalized_key;
+use narayani_plate::canonical_normalized_key_stack;
 use narayani_settings::{
     build_tenant_settings_map, extract_active_fiscal_year_from_resources,
     format_bs_fiscal_year_short, is_structured_setting_object, AppSettings,
@@ -19,19 +26,95 @@ use narayani_vehicle_history::{
     VehicleHistoryCurrentTagsIndex, VehicleHistoryLatestNumberIndex, VehicleHistorySearchIndex,
     VehicleSearchExpansion,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+pub const TRACKED_RESOURCE_COUNT: usize = 17;
+
+#[inline]
+pub const fn resource_name_index(r: ResourceName) -> usize {
+    match r {
+        ResourceName::VehicleResource => 0,
+        ResourceName::UserResource => 1,
+        ResourceName::BillResource => 2,
+        ResourceName::MemberResource => 3,
+        ResourceName::ReportResource => 4,
+        ResourceName::SettingResource => 5,
+        ResourceName::PermissionResource => 6,
+        ResourceName::CacheResource => 7,
+        ResourceName::VehicleCategoryResource => 8,
+        ResourceName::BillingRuleResource => 9,
+        ResourceName::BillingEntityResource => 10,
+        ResourceName::BranchResource => 11,
+        ResourceName::ActionLogsResource => 12,
+        ResourceName::AuditTrailResource => 13,
+        ResourceName::VehicleHistoryResource => 14,
+        ResourceName::FileResource => 15,
+        ResourceName::ArchivedBillResource => 16,
+    }
+}
+
+/// Unified resource-version epoch bundled inside `DerivedReadIndexes` (`ArcSwap`) so readers
+/// observe consistent versions and derived indexes without torn reads.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResourceVersionEpoch {
+    pub global_version: u64,
+    pub user_version: u64,
+    pub member_number_assignments_version: u64,
+    pub versions: [u64; TRACKED_RESOURCE_COUNT],
+}
+
+impl ResourceVersionEpoch {
+    #[inline]
+    pub fn version(&self, r: ResourceName) -> u64 {
+        self.versions[resource_name_index(r)]
+    }
+
+    #[inline]
+    pub fn set_version(&mut self, r: ResourceName, ver: u64) {
+        self.versions[resource_name_index(r)] = ver;
+    }
+
+    #[inline]
+    pub fn resources_version_hash(&self, resources: &[ResourceName]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &r in resources {
+            let tag = r as u64;
+            h ^= tag;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            let ver = self.version(r);
+            for b in ver.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    pub fn resources_version_fingerprint(&self, resources: &[ResourceName]) -> String {
+        let mut out = String::with_capacity(resources.len().saturating_mul(4));
+        let mut buf = itoa::Buffer::new();
+        for (i, &r) in resources.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(buf.format(self.version(r)));
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct UserDirectory {
     pub users: Vec<Arc<DatabaseResource>>,
     pub raw_vec: Arc<Vec<DatabaseResource>>,
-    pub by_id: HashMap<i32, Arc<DatabaseResource>>,
-    pub by_email_lower: HashMap<String, Arc<DatabaseResource>>,
-    pub by_username_lower: HashMap<String, Arc<DatabaseResource>>,
-    pub by_tenant_slug: HashMap<String, Vec<Arc<DatabaseResource>>>,
+    pub by_id: FxHashMap<i32, Arc<DatabaseResource>>,
+    pub by_email_lower: FxHashMap<String, Arc<DatabaseResource>>,
+    pub by_username_lower: FxHashMap<String, Arc<DatabaseResource>>,
+    pub by_tenant_slug: FxHashMap<String, Vec<Arc<DatabaseResource>>>,
     pub user_version: u64,
 }
 
@@ -43,10 +126,10 @@ impl UserDirectory {
         let mut dir = Self {
             users: Vec::with_capacity(sorted.len()),
             raw_vec,
-            by_id: HashMap::with_capacity(sorted.len()),
-            by_email_lower: HashMap::with_capacity(sorted.len()),
-            by_username_lower: HashMap::with_capacity(sorted.len()),
-            by_tenant_slug: HashMap::new(),
+            by_id: FxHashMap::with_capacity_and_hasher(sorted.len(), Default::default()),
+            by_email_lower: FxHashMap::with_capacity_and_hasher(sorted.len(), Default::default()),
+            by_username_lower: FxHashMap::with_capacity_and_hasher(sorted.len(), Default::default()),
+            by_tenant_slug: FxHashMap::default(),
             user_version,
         };
         for u in sorted {
@@ -77,7 +160,7 @@ impl UserDirectory {
                 }
             }
             let (branches, _) = extract_user_sthaniya_branches(&arc);
-            let mut seen_slugs: HashSet<String> = HashSet::new();
+            let mut seen_slugs: FxHashSet<String> = FxHashSet::default();
             for b in branches {
                 let slug = normalize_tenant_slug(&b);
                 if !slug.is_empty() && seen_slugs.insert(slug.clone()) {
@@ -103,6 +186,7 @@ impl UserDirectory {
         dir
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.users.is_empty()
     }
@@ -113,10 +197,17 @@ impl UserDirectory {
                 return Some(u);
             }
         }
-        let sub_lower = sub.trim().to_ascii_lowercase();
-        if sub_lower.is_empty() {
+        let sub_trimmed = sub.trim();
+        if sub_trimmed.is_empty() {
             return None;
         }
+        if sub_trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            return self
+                .by_email_lower
+                .get(sub_trimmed)
+                .or_else(|| self.by_username_lower.get(sub_trimmed));
+        }
+        let sub_lower = sub_trimmed.to_ascii_lowercase();
         self.by_email_lower
             .get(&sub_lower)
             .or_else(|| self.by_username_lower.get(&sub_lower))
@@ -151,8 +242,8 @@ pub struct KnownBranchEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct KnownBranchesSet {
-    pub tenant_display_by_slug: HashMap<String, String>,
-    pub branches_by_slug: HashMap<String, Vec<KnownBranchEntry>>,
+    pub tenant_display_by_slug: FxHashMap<String, String>,
+    pub branches_by_slug: FxHashMap<String, Vec<KnownBranchEntry>>,
     pub ordered_tenants: Vec<String>,
 }
 
@@ -226,9 +317,9 @@ impl KnownBranchesSet {
 
 #[derive(Debug, Clone, Default)]
 pub struct TenantCodeRegistry {
-    pub sangh_code_by_tenant: HashMap<String, String>,
+    pub sangh_code_by_tenant: FxHashMap<String, String>,
     pub default_sangh_code: Option<String>,
-    pub branch_code_by_tenant_and_branch: HashMap<(String, String), String>,
+    pub branch_code_by_tenant_and_branch: FxHashMap<(String, String), String>,
 }
 
 impl TenantCodeRegistry {
@@ -282,31 +373,36 @@ impl TenantCodeRegistry {
 
 #[derive(Debug, Clone, Default)]
 pub struct ValidBillCachePlateIndex {
-    pub by_tenant: HashMap<String, HashMap<String, Vec<i32>>>,
-    pub global: HashMap<String, Vec<i32>>,
+    pub by_tenant: FxHashMap<String, FxHashMap<String, Vec<i32>>>,
+    pub global: FxHashMap<String, Vec<i32>>,
 }
 
 impl ValidBillCachePlateIndex {
     pub fn from_report_index(index: &ReportIndex) -> Self {
         let mut out = Self::default();
         for (&bill_id, proj) in &index.receipts {
-            if matches!(
-                proj.status.as_str(),
-                "DELETED" | "AMENDED" | "ROLLED_BACK" | "CANCELLED" | "CANCELED" | "VOID"
-            ) {
+            if proj.flags.is_cancelled()
+                || matches!(
+                    proj.status.as_str(),
+                    "DELETED" | "AMENDED" | "ROLLED_BACK" | "CANCELLED" | "CANCELED" | "VOID"
+                )
+            {
                 continue;
             }
-            let keys: Vec<String> = [
-                (!proj.vehicle_number_norm.is_empty()).then(|| proj.vehicle_number_norm.clone()),
-                (!proj.vehicle_id.is_empty()).then(|| proj.vehicle_id.to_ascii_lowercase()),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            if keys.is_empty() {
+            let mut keys: [Option<String>; 2] = [None, None];
+            let mut key_cnt = 0usize;
+            if !proj.vehicle_number_norm.is_empty() {
+                keys[key_cnt] = Some(proj.vehicle_number_norm.clone());
+                key_cnt += 1;
+            }
+            if !proj.vehicle_id.is_empty() {
+                keys[key_cnt] = Some(proj.vehicle_id.to_ascii_lowercase());
+                key_cnt += 1;
+            }
+            if key_cnt == 0 {
                 continue;
             }
-            for k in &keys {
+            for k in keys[..key_cnt].iter().flatten() {
                 out.global.entry(k.clone()).or_default().push(bill_id);
             }
             if !proj.sangh_branch.trim().is_empty() {
@@ -316,7 +412,7 @@ impl ValidBillCachePlateIndex {
                         continue;
                     }
                     let tmap = out.by_tenant.entry(slug).or_default();
-                    for k in &keys {
+                    for k in keys[..key_cnt].iter().flatten() {
                         tmap.entry(k.clone()).or_default().push(bill_id);
                     }
                 }
@@ -326,8 +422,541 @@ impl ValidBillCachePlateIndex {
     }
 }
 
+/// Lock-free pre-indexed permission snapshot stored inside `DerivedReadIndexes` (`ArcSwap`).
+/// Eliminates `cache.read().await` and per-request `BTreeMap`/`Vec` cloning in `permissions.rs`.
+#[derive(Debug, Clone, Default)]
+pub struct EffectivePermissionIndex {
+    pub permissions_hydrated: bool,
+    pub permission_version: u64,
+    pub role_policies: FxHashMap<Arc<str>, FxHashMap<Arc<str>, Arc<RolePermissionResource>>>,
+    pub user_overrides: FxHashMap<Arc<str>, FxHashMap<i32, Arc<UserPermissionOverrideResource>>>,
+    pub tenants_with_v1: FxHashSet<Arc<str>>,
+    pub precomputed_role_effective:
+        FxHashMap<Arc<str>, FxHashMap<Arc<str>, Arc<EffectivePermissionPolicy>>>,
+    pub precomputed_user_effective:
+        FxHashMap<Arc<str>, FxHashMap<i32, Arc<EffectivePermissionPolicy>>>,
+}
+
+#[inline]
+fn is_already_normalized_tenant_slug(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    let mut prev_dash = false;
+    for &b in bytes {
+        if b == b'-' {
+            if prev_dash {
+                return false;
+            }
+            prev_dash = true;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_dash = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn normalize_tenant_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed("default");
+    }
+    if is_already_normalized_tenant_slug(trimmed) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(normalize_tenant_id(trimmed))
+    }
+}
+
+#[inline]
+fn extract_user_branch_id_from_inner(inner: &Value) -> Option<String> {
+    for key in ["branchId", "branch_id"] {
+        if let Some(id) = extract_string_or_int(inner.get(key)) {
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    if let Some(branch_val) = inner.get("branch") {
+        if let Some(id) = extract_string_or_int(branch_val.get("id").or(Some(branch_val))) {
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+impl EffectivePermissionIndex {
+    pub fn build(
+        permissions_hydrated: bool,
+        permission_version: u64,
+        role_policies: &FxHashMap<(String, String), RolePermissionResource>,
+        user_overrides: &FxHashMap<(String, i32), UserPermissionOverrideResource>,
+        user_directory: &UserDirectory,
+    ) -> Self {
+        let mut interner = StringInterner::default();
+        let mut out = Self {
+            permissions_hydrated,
+            permission_version,
+            role_policies: FxHashMap::with_capacity_and_hasher(role_policies.len(), Default::default()),
+            user_overrides: FxHashMap::with_capacity_and_hasher(user_overrides.len(), Default::default()),
+            tenants_with_v1: FxHashSet::default(),
+            precomputed_role_effective: FxHashMap::default(),
+            precomputed_user_effective: FxHashMap::default(),
+        };
+
+        for ((tenant, role), pol) in role_policies {
+            let t_arc = interner.intern(tenant);
+            let r_arc = interner.intern(role);
+            out.tenants_with_v1.insert(Arc::clone(&t_arc));
+            out.role_policies
+                .entry(t_arc)
+                .or_default()
+                .insert(r_arc, Arc::new(pol.clone()));
+        }
+
+        for ((tenant, uid), ov) in user_overrides {
+            let t_arc = interner.intern(tenant);
+            out.tenants_with_v1.insert(Arc::clone(&t_arc));
+            out.user_overrides
+                .entry(t_arc)
+                .or_default()
+                .insert(*uid, Arc::new(ov.clone()));
+        }
+
+        for (t_arc, roles_map) in &out.role_policies {
+            let eff_roles = out
+                .precomputed_role_effective
+                .entry(Arc::clone(t_arc))
+                .or_default();
+            for (r_arc, pol_arc) in roles_map {
+                let eff = resolve_effective_policy(
+                    t_arc.as_ref(),
+                    None,
+                    &pol_arc.inner_content.role,
+                    None,
+                    Some(&pol_arc.inner_content),
+                    None,
+                );
+                eff_roles.insert(Arc::clone(r_arc), Arc::new(eff));
+            }
+        }
+
+        for u in &user_directory.users {
+            let Some(uid) = u.id else {
+                continue;
+            };
+            let Some(inner) = u.inner_content.as_ref() else {
+                continue;
+            };
+            let role_raw = inner
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("User");
+            if is_super_admin_role(role_raw) {
+                continue;
+            }
+            let role_lower = role_raw.to_ascii_lowercase();
+            let assigned_branch = extract_user_branch_id_from_inner(inner);
+
+            for t_arc in &out.tenants_with_v1 {
+                let role_pol = out
+                    .role_policies
+                    .get(t_arc.as_ref())
+                    .and_then(|m| m.get(role_lower.as_str()));
+                let user_ov = out
+                    .user_overrides
+                    .get(t_arc.as_ref())
+                    .and_then(|m| m.get(&uid));
+                if role_pol.is_none()
+                    && user_ov.is_none()
+                    && synthesize_safe_role_baseline(t_arc.as_ref(), role_raw).is_none()
+                {
+                    continue;
+                }
+                let eff = resolve_effective_policy(
+                    t_arc.as_ref(),
+                    Some(uid),
+                    role_raw,
+                    assigned_branch.as_deref(),
+                    role_pol.map(|p| &p.inner_content),
+                    user_ov.map(|o| &o.inner_content),
+                );
+                out.precomputed_user_effective
+                    .entry(Arc::clone(t_arc))
+                    .or_default()
+                    .insert(uid, Arc::new(eff));
+            }
+        }
+
+        out
+    }
+
+    #[inline]
+    pub fn has_v1_for_tenant(&self, tenant_id: &str) -> bool {
+        let t_cow = normalize_tenant_cow(tenant_id);
+        self.tenants_with_v1.contains(t_cow.as_ref())
+    }
+
+    #[inline]
+    pub fn get_role_policy(&self, tenant_id: &str, role: &str) -> Option<&Arc<RolePermissionResource>> {
+        let t_cow = normalize_tenant_cow(tenant_id);
+        let r_trim = role.trim();
+        let tmap = self.role_policies.get(t_cow.as_ref())?;
+        if r_trim.bytes().all(|b| !b.is_ascii_uppercase()) {
+            tmap.get(r_trim)
+        } else {
+            let r_lower = r_trim.to_ascii_lowercase();
+            tmap.get(r_lower.as_str())
+        }
+    }
+
+    #[inline]
+    pub fn get_user_override(
+        &self,
+        tenant_id: &str,
+        user_id: i32,
+    ) -> Option<&Arc<UserPermissionOverrideResource>> {
+        let t_cow = normalize_tenant_cow(tenant_id);
+        self.user_overrides.get(t_cow.as_ref())?.get(&user_id)
+    }
+
+    pub fn resolve_effective_policy(
+        &self,
+        tenant_id: &str,
+        user_id: Option<i32>,
+        role: &str,
+        assigned_branch_id: Option<&str>,
+    ) -> Option<Arc<EffectivePermissionPolicy>> {
+        let t_cow = normalize_tenant_cow(tenant_id);
+        let clean_role = role.trim();
+        if is_super_admin_role(clean_role) {
+            return Some(Arc::new(resolve_effective_policy(
+                t_cow.as_ref(),
+                user_id,
+                PLATFORM_SUPER_ADMIN_ROLE,
+                assigned_branch_id,
+                None,
+                None,
+            )));
+        }
+
+        if let Some(uid) = user_id {
+            if let Some(pre) = self
+                .precomputed_user_effective
+                .get(t_cow.as_ref())
+                .and_then(|m| m.get(&uid))
+            {
+                let branch_matches = pre.assigned_branch_id.as_deref()
+                    == assigned_branch_id.map(str::trim).filter(|s| !s.is_empty());
+                if branch_matches && pre.role.eq_ignore_ascii_case(clean_role) {
+                    return Some(Arc::clone(pre));
+                }
+            }
+        }
+
+        if !self.tenants_with_v1.contains(t_cow.as_ref()) {
+            return None;
+        }
+
+        let r_lower_cow: Cow<'_, str> = if clean_role.bytes().all(|b| !b.is_ascii_uppercase()) {
+            Cow::Borrowed(clean_role)
+        } else {
+            Cow::Owned(clean_role.to_ascii_lowercase())
+        };
+
+        let role_pol = self
+            .role_policies
+            .get(t_cow.as_ref())
+            .and_then(|m| m.get(r_lower_cow.as_ref()));
+        let user_ov = user_id.and_then(|uid| {
+            self.user_overrides
+                .get(t_cow.as_ref())
+                .and_then(|m| m.get(&uid))
+        });
+
+        if user_ov.is_none()
+            && user_id.is_none()
+            && assigned_branch_id.map(str::trim).is_none_or(str::is_empty)
+        {
+            if let Some(pre) = self
+                .precomputed_role_effective
+                .get(t_cow.as_ref())
+                .and_then(|m| m.get(r_lower_cow.as_ref()))
+            {
+                return Some(Arc::clone(pre));
+            }
+        }
+
+        if role_pol.is_none()
+            && user_ov.is_none()
+            && synthesize_safe_role_baseline(t_cow.as_ref(), clean_role).is_none()
+        {
+            return None;
+        }
+
+        Some(Arc::new(resolve_effective_policy(
+            t_cow.as_ref(),
+            user_id,
+            clean_role,
+            assigned_branch_id,
+            role_pol.map(|p| &p.inner_content),
+            user_ov.map(|o| &o.inner_content),
+        )))
+    }
+}
+
+/// Pre-indexed `BillingRuleResource` lookup by tenant slug (and optional branch) stored inside
+/// `DerivedReadIndexes` to avoid linear scans in `create_bill` and `settings.rs`.
+#[derive(Debug, Clone, Default)]
+pub struct BillingRuleIndex {
+    pub all_rules: Vec<Arc<DatabaseResource>>,
+    pub unscoped_rules: Vec<Arc<DatabaseResource>>,
+    pub by_tenant_slug: FxHashMap<Arc<str>, Vec<Arc<DatabaseResource>>>,
+    pub by_tenant_and_branch: FxHashMap<(Arc<str>, Arc<str>), Vec<Arc<DatabaseResource>>>,
+    pub by_id: FxHashMap<i32, Arc<DatabaseResource>>,
+}
+
+fn billing_rule_tenant_key(tok: &str) -> Option<String> {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slug = normalize_tenant_slug(trimmed);
+    if !slug.is_empty() {
+        Some(slug)
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+impl BillingRuleIndex {
+    pub fn build<'a, I>(rules: I) -> Self
+    where
+        I: IntoIterator<Item = &'a DatabaseResource>,
+    {
+        let mut sorted: Vec<&DatabaseResource> = rules.into_iter().collect();
+        sorted.sort_by_key(|r| r.id.unwrap_or(0));
+
+        let mut interner = StringInterner::default();
+        let mut out = Self {
+            all_rules: Vec::with_capacity(sorted.len()),
+            unscoped_rules: Vec::new(),
+            by_tenant_slug: FxHashMap::default(),
+            by_tenant_and_branch: FxHashMap::default(),
+            by_id: FxHashMap::with_capacity_and_hasher(sorted.len(), Default::default()),
+        };
+
+        let mut tenant_only: FxHashMap<Arc<str>, Vec<Arc<DatabaseResource>>> = FxHashMap::default();
+        for res in sorted {
+            let arc = Arc::new((*res).clone());
+            if let Some(id) = arc.id {
+                out.by_id.insert(id, Arc::clone(&arc));
+            }
+            out.all_rules.push(Arc::clone(&arc));
+
+            if let Some(sb) = extract_sangh_branch_from_resource(res) {
+                let mut seen_t: FxHashSet<String> = FxHashSet::default();
+                for tok in split_sangh_branches(&sb) {
+                    if let Some(key) = billing_rule_tenant_key(&tok) {
+                        if seen_t.insert(key.clone()) {
+                            let t_arc = interner.intern(&key);
+                            tenant_only
+                                .entry(Arc::clone(&t_arc))
+                                .or_default()
+                                .push(Arc::clone(&arc));
+                            if let Some(bname) = res.inner_content.as_ref().and_then(|inner| {
+                                inner
+                                    .get("branchName")
+                                    .or_else(|| inner.get("branch").and_then(|b| b.get("name")))
+                                    .and_then(Value::as_str)
+                                    .or_else(|| {
+                                        inner
+                                            .get("branchId")
+                                            .or_else(|| {
+                                                inner.get("branch").and_then(|b| b.get("id"))
+                                            })
+                                            .and_then(Value::as_str)
+                                    })
+                            }) {
+                                let b_norm = normalize_key_cow(bname);
+                                if !b_norm.is_empty() {
+                                    let b_arc = interner.intern(b_norm.as_ref());
+                                    out.by_tenant_and_branch
+                                        .entry((Arc::clone(&t_arc), b_arc))
+                                        .or_default()
+                                        .push(Arc::clone(&arc));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                out.unscoped_rules.push(arc);
+            }
+        }
+
+        for (t_arc, mut list) in tenant_only {
+            list.sort_by_key(|r| r.id.unwrap_or(0));
+            list.dedup_by(|a, b| a.id.is_some() && a.id == b.id);
+            out.by_tenant_slug.insert(t_arc, list);
+        }
+
+        out
+    }
+
+    pub fn rules_for_tenant_slug(&self, tenant_slug: &str) -> &[Arc<DatabaseResource>] {
+        let trimmed = tenant_slug.trim();
+        if trimmed.is_empty() {
+            return &[];
+        }
+        let key_cow: Cow<'_, str> = if is_already_normalized_tenant_slug(trimmed) {
+            Cow::Borrowed(trimmed)
+        } else {
+            let slug = normalize_tenant_slug(trimmed);
+            if !slug.is_empty() {
+                Cow::Owned(slug)
+            } else {
+                Cow::Owned(trimmed.to_ascii_lowercase())
+            }
+        };
+        self.by_tenant_slug
+            .get(key_cow.as_ref())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn rules_for_tenant(&self, ctx: &TenantContext) -> Cow<'_, [Arc<DatabaseResource>]> {
+        if ctx.is_unrestricted_all_branches() {
+            return Cow::Borrowed(&self.all_rules);
+        }
+        let Some(sb) = ctx.sangh_branch() else {
+            return Cow::Borrowed(&[]);
+        };
+        let tokens = split_sangh_branches(sb);
+        if tokens.is_empty() {
+            return Cow::Borrowed(&[]);
+        }
+        if tokens.len() == 1 {
+            return Cow::Borrowed(self.rules_for_tenant_slug(&tokens[0]));
+        }
+        let mut combined: Vec<Arc<DatabaseResource>> = Vec::new();
+        let mut seen_ids: FxHashSet<i32> = FxHashSet::default();
+        for tok in tokens {
+            for r in self.rules_for_tenant_slug(&tok) {
+                if let Some(id) = r.id {
+                    if !seen_ids.insert(id) {
+                        continue;
+                    }
+                }
+                combined.push(Arc::clone(r));
+            }
+        }
+        combined.sort_by_key(|r| r.id.unwrap_or(0));
+        Cow::Owned(combined)
+    }
+}
+
+/// Compact bitfield packing all 11 boolean flags of a projected vehicle into 2 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct VehicleFlags(pub u16);
+
+impl VehicleFlags {
+    pub const DUMMY_PHONE_USED: u16 = 1 << 0;
+    pub const DISPLACED: u16 = 1 << 1;
+    pub const BLACKLISTED: u16 = 1 << 2;
+    pub const VALID_PLATE: u16 = 1 << 3;
+    pub const TQMS_REGISTRATION: u16 = 1 << 4;
+    pub const REAL_TQMS_VID: u16 = 1 << 5;
+    pub const PLACEHOLDER_OTHER: u16 = 1 << 6;
+    pub const OWNERS_ALL_PLACEHOLDER: u16 = 1 << 7;
+    pub const BRANCH_IS_PLACEHOLDER: u16 = 1 << 8;
+    pub const MERGED: u16 = 1 << 9;
+    pub const RAW_IS_BLACKLISTED_TRUE: u16 = 1 << 10;
+
+    #[inline]
+    pub const fn has(self, mask: u16) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    #[inline]
+    pub fn set(&mut self, mask: u16, val: bool) {
+        if val {
+            self.0 |= mask;
+        } else {
+            self.0 &= !mask;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompactProjectedOwner {
+    pub sangh_branch: Arc<str>,
+    pub owner_type: Arc<str>,
+    pub name: CompactString,
+    pub name_norm: CompactString,
+    pub phone: CompactString,
+    pub owner_id: Option<CompactString>,
+    pub owner_key: CompactString,
+    pub is_dummy_phone: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompactProjectedVehicle {
+    pub sangh_branch: Arc<str>,
+    pub row_tenant_slug: Arc<str>,
+    pub branch: Arc<str>,
+    pub branch_lower: Arc<str>,
+    pub vehicle_type: Arc<str>,
+    pub vehicle_type_norm: Arc<str>,
+    pub tqms_vehicle_type_lower: Arc<str>,
+    pub status: Arc<str>,
+    pub status_lower: Arc<str>,
+    pub vehicle_id: CompactString,
+    pub vehicle_id_lower: CompactString,
+    pub vehicle_number: CompactString,
+    pub vehicle_number_norm: CompactString,
+    pub canonical_plate: CompactString,
+    pub member_number: CompactString,
+    pub db_id: i32,
+    pub flags: VehicleFlags,
+}
+
+impl CompactProjectedVehicle {
+    pub fn from_projected(pv: &ProjectedVehicle, interner: &mut StringInterner) -> Self {
+        Self {
+            sangh_branch: interner.intern(&pv.sangh_branch),
+            row_tenant_slug: interner.intern(&pv.row_tenant_slug),
+            branch: interner.intern(&pv.branch),
+            branch_lower: interner.intern(&pv.branch_lower),
+            vehicle_type: interner.intern(&pv.vehicle_type),
+            vehicle_type_norm: interner.intern(&pv.vehicle_type_norm),
+            tqms_vehicle_type_lower: interner.intern(&pv.tqms_vehicle_type_lower),
+            status: interner.intern(&pv.status),
+            status_lower: interner.intern(&pv.status_lower),
+            vehicle_id: CompactString::from(&pv.vehicle_id),
+            vehicle_id_lower: CompactString::from(&pv.vehicle_id_lower),
+            vehicle_number: CompactString::from(&pv.vehicle_number),
+            vehicle_number_norm: CompactString::from(&pv.vehicle_number_norm),
+            canonical_plate: CompactString::from(&pv.canonical_plate),
+            member_number: CompactString::from(&pv.member_number),
+            db_id: pv.db_id,
+            flags: pv.flags,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectedOwner {
+    // 8-byte aligned Strings first (alignment descending)
     pub name: String,
     pub name_lower: String,
     pub name_norm: String,
@@ -339,9 +968,10 @@ pub struct ProjectedOwner {
     pub identity_lower: String,
     pub address: String,
     pub address_norm: String,
-    pub is_dummy_phone: bool,
     pub owner_key: String,
     pub sangh_branch: String,
+    // 1-byte aligned bool last
+    pub is_dummy_phone: bool,
 }
 
 #[inline]
@@ -487,18 +1117,22 @@ pub fn is_placeholder_other_owner(name: &str) -> bool {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProjectedVehicle {
-    pub db_id: i32,
+    // 8-byte aligned collections & boxed/Option<Value> fields first (alignment descending)
+    pub extra_vehicle_ids: Vec<String>,
+    pub extra_plates_norm: Vec<String>,
+    pub raw_plates_alnum: Vec<String>,
+    pub all_sangh_branches: Vec<String>,
+    pub owners: Vec<ProjectedOwner>,
+    pub vehicle_type_id: Option<Box<Value>>,
+    // 8-byte aligned Strings & Option<String>
     pub vehicle_id: String,
     pub vehicle_id_lower: String,
-    pub extra_vehicle_ids: Vec<String>,
     pub vehicle_number: String,
     pub vehicle_number_lower: String,
     pub vehicle_number_norm: String,
     pub current_vehicle_number: Option<String>,
     pub canonical_plate: String,
     pub search_plate: String,
-    pub extra_plates_norm: Vec<String>,
-    pub raw_plates_alnum: Vec<String>,
     pub vehicle_type: String,
     pub vehicle_type_norm: String,
     pub tqms_vehicle_type_lower: String,
@@ -521,6 +1155,15 @@ pub struct ProjectedVehicle {
     pub address_norm: String,
     pub member_number: String,
     pub member_number_lower: String,
+    pub vehicle_uid: Option<String>,
+    pub raw_vehicle_id_exact: Option<String>,
+    pub raw_vehicle_number_exact: Option<String>,
+    pub top_sangh_branch: Option<String>,
+    // 4-byte aligned integer
+    pub db_id: i32,
+    // 2-byte aligned packed bitfield
+    pub flags: VehicleFlags,
+    // 1-byte aligned bool flags (kept public for caller compatibility)
     pub is_dummy_phone_used: bool,
     pub is_displaced: bool,
     pub is_blacklisted: bool,
@@ -530,33 +1173,26 @@ pub struct ProjectedVehicle {
     pub is_placeholder_other: bool,
     pub owners_all_placeholder: bool,
     pub branch_is_placeholder: bool,
-    pub all_sangh_branches: Vec<String>,
-    pub vehicle_uid: Option<String>,
     pub is_merged: bool,
-    pub raw_vehicle_id_exact: Option<String>,
-    pub raw_vehicle_number_exact: Option<String>,
     pub raw_is_blacklisted_true: bool,
-    pub owners: Vec<ProjectedOwner>,
-    pub top_sangh_branch: Option<String>,
-    pub vehicle_type_id: Option<Value>,
 }
 
-fn pv_extract_valid_vehicle_type_id(val: &Value) -> Option<Value> {
+fn pv_extract_valid_vehicle_type_id(val: &Value) -> Option<Box<Value>> {
     for key in ["VehicleTypeId", "vehicleTypeId", "tqmsVehicleTypeId"] {
         if let Some(v) = val.get(key) {
             match v {
                 Value::Number(n) => {
                     if n.as_i64().is_some_and(|i| i > 0) || n.as_u64().is_some_and(|u| u > 0) {
-                        return Some(Value::Number(n.clone()));
+                        return Some(Box::new(Value::Number(n.clone())));
                     }
                 }
                 Value::String(s) => {
                     let trimmed = s.trim();
                     if !trimmed.is_empty() && trimmed != "0" {
                         if let Ok(parsed) = trimmed.parse::<i64>() {
-                            return Some(Value::Number(parsed.into()));
+                            return Some(Box::new(Value::Number(parsed.into())));
                         }
-                        return Some(Value::String(trimmed.to_string()));
+                        return Some(Box::new(Value::String(trimmed.to_string())));
                     }
                 }
                 _ => {}
@@ -781,9 +1417,14 @@ impl ProjectedVehicle {
         }
         let current_vehicle_number = extract_current_vehicle_number_field(inner);
         let vehicle_number_lower = vehicle_number.to_ascii_lowercase();
-        let ascii_plate = normalize_ascii_digits(vehicle_number.trim());
-        let vehicle_number_norm = normalize_vehicle_number(&ascii_plate).unwrap_or_default();
-        let canonical_plate = canonical_normalized_key(&ascii_plate).unwrap_or_default();
+        let ascii_plate = ascii_digits_cow(vehicle_number.trim());
+        let vehicle_number_norm = normalize_vehicle_number_cow(ascii_plate.as_ref())
+            .map(Cow::into_owned)
+            .unwrap_or_default();
+        let mut canon_buf = [0u8; 32];
+        let canonical_plate = canonical_normalized_key_stack(ascii_plate.as_ref(), &mut canon_buf)
+            .map(str::to_string)
+            .unwrap_or_default();
         let search_plate = normalize_vehicle_search(&vehicle_number);
 
         let mut extra_plates_norm = Vec::new();
@@ -808,21 +1449,23 @@ impl ProjectedVehicle {
                     continue;
                 }
                 push_alnum(trimmed);
-                let ascii = normalize_ascii_digits(trimmed);
+                let ascii = ascii_digits_cow(trimmed);
                 if ascii.is_empty() {
                     continue;
                 }
-                if let Some(n) = normalize_vehicle_number(&ascii) {
-                    if n != vehicle_number_norm && !extra_plates_norm.contains(&n) {
-                        extra_plates_norm.push(n);
+                if let Some(n) = normalize_vehicle_number_cow(ascii.as_ref()) {
+                    if n.as_ref() != vehicle_number_norm
+                        && !extra_plates_norm.iter().any(|x| x == n.as_ref())
+                    {
+                        extra_plates_norm.push(n.into_owned());
                     }
                 }
-                if let Some(c) = canonical_normalized_key(&ascii) {
+                if let Some(c) = canonical_normalized_key_stack(ascii.as_ref(), &mut canon_buf) {
                     if c != canonical_plate
                         && c != vehicle_number_norm
-                        && !extra_plates_norm.contains(&c)
+                        && !extra_plates_norm.iter().any(|x| x == c)
                     {
-                        extra_plates_norm.push(c);
+                        extra_plates_norm.push(c.to_string());
                     }
                 }
             }
@@ -1261,9 +1904,22 @@ impl ProjectedVehicle {
             .map(String::from);
         let raw_is_blacklisted_true = json_matches_path(inner, &["isBlacklisted"], "true");
         let vehicle_type_id = pv_extract_valid_vehicle_type_id(inner);
+        let mut flags = VehicleFlags::default();
+        flags.set(VehicleFlags::DUMMY_PHONE_USED, is_dummy_phone_used);
+        flags.set(VehicleFlags::DISPLACED, is_displaced);
+        flags.set(VehicleFlags::BLACKLISTED, is_blacklisted);
+        flags.set(VehicleFlags::VALID_PLATE, has_valid_plate);
+        flags.set(VehicleFlags::TQMS_REGISTRATION, has_tqms_registration);
+        flags.set(VehicleFlags::REAL_TQMS_VID, has_real_tqms_vid);
+        flags.set(VehicleFlags::PLACEHOLDER_OTHER, is_placeholder_other);
+        flags.set(VehicleFlags::OWNERS_ALL_PLACEHOLDER, owners_all_placeholder);
+        flags.set(VehicleFlags::BRANCH_IS_PLACEHOLDER, branch_is_placeholder);
+        flags.set(VehicleFlags::MERGED, is_merged);
+        flags.set(VehicleFlags::RAW_IS_BLACKLISTED_TRUE, raw_is_blacklisted_true);
 
         Some(Self {
             db_id,
+            flags,
             owner_name_norm: normalize_key(&owner_name),
             operator_name_norm: normalize_key(&operator_name),
             phone_lower: phone.to_ascii_lowercase(),
@@ -1383,18 +2039,20 @@ impl ProjectedVehicle {
 pub struct VehicleReadIndex {
     pub built: bool,
     pub vehicles: Vec<ProjectedVehicle>,
+    pub compact_vehicles: Vec<CompactProjectedVehicle>,
+    pub interner: StringInterner,
     pub all_indices: Vec<usize>,
-    pub by_db_id: HashMap<i32, usize>,
-    pub by_uid: HashMap<String, Vec<usize>>,
-    pub by_vehicle_id: HashMap<String, Vec<usize>>,
-    pub by_vehicle_id_numeric: HashMap<i64, Vec<usize>>,
-    pub by_plate_norm: HashMap<String, Vec<usize>>,
-    pub by_plate_alnum: HashMap<String, Vec<usize>>,
-    pub by_plate_trigram: HashMap<[u8; 3], Vec<usize>>,
-    pub by_tenant_slug: HashMap<String, Vec<usize>>,
+    pub by_db_id: FxHashMap<i32, usize>,
+    pub by_uid: FxHashMap<String, Vec<usize>>,
+    pub by_vehicle_id: FxHashMap<String, Vec<usize>>,
+    pub by_vehicle_id_numeric: FxHashMap<i64, Vec<usize>>,
+    pub by_plate_norm: FxHashMap<String, Vec<usize>>,
+    pub by_plate_alnum: FxHashMap<String, Vec<usize>>,
+    pub by_plate_trigram: FxHashMap<[u8; 3], Vec<usize>>,
+    pub by_tenant_slug: FxHashMap<String, Vec<usize>>,
     pub blacklisted_indices: Vec<usize>,
-    pub type_id_by_name_all: HashMap<String, Vec<(i32, Value)>>,
-    pub type_id_by_name_by_tenant: HashMap<String, HashMap<String, Vec<(i32, Value)>>>,
+    pub type_id_by_name_all: FxHashMap<String, Vec<(i32, Value)>>,
+    pub type_id_by_name_by_tenant: FxHashMap<String, FxHashMap<String, Vec<(i32, Value)>>>,
     pub dead_slots: usize,
 }
 
@@ -1495,18 +2153,20 @@ impl VehicleReadIndex {
         let mut idx = Self {
             built: true,
             vehicles: Vec::with_capacity(raw.len()),
+            compact_vehicles: Vec::with_capacity(raw.len()),
+            interner: StringInterner::default(),
             all_indices: Vec::with_capacity(raw.len()),
-            by_db_id: HashMap::with_capacity(raw.len()),
-            by_uid: HashMap::with_capacity(raw.len()),
-            by_vehicle_id: HashMap::with_capacity(raw.len()),
-            by_vehicle_id_numeric: HashMap::with_capacity(raw.len()),
-            by_plate_norm: HashMap::with_capacity(raw.len() * 2),
-            by_plate_alnum: HashMap::with_capacity(raw.len() * 2),
-            by_plate_trigram: HashMap::with_capacity(raw.len() * 4),
-            by_tenant_slug: HashMap::new(),
+            by_db_id: FxHashMap::with_capacity_and_hasher(raw.len(), Default::default()),
+            by_uid: FxHashMap::with_capacity_and_hasher(raw.len(), Default::default()),
+            by_vehicle_id: FxHashMap::with_capacity_and_hasher(raw.len(), Default::default()),
+            by_vehicle_id_numeric: FxHashMap::with_capacity_and_hasher(raw.len(), Default::default()),
+            by_plate_norm: FxHashMap::with_capacity_and_hasher(raw.len() * 2, Default::default()),
+            by_plate_alnum: FxHashMap::with_capacity_and_hasher(raw.len() * 2, Default::default()),
+            by_plate_trigram: FxHashMap::with_capacity_and_hasher(raw.len() * 4, Default::default()),
+            by_tenant_slug: FxHashMap::default(),
             blacklisted_indices: Vec::new(),
-            type_id_by_name_all: HashMap::new(),
-            type_id_by_name_by_tenant: HashMap::new(),
+            type_id_by_name_all: FxHashMap::default(),
+            type_id_by_name_by_tenant: FxHashMap::default(),
             dead_slots: 0,
         };
 
@@ -1515,8 +2175,10 @@ impl VehicleReadIndex {
             let Some(pv) = ProjectedVehicle::from_resource(res) else {
                 continue;
             };
+            let compact = CompactProjectedVehicle::from_projected(&pv, &mut idx.interner);
             let slot = idx.vehicles.len();
             idx.vehicles.push(pv);
+            idx.compact_vehicles.push(compact);
             idx.all_indices.push(slot);
             if idx.vehicles[slot].db_id > 0 {
                 idx.by_db_id.insert(idx.vehicles[slot].db_id, slot);
@@ -1630,7 +2292,7 @@ impl VehicleReadIndex {
                 upsert_type_id_sorted(
                     self.type_id_by_name_all.entry(vt_lower.clone()).or_default(),
                     db_id,
-                    vtid.clone(),
+                    (**vtid).clone(),
                 );
                 for tkey in &tenant_keys {
                     upsert_type_id_sorted(
@@ -1640,7 +2302,7 @@ impl VehicleReadIndex {
                             .entry(vt_lower.clone())
                             .or_default(),
                         db_id,
-                        vtid.clone(),
+                        (**vtid).clone(),
                     );
                 }
             }
@@ -1885,7 +2547,7 @@ impl VehicleReadIndex {
                             upsert_type_id_sorted(
                                 self.type_id_by_name_all.entry(vt_lower.clone()).or_default(),
                                 db_id,
-                                vtid.clone(),
+                                (**vtid).clone(),
                             );
                             if let Some(ref sb) = pv.sangh_branch_opt {
                                 for tok in split_sangh_branches(sb) {
@@ -1903,7 +2565,7 @@ impl VehicleReadIndex {
                                                 .entry(vt_lower.clone())
                                                 .or_default(),
                                             db_id,
-                                            vtid.clone(),
+                                            (**vtid).clone(),
                                         );
                                     }
                                 }
@@ -1911,11 +2573,15 @@ impl VehicleReadIndex {
                         }
                     }
                 }
+                self.compact_vehicles[slot] =
+                    CompactProjectedVehicle::from_projected(&pv, &mut self.interner);
                 self.vehicles[slot] = pv;
                 return;
             }
             let mut tri_buf = Vec::with_capacity(32);
             self.unindex_pv_slot(slot, &mut tri_buf);
+            self.compact_vehicles[slot] =
+                CompactProjectedVehicle::from_projected(&pv, &mut self.interner);
             self.vehicles[slot] = pv;
             self.index_pv_slot_internal(slot, false, &mut tri_buf);
             return;
@@ -1923,7 +2589,9 @@ impl VehicleReadIndex {
 
         let slot = self.vehicles.len();
         let db_id = pv.db_id;
+        let compact = CompactProjectedVehicle::from_projected(&pv, &mut self.interner);
         self.vehicles.push(pv);
+        self.compact_vehicles.push(compact);
         self.by_db_id.insert(db_id, slot);
         insert_slot_sorted_by_db_id(&mut self.all_indices, slot, &self.vehicles);
         let mut tri_buf = Vec::with_capacity(32);
@@ -2061,13 +2729,14 @@ impl Default for PrecomputedActiveFiscalYear {
 
 #[derive(Debug, Clone, Default)]
 pub struct DerivedReadIndexes {
+    pub version_epoch: ResourceVersionEpoch,
     pub fy_config: FiscalYearConfig,
-    pub active_fy_by_tenant: HashMap<String, PrecomputedActiveFiscalYear>,
+    pub active_fy_by_tenant: FxHashMap<String, PrecomputedActiveFiscalYear>,
     pub unscoped_active_fy: Option<PrecomputedActiveFiscalYear>,
     pub default_active_fy: PrecomputedActiveFiscalYear,
-    pub fy_config_by_tenant: HashMap<String, Arc<FiscalYearConfig>>,
+    pub fy_config_by_tenant: FxHashMap<String, Arc<FiscalYearConfig>>,
     pub unscoped_fy_config: Arc<FiscalYearConfig>,
-    pub settings_by_tenant: HashMap<String, Arc<AppSettings>>,
+    pub settings_by_tenant: FxHashMap<String, Arc<AppSettings>>,
     pub default_settings: Arc<AppSettings>,
     pub category_lookup: Arc<VehicleCategoryLookup>,
     pub user_directory: Arc<UserDirectory>,
@@ -2076,30 +2745,47 @@ pub struct DerivedReadIndexes {
     pub vehicle_aliases: Arc<VehicleAliasMap>,
     pub history_latest_number: Arc<VehicleHistoryLatestNumberIndex>,
     pub history_latest_unscoped: Arc<VehicleHistoryLatestNumberIndex>,
-    pub history_latest_by_tenant: HashMap<String, Arc<VehicleHistoryLatestNumberIndex>>,
+    pub history_latest_by_tenant: FxHashMap<String, Arc<VehicleHistoryLatestNumberIndex>>,
     pub history_current_tags: Arc<VehicleHistoryCurrentTagsIndex>,
     pub history_current_tags_unscoped: Arc<VehicleHistoryCurrentTagsIndex>,
-    pub history_current_tags_by_tenant: HashMap<String, Arc<VehicleHistoryCurrentTagsIndex>>,
+    pub history_current_tags_by_tenant: FxHashMap<String, Arc<VehicleHistoryCurrentTagsIndex>>,
     pub history_search_index: Arc<VehicleHistorySearchIndex>,
     pub history_search_unscoped: Arc<VehicleHistorySearchIndex>,
-    pub history_search_by_tenant: HashMap<String, Arc<VehicleHistorySearchIndex>>,
+    pub history_search_by_tenant: FxHashMap<String, Arc<VehicleHistorySearchIndex>>,
     pub valid_bill_plates: Arc<ValidBillCachePlateIndex>,
     pub vehicle_read_index: Arc<VehicleReadIndex>,
+    pub effective_permissions: Arc<EffectivePermissionIndex>,
+    pub billing_rule_index: Arc<BillingRuleIndex>,
 }
 
 impl DerivedReadIndexes {
+    #[inline]
+    pub fn resource_version(&self, r: ResourceName) -> u64 {
+        self.version_epoch.version(r)
+    }
+
+    /// Zero-allocation resource-version hash consistent with this exact `DerivedReadIndexes` snapshot.
+    #[inline]
+    pub fn resources_version_hash(&self, resources: &[ResourceName]) -> u64 {
+        self.version_epoch.resources_version_hash(resources)
+    }
+
+    pub fn resources_version_fingerprint(&self, resources: &[ResourceName]) -> String {
+        self.version_epoch.resources_version_fingerprint(resources)
+    }
+
     pub fn build_history_indexes<'a, I>(
         histories: I,
     ) -> (
         Arc<VehicleHistoryLatestNumberIndex>,
         Arc<VehicleHistoryLatestNumberIndex>,
-        HashMap<String, Arc<VehicleHistoryLatestNumberIndex>>,
+        FxHashMap<String, Arc<VehicleHistoryLatestNumberIndex>>,
         Arc<VehicleHistoryCurrentTagsIndex>,
         Arc<VehicleHistoryCurrentTagsIndex>,
-        HashMap<String, Arc<VehicleHistoryCurrentTagsIndex>>,
+        FxHashMap<String, Arc<VehicleHistoryCurrentTagsIndex>>,
         Arc<VehicleHistorySearchIndex>,
         Arc<VehicleHistorySearchIndex>,
-        HashMap<String, Arc<VehicleHistorySearchIndex>>,
+        FxHashMap<String, Arc<VehicleHistorySearchIndex>>,
     )
     where
         I: IntoIterator<Item = &'a DatabaseResource>,
@@ -2111,7 +2797,7 @@ impl DerivedReadIndexes {
             .filter(|h| extract_sangh_branch_from_resource(h).is_none())
             .collect();
 
-        let mut by_tenant_rows: HashMap<String, Vec<&DatabaseResource>> = HashMap::new();
+        let mut by_tenant_rows: FxHashMap<String, Vec<&DatabaseResource>> = FxHashMap::default();
         for h in &all {
             if let Some(sb) = extract_sangh_branch_from_resource(h) {
                 for tok in split_sangh_branches(&sb) {
@@ -2127,19 +2813,22 @@ impl DerivedReadIndexes {
         let unscoped_latest = Arc::new(VehicleHistoryLatestNumberIndex::build(
             unscoped_rows.iter().copied(),
         ));
-        let mut latest_by_tenant = HashMap::with_capacity(by_tenant_rows.len());
+        let mut latest_by_tenant =
+            FxHashMap::with_capacity_and_hasher(by_tenant_rows.len(), Default::default());
 
         let global_tags = Arc::new(VehicleHistoryCurrentTagsIndex::build(all.iter().copied()));
         let unscoped_tags = Arc::new(VehicleHistoryCurrentTagsIndex::build(
             unscoped_rows.iter().copied(),
         ));
-        let mut tags_by_tenant = HashMap::with_capacity(by_tenant_rows.len());
+        let mut tags_by_tenant =
+            FxHashMap::with_capacity_and_hasher(by_tenant_rows.len(), Default::default());
 
         let global_search = Arc::new(VehicleHistorySearchIndex::build(all.iter().copied()));
         let unscoped_search = Arc::new(VehicleHistorySearchIndex::build(
             unscoped_rows.iter().copied(),
         ));
-        let mut search_by_tenant = HashMap::with_capacity(by_tenant_rows.len());
+        let mut search_by_tenant =
+            FxHashMap::with_capacity_and_hasher(by_tenant_rows.len(), Default::default());
 
         for (slug, mut rows) in by_tenant_rows {
             rows.extend(unscoped_rows.iter().copied());
@@ -2172,11 +2861,13 @@ impl DerivedReadIndexes {
 
     pub fn build_settings_only<'a, I>(
         settings: I,
-    ) -> (HashMap<String, Arc<AppSettings>>, Arc<AppSettings>)
+    ) -> (FxHashMap<String, Arc<AppSettings>>, Arc<AppSettings>)
     where
         I: IntoIterator<Item = &'a DatabaseResource>,
     {
-        build_tenant_settings_map(settings)
+        let (std_map, default_s) = build_tenant_settings_map(settings);
+        let fx_map = std_map.into_iter().collect();
+        (fx_map, default_s)
     }
 
     pub fn sort_settings_for_fiscal_year<'a>(
@@ -2205,10 +2896,10 @@ impl DerivedReadIndexes {
         settings: &[&DatabaseResource],
         rules: &[&DatabaseResource],
     ) -> (
-        HashMap<String, PrecomputedActiveFiscalYear>,
+        FxHashMap<String, PrecomputedActiveFiscalYear>,
         Option<PrecomputedActiveFiscalYear>,
         PrecomputedActiveFiscalYear,
-        HashMap<String, Arc<FiscalYearConfig>>,
+        FxHashMap<String, Arc<FiscalYearConfig>>,
         Arc<FiscalYearConfig>,
     ) {
         let sorted_settings = Self::sort_settings_for_fiscal_year(settings);
@@ -2216,7 +2907,7 @@ impl DerivedReadIndexes {
         sorted_rules.sort_by_key(|r| r.id.unwrap_or(0));
 
         let mut unscoped_settings: Vec<&DatabaseResource> = Vec::new();
-        let mut by_tenant_settings: HashMap<String, Vec<&DatabaseResource>> = HashMap::new();
+        let mut by_tenant_settings: FxHashMap<String, Vec<&DatabaseResource>> = FxHashMap::default();
         for &res in &sorted_settings {
             if let Some(sb) = extract_sangh_branch_from_resource(res) {
                 for tok in split_sangh_branches(&sb) {
@@ -2231,7 +2922,7 @@ impl DerivedReadIndexes {
         }
 
         let mut unscoped_rules: Vec<&DatabaseResource> = Vec::new();
-        let mut by_tenant_rules: HashMap<String, Vec<&DatabaseResource>> = HashMap::new();
+        let mut by_tenant_rules: FxHashMap<String, Vec<&DatabaseResource>> = FxHashMap::default();
         for &rule in &sorted_rules {
             if let Some(sb) = extract_sangh_branch_from_resource(rule) {
                 for tok in split_sangh_branches(&sb) {
@@ -2255,14 +2946,17 @@ impl DerivedReadIndexes {
         unscoped_cfg.apply_billing_rules(&unscoped_rules);
         let unscoped_fy_config = Arc::new(unscoped_cfg);
 
-        let mut all_slugs: HashSet<String> = HashSet::with_capacity(
+        let mut all_slugs: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(
             by_tenant_settings.len() + by_tenant_rules.len(),
+            Default::default(),
         );
         all_slugs.extend(by_tenant_settings.keys().cloned());
         all_slugs.extend(by_tenant_rules.keys().cloned());
 
-        let mut active_fy_by_tenant = HashMap::with_capacity(by_tenant_settings.len());
-        let mut fy_config_by_tenant = HashMap::with_capacity(all_slugs.len());
+        let mut active_fy_by_tenant =
+            FxHashMap::with_capacity_and_hasher(by_tenant_settings.len(), Default::default());
+        let mut fy_config_by_tenant =
+            FxHashMap::with_capacity_and_hasher(all_slugs.len(), Default::default());
 
         for slug in all_slugs {
             let t_settings = by_tenant_settings.get(&slug);
@@ -2619,5 +3313,132 @@ mod tests {
             Some("Other"),
         );
         assert!(ProjectedVehicle::from_resource(&placeholder_branch).unwrap().is_placeholder_other);
+    }
+
+    #[test]
+    fn test_compact_vehicle_size_and_effective_permission_index() {
+        let compact_v = std::mem::size_of::<CompactProjectedVehicle>();
+        let full_v = std::mem::size_of::<ProjectedVehicle>();
+        let compact_o = std::mem::size_of::<CompactProjectedOwner>();
+        let full_o = std::mem::size_of::<ProjectedOwner>();
+        println!(
+            "[SIZE_OF] ProjectedVehicle={full_v} CompactProjectedVehicle={compact_v} ProjectedOwner={full_o} CompactProjectedOwner={compact_o} VehicleFlags={}",
+            std::mem::size_of::<VehicleFlags>()
+        );
+        assert!(compact_v < full_v);
+        assert!(compact_o < full_o);
+        assert_eq!(std::mem::size_of::<VehicleFlags>(), 2);
+
+        let mut role_policies = FxHashMap::default();
+        let mut allow = std::collections::BTreeMap::new();
+        allow.insert("BillResource".to_string(), vec!["READ".to_string()]);
+        role_policies.insert(
+            ("tenant-a".to_string(), "cashier".to_string()),
+            RolePermissionResource {
+                id: Some(1),
+                resource_name: ResourceName::PermissionResource,
+                inner_content: narayani_auth::RolePermissionPolicy {
+                    schema_version: "1.0".to_string(),
+                    tenant_id: "tenant-a".to_string(),
+                    role: "Cashier".to_string(),
+                    status: "ACTIVE".to_string(),
+                    branch_scope: Some("OWN_BRANCH".to_string()),
+                    branch_ids: Vec::new(),
+                    allow,
+                    deny: std::collections::BTreeMap::new(),
+                    require_audit: Vec::new(),
+                    created_by: None,
+                    updated_by: None,
+                },
+                external_content: None,
+            },
+        );
+        let user_dir = UserDirectory::from_resources(
+            vec![DatabaseResource {
+                id: Some(7),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(json!({
+                    "email": "c@tenant-a.com",
+                    "role": "Cashier",
+                    "branchId": "3",
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".to_string()),
+            }],
+            1,
+        );
+        let idx = EffectivePermissionIndex::build(
+            true,
+            10,
+            &role_policies,
+            &FxHashMap::default(),
+            &user_dir,
+        );
+        assert!(idx.has_v1_for_tenant("Tenant A"));
+        assert!(!idx.has_v1_for_tenant("Tenant B"));
+        let eff1 = idx
+            .resolve_effective_policy("Tenant A", Some(7), "Cashier", Some("3"))
+            .unwrap();
+        let eff2 = idx
+            .resolve_effective_policy("tenant-a", Some(7), "Cashier", Some("3"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&eff1, &eff2));
+        assert_eq!(eff1.branch_ids, vec!["3".to_string()]);
+    }
+
+    #[test]
+    fn test_billing_rule_index_and_resource_version_epoch() {
+        let r1 = DatabaseResource {
+            id: Some(1),
+            resource_name: Some(ResourceName::BillingRuleResource),
+            inner_content: Some(json!({ "feeHeadId": "10", "sanghBranch": "Tenant A" })),
+            external_content: None,
+            sangh_branch: Some("Tenant A".to_string()),
+        };
+        let r_unscoped = DatabaseResource {
+            id: Some(2),
+            resource_name: Some(ResourceName::BillingRuleResource),
+            inner_content: Some(json!({ "feeHeadId": "20" })),
+            external_content: None,
+            sangh_branch: None,
+        };
+        let r_non_ascii = DatabaseResource {
+            id: Some(11),
+            resource_name: Some(ResourceName::BillingRuleResource),
+            inner_content: Some(json!({ "feeHeadId": "30", "sanghBranch": "चितवन" })),
+            external_content: None,
+            sangh_branch: Some("चितवन".to_string()),
+        };
+        let bri = BillingRuleIndex::build([&r1, &r_unscoped, &r_non_ascii]);
+        assert_eq!(bri.rules_for_tenant(&TenantContext::tenant("Tenant A")).len(), 1);
+        assert_eq!(bri.rules_for_tenant(&TenantContext::tenant("Tenant B")).len(), 0);
+        assert_eq!(
+            bri.rules_for_tenant(&TenantContext::tenant("loadboard"))
+                .len(),
+            0
+        );
+        let non_ascii_rules = bri.rules_for_tenant(&TenantContext::tenant("चितवन"));
+        assert_eq!(non_ascii_rules.len(), 1);
+        assert_eq!(non_ascii_rules[0].id, Some(11));
+        assert_eq!(bri.rules_for_tenant(&TenantContext::SuperAdmin).len(), 3);
+        assert_eq!(bri.rules_for_tenant(&TenantContext::AllBranches).len(), 3);
+        assert_eq!(
+            bri.rules_for_tenant(&TenantContext::AllBranchesScoped("चितवन".to_string()))
+                .len(),
+            1
+        );
+
+        let mut epoch = ResourceVersionEpoch::default();
+        epoch.set_version(ResourceName::BillResource, 5);
+        epoch.set_version(ResourceName::VehicleResource, 9);
+        assert_eq!(epoch.version(ResourceName::BillResource), 5);
+        assert_eq!(
+            epoch.resources_version_fingerprint(&[
+                ResourceName::BillResource,
+                ResourceName::VehicleResource,
+            ]),
+            "5,9"
+        );
     }
 }

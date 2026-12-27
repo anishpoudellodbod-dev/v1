@@ -7,9 +7,9 @@ use crate::nepali_format::{
 };
 use crate::PdfRenderJob;
 use narayani_date::canonical_fiscal_year_short;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptItem {
@@ -428,8 +428,8 @@ fn normalize_title_key(title: &str) -> String {
 /// at render time without mutating underlying `BillResource` items.
 fn aggregate_receipt_items(items_arr: &[Value], bill_fy_canonical: &str) -> (Vec<ReceiptItem>, f64) {
     let mut groups: Vec<AggregatedItemGroup> = Vec::with_capacity(items_arr.len());
-    let mut group_index: HashMap<(String, FeePeriodKind, i64, String), usize> =
-        HashMap::with_capacity(items_arr.len());
+    let mut group_index: FxHashMap<(String, FeePeriodKind, i64, String), usize> =
+        FxHashMap::with_capacity_and_hasher(items_arr.len(), Default::default());
     let mut computed_subtotal = 0.0_f64;
 
     for item in items_arr {
@@ -605,7 +605,7 @@ fn aggregate_receipt_items(items_arr: &[Value], bill_fy_canonical: &str) -> (Vec
         }
     }
 
-    let distinct_fys: HashSet<&str> = groups
+    let distinct_fys: FxHashSet<&str> = groups
         .iter()
         .filter_map(|g| (!g.fiscal_year.is_empty()).then_some(g.fiscal_year.as_str()))
         .collect();

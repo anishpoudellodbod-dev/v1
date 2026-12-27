@@ -1,15 +1,18 @@
 use super::common::{
     candidate_branch_lower, matches_payment_method_filter, matches_status_filter, paginate_slice,
-    resolve_receipt_display_vehicle_number, round2, DateBasis, DateRangeFilter, PaginationMeta,
+    resolve_receipt_display_vehicle_number, round2, scan_candidate_receipts, DateBasis,
+    DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
-use super::income::receipt_matches_fee_head;
+use super::income::receipt_matches_fee_head_pre;
 use super::rbac::CallerBranchContext;
-use narayani_core::normalize_key;
+use narayani_core::{normalize_key, normalize_key_cow};
 use narayani_date::canonical_fiscal_year_short;
 use narayani_storage::{ProjectedReceipt, ReportIndex};
 use narayani_vehicle_history::{VehicleAliasMap, VehicleHistoryLatestNumberIndex};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -166,20 +169,30 @@ fn build_vehicle_category_page_with_users(
 
     let user_match: Option<UserFilterAliases> =
         build_user_filter_aliases(query.user.as_deref(), index, extra_users);
+    let fh_filter = query
+        .fee_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let fh_norm = fh_filter.map(normalize_key);
 
     let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
         .then_some(caller.tenant_sangh_branch.as_deref())
         .flatten();
     let cand_branch = candidate_branch_lower(caller, eff_branch.as_deref(), index);
-    let cand_ids =
-        index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), cand_branch, None, None);
-    let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
-        Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
-        None => Box::new(index.receipts.values()),
-    };
+    let scan = scan_candidate_receipts(
+        index,
+        candidate_tenant,
+        fy_canon.as_deref(),
+        cand_branch,
+        None,
+        None,
+    );
 
-    let mut matched: Vec<(&ProjectedReceipt, String, String)> = Vec::new();
-    for r in iter_receipts {
+    let mut vt_cat_cache: FxHashMap<String, (String, String)> = FxHashMap::default();
+    let mut matched: Vec<(&ProjectedReceipt, String, Cow<'_, str>)> =
+        Vec::with_capacity(scan.len_hint().min(4096));
+    for r in scan.into_iter() {
         if !matches_status_filter(r, query.status.as_deref(), true) {
             continue;
         }
@@ -199,36 +212,50 @@ fn build_vehicle_category_page_with_users(
                 continue;
             }
         }
-        if !receipt_matches_fee_head(r, query.fee_head.as_deref()) {
-            continue;
+        if let (Some(fh), Some(ref fhn)) = (fh_filter, &fh_norm) {
+            if !receipt_matches_fee_head_pre(r, fh, fhn) {
+                continue;
+            }
         }
         // Spec: dateFrom <= billingDate <= dateTo
         if !dr.matches_receipt(r, DateBasis::BillingDate, false) {
             continue;
         }
 
-        let effective_vt = if !r.vehicle_type.is_empty() {
-            r.vehicle_type.clone()
+        let effective_vt: Cow<'_, str> = if !r.vehicle_type.is_empty() {
+            Cow::Borrowed(r.vehicle_type.as_str())
         } else {
-            aliases
-                .resolve(Some(r.vehicle_id.as_str()), Some(r.vehicle_number.as_str()))
-                .map(|res| res.target.vehicle_type.clone())
-                .unwrap_or_default()
+            Cow::Owned(
+                aliases
+                    .resolve(Some(r.vehicle_id.as_str()), Some(r.vehicle_number.as_str()))
+                    .map(|res| res.target.vehicle_type.clone())
+                    .unwrap_or_default(),
+            )
         };
-        let category =
-            index.resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &effective_vt);
+        if let Some(ref vtf) = vt_filter {
+            if normalize_key_cow(effective_vt.as_ref()).as_ref() != vtf.as_str() {
+                continue;
+            }
+        }
+        let (category, cat_norm) = if let Some(cached) = vt_cat_cache.get(effective_vt.as_ref()) {
+            cached
+        } else {
+            let c = index.resolve_category_for_tenant(
+                caller.tenant_sangh_branch.as_deref(),
+                effective_vt.as_ref(),
+            );
+            let cn = normalize_key(&c);
+            vt_cat_cache
+                .entry(effective_vt.as_ref().to_string())
+                .or_insert((c, cn))
+        };
 
         if let Some(ref cf) = cat_filter {
-            if normalize_key(&category) != *cf {
+            if *cat_norm != *cf {
                 continue;
             }
         }
-        if let Some(ref vtf) = vt_filter {
-            if normalize_key(&effective_vt) != *vtf {
-                continue;
-            }
-        }
-        matched.push((r.as_ref(), category, effective_vt));
+        matched.push((r, category.clone(), effective_vt));
     }
 
     matched.sort_by(|a, b| {
@@ -249,7 +276,7 @@ fn build_vehicle_category_page_with_users(
         }
     }
 
-    let (page_slice, pagination): (&[(&ProjectedReceipt, String, String)], PaginationMeta) =
+    let (page_slice, pagination): (&[(&ProjectedReceipt, String, Cow<'_, str>)], PaginationMeta) =
         if let Some((page, page_size)) = page_req {
             paginate_slice(&matched, page, page_size, 200)
         } else {
@@ -266,6 +293,7 @@ fn build_vehicle_category_page_with_users(
         };
 
     let mut rows = Vec::with_capacity(page_slice.len());
+    let mut ibuf = itoa::Buffer::new();
     for (r, category, effective_vt) in page_slice {
         let paid = if r.is_paid { round2(r.total_amount) } else { 0.0 };
         let is_general = r.billing_type.eq_ignore_ascii_case("GENERAL");
@@ -274,14 +302,14 @@ fn build_vehicle_category_page_with_users(
         let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
         let billing_category = category.clone();
         rows.push(VehicleCategoryRow {
-            receipt_id: r.receipt_id.to_string(),
+            receipt_id: ibuf.format(r.receipt_id).to_string(),
             receipt_number: r.receipt_number.clone(),
             vehicle_number: r.vehicle_number.clone(),
             current_vehicle_number,
             category: category.clone(),
-            vehicle_type: effective_vt.clone(),
+            vehicle_type: effective_vt.as_ref().to_string(),
             billing_category,
-            tqms_vehicle_type: effective_vt.clone(),
+            tqms_vehicle_type: effective_vt.as_ref().to_string(),
             route: r.route.clone(),
             route_permit_expiry: r.route_permit_expiry.clone(),
             owner_name: r.customer_name.clone(),

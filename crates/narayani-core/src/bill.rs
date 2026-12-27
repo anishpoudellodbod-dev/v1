@@ -9,6 +9,7 @@ pub struct BillStatusInfo {
     pub is_unpaid: bool,
 }
 
+#[inline]
 fn s_trimmed_non_empty(v: Option<&Value>) -> Option<&str> {
     v.and_then(Value::as_str)
         .map(str::trim)
@@ -16,6 +17,7 @@ fn s_trimmed_non_empty(v: Option<&Value>) -> Option<&str> {
 }
 
 /// Returns true if a BillResource inner_content represents an ignored/voided/cancelled bill.
+#[inline]
 pub fn is_bill_ignored(inner: &Value) -> bool {
     if inner
         .get("isIgnored")
@@ -195,6 +197,7 @@ pub fn extract_bill_vehicle_type(inner: &Value) -> Option<&str> {
 
 /// Returns true if a VehicleResource `inner_content` indicates the vehicle is blacklisted
 /// across `operationalMetadata`, `metadata`, tags, top-level flag, or `Registration.Status`.
+#[inline]
 pub fn is_vehicle_blacklisted(inner: &Value) -> bool {
     if inner
         .pointer("/operationalMetadata/isBlacklisted")
@@ -245,6 +248,7 @@ pub fn is_vehicle_blacklisted(inner: &Value) -> bool {
 }
 
 /// Extracts total monetary amount from a BillResource `inner_content`.
+#[inline]
 pub fn extract_bill_total_amount(inner: &Value) -> f64 {
     for key in ["totalAmount", "grandTotal", "total", "amount"] {
         if let Some(val) = inner.get(key) {

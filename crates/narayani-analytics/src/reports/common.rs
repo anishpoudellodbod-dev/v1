@@ -4,8 +4,10 @@ use narayani_core::{normalize_key, sangh_branch_list_matches};
 use narayani_date::parse_naive_date_converting_bs_to_ad;
 use narayani_storage::{FeeHeadDef, ProjectedReceipt, ProjectedReceiptItem, ReportIndex};
 use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DateBasis {
@@ -183,12 +185,16 @@ pub fn round2(v: f64) -> f64 {
 
 #[inline]
 pub fn is_receipt_cancelled_status(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_uppercase().as_str(),
-        "CANCELLED" | "CANCELED" | "VOID" | "DELETED" | "AMENDED" | "ROLLED_BACK"
-    )
+    let s = status.trim();
+    s.eq_ignore_ascii_case("CANCELLED")
+        || s.eq_ignore_ascii_case("CANCELED")
+        || s.eq_ignore_ascii_case("VOID")
+        || s.eq_ignore_ascii_case("DELETED")
+        || s.eq_ignore_ascii_case("AMENDED")
+        || s.eq_ignore_ascii_case("ROLLED_BACK")
 }
 
+#[inline]
 pub fn matches_payment_method_filter(r: &ProjectedReceipt, filter: Option<&str>) -> bool {
     let Some(pm) = filter
         .map(str::trim)
@@ -209,16 +215,22 @@ pub fn matches_status_filter(
         None => !exclude_cancelled_by_default || !is_receipt_cancelled_status(&r.status),
         Some(s) if s.eq_ignore_ascii_case("all") => true,
         Some(s) => {
-            let actual = r.status.trim().to_ascii_uppercase();
-            let actual_is_cancelled = is_receipt_cancelled_status(&actual);
+            let actual = r.status.trim();
+            let actual_is_cancelled = is_receipt_cancelled_status(actual);
             s.split(',').map(str::trim).filter(|t| !t.is_empty()).any(|tok| {
-                let wanted = tok.to_ascii_uppercase();
-                match wanted.as_str() {
-                    "ALL" => true,
-                    "CANCELLED" | "CANCELED" => actual_is_cancelled,
-                    "PAID" | "ACTIVE" | "VALID" => !actual_is_cancelled && r.is_paid,
-                    "REPAIRED" => r.is_repaired,
-                    _ => actual == wanted,
+                if tok.eq_ignore_ascii_case("ALL") {
+                    true
+                } else if tok.eq_ignore_ascii_case("CANCELLED") || tok.eq_ignore_ascii_case("CANCELED") {
+                    actual_is_cancelled
+                } else if tok.eq_ignore_ascii_case("PAID")
+                    || tok.eq_ignore_ascii_case("ACTIVE")
+                    || tok.eq_ignore_ascii_case("VALID")
+                {
+                    !actual_is_cancelled && r.is_paid
+                } else if tok.eq_ignore_ascii_case("REPAIRED") {
+                    r.is_repaired
+                } else {
+                    actual.eq_ignore_ascii_case(tok)
                 }
             })
         }
@@ -255,7 +267,8 @@ pub(crate) fn resolve_receipt_display_vehicle_number(
         .unwrap_or_else(|| r.vehicle_number.clone())
 }
 
-pub fn sanitize_csv_cell(raw: &str) -> String {
+#[inline]
+pub(crate) fn sanitize_csv_cell_cow(raw: &str) -> Cow<'_, str> {
     let trimmed_start = raw.trim_start_matches(' ');
     if trimmed_start.starts_with('=')
         || trimmed_start.starts_with('+')
@@ -264,9 +277,111 @@ pub fn sanitize_csv_cell(raw: &str) -> String {
         || raw.starts_with('\t')
         || raw.starts_with('\r')
     {
-        format!("'{raw}")
+        let mut out = String::with_capacity(raw.len() + 1);
+        out.push('\'');
+        out.push_str(raw);
+        Cow::Owned(out)
     } else {
-        raw.to_string()
+        Cow::Borrowed(raw)
+    }
+}
+
+pub fn sanitize_csv_cell(raw: &str) -> String {
+    sanitize_csv_cell_cow(raw).into_owned()
+}
+
+pub(crate) enum ReceiptScan<'a> {
+    Slots {
+        index: &'a ReportIndex,
+        slots: Vec<u32>,
+    },
+    AllSlots(&'a [Option<Arc<ProjectedReceipt>>]),
+    FallbackHash(std::collections::hash_map::Values<'a, i32, Arc<ProjectedReceipt>>),
+}
+
+impl<'a> ReceiptScan<'a> {
+    pub(crate) fn into_iter(self) -> ReceiptScanIter<'a> {
+        match self {
+            Self::Slots { index, slots } => ReceiptScanIter::Slots {
+                index,
+                slots,
+                pos: 0,
+            },
+            Self::AllSlots(slice) => ReceiptScanIter::AllSlots(slice.iter()),
+            Self::FallbackHash(vals) => ReceiptScanIter::FallbackHash(vals),
+        }
+    }
+
+    pub(crate) fn len_hint(&self) -> usize {
+        match self {
+            Self::Slots { slots, .. } => slots.len(),
+            Self::AllSlots(slice) => slice.len(),
+            Self::FallbackHash(vals) => vals.len(),
+        }
+    }
+}
+
+pub(crate) enum ReceiptScanIter<'a> {
+    Slots {
+        index: &'a ReportIndex,
+        slots: Vec<u32>,
+        pos: usize,
+    },
+    AllSlots(std::slice::Iter<'a, Option<Arc<ProjectedReceipt>>>),
+    FallbackHash(std::collections::hash_map::Values<'a, i32, Arc<ProjectedReceipt>>),
+}
+
+impl<'a> Iterator for ReceiptScanIter<'a> {
+    type Item = &'a ProjectedReceipt;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Slots { index, slots, pos } => {
+                while *pos < slots.len() {
+                    let slot = slots[*pos];
+                    *pos += 1;
+                    if let Some(arc) = index.get_slot(slot) {
+                        return Some(arc.as_ref());
+                    }
+                }
+                None
+            }
+            Self::AllSlots(iter) => {
+                for opt in iter.by_ref() {
+                    if let Some(arc) = opt.as_ref() {
+                        return Some(arc.as_ref());
+                    }
+                }
+                None
+            }
+            Self::FallbackHash(iter) => iter.next().map(Arc::as_ref),
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn scan_candidate_receipts<'a>(
+    index: &'a ReportIndex,
+    tenant_sangh_branch: Option<&str>,
+    fiscal_year_canonical: Option<&str>,
+    branch_lower: Option<&str>,
+    fee_head_id: Option<&str>,
+    vehicle_key: Option<&str>,
+) -> ReceiptScan<'a> {
+    if index.slot_arcs.is_empty() && !index.receipts.is_empty() {
+        return ReceiptScan::FallbackHash(index.receipts.values());
+    }
+    if let Some(slots) = index.candidate_slots_vec(
+        tenant_sangh_branch,
+        fiscal_year_canonical,
+        branch_lower,
+        fee_head_id,
+        vehicle_key,
+    ) {
+        ReceiptScan::Slots { index, slots }
+    } else {
+        ReceiptScan::AllSlots(&index.slot_arcs)
     }
 }
 
@@ -335,7 +450,7 @@ pub(crate) fn item_matches_fee_head(
     item: &ProjectedReceiptItem,
     fh: &str,
     fh_norm: &str,
-    resolved_names_by_id: &HashMap<&str, Vec<String>>,
+    resolved_names_by_id: &FxHashMap<&str, Vec<String>>,
 ) -> bool {
     item_matches_fee_head_cross_fy(item, fh, fh_norm, &[], resolved_names_by_id)
 }
@@ -345,7 +460,7 @@ pub(crate) fn item_matches_fee_head_cross_fy(
     fh: &str,
     fh_norm: &str,
     target_labels: &[String],
-    resolved_names_by_id: &HashMap<&str, Vec<String>>,
+    resolved_names_by_id: &FxHashMap<&str, Vec<String>>,
 ) -> bool {
     if !item.fee_head_id.is_empty() && item.fee_head_id == fh {
         return true;
@@ -391,8 +506,8 @@ pub(crate) fn resolve_fee_head_target_labels<'a>(
 
 pub(crate) fn build_resolved_fee_head_names<'a>(
     heads: impl IntoIterator<Item = &'a FeeHeadDef>,
-) -> HashMap<&'a str, Vec<String>> {
-    let mut map: HashMap<&'a str, Vec<String>> = HashMap::new();
+) -> FxHashMap<&'a str, Vec<String>> {
+    let mut map: FxHashMap<&'a str, Vec<String>> = FxHashMap::default();
     for fh in heads {
         if fh.id.is_empty() {
             continue;

@@ -1,20 +1,20 @@
 use chrono::{DateTime, Datelike, Utc};
 pub use narayani_core::{
     extract_bill_vehicle, extract_sangh_branch_from_value, extract_string_or_int, is_bill_ignored,
-    normalize_vehicle_number, TenantContext,
+    normalize_vehicle_number, normalize_vehicle_number_cow, TenantContext,
 };
 use narayani_core::resource::{DatabaseResource, ResourceName};
 use narayani_date::{
-    ad_date_str_to_bs_ymd, parse_custom_date_range, resolve_bill_fiscal_year, Date, DateParams,
-    FiscalYearConfig, FiscalYearDateRange,
+    ad_date_str_to_bs_ymd, format_ymd_str, parse_custom_date_range, resolve_bill_fiscal_year, Date,
+    DateParams, FiscalYearConfig, FiscalYearDateRange,
 };
-use narayani_plate::canonical_normalized_key;
+use narayani_plate::{canonical_normalized_key, canonical_normalized_key_stack};
 use narayani_settings::is_displaced_tagging_enabled_in_resources;
 use narayani_storage::Cache;
 use narayani_vehicle_history::extract_all_identifiers_from_history;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DashBoardStatistics {
@@ -118,15 +118,15 @@ pub struct VehicleIndex<'a> {
     pub canonical_count: usize,
     pub canonical_vehicles: Vec<&'a DatabaseResource>,
     parent: Vec<usize>,
-    component_vids: Vec<HashSet<String>>,
-    by_db_id: HashMap<i32, usize>,
-    by_vehicle_id: HashMap<String, usize>,
-    by_vehicle_number: HashMap<String, usize>,
-    by_canonical_plate: HashMap<String, usize>,
-    by_external_id: HashMap<String, String>,
-    by_external_number: HashMap<String, String>,
-    by_external_canonical: HashMap<String, String>,
-    external_vids: HashMap<String, HashSet<String>>,
+    component_vids: Vec<FxHashSet<String>>,
+    by_db_id: FxHashMap<i32, usize>,
+    by_vehicle_id: FxHashMap<String, usize>,
+    by_vehicle_number: FxHashMap<String, usize>,
+    by_canonical_plate: FxHashMap<String, usize>,
+    by_external_id: FxHashMap<String, String>,
+    by_external_number: FxHashMap<String, String>,
+    by_external_canonical: FxHashMap<String, String>,
+    external_vids: FxHashMap<String, FxHashSet<String>>,
 }
 
 #[inline]
@@ -254,21 +254,21 @@ impl<'a> VehicleIndex<'a> {
         let canonical_vehicles: Vec<&'a DatabaseResource> =
             ranked.into_iter().map(|(_, r)| r).collect();
         let parent: Vec<usize> = (0..cap).collect();
-        let component_vids: Vec<HashSet<String>> = vec![HashSet::new(); cap];
+        let component_vids: Vec<FxHashSet<String>> = vec![FxHashSet::default(); cap];
 
         let mut idx = Self {
             canonical_count: cap,
             canonical_vehicles,
             parent,
             component_vids,
-            by_db_id: HashMap::with_capacity(cap),
-            by_vehicle_id: HashMap::with_capacity(cap),
-            by_vehicle_number: HashMap::with_capacity(cap),
-            by_canonical_plate: HashMap::with_capacity(cap),
-            by_external_id: HashMap::new(),
-            by_external_number: HashMap::new(),
-            by_external_canonical: HashMap::new(),
-            external_vids: HashMap::new(),
+            by_db_id: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            by_vehicle_id: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            by_vehicle_number: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            by_canonical_plate: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            by_external_id: FxHashMap::default(),
+            by_external_number: FxHashMap::default(),
+            by_external_canonical: FxHashMap::default(),
+            external_vids: FxHashMap::default(),
         };
 
         for pos in 0..cap {
@@ -702,11 +702,15 @@ impl<'a> VehicleIndex<'a> {
         vehicle_number: Option<&str>,
     ) -> Option<VehicleKey> {
         let vid_trimmed = vehicle_id.map(str::trim).filter(|s| !s.is_empty());
-        let norm = vehicle_number.and_then(normalize_vehicle_number);
-        let canon = vehicle_number
-            .and_then(canonical_normalized_key)
-            .or_else(|| norm.as_deref().and_then(canonical_normalized_key));
-        self.resolve_with_keys(vid_trimmed, norm.as_deref(), canon.as_deref())
+        let norm = vehicle_number.and_then(normalize_vehicle_number_cow);
+        let mut stack_buf = [0u8; 32];
+        let canon = match vehicle_number.and_then(|v| canonical_normalized_key_stack(v, &mut stack_buf)) {
+            Some(c) => Some(c),
+            None => norm
+                .as_deref()
+                .and_then(|n| canonical_normalized_key_stack(n, &mut stack_buf)),
+        };
+        self.resolve_with_keys(vid_trimmed, norm.as_deref(), canon)
     }
 
     pub fn resolve_with_norm(
@@ -714,8 +718,9 @@ impl<'a> VehicleIndex<'a> {
         vid_trimmed: Option<&str>,
         norm: Option<&str>,
     ) -> Option<VehicleKey> {
-        let canon = norm.and_then(canonical_normalized_key);
-        self.resolve_with_keys(vid_trimmed, norm, canon.as_deref())
+        let mut stack_buf = [0u8; 32];
+        let canon = norm.and_then(|n| canonical_normalized_key_stack(n, &mut stack_buf));
+        self.resolve_with_keys(vid_trimmed, norm, canon)
     }
 
     pub fn resolve_with_keys(
@@ -816,7 +821,8 @@ pub fn extract_bill_bs_date(inner: &Value, external: Option<&Value>) -> Option<S
         })?;
 
     let (by, bm, bd) = ad_date_str_to_bs_ymd(raw)?;
-    Some(format!("{:04}-{:02}-{:02}", by, bm, bd))
+    let mut stack = [0u8; 10];
+    Some(format_ymd_str(by, bm, bd, &mut stack).to_string())
 }
 
 pub fn is_member_record_within_fiscal_year(
@@ -840,8 +846,9 @@ pub fn is_member_record_within_fiscal_year(
                     .and_then(Value::as_str)
             });
         if let Some((by, bm, bd)) = member_date_raw.and_then(ad_date_str_to_bs_ymd) {
-            let member_bs = format!("{:04}-{:02}-{:02}", by, bm, bd);
-            return member_bs.as_str() <= end_bs;
+            let mut stack = [0u8; 10];
+            let member_bs = format_ymd_str(by, bm, bd, &mut stack);
+            return member_bs <= end_bs;
         }
     }
 
@@ -1044,10 +1051,10 @@ pub fn is_vehicle_displaced(inner: &Value) -> bool {
 
 fn collect_displaced_identity_sets(
     resources: &[&DatabaseResource],
-) -> (HashSet<i32>, HashSet<String>, HashSet<String>) {
-    let mut ids = HashSet::new();
-    let mut vids = HashSet::new();
-    let mut plates = HashSet::new();
+) -> (FxHashSet<i32>, FxHashSet<String>, FxHashSet<String>) {
+    let mut ids = FxHashSet::default();
+    let mut vids = FxHashSet::default();
+    let mut plates = FxHashSet::default();
     for res in resources {
         if let Some(id) = res.id {
             ids.insert(id);
@@ -1079,9 +1086,9 @@ fn collect_displaced_identity_sets(
 
 fn resource_matches_displaced_identity(
     res: &DatabaseResource,
-    ids: &HashSet<i32>,
-    vids: &HashSet<String>,
-    plates: &HashSet<String>,
+    ids: &FxHashSet<i32>,
+    vids: &FxHashSet<String>,
+    plates: &FxHashSet<String>,
 ) -> bool {
     if res.id.is_some_and(|id| ids.contains(&id)) {
         return true;
@@ -1101,10 +1108,13 @@ fn resource_matches_displaced_identity(
         .or_else(|| inner.get("vehicleNumber"))
         .and_then(Value::as_str)
     {
-        if normalize_vehicle_number(vnum).is_some_and(|n| plates.contains(&n)) {
+        if normalize_vehicle_number_cow(vnum).is_some_and(|n| plates.contains(n.as_ref())) {
             return true;
         }
-        if canonical_normalized_key(vnum).is_some_and(|c| plates.contains(&c)) {
+        let mut stack_buf = [0u8; 32];
+        if canonical_normalized_key_stack(vnum, &mut stack_buf)
+            .is_some_and(|c| plates.contains(c))
+        {
             return true;
         }
     }
@@ -1135,10 +1145,10 @@ pub fn collect_displaced_vehicles(
         return Vec::new();
     }
 
-    let mut latest_by_vehicle: HashMap<
+    let mut latest_by_vehicle: FxHashMap<
         VehicleKey,
         (&DatabaseResource, Option<Option<DateTime<Utc>>>, bool),
-    > = HashMap::with_capacity(members.len());
+    > = FxHashMap::with_capacity_and_hasher(members.len(), Default::default());
 
     for member in members {
         if !is_member_record_within_fiscal_year(
@@ -1271,9 +1281,9 @@ struct ComputedKeyBuckets<'a> {
     fiscal_year: String,
     fiscal_year_range: Option<FiscalYearDateRange>,
     index: VehicleIndex<'a>,
-    member_entries: HashMap<VehicleKey, ResolvedEntry<'a>>,
-    active_keys: HashSet<VehicleKey>,
-    billed_in_prior: HashSet<VehicleKey>,
+    member_entries: FxHashMap<VehicleKey, ResolvedEntry<'a>>,
+    active_keys: FxHashSet<VehicleKey>,
+    billed_in_prior: FxHashSet<VehicleKey>,
     displaced: Vec<(VehicleKey, &'a DatabaseResource)>,
     date: Date,
 }
@@ -1436,10 +1446,11 @@ fn compute_member_key_buckets<'a>(
 
     let (target_group_id, target_rank) = fy_config.canonicalize(&target_fiscal_year);
 
-    let mut member_entries: HashMap<VehicleKey, ResolvedEntry<'a>> =
-        HashMap::with_capacity(prepared_bills.len());
-    let mut active_keys: HashSet<VehicleKey> = HashSet::with_capacity(prepared_bills.len());
-    let mut billed_in_prior: HashSet<VehicleKey> = HashSet::new();
+    let mut member_entries: FxHashMap<VehicleKey, ResolvedEntry<'a>> =
+        FxHashMap::with_capacity_and_hasher(prepared_bills.len(), Default::default());
+    let mut active_keys: FxHashSet<VehicleKey> =
+        FxHashSet::with_capacity_and_hasher(prepared_bills.len(), Default::default());
+    let mut billed_in_prior: FxHashSet<VehicleKey> = FxHashSet::default();
 
     for pb in prepared_bills {
         let Some(vehicle_key) = index.resolve_with_keys(
@@ -1550,10 +1561,10 @@ fn collect_displaced_refs<'a>(
         return Vec::new();
     }
 
-    let mut latest_by_vehicle: HashMap<
+    let mut latest_by_vehicle: FxHashMap<
         VehicleKey,
         (&'a DatabaseResource, Option<Option<DateTime<Utc>>>, bool),
-    > = HashMap::with_capacity(members.len());
+    > = FxHashMap::with_capacity_and_hasher(members.len(), Default::default());
 
     for member in members {
         if !is_member_record_within_fiscal_year(

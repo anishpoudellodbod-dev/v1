@@ -4,6 +4,7 @@ use crate::ServerData;
 use actix_web::{http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse};
 use chrono::Utc;
 use narayani_core::{extract_string_or_int, normalize_ascii_digits, normalize_tenant_slug};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1617,16 +1618,28 @@ fn count_active_bills_for_vehicle(
             if let Some(u) = effective_uid {
                 uid_set.insert(u.to_string());
             }
+            let mut lookup_plates: HashSet<String> = HashSet::with_capacity(canon_plates.len() * 3);
+            for p in &canon_plates {
+                if !p.is_empty() {
+                    lookup_plates.insert(p.clone());
+                    if let Some(n) = narayani_core::normalize_vehicle_number(p) {
+                        lookup_plates.insert(n);
+                    }
+                    if let Some(c) = narayani_plate::canonical_normalized_key(p) {
+                        lookup_plates.insert(c);
+                    }
+                }
+            }
             if !uid_set.is_empty()
                 || !vids.is_empty()
                 || !db_ids.is_empty()
-                || !canon_plates.is_empty()
+                || !lookup_plates.is_empty()
             {
                 let ids = cache.report_index.receipt_ids_for_vehicle_and_uids(
                     &uid_set,
                     &vids,
                     &db_ids,
-                    &canon_plates,
+                    &lookup_plates,
                 );
                 return ids
                     .into_iter()
@@ -1740,8 +1753,8 @@ fn resolve_matched_vehicle<'a>(
     };
 
     let mut candidates: Vec<(i32, &DatabaseResource)> = if cache.is_vehicles_index_fresh() {
-        let mut best_by_idx: HashMap<usize, i32> = HashMap::new();
-        let derived = cache.derived();
+        let mut best_by_idx: FxHashMap<usize, i32> = FxHashMap::default();
+        let derived = cache.derived_snapshot();
         let vri = &derived.vehicle_read_index;
         let bucket = cache.cache.get(&ResourceName::VehicleResource);
         let mut consider = |idx: usize, score: i32| {
@@ -1891,10 +1904,10 @@ fn check_vehicle_and_alias_blacklist(
     }
 
     if cache.is_vehicles_index_fresh() {
-        let derived = cache.derived();
+        let derived = cache.derived_snapshot();
         let vri = &derived.vehicle_read_index;
         let bucket = cache.cache.get(&ResourceName::VehicleResource);
-        let mut seen_idx: HashSet<usize> = HashSet::new();
+        let mut seen_idx: FxHashSet<usize> = FxHashSet::default();
         let mut check_alias_indices = |idxs: &[usize]| -> Option<BlacklistStatus> {
             let bucket = bucket?;
             for &idx in idxs {
@@ -2159,11 +2172,42 @@ fn find_similar_candidates(
         .collect();
 
     let mut out = Vec::new();
-    let Ok(vehicles) = cache.read_all_scoped(ResourceName::VehicleResource, tenant_ctx) else {
-        return out;
+    let scoped_vehicles: Vec<&DatabaseResource> = if cache.is_vehicles_index_fresh() {
+        let derived = cache.derived_snapshot();
+        let vri = &derived.vehicle_read_index;
+        let Some(bucket) = cache.cache.get(&ResourceName::VehicleResource) else {
+            return out;
+        };
+        let idxs = vri.indices_for_tenant(tenant_ctx);
+        let mut hits = Vec::new();
+        for &idx in idxs.iter() {
+            let pv = &vri.vehicles[idx];
+            if pv.is_merged || pv.db_id <= 0 || pv.vehicle_number.is_empty() {
+                continue;
+            }
+            let c_canon = canonical_plate_key(&pv.vehicle_number);
+            if c_canon.is_empty() {
+                continue;
+            }
+            let tail_hit = t_tail4.as_ref().is_some_and(|t4| {
+                trailing_four_digits(&c_canon).as_ref() == Some(t4)
+            });
+            let lev_hit = levenshtein_distance(&t_canon, &c_canon) <= 2;
+            if (tail_hit || lev_hit) && vri.allows_vehicle(pv, tenant_ctx) {
+                if let Some(r) = bucket.get(&pv.db_id) {
+                    hits.push(r);
+                }
+            }
+        }
+        hits
+    } else {
+        let Ok(vehicles) = cache.read_all_scoped(ResourceName::VehicleResource, tenant_ctx) else {
+            return out;
+        };
+        vehicles
     };
 
-    for r in vehicles {
+    for r in scoped_vehicles {
         let Some(inner) = r.inner_content.as_ref() else {
             continue;
         };
@@ -2559,15 +2603,67 @@ pub fn evaluate_reconciliation_from_cache(
         &check_plates,
     );
 
-    // Collect receipts & has_billing_history from RAM cache
+    // Collect receipts & has_billing_history from RAM cache (O(1) via ReportIndex when aligned)
     let include_receipts = input.include_receipts.unwrap_or(true);
     let receipts_limit = input.receipts_limit.unwrap_or(50).min(200);
-    let mut matched_bills: Vec<&DatabaseResource> = cache
-        .read_all_scoped(ResourceName::BillResource, tenant_ctx)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|b| bill_matches_vehicle_scope(b, effective_uid.as_deref(), &all_vids, &all_plates))
-        .collect();
+    let mut matched_bills: Vec<&DatabaseResource> =
+        if let Some(bills_map) = cache.cache.get(&ResourceName::BillResource) {
+            if cache.report_index.receipts.len() == bills_map.len() {
+                let mut uid_set: HashSet<String> = HashSet::new();
+                if let Some(u) = effective_uid.as_deref() {
+                    uid_set.insert(u.to_string());
+                }
+                let mut lookup_plates: HashSet<String> =
+                    HashSet::with_capacity(all_plates.len() * 3);
+                for p in &all_plates {
+                    if !p.is_empty() {
+                        lookup_plates.insert(p.clone());
+                        if let Some(n) = narayani_core::normalize_vehicle_number(p) {
+                            lookup_plates.insert(n);
+                        }
+                        if let Some(c) = narayani_plate::canonical_normalized_key(p) {
+                            lookup_plates.insert(c);
+                        }
+                    }
+                }
+                static EMPTY_DB_IDS: std::sync::LazyLock<HashSet<i32>> =
+                    std::sync::LazyLock::new(HashSet::new);
+                let ids = cache.report_index.receipt_ids_for_vehicle_and_uids(
+                    &uid_set,
+                    &all_vids,
+                    &EMPTY_DB_IDS,
+                    &lookup_plates,
+                );
+                ids.into_iter()
+                    .filter_map(|id| bills_map.get(&id))
+                    .filter(|b| {
+                        tenant_ctx.allows_resource(b)
+                            && bill_matches_vehicle_scope(
+                                b,
+                                effective_uid.as_deref(),
+                                &all_vids,
+                                &all_plates,
+                            )
+                    })
+                    .collect()
+            } else {
+                cache
+                    .read_all_scoped(ResourceName::BillResource, tenant_ctx)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|b| {
+                        bill_matches_vehicle_scope(
+                            b,
+                            effective_uid.as_deref(),
+                            &all_vids,
+                            &all_plates,
+                        )
+                    })
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
 
     matched_bills.sort_by(|a, b| {
         let key = |r: &DatabaseResource| {
@@ -3106,9 +3202,10 @@ pub async fn evaluate_vehicle_reconciliation(
         None
     };
 
-    let cache = s_data.cache.read().await;
-    let evaluation =
-        evaluate_reconciliation_from_cache(Some(&req), &cache, &tenant_ctx, &input, route_permit);
+    let evaluation = {
+        let cache = s_data.cache.read().await;
+        evaluate_reconciliation_from_cache(Some(&req), &cache, &tenant_ctx, &input, route_permit)
+    };
     HttpResponse::Ok().json(evaluation)
 }
 
@@ -4347,16 +4444,15 @@ pub async fn patch_vehicle_displacement(
                 })
                 .collect()
         };
-        for (mid, updated_m) in to_update {
+        if !to_update.is_empty() {
             let _ = s_data
                 .db
-                .update_resource(ResourceName::MemberResource, mid, &updated_m)
+                .update_resources_batch(ResourceName::MemberResource, &to_update)
                 .await;
-            s_data
-                .cache
-                .write()
-                .await
-                .write(ResourceName::MemberResource, mid, updated_m);
+            let mut cache = s_data.cache.write().await;
+            for (mid, updated_m) in to_update {
+                cache.write(ResourceName::MemberResource, mid, updated_m);
+            }
         }
     }
 
@@ -4867,6 +4963,9 @@ pub async fn run_vehicle_reconciliation_backfill_and_dedup(
         groups.entry(key).or_default().push(v);
     }
 
+    let mut loser_updates: Vec<(i32, DatabaseResource)> = Vec::new();
+    let mut winner_updates: Vec<(i32, DatabaseResource)> = Vec::new();
+
     for (_, mut group) in groups {
         // Elect canonical winner: highest bill count -> highest id
         group.sort_by_key(|v| {
@@ -4914,25 +5013,42 @@ pub async fn run_vehicle_reconciliation_backfill_and_dedup(
                 lm.insert("mergedAt".to_string(), Value::String(Utc::now().to_rfc3339()));
             }
             loser.inner_content = Some(loser_after);
-            if db.update_resource(ResourceName::VehicleResource, loser_id, &loser).await.is_ok() {
-                stats.merged_duplicates += 1;
-            } else {
-                stats.failed += 1;
-            }
+            loser_updates.push((loser_id, loser));
         }
 
         let mut winner_after = initialize_confirmed_vehicle_inner(&winner_before, Some(winner_id), None);
         sync_operational_metadata_mirrors(&mut winner_after, &merged_op);
         if has_losers || winner_after != winner_before {
             winner.inner_content = Some(winner_after);
-            if db
-                .update_resource(ResourceName::VehicleResource, winner_id, &winner)
-                .await
-                .is_ok()
-            {
-                stats.backfilled += 1;
-            } else {
-                stats.failed += 1;
+            winner_updates.push((winner_id, winner));
+        }
+    }
+
+    if !loser_updates.is_empty() {
+        match db
+            .update_resources_batch(ResourceName::VehicleResource, &loser_updates)
+            .await
+        {
+            Ok((updated, errs)) => {
+                stats.merged_duplicates += updated;
+                stats.failed += errs.len();
+            }
+            Err(_) => {
+                stats.failed += loser_updates.len();
+            }
+        }
+    }
+    if !winner_updates.is_empty() {
+        match db
+            .update_resources_batch(ResourceName::VehicleResource, &winner_updates)
+            .await
+        {
+            Ok((updated, errs)) => {
+                stats.backfilled += updated;
+                stats.failed += errs.len();
+            }
+            Err(_) => {
+                stats.failed += winner_updates.len();
             }
         }
     }

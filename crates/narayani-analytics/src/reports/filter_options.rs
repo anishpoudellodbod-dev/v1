@@ -1,12 +1,13 @@
-use super::common::fee_head_matches_caller;
+use super::common::{fee_head_matches_caller, scan_candidate_receipts};
 use super::rbac::CallerBranchContext;
-use narayani_core::{extract_string_or_int, normalize_key, DatabaseResource};
+use narayani_core::{extract_string_or_int, normalize_key, normalize_key_cow, DatabaseResource};
 use narayani_date::canonical_fiscal_year_short;
 use narayani_settings::AppSettings;
 use narayani_storage::{ProjectedReceipt, ReportIndex};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -55,9 +56,14 @@ pub struct UserFilterAliases {
 }
 
 impl UserFilterAliases {
+    #[inline]
     pub fn matches(&self, r: &ProjectedReceipt) -> bool {
-        if self.tokens.contains(&normalize_key(&r.created_by_name))
-            || self.tokens.contains(&normalize_key(&r.created_by_username))
+        if self
+            .tokens
+            .contains(normalize_key_cow(&r.created_by_name).as_ref())
+            || self
+                .tokens
+                .contains(normalize_key_cow(&r.created_by_username).as_ref())
         {
             return true;
         }
@@ -156,7 +162,7 @@ pub fn compute_filter_options(
     {
         caller.assigned_branch_name.iter().cloned().collect()
     } else {
-        let mut seen_b: HashSet<String> = HashSet::new();
+        let mut seen_b: FxHashSet<String> = FxHashSet::default();
         let mut out_b: Vec<String> = Vec::new();
         let allowed_tenant_opt = (!caller.is_super_admin && !caller.all_branches)
             .then_some(caller.tenant_sangh_branch.as_deref())
@@ -175,7 +181,7 @@ pub fn compute_filter_options(
             if !caller.is_super_admin && !caller.allowed_branch_ids.is_empty() {
                 let ok = caller.allowed_branch_ids.iter().any(|ab| {
                     b.id.eq_ignore_ascii_case(ab.trim())
-                        || b.name_lower == normalize_key(ab)
+                        || b.name_lower == normalize_key_cow(ab).as_ref()
                         || (!b.code.is_empty() && b.code.eq_ignore_ascii_case(ab.trim()))
                 });
                 if !ok {
@@ -187,7 +193,8 @@ pub fn compute_filter_options(
                 out_b.push(trimmed.to_string());
             }
         }
-        for r in index.receipts.values() {
+        let all_scan = scan_candidate_receipts(index, allowed_tenant_opt, None, None, None, None);
+        for r in all_scan.into_iter() {
             if !caller.matches_receipt(r, None) {
                 continue;
             }
@@ -270,14 +277,14 @@ pub fn compute_filter_options(
             label: resolved_label,
         }]
     } else {
-        let inactive_fh_ids: HashSet<&str> = index
+        let inactive_fh_ids: FxHashSet<&str> = index
             .all_fee_heads
             .iter()
             .filter(|fh| !fh.is_active && fee_head_matches_caller(fh, caller) && !fh.id.is_empty())
             .map(|fh| fh.id.as_str())
             .collect();
-        let mut fh_map: HashMap<String, String> = HashMap::new();
-        let mut seen_labels: HashSet<String> = HashSet::new();
+        let mut fh_map: FxHashMap<String, String> = FxHashMap::default();
+        let mut seen_labels: FxHashSet<String> = FxHashSet::default();
         let mut add_fh = |id: &str, label: &str| {
             let tid = id.trim();
             let tlab = label.trim();
@@ -357,7 +364,7 @@ pub fn compute_filter_options(
             };
             let dedup_renewal = |items: Vec<FeeHeadOption>| -> Vec<FeeHeadOption> {
                 // Prefer entries with a numeric/non-empty ID over label-only/empty-ID variants.
-                let mut by_key: HashMap<String, FeeHeadOption> = HashMap::new();
+                let mut by_key: FxHashMap<String, FeeHeadOption> = FxHashMap::default();
                 for opt in items {
                     let key = normalize_renewal_variant(&opt.label);
                     let opt_has_id = opt.value.trim() != opt.label.trim()
@@ -388,8 +395,8 @@ pub fn compute_filter_options(
             if !renewal.is_empty() {
                 dedup_renewal(renewal)
             } else if fy_req.is_some() {
-                let mut cross_fy_map: HashMap<String, String> = HashMap::new();
-                let mut cross_fy_labels: HashSet<String> = HashSet::new();
+                let mut cross_fy_map: FxHashMap<String, String> = FxHashMap::default();
+                let mut cross_fy_labels: FxHashSet<String> = FxHashSet::default();
                 for fh in &index.all_fee_heads {
                     if fh.is_active && fee_head_matches_caller(fh, caller) && is_renewal_label(&fh.name)
                     {
@@ -434,7 +441,7 @@ pub fn compute_filter_options(
         .and_then(|bl| index.branches_by_name_lower.get(bl).map(|b| b.id.clone()))
         .or_else(|| caller.assigned_branch_id.clone());
 
-    let tenant_branch_ids: HashSet<String> =
+    let tenant_branch_ids: FxHashSet<String> =
         if !caller.is_super_admin && !caller.all_branches {
             if let Some(ref allowed_t) = caller.tenant_sangh_branch {
                 index
@@ -448,22 +455,22 @@ pub fn compute_filter_options(
                     .map(|b| b.id.clone())
                     .collect()
             } else {
-                HashSet::new()
+                FxHashSet::default()
             }
         } else {
-            HashSet::new()
+            FxHashSet::default()
         };
 
-    let mut users_seen: HashSet<String> = HashSet::new();
-    let mut email_aliases: HashSet<String> = HashSet::new();
+    let mut users_seen: FxHashSet<String> = FxHashSet::default();
+    let mut email_aliases: FxHashSet<String> = FxHashSet::default();
     let mut users_out: Vec<String> = Vec::new();
 
     let push_user_record = |name: &str,
                             email: &str,
                             u_bid: &str,
                             u_bname_lower: &str,
-                            users_seen: &mut HashSet<String>,
-                            email_aliases: &mut HashSet<String>,
+                            users_seen: &mut FxHashSet<String>,
+                            email_aliases: &mut FxHashSet<String>,
                             users_out: &mut Vec<String>| {
         if let Some(ref eff_lower) = effective_branch_lower {
             let bid_match = selected_branch_id
@@ -602,7 +609,11 @@ pub fn compute_filter_options(
     }
 
     // Merge distinct receipt creators not covered by user email alias
-    for r in index.receipts.values() {
+    let allowed_tenant_opt = (!caller.is_super_admin && !caller.all_branches)
+        .then_some(caller.tenant_sangh_branch.as_deref())
+        .flatten();
+    let user_scan = scan_candidate_receipts(index, allowed_tenant_opt, None, None, None, None);
+    for r in user_scan.into_iter() {
         if !caller.matches_receipt(r, effective_branch_lower.as_deref()) {
             continue;
         }
@@ -612,11 +623,12 @@ pub fn compute_filter_options(
         if candidate.is_empty() {
             continue;
         }
-        let ck = normalize_key(candidate);
-        if email_aliases.contains(&ck) {
+        let ck = normalize_key_cow(candidate);
+        if email_aliases.contains(ck.as_ref()) {
             continue;
         }
-        if users_seen.insert(ck) {
+        if !users_seen.contains(ck.as_ref()) {
+            users_seen.insert(ck.into_owned());
             users_out.push(candidate.to_string());
         }
     }
@@ -633,7 +645,7 @@ pub fn compute_filter_options(
 
     let (categories, vehicle_types, vehicle_type_groups, default_vehicle_types) =
         if include_vehicle_meta {
-            let mut vt_seen: HashSet<String> = HashSet::new();
+            let mut vt_seen: FxHashSet<String> = FxHashSet::default();
             let mut vt_list: Vec<String> = Vec::new();
             let mut push_vt = |raw: &str| {
                 let t = raw.trim();
@@ -708,14 +720,14 @@ pub fn compute_filter_options(
     let scoped_fiscal_years: Vec<String> = if caller.is_super_admin || caller.all_branches {
         index.all_fiscal_years.clone()
     } else {
-        let mut fys: Vec<String> = index
-            .receipts
-            .values()
-            .filter(|r| caller.matches_receipt(r, None) && !r.fiscal_year_canonical.is_empty())
-            .map(|r| r.fiscal_year_canonical.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
+        let fy_scan = scan_candidate_receipts(index, allowed_tenant_opt, None, None, None, None);
+        let mut fy_set: FxHashSet<&str> = FxHashSet::default();
+        for r in fy_scan.into_iter() {
+            if !r.fiscal_year_canonical.is_empty() && caller.matches_receipt(r, None) {
+                fy_set.insert(r.fiscal_year_canonical.as_str());
+            }
+        }
+        let mut fys: Vec<String> = fy_set.into_iter().map(str::to_string).collect();
         fys.sort();
         if fys.is_empty() {
             index.all_fiscal_years.clone()

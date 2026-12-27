@@ -1,5 +1,6 @@
 use chrono::{Datelike, NaiveDate};
 use narayani_core::{extract_string_or_int, normalize_ascii_digits};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -10,11 +11,11 @@ use std::sync::OnceLock;
 pub struct CompactDateTable {
     ad_min_year: i32,
     ad_table: Vec<u32>,
-    ad_fallback: HashMap<u32, u32>,
+    ad_fallback: FxHashMap<u32, u32>,
     ad_count: usize,
     bs_min_year: i32,
     bs_table: Vec<u32>,
-    bs_fallback: HashMap<u32, u32>,
+    bs_fallback: FxHashMap<u32, u32>,
 }
 
 impl CompactDateTable {
@@ -112,8 +113,8 @@ impl CompactDateTable {
 
         let mut ad_table = vec![0u32; ad_year_count * Self::DENSE_STRIDE_YEAR];
         let mut bs_table = vec![0u32; bs_year_count * Self::DENSE_STRIDE_YEAR];
-        let mut ad_fallback = HashMap::new();
-        let mut bs_fallback = HashMap::new();
+        let mut ad_fallback = FxHashMap::default();
+        let mut bs_fallback = FxHashMap::default();
         let mut ad_count = 0usize;
 
         for ((ay, am, ad, ak), (by, bm, bd, bk)) in pairs {
@@ -192,6 +193,7 @@ fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
     Some(val)
 }
 
+#[inline]
 fn parse_ymd_parts_from_ascii(s: &str) -> Option<(i32, u32, u32)> {
     let trimmed = s.trim();
     let bytes = trimmed.as_bytes();
@@ -229,10 +231,42 @@ fn parse_ymd_parts_from_ascii(s: &str) -> Option<(i32, u32, u32)> {
     Some((year, month, day))
 }
 
+/// Converts a Gregorian `(year, month, day)` directly to BS `(year, month, day)` with zero heap allocations.
+#[inline]
+pub fn ad_ymd_to_bs_ymd(year: i32, month: u32, day: u32) -> Option<(i32, u32, u32)> {
+    if (2051..=2095).contains(&year) {
+        return Some((year, month, day));
+    }
+
+    if (1970..=2050).contains(&year) {
+        if let Some(bs_ymd) = CompactDateTable::shared().lookup_ad_to_bs(year, month, day) {
+            return Some(bs_ymd);
+        }
+        // Fallback arithmetic conversion when date_range.json is not present
+        let (bs_year, bs_month, bs_day) = if month > 4 || (month == 4 && day >= 14) {
+            (year + 57, month - 3, day)
+        } else if month <= 3 {
+            (year + 56, month + 9, day)
+        } else {
+            (year + 56, 12, day)
+        };
+        return Some((bs_year, bs_month, bs_day));
+    }
+
+    None
+}
+
 /// Converts a Gregorian `NaiveDate` to BS `(year, month, day)` using the compact calendar table.
+#[inline]
 pub fn ad_to_bs_ymd(ad: NaiveDate) -> Option<(i32, u32, u32)> {
-    let iso = ad.format("%Y-%m-%d").to_string();
-    ad_date_str_to_bs_ymd(&iso)
+    ad_ymd_to_bs_ymd(ad.year(), ad.month(), ad.day())
+}
+
+#[inline]
+fn fmt_ymd_owned(year: i32, month: u32, day: u32) -> String {
+    let mut s = String::with_capacity(10);
+    crate::format_ymd_into(year, month, day, &mut s);
+    s
 }
 
 /// Parses an AD or BS date string and returns `(ad_yyyy_mm_dd, bs_yyyy_mm_dd)`.
@@ -240,21 +274,22 @@ pub fn ad_to_bs_ymd(ad: NaiveDate) -> Option<(i32, u32, u32)> {
 pub fn normalize_doc_date_pair(raw: &str) -> Option<(String, String)> {
     let (y, m, d) = parse_ymd_parts(raw)?;
     if y >= 2050 {
-        let bs_str = format!("{:04}-{:02}-{:02}", y, m, d);
+        let bs_str = fmt_ymd_owned(y, m, d);
         let ad_date = bs_ymd_to_naive_date_fallback(y, m, d)?;
-        let ad_str = ad_date.format("%Y-%m-%d").to_string();
+        let ad_str = fmt_ymd_owned(ad_date.year(), ad_date.month(), ad_date.day());
         Some((ad_str, bs_str))
     } else if (1950..2050).contains(&y) {
         let ad_date = NaiveDate::from_ymd_opt(y, m, d)?;
-        let ad_str = ad_date.format("%Y-%m-%d").to_string();
+        let ad_str = fmt_ymd_owned(ad_date.year(), ad_date.month(), ad_date.day());
         let (by, bm, bd) = ad_to_bs_ymd(ad_date)?;
-        let bs_str = format!("{:04}-{:02}-{:02}", by, bm, bd);
+        let bs_str = fmt_ymd_owned(by, bm, bd);
         Some((ad_str, bs_str))
     } else {
         None
     }
 }
 
+#[inline]
 pub fn parse_ymd_parts(raw: &str) -> Option<(i32, u32, u32)> {
     if raw.is_ascii() {
         parse_ymd_parts_from_ascii(raw)
@@ -294,32 +329,14 @@ pub fn parse_ad_naive_date(raw: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(y, m, d)
 }
 
+#[inline]
 pub fn ad_date_str_to_bs_ymd(raw: &str) -> Option<(i32, u32, u32)> {
     let (year, month, day) = parse_ymd_parts(raw)?;
-
-    if (2051..=2095).contains(&year) {
-        return Some((year, month, day));
-    }
-
-    if (1970..=2050).contains(&year) {
-        if let Some(bs_ymd) = CompactDateTable::shared().lookup_ad_to_bs(year, month, day) {
-            return Some(bs_ymd);
-        }
-        // Fallback arithmetic conversion when date_range.json is not present
-        let (bs_year, bs_month, bs_day) = if month > 4 || (month == 4 && day >= 14) {
-            (year + 57, month - 3, day)
-        } else if month <= 3 {
-            (year + 56, month + 9, day)
-        } else {
-            (year + 56, 12, day)
-        };
-        return Some((bs_year, bs_month, bs_day));
-    }
-
-    None
+    ad_ymd_to_bs_ymd(year, month, day)
 }
 
 /// Parses an ISO/AD date string or BS date string (`year >= 2050`, including BS days 29–32 and `/` separators) into a Gregorian `NaiveDate`.
+#[inline]
 pub fn parse_naive_date_converting_bs_to_ad(raw: &str) -> Option<NaiveDate> {
     if let Some((y, m, d)) = parse_ymd_parts(raw) {
         if y >= 2050 {
@@ -336,10 +353,11 @@ pub fn parse_naive_date_converting_bs_to_ad(raw: &str) -> Option<NaiveDate> {
     parse_ad_naive_date(raw)
 }
 
+#[inline]
 pub fn bs_ymd_to_ad_date_str(year: i32, month: u32, day: u32) -> Option<String> {
     CompactDateTable::shared()
         .lookup_bs_to_ad(year, month, day)
-        .map(|(ay, am, ad)| format!("{:04}-{:02}-{:02}", ay, am, ad))
+        .map(|(ay, am, ad)| fmt_ymd_owned(ay, am, ad))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,7 +400,7 @@ pub fn compute_bs_fiscal_year_range(
         .map(String::from)
         .unwrap_or_else(|| format!("{start_year}/{:02}", (start_year + 1) % 100));
 
-    let start_bs = format!("{:04}-{:02}-{:02}", start_year, sm, sd);
+    let start_bs = fmt_ymd_owned(start_year, sm, sd);
     let start_ad_date = bs_ymd_to_naive_date_fallback(start_year, sm, sd);
     let end_ad_date = bs_ymd_to_naive_date_fallback(start_year + 1, sm, sd)
         .and_then(|next_start| next_start.pred_opt());
@@ -391,15 +409,15 @@ pub fn compute_bs_fiscal_year_range(
         .and_then(|d| {
             CompactDateTable::shared()
                 .lookup_ad_to_bs(d.year(), d.month(), d.day())
-                .map(|(by, bm, bd)| format!("{:04}-{:02}-{:02}", by, bm, bd))
+                .map(|(by, bm, bd)| fmt_ymd_owned(by, bm, bd))
         })
         .unwrap_or_else(|| {
             if sm == 1 && sd == 1 {
-                format!("{:04}-12-30", start_year)
+                fmt_ymd_owned(start_year, 12, 30)
             } else {
                 let end_month = if sm == 1 { 12 } else { sm - 1 };
                 let end_year = if sm == 1 { start_year } else { start_year + 1 };
-                format!("{:04}-{:02}-30", end_year, end_month)
+                fmt_ymd_owned(end_year, end_month, 30)
             }
         });
 
@@ -407,14 +425,14 @@ pub fn compute_bs_fiscal_year_range(
         fiscal_year: label,
         start_bs,
         end_bs,
-        start_ad: start_ad_date.map(|d| d.format("%Y-%m-%d").to_string()),
-        end_ad: end_ad_date.map(|d| d.format("%Y-%m-%d").to_string()),
+        start_ad: start_ad_date.map(|d| fmt_ymd_owned(d.year(), d.month(), d.day())),
+        end_ad: end_ad_date.map(|d| fmt_ymd_owned(d.year(), d.month(), d.day())),
     }
 }
 
 fn normalize_bs_and_ad_date(raw: &str) -> Option<(String, Option<NaiveDate>)> {
     let (by, bm, bd) = ad_date_str_to_bs_ymd(raw)?;
-    let bs_str = format!("{:04}-{:02}-{:02}", by, bm, bd);
+    let bs_str = fmt_ymd_owned(by, bm, bd);
     let ad_date = parse_naive_date_converting_bs_to_ad(raw)
         .or_else(|| bs_ymd_to_naive_date_fallback(by, bm, bd));
     Some((bs_str, ad_date))
@@ -449,11 +467,12 @@ pub fn parse_custom_date_range(
         fiscal_year: format!("{}..{}", start.0, end.0),
         start_bs: start.0,
         end_bs: end.0,
-        start_ad: start.1.map(|d| d.format("%Y-%m-%d").to_string()),
-        end_ad: end.1.map(|d| d.format("%Y-%m-%d").to_string()),
+        start_ad: start.1.map(|d| fmt_ymd_owned(d.year(), d.month(), d.day())),
+        end_ad: end.1.map(|d| fmt_ymd_owned(d.year(), d.month(), d.day())),
     })
 }
 
+#[inline]
 pub fn infer_bs_fiscal_year_with_start(
     raw: &str,
     start_month: u32,
@@ -470,19 +489,33 @@ pub fn infer_bs_fiscal_year_with_start(
     Some(format!("{bs_start}/{:02}", (bs_start + 1) % 100))
 }
 
+#[inline]
 pub fn infer_bs_fiscal_year_from_date(
     date: crate::Date,
     start_month: u32,
     start_day: u32,
 ) -> Option<String> {
-    let raw = format!("{:04}-{:02}-{:02}", date.date.year, date.date.month, date.date.day);
-    infer_bs_fiscal_year_with_start(&raw, start_month, start_day)
+    let (bs_year, bs_month, bs_day) = ad_ymd_to_bs_ymd(
+        date.date.year,
+        date.date.month.max(0) as u32,
+        date.date.day.max(0) as u32,
+    )?;
+    let sm = start_month.clamp(1, 12);
+    let sd = start_day.clamp(1, 32);
+    let bs_start = if (bs_month, bs_day) >= (sm, sd) {
+        bs_year
+    } else {
+        bs_year - 1
+    };
+    Some(format!("{bs_start}/{:02}", (bs_start + 1) % 100))
 }
 
+#[inline]
 pub fn infer_bs_fiscal_year_from_date_str(raw: &str) -> Option<String> {
     infer_bs_fiscal_year_with_start(raw, 4, 1)
 }
 
+#[inline]
 fn parse_fiscal_year_start_ascii(raw: &str) -> Option<i32> {
     let first = raw.trim().split(&['/', '-'][..]).next()?.trim();
     if first.len() == 4 && first.bytes().all(|b| b.is_ascii_digit()) {
@@ -492,6 +525,7 @@ fn parse_fiscal_year_start_ascii(raw: &str) -> Option<i32> {
     }
 }
 
+#[inline]
 pub fn parse_fiscal_year_start(raw: &str) -> Option<i32> {
     if raw.is_ascii() {
         parse_fiscal_year_start_ascii(raw)
@@ -607,7 +641,7 @@ pub struct FiscalYearConfig {
     /// Start day in Nepali BS calendar (default `1`).
     pub start_day: u32,
     /// Maps any normalized fiscal year token (UUID, short label, full label) to a canonical group id.
-    alias_to_group: HashMap<String, usize>,
+    alias_to_group: FxHashMap<String, usize>,
     /// Maps a canonical group id to its display string and optional chronological order rank.
     group_display: Vec<String>,
     group_rank: Vec<Option<i64>>,
@@ -625,7 +659,7 @@ impl Default for FiscalYearConfig {
             billing_rule_fiscal_year: None,
             start_month: 4,
             start_day: 1,
-            alias_to_group: HashMap::new(),
+            alias_to_group: FxHashMap::default(),
             group_display: Vec::new(),
             group_rank: Vec::new(),
             group_ranges: Vec::new(),
@@ -1154,9 +1188,21 @@ impl FiscalYearConfig {
             return Some(gid);
         }
         if trimmed.is_ascii() && trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-            let lower = trimmed.to_ascii_lowercase();
-            if let Some(&gid) = self.alias_to_group.get(&lower) {
-                return Some(gid);
+            if trimmed.len() <= 64 {
+                let mut buf = [0u8; 64];
+                for (i, &b) in trimmed.as_bytes().iter().enumerate() {
+                    buf[i] = b.to_ascii_lowercase();
+                }
+                // SAFETY: all bytes are ASCII.
+                let lower = unsafe { std::str::from_utf8_unchecked(&buf[..trimmed.len()]) };
+                if let Some(&gid) = self.alias_to_group.get(lower) {
+                    return Some(gid);
+                }
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if let Some(&gid) = self.alias_to_group.get(&lower) {
+                    return Some(gid);
+                }
             }
         }
         if let Some(start) = parse_fiscal_year_start(trimmed) {
@@ -1257,10 +1303,11 @@ impl FiscalYearConfig {
     pub fn infer_fiscal_year_from_date_str(&self, raw: &str) -> Option<String> {
         if self.group_ranges.iter().any(Option::is_some) {
             if let Some((by, bm, bd)) = ad_date_str_to_bs_ymd(raw) {
-                let bs_str = format!("{:04}-{:02}-{:02}", by, bm, bd);
+                let mut stack = [0u8; 10];
+                let bs_str = crate::format_ymd_str(by, bm, bd, &mut stack);
                 for (gid, range_opt) in self.group_ranges.iter().enumerate() {
                     if let Some(range) = range_opt {
-                        if bs_str >= range.start_bs && bs_str <= range.end_bs {
+                        if bs_str >= range.start_bs.as_str() && bs_str <= range.end_bs.as_str() {
                             if let Some(label) = self.group_display.get(gid) {
                                 return Some(label.clone());
                             }

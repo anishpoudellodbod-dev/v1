@@ -143,14 +143,14 @@ impl VehicleState {
                 continue;
             }
             if trimmed.is_ascii() {
-                for c in trimmed.chars() {
-                    if c.is_ascii_alphanumeric() {
+                for &b in trimmed.as_bytes() {
+                    if b.is_ascii_alphanumeric() {
                         if len >= buf.len() {
                             return None;
                         }
-                        buf[len] = (c as u8).to_ascii_uppercase();
+                        buf[len] = b.to_ascii_uppercase();
                         len += 1;
-                    } else if c == '-' || c == '.' || c.is_whitespace() {
+                    } else if b == b'-' || b == b'.' || b.is_ascii_whitespace() {
                         continue;
                     } else {
                         return None;
@@ -782,66 +782,73 @@ fn parse_vehicle_number_fast(raw: &str) -> Option<VehicleNumber> {
     ))
 }
 
+#[cold]
+#[inline(never)]
+fn from_str_err_slow(s: &str) -> Result<VehicleNumber, VehicleParseError> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(VehicleParseError::EmptyInput);
+    }
+    if trimmed.starts_with('-') || trimmed.ends_with('-') || trimmed.contains("--") {
+        return Err(VehicleParseError::InvalidFormat(s.to_string()));
+    }
+    let mut tokens = Vec::with_capacity(8);
+    for segment in trimmed.split('-') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            return Err(VehicleParseError::InvalidFormat(s.to_string()));
+        }
+        for word in segment.split_whitespace() {
+            tokens.push(word);
+        }
+    }
+    if tokens.len() < 4 {
+        return Err(VehicleParseError::InvalidFormat(s.to_string()));
+    }
+    let len = tokens.len();
+    let reg_str = tokens[len - 1];
+    let cat_str = tokens[len - 2];
+    let group_str = tokens[len - 3];
+    let registration_number = parse_reg_number_opt(reg_str)
+        .ok_or_else(|| VehicleParseError::InvalidRegistrationNumber(reg_str.to_string()))?;
+    let vehicle_category = VehicleCategory::from_str(cat_str)?;
+    let group_code = GroupCode::from_str(group_str)?;
+    let prefix_tokens = &tokens[..len - 3];
+    if prefix_tokens.is_empty() {
+        return Err(VehicleParseError::InvalidFormat(s.to_string()));
+    }
+    if prefix_tokens.len() == 1 {
+        let state = VehicleState::parse_zonal(prefix_tokens[0])?;
+        return Ok(VehicleNumber::new(
+            state,
+            None,
+            group_code,
+            vehicle_category,
+            registration_number,
+        ));
+    }
+    let possible_office_str = prefix_tokens[prefix_tokens.len() - 1];
+    let state_part = prefix_tokens[..prefix_tokens.len() - 1].join(" ");
+    let state = VehicleState::parse_provincial(&state_part)?;
+    let office = TransportOffice::from_str(possible_office_str)?;
+    Ok(VehicleNumber::new(
+        state,
+        Some(office),
+        group_code,
+        vehicle_category,
+        registration_number,
+    ))
+}
+
 impl FromStr for VehicleNumber {
     type Err = VehicleParseError;
 
+    #[inline]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Some(vn) = parse_vehicle_number_fast(s) {
             return Ok(vn);
         }
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return Err(VehicleParseError::EmptyInput);
-        }
-        if trimmed.starts_with('-') || trimmed.ends_with('-') || trimmed.contains("--") {
-            return Err(VehicleParseError::InvalidFormat(s.to_string()));
-        }
-        let mut tokens = Vec::with_capacity(8);
-        for segment in trimmed.split('-') {
-            let segment = segment.trim();
-            if segment.is_empty() {
-                return Err(VehicleParseError::InvalidFormat(s.to_string()));
-            }
-            for word in segment.split_whitespace() {
-                tokens.push(word);
-            }
-        }
-        if tokens.len() < 4 {
-            return Err(VehicleParseError::InvalidFormat(s.to_string()));
-        }
-        let len = tokens.len();
-        let reg_str = tokens[len - 1];
-        let cat_str = tokens[len - 2];
-        let group_str = tokens[len - 3];
-        let registration_number = parse_reg_number_opt(reg_str)
-            .ok_or_else(|| VehicleParseError::InvalidRegistrationNumber(reg_str.to_string()))?;
-        let vehicle_category = VehicleCategory::from_str(cat_str)?;
-        let group_code = GroupCode::from_str(group_str)?;
-        let prefix_tokens = &tokens[..len - 3];
-        if prefix_tokens.is_empty() {
-            return Err(VehicleParseError::InvalidFormat(s.to_string()));
-        }
-        if prefix_tokens.len() == 1 {
-            let state = VehicleState::parse_zonal(prefix_tokens[0])?;
-            return Ok(VehicleNumber::new(
-                state,
-                None,
-                group_code,
-                vehicle_category,
-                registration_number,
-            ));
-        }
-        let possible_office_str = prefix_tokens[prefix_tokens.len() - 1];
-        let state_part = prefix_tokens[..prefix_tokens.len() - 1].join(" ");
-        let state = VehicleState::parse_provincial(&state_part)?;
-        let office = TransportOffice::from_str(possible_office_str)?;
-        Ok(VehicleNumber::new(
-            state,
-            Some(office),
-            group_code,
-            vehicle_category,
-            registration_number,
-        ))
+        from_str_err_slow(s)
     }
 }
 
@@ -896,24 +903,67 @@ pub fn canonical_vehicle_number(raw: &str) -> Option<String> {
     parse_vehicle_number_fast(raw).map(|vn| vn.to_string())
 }
 
+/// Formats the canonical uppercase alphanumeric key for `vn` into a 32-byte stack buffer
+/// with zero heap allocations.
+#[inline]
+pub fn canonical_normalized_key_stack_from_parsed<'a>(
+    vn: &VehicleNumber,
+    buf: &'a mut [u8; 32],
+) -> &'a str {
+    let mut len = 0usize;
+    let state_bytes = vn.vehicle_state.canonical_upper_key_str().as_bytes();
+    buf[..state_bytes.len()].copy_from_slice(state_bytes);
+    len += state_bytes.len();
+
+    let mut ibuf = itoa::Buffer::new();
+    if let Some(office) = vn.transport_office {
+        let s = ibuf.format(office.0).as_bytes();
+        buf[len..len + s.len()].copy_from_slice(s);
+        len += s.len();
+    }
+    let gs = ibuf.format(vn.group_code.0).as_bytes();
+    buf[len..len + gs.len()].copy_from_slice(gs);
+    len += gs.len();
+
+    let cat_bytes = vn.vehicle_category.as_upper_str().as_bytes();
+    buf[len..len + cat_bytes.len()].copy_from_slice(cat_bytes);
+    len += cat_bytes.len();
+
+    let rs = ibuf.format(vn.registration_number).as_bytes();
+    buf[len..len + rs.len()].copy_from_slice(rs);
+    len += rs.len();
+
+    // SAFETY: state, digits, and category are all pure ASCII.
+    unsafe { std::str::from_utf8_unchecked(&buf[..len]) }
+}
+
+/// Parses `raw` and formats its canonical uppercase alphanumeric key into `buf` on the stack
+/// with zero heap allocations.
+#[inline]
+pub fn canonical_normalized_key_stack<'a>(raw: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    let vn = parse_vehicle_number_fast(raw)?;
+    Some(canonical_normalized_key_stack_from_parsed(&vn, buf))
+}
+
+/// Appends the canonical uppercase alphanumeric key for `raw` into `out` without intermediate
+/// allocations; returns `true` if `raw` parsed as a valid plate.
+#[inline]
+pub fn canonical_normalized_key_into(raw: &str, out: &mut String) -> bool {
+    let mut buf = [0u8; 32];
+    if let Some(key) = canonical_normalized_key_stack(raw, &mut buf) {
+        out.push_str(key);
+        true
+    } else {
+        false
+    }
+}
+
 /// Returns an uppercase alphanumeric key derived from the canonical `VehicleNumber`
 /// (e.g. `"Ga Pra 15-23-KHA-5555"` -> `"PROVINCE41523KHA5555"`).
+#[inline]
 pub fn canonical_normalized_key(raw: &str) -> Option<String> {
-    use std::fmt::Write;
-    let vn = parse_vehicle_number_fast(raw)?;
-    let mut out = String::with_capacity(24);
-    out.push_str(vn.vehicle_state.canonical_upper_key_str());
-    if let Some(office) = vn.transport_office {
-        let _ = write!(out, "{}", office.0);
-    }
-    let _ = write!(
-        out,
-        "{}{}{}",
-        vn.group_code.0,
-        vn.vehicle_category.as_upper_str(),
-        vn.registration_number
-    );
-    Some(out)
+    let mut buf = [0u8; 32];
+    canonical_normalized_key_stack(raw, &mut buf).map(str::to_owned)
 }
 
 /// Checks whether two plate strings represent the exact same structured `VehicleNumber`.
@@ -1370,6 +1420,16 @@ mod tests {
             Some("BA1PA1".to_string())
         );
         assert_eq!(canonical_normalized_key("   ---  "), None);
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            canonical_normalized_key_stack("Ga Pra 15-23-KHA-5555", &mut buf),
+            Some("PROVINCE41523KHA5555")
+        );
+        let mut into_out = String::from("plate:");
+        assert!(canonical_normalized_key_into("BA-1-PA-0001", &mut into_out));
+        assert_eq!(into_out, "plate:BA1PA1");
+        assert!(!canonical_normalized_key_into("invalid", &mut into_out));
+        assert_eq!(into_out, "plate:BA1PA1");
     }
 
     #[test]

@@ -89,7 +89,8 @@ impl From<PoolError> for DbError {
 }
 
 /// Computes the target PostgreSQL pool size:
-/// honors `DB_POOL_MAX_SIZE` when set, else `2 * CPU_cores + 4` (clamped `4..=64`).
+/// honors `DB_POOL_MAX_SIZE` when set, else sizes from `ACTIX_WORKERS` (when set) or
+/// `CPU_cores` as `2 * workers + 4` (clamped `4..=64`).
 pub fn default_pool_max_size() -> usize {
     if let Ok(raw) = std::env::var("DB_POOL_MAX_SIZE") {
         if let Ok(n) = raw.trim().parse::<usize>() {
@@ -98,10 +99,16 @@ pub fn default_pool_max_size() -> usize {
             }
         }
     }
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2);
-    (cores.saturating_mul(2) + 4).clamp(4, 64)
+    let workers = std::env::var("ACTIX_WORKERS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+        });
+    (workers.saturating_mul(2) + 4).clamp(4, 64)
 }
 
 pub fn create_db_pool(
@@ -316,7 +323,24 @@ pub struct Database {
     pub resource_name: Vec<ResourceName>,
     backend: DbBackend,
     pub rls_session_enabled: bool,
+    rls_pipeline_batch: bool,
+    query_stream_enabled: bool,
+    update_batching_enabled: bool,
     create_batcher: CreateBatcher,
+}
+
+#[inline]
+fn env_is_zero(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "NO"))
+}
+
+#[inline]
+fn env_is_one(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
 }
 
 fn default_resource_names() -> Vec<ResourceName> {
@@ -616,6 +640,9 @@ impl Database {
                 rls_lock: Arc::new(tokio::sync::Mutex::new(())),
             },
             rls_session_enabled: false,
+            rls_pipeline_batch: !env_is_zero("RLS_PIPELINE_BATCH"),
+            query_stream_enabled: !env_is_zero("DB_QUERY_STREAM"),
+            update_batching_enabled: !env_is_one("DISABLE_UPDATE_BATCHING"),
             create_batcher: CreateBatcher::from_env(),
         }
     }
@@ -625,8 +652,26 @@ impl Database {
             resource_name: default_resource_names(),
             backend: DbBackend::Pooled { pool, max_size },
             rls_session_enabled: false,
+            rls_pipeline_batch: !env_is_zero("RLS_PIPELINE_BATCH"),
+            query_stream_enabled: !env_is_zero("DB_QUERY_STREAM"),
+            update_batching_enabled: !env_is_one("DISABLE_UPDATE_BATCHING"),
             create_batcher: CreateBatcher::from_env(),
         }
+    }
+
+    pub fn with_rls_pipeline_batch(mut self, enabled: bool) -> Self {
+        self.rls_pipeline_batch = enabled;
+        self
+    }
+
+    pub fn with_query_stream(mut self, enabled: bool) -> Self {
+        self.query_stream_enabled = enabled;
+        self
+    }
+
+    pub fn with_update_batching(mut self, enabled: bool) -> Self {
+        self.update_batching_enabled = enabled;
+        self
     }
 
     pub fn with_create_batch_window(mut self, window: std::time::Duration) -> Self {
@@ -713,19 +758,36 @@ impl Database {
             in_tx: self.rls_session_enabled,
         };
         if conn.in_tx {
-            conn.client().batch_execute("BEGIN").await?;
+            let sa_flag = ctx.rls_is_super_admin_flag();
+            let branch_setting = ctx.rls_sangh_branch_setting();
             let slugs_guc = ctx.rls_sangh_branch_slugs_setting();
-            if let Err(err) = conn
-                .client()
-                .query(
-                    "SELECT set_config('app.is_super_admin', $1, true), set_config('app.current_sangh_branch', $2, true), set_config('app.current_sangh_branch_slugs', $3, true);",
-                    &[&ctx.rls_is_super_admin_flag(), &ctx.rls_sangh_branch_setting(), &slugs_guc],
-                )
-                .await
-            {
-                let _ = conn.client().batch_execute("ROLLBACK").await;
-                conn.in_tx = false;
-                return Err(DbError::from(err));
+            const SET_CFG_SQL: &str = "SELECT set_config('app.is_super_admin', $1, true), set_config('app.current_sangh_branch', $2, true), set_config('app.current_sangh_branch_slugs', $3, true);";
+            if self.rls_pipeline_batch {
+                let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
+                    [&sa_flag, &branch_setting, &slugs_guc];
+                let begin_fut = conn.client().batch_execute("BEGIN");
+                let cfg_fut = conn.client().query(SET_CFG_SQL, &params);
+                let (begin_res, cfg_res) = tokio::join!(begin_fut, cfg_fut);
+                if let Err(err) = begin_res {
+                    conn.in_tx = false;
+                    return Err(DbError::from(err));
+                }
+                if let Err(err) = cfg_res {
+                    let _ = conn.client().batch_execute("ROLLBACK").await;
+                    conn.in_tx = false;
+                    return Err(DbError::from(err));
+                }
+            } else {
+                conn.client().batch_execute("BEGIN").await?;
+                if let Err(err) = conn
+                    .client()
+                    .query(SET_CFG_SQL, &[&sa_flag, &branch_setting, &slugs_guc])
+                    .await
+                {
+                    let _ = conn.client().batch_execute("ROLLBACK").await;
+                    conn.in_tx = false;
+                    return Err(DbError::from(err));
+                }
             }
         }
         Ok(conn)
@@ -926,6 +988,34 @@ impl Database {
             resource_name.table_name()
         );
         let conn = self.acquire_for_ctx(ctx).await?;
+        if self.query_stream_enabled {
+            let stream_res = conn
+                .client()
+                .query_raw(
+                    &query[..],
+                    std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>(),
+                )
+                .await;
+            let mut resources = Vec::new();
+            let map_res: Result<(), tokio_postgres::Error> = match stream_res {
+                Ok(stream) => {
+                    futures_util::pin_mut!(stream);
+                    use futures_util::StreamExt;
+                    while let Some(row_res) = stream.next().await {
+                        let row = row_res?;
+                        let resource = Self::row_to_resource(resource_name, &row);
+                        if ctx.allows_resource(&resource) {
+                            resources.push(resource);
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+            conn.finish(map_res).await?;
+            return Ok(resources);
+        }
+
         let rows_res = conn.client().query(&query[..], &[]).await;
         let rows = conn.finish(rows_res).await?;
         let mut resources = Vec::with_capacity(rows.len());
@@ -1635,6 +1725,101 @@ impl Database {
         })?
     }
 
+    async fn find_batch_conflict_candidates(
+        &self,
+        resource_name: ResourceName,
+        batch: &[PendingCreate],
+    ) -> Result<Vec<DatabaseResource>, DbError> {
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let rows_res = match resource_name {
+            ResourceName::UserResource => {
+                let mut emails: Vec<String> = Vec::with_capacity(batch.len());
+                for item in batch {
+                    if let Some(inner) = item.resource.inner_content.as_ref().filter(|v| !v.is_null()) {
+                        if let Some(email) = narayani_core::extract_user_email(inner) {
+                            let low = email.trim().to_ascii_lowercase();
+                            if !low.is_empty() && !emails.contains(&low) {
+                                emails.push(low);
+                            }
+                        }
+                    }
+                }
+                if emails.is_empty() {
+                    conn.finish(Ok(())).await?;
+                    return Ok(Vec::new());
+                }
+                let q = "SELECT id, inner_content, external_content, sangh_branch \
+                         FROM userresource \
+                         WHERE inner_content IS NOT NULL \
+                           AND lower(btrim(COALESCE(inner_content->>'email', inner_content->>'Email', ''))) = ANY($1::text[]);";
+                conn.client().query(q, &[&emails]).await
+            }
+            ResourceName::BranchResource => {
+                let mut codes: Vec<String> = Vec::with_capacity(batch.len());
+                let mut names: Vec<String> = Vec::with_capacity(batch.len());
+                for item in batch {
+                    if let Some(inner) = item.resource.inner_content.as_ref().filter(|v| !v.is_null()) {
+                        if let Some(code) = narayani_core::extract_branch_code(inner) {
+                            let low = code.trim().to_ascii_lowercase();
+                            if !low.is_empty() && !codes.contains(&low) {
+                                codes.push(low);
+                            }
+                        }
+                        if let Some(name) = narayani_core::extract_branch_name(inner) {
+                            let low = name.trim().to_ascii_lowercase();
+                            if !low.is_empty() && !names.contains(&low) {
+                                names.push(low);
+                            }
+                        }
+                    }
+                }
+                if codes.is_empty() && names.is_empty() {
+                    conn.finish(Ok(())).await?;
+                    return Ok(Vec::new());
+                }
+                let q = "SELECT id, inner_content, external_content, sangh_branch \
+                         FROM branchresource \
+                         WHERE inner_content IS NOT NULL \
+                           AND (\
+                               lower(btrim(COALESCE(inner_content->>'code', inner_content->>'Code', inner_content->>'branchCode', inner_content->>'BranchCode', ''))) = ANY($1::text[]) \
+                               OR lower(btrim(COALESCE(inner_content->>'name', inner_content->>'Name', inner_content->>'branchName', inner_content->>'BranchName', ''))) = ANY($2::text[])\
+                           );";
+                conn.client().query(q, &[&codes, &names]).await
+            }
+            ResourceName::SettingResource => {
+                let mut codes: Vec<String> = Vec::with_capacity(batch.len());
+                for item in batch {
+                    if let Some(inner) = item.resource.inner_content.as_ref().filter(|v| !v.is_null()) {
+                        if let Some(code) = narayani_core::extract_setting_sangh_code(inner) {
+                            let low = code.trim().to_ascii_lowercase();
+                            if !low.is_empty() && !codes.contains(&low) {
+                                codes.push(low);
+                            }
+                        }
+                    }
+                }
+                if codes.is_empty() {
+                    conn.finish(Ok(())).await?;
+                    return Ok(Vec::new());
+                }
+                let q = "SELECT id, inner_content, external_content, sangh_branch \
+                         FROM settingresource \
+                         WHERE inner_content IS NOT NULL \
+                           AND lower(btrim(COALESCE(inner_content->>'sanghCode', inner_content->>'sangh_code', inner_content->>'SANGH_CODE', ''))) = ANY($1::text[]);";
+                conn.client().query(q, &[&codes]).await
+            }
+            _ => {
+                conn.finish(Ok(())).await?;
+                return Ok(Vec::new());
+            }
+        };
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| Self::row_to_resource(resource_name, &r))
+            .collect())
+    }
+
     async fn flush_create_batch(&self, key: &CreateBatchKey, batch: Vec<PendingCreate>) {
         if batch.is_empty() {
             return;
@@ -1663,7 +1848,11 @@ impl Database {
             .iter()
             .any(|item| Self::needs_conflict_scan(resource_name, &item.resource));
         let to_insert: Vec<PendingCreate> = if needs_conflicts {
-            let existing_res = self.read_all_resource(resource_name).await;
+            let existing_res = if self.is_pooled() {
+                self.find_batch_conflict_candidates(resource_name, &batch).await
+            } else {
+                self.read_all_resource(resource_name).await
+            };
             let mut seen = match existing_res {
                 Ok(rows) => rows,
                 Err(err) => {
@@ -1971,6 +2160,40 @@ impl Database {
             return Ok((0, Vec::new()));
         }
 
+        let table = resource_name.table_name();
+        if !self.update_batching_enabled {
+            let query = Self::single_update_sql(&table);
+            let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+            let mut updated = 0usize;
+            let mut errors = Vec::new();
+            for (id, res) in updates {
+                let sangh_branch = extract_sangh_branch_from_resource(res);
+                match conn
+                    .client()
+                    .execute(
+                        &query[..],
+                        &[&res.inner_content, &res.external_content, &sangh_branch, id],
+                    )
+                    .await
+                {
+                    Ok(n) => updated += n as usize,
+                    Err(err) => {
+                        errors.push((*id, format!("{err:?}")));
+                        break;
+                    }
+                }
+            }
+            if !errors.is_empty() {
+                if conn.in_tx {
+                    let _ = conn.client().batch_execute("ROLLBACK").await;
+                }
+                drop(conn);
+                return Ok((0, errors));
+            }
+            conn.finish(Ok(())).await?;
+            return Ok((updated, errors));
+        }
+
         let query = format!(
             "UPDATE {} AS t SET \
              inner_content = u.ic, \
@@ -1979,7 +2202,7 @@ impl Database {
              sangh_branch_slugs = CASE WHEN u.slugs IS NULL THEN NULL ELSE ARRAY(SELECT jsonb_array_elements_text(u.slugs)) END \
              FROM UNNEST($1::int4[], $2::jsonb[], $3::jsonb[], $4::text[], $5::jsonb[]) AS u(id, ic, ec, sb, slugs) \
              WHERE t.id = u.id;",
-            resource_name.table_name()
+            table
         );
         let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
         let mut updated = 0usize;
@@ -2017,8 +2240,31 @@ impl Database {
             {
                 Ok(n) => updated += n as usize,
                 Err(err) => {
-                    errors.push((chunk[0].0, format!("{err:?}")));
-                    break;
+                    let db_err = DbError::from(err);
+                    if db_err.is_undefined_sangh_branch_slugs_column() {
+                        let legacy_q = format!(
+                            "UPDATE {table} AS t SET \
+                             inner_content = u.ic, \
+                             external_content = u.ec, \
+                             sangh_branch = u.sb \
+                             FROM UNNEST($1::int4[], $2::jsonb[], $3::jsonb[], $4::text[]) AS u(id, ic, ec, sb) \
+                             WHERE t.id = u.id;"
+                        );
+                        match conn
+                            .client()
+                            .execute(&legacy_q[..], &[&ids, &inners, &externals, &branches])
+                            .await
+                        {
+                            Ok(n) => updated += n as usize,
+                            Err(e2) => {
+                                errors.push((chunk[0].0, format!("{e2:?}")));
+                                break;
+                            }
+                        }
+                    } else {
+                        errors.push((chunk[0].0, format!("{db_err:?}")));
+                        break;
+                    }
                 }
             }
         }
@@ -2558,15 +2804,31 @@ impl Database {
     pub async fn load_all_member_number_assignments(
         &self,
     ) -> Result<Vec<(String, String, String, String, i32, String)>, DbError> {
+        const SQL: &str = "SELECT tenant_slug, vehicle_key, sangh_code, branch_code, seq, member_number \
+                           FROM member_number_assignments ORDER BY sangh_code, branch_code, seq;";
         let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
-        let rows_res = conn
-            .client()
-            .query(
-                "SELECT tenant_slug, vehicle_key, sangh_code, branch_code, seq, member_number \
-                 FROM member_number_assignments ORDER BY sangh_code, branch_code, seq;",
-                &[],
-            )
-            .await;
+        if self.query_stream_enabled {
+            let stream_res = conn
+                .client()
+                .query_raw(SQL, std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>())
+                .await;
+            let mut out = Vec::new();
+            let map_res: Result<(), tokio_postgres::Error> = match stream_res {
+                Ok(stream) => {
+                    futures_util::pin_mut!(stream);
+                    use futures_util::StreamExt;
+                    while let Some(row_res) = stream.next().await {
+                        let r = row_res?;
+                        out.push((r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)));
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+            conn.finish(map_res).await?;
+            return Ok(out);
+        }
+        let rows_res = conn.client().query(SQL, &[]).await;
         let rows = conn.finish(rows_res).await?;
         Ok(rows
             .into_iter()
@@ -2831,16 +3093,40 @@ impl Database {
     pub async fn load_all_vehicle_distinct_links(
         &self,
     ) -> Result<Vec<VehicleDistinctLinkRow>, DbError> {
+        const SQL: &str = "SELECT tenant_slug, pair_hash, source_vehicle_uid, target_tqms_vehicle_id, \
+                           target_canonical_plate, marked_by, reason \
+                           FROM vehicle_distinct_links;";
         let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
-        let rows_res = conn
-            .client()
-            .query(
-                "SELECT tenant_slug, pair_hash, source_vehicle_uid, target_tqms_vehicle_id, \
-                 target_canonical_plate, marked_by, reason \
-                 FROM vehicle_distinct_links;",
-                &[],
-            )
-            .await;
+        if self.query_stream_enabled {
+            let stream_res = conn
+                .client()
+                .query_raw(SQL, std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>())
+                .await;
+            let mut out = Vec::new();
+            let map_res: Result<(), tokio_postgres::Error> = match stream_res {
+                Ok(stream) => {
+                    futures_util::pin_mut!(stream);
+                    use futures_util::StreamExt;
+                    while let Some(row_res) = stream.next().await {
+                        let r = row_res?;
+                        out.push(VehicleDistinctLinkRow {
+                            tenant_slug: r.get(0),
+                            pair_hash: r.get(1),
+                            source_vehicle_uid: r.get(2),
+                            target_tqms_vehicle_id: r.get(3),
+                            target_canonical_plate: r.get(4),
+                            marked_by: r.get(5),
+                            reason: r.get(6),
+                        });
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+            conn.finish(map_res).await?;
+            return Ok(out);
+        }
+        let rows_res = conn.client().query(SQL, &[]).await;
         let rows = conn.finish(rows_res).await?;
         Ok(rows
             .into_iter()
@@ -3142,5 +3428,23 @@ mod tests {
         assert_eq!(k1, k1_dup);
         assert_ne!(k1, k2);
         assert_ne!(k1, k_none);
+    }
+
+    #[test]
+    fn test_db_optimization_toggles_and_builders() {
+        let pool = create_db_pool("postgres://postgres:postgres@127.0.0.1:5432/postgres", Some(4))
+            .expect("valid postgres URI");
+        let db = Database::from_pool(pool, 4);
+        assert!(db.rls_pipeline_batch);
+        assert!(db.query_stream_enabled);
+        assert!(db.update_batching_enabled);
+
+        let toggled = db
+            .with_rls_pipeline_batch(false)
+            .with_query_stream(false)
+            .with_update_batching(false);
+        assert!(!toggled.rls_pipeline_batch);
+        assert!(!toggled.query_stream_enabled);
+        assert!(!toggled.update_batching_enabled);
     }
 }

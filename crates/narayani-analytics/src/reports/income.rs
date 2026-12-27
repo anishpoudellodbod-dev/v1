@@ -1,7 +1,7 @@
 use super::common::{
     candidate_branch_lower, format_owner_operator_lines, matches_payment_method_filter,
     matches_status_filter, paginate_slice, resolve_receipt_display_vehicle_number, round2,
-    DateBasis, DateRangeFilter, PaginationMeta,
+    scan_candidate_receipts, DateBasis, DateRangeFilter, PaginationMeta,
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
@@ -9,6 +9,7 @@ use narayani_core::{normalize_key, DatabaseResource};
 use narayani_date::canonical_fiscal_year_short;
 use narayani_storage::{ProjectedReceipt, ReportIndex};
 use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -103,15 +104,23 @@ pub struct AmdaniExportRow {
     pub note: String,
 }
 
+#[inline]
+pub(crate) fn receipt_matches_fee_head_pre(r: &ProjectedReceipt, fh: &str, fh_norm: &str) -> bool {
+    r.items
+        .iter()
+        .any(|i| (!i.fee_head_id.is_empty() && i.fee_head_id == fh) || i.fee_title_norm == fh_norm)
+}
+
+#[allow(dead_code)]
 pub(crate) fn receipt_matches_fee_head(r: &ProjectedReceipt, fh_raw: Option<&str>) -> bool {
-    let Some(fh) = fh_raw.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+    let Some(fh) = fh_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
     else {
         return true;
     };
     let fh_norm = normalize_key(fh);
-    r.items
-        .iter()
-        .any(|i| (!i.fee_head_id.is_empty() && i.fee_head_id == fh) || i.fee_title_norm == fh_norm)
+    receipt_matches_fee_head_pre(r, fh, &fh_norm)
 }
 
 pub(crate) fn filter_and_sort_income<'a>(
@@ -134,46 +143,56 @@ pub(crate) fn filter_and_sort_income<'a>(
         .map(canonical_fiscal_year_short);
     let user_match: Option<UserFilterAliases> =
         build_user_filter_aliases(query.user.as_deref(), index, extra_users);
+    let fh_filter = query
+        .fee_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let fh_norm = fh_filter.map(normalize_key);
 
     let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
         .then_some(caller.tenant_sangh_branch.as_deref())
         .flatten();
     let cand_branch = candidate_branch_lower(caller, eff_branch.as_deref(), index);
-    let cand_ids =
-        index.candidate_ids_vec(candidate_tenant, fy_canon.as_deref(), cand_branch, None, None);
-    let iter_receipts: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>>> = match &cand_ids {
-        Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
-        None => Box::new(index.receipts.values()),
-    };
+    let scan = scan_candidate_receipts(
+        index,
+        candidate_tenant,
+        fy_canon.as_deref(),
+        cand_branch,
+        None,
+        None,
+    );
 
-    let mut matched: Vec<&'a ProjectedReceipt> = iter_receipts
-        .filter(|r| {
-            if !matches_status_filter(r, query.status.as_deref(), true) {
-                return false;
+    let mut matched: Vec<&'a ProjectedReceipt> = Vec::with_capacity(scan.len_hint().min(4096));
+    for r in scan.into_iter() {
+        if !matches_status_filter(r, query.status.as_deref(), true) {
+            continue;
+        }
+        if !matches_payment_method_filter(r, query.payment_method.as_deref()) {
+            continue;
+        }
+        if let Some(ref fy) = fy_canon {
+            if r.fiscal_year_canonical != *fy {
+                continue;
             }
-            if !matches_payment_method_filter(r, query.payment_method.as_deref()) {
-                return false;
+        }
+        if !caller.matches_receipt(r, eff_branch.as_deref()) {
+            continue;
+        }
+        if let Some(ref um) = user_match {
+            if !um.matches(r) {
+                continue;
             }
-            if let Some(ref fy) = fy_canon {
-                if r.fiscal_year_canonical != *fy {
-                    return false;
-                }
+        }
+        if let (Some(fh), Some(ref fhn)) = (fh_filter, &fh_norm) {
+            if !receipt_matches_fee_head_pre(r, fh, fhn) {
+                continue;
             }
-            if !caller.matches_receipt(r, eff_branch.as_deref()) {
-                return false;
-            }
-            if let Some(ref um) = user_match {
-                if !um.matches(r) {
-                    return false;
-                }
-            }
-            if !receipt_matches_fee_head(r, query.fee_head.as_deref()) {
-                return false;
-            }
-            dr.matches_receipt(r, basis, false)
-        })
-        .map(|arc| arc.as_ref())
-        .collect();
+        }
+        if dr.matches_receipt(r, basis, false) {
+            matched.push(r);
+        }
+    }
 
     let has_explicit_dates = query
         .date_from
@@ -228,11 +247,32 @@ pub(crate) fn filter_and_sort_income<'a>(
     (matched, false)
 }
 
-fn to_income_row(
-    r: &ProjectedReceipt,
+fn join_non_empty_fee_titles(r: &ProjectedReceipt) -> String {
+    match r.items.len() {
+        0 => String::new(),
+        1 => r.items[0].fee_title.clone(),
+        _ => {
+            let mut out = String::new();
+            for item in &r.items {
+                if item.fee_title.is_empty() {
+                    continue;
+                }
+                if !out.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push_str(&item.fee_title);
+            }
+            out
+        }
+    }
+}
+
+fn to_income_row<'a>(
+    r: &'a ProjectedReceipt,
     caller: &CallerBranchContext,
     index: &ReportIndex,
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    cat_cache: &mut FxHashMap<&'a str, String>,
 ) -> IncomeReportRow {
     let first = r.items.first();
     let paid_val = if r.is_paid { r.total_amount } else { 0.0 };
@@ -245,12 +285,21 @@ fn to_income_row(
         r.created_by_username.clone()
     };
     let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
-    let billing_category =
-        index.resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
+    let billing_category = cat_cache
+        .entry(r.vehicle_type.as_str())
+        .or_insert_with(|| {
+            index.resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type)
+        })
+        .clone();
+    let mut ibuf = itoa::Buffer::new();
+    let rid_str = ibuf.format(r.receipt_id);
+    let mut id_str = String::with_capacity(rid_str.len() + 2);
+    id_str.push_str(rid_str);
+    id_str.push_str("-0");
 
     IncomeReportRow {
-        id: format!("{}-0", r.receipt_id),
-        receipt_id: r.receipt_id.to_string(),
+        id: id_str,
+        receipt_id: rid_str.to_string(),
         receipt_number: r.receipt_number.clone(),
         payment_date: r.payment_date_str.clone(),
         billing_date: r.billing_date_str.clone(),
@@ -270,13 +319,7 @@ fn to_income_row(
         payment_method: r.payment_method.clone(),
         note: r.note.clone(),
         fee_head_id: first.map(|i| i.fee_head_id.clone()).unwrap_or_default(),
-        fee_title: r
-            .items
-            .iter()
-            .map(|i| i.fee_title.as_str())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(", "),
+        fee_title: join_non_empty_fee_titles(r),
         billing_entity: first.map(|i| i.billing_entity.clone()).unwrap_or_default(),
         amount: round2(paid_val),
         membership_income,
@@ -331,9 +374,10 @@ pub fn compute_income_report_with_latest_plates(
     }
 
     let (page_slice, pagination) = paginate_slice(&matched, page, page_size, 200);
+    let mut cat_cache: FxHashMap<&str, String> = FxHashMap::default();
     let rows: Vec<IncomeReportRow> = page_slice
         .iter()
-        .map(|r| to_income_row(r, caller, index, latest_plates))
+        .map(|r| to_income_row(r, caller, index, latest_plates, &mut cat_cache))
         .collect();
 
     IncomeReportResponse {
@@ -370,6 +414,7 @@ pub fn build_amdani_export_rows_with_latest_plates(
     let mut total_mem = 0.0;
     let mut total_other = 0.0;
     let mut total_grand = 0.0;
+    let mut cat_cache: FxHashMap<&str, String> = FxHashMap::default();
     let mut out = Vec::with_capacity(matched.len());
     for (idx, r) in matched.iter().enumerate() {
         let paid_val = if r.is_paid { r.total_amount } else { 0.0 };
@@ -390,8 +435,12 @@ pub fn build_amdani_export_rows_with_latest_plates(
             r.created_by_username.clone()
         };
         let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
-        let billing_category =
-            index.resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
+        let billing_category = cat_cache
+            .entry(r.vehicle_type.as_str())
+            .or_insert_with(|| {
+                index.resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type)
+            })
+            .clone();
         out.push(AmdaniExportRow {
             sn: idx + 1,
             date,

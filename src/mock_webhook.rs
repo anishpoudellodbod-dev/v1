@@ -3,9 +3,10 @@ use chrono::Utc;
 use narayani_integrations::{
     resolve_lodbod_webhook_token, LodbodPaymentUpdatePayload, LODBOD_PAYMENT_UPDATES_WEBHOOK_PATH,
 };
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -33,7 +34,7 @@ impl MockWebhookStore {
 
     pub fn record(&self, event: MockWebhookEvent) -> usize {
         let len = {
-            let mut guard = self.events.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.events.write();
             if guard.len() >= MAX_STORED_MOCK_WEBHOOK_EVENTS {
                 guard.pop_front();
             }
@@ -45,12 +46,12 @@ impl MockWebhookStore {
     }
 
     pub fn events(&self) -> Vec<MockWebhookEvent> {
-        let guard = self.events.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.events.read();
         guard.iter().cloned().collect()
     }
 
     pub fn len(&self) -> usize {
-        self.events.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.events.read().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -58,7 +59,7 @@ impl MockWebhookStore {
     }
 
     pub fn clear(&self) -> usize {
-        let mut guard = self.events.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.events.write();
         let cleared = guard.len();
         guard.clear();
         cleared
@@ -73,7 +74,7 @@ impl MockWebhookStore {
         loop {
             let notified = self.notify.notified();
             {
-                let guard = self.events.read().unwrap_or_else(|e| e.into_inner());
+                let guard = self.events.read();
                 if guard.len() >= target {
                     return Ok(guard.iter().cloned().collect());
                 }
@@ -94,33 +95,28 @@ impl MockWebhookStore {
 
 fn validate_bearer_token(req: &HttpRequest) -> bool {
     let expected = resolve_lodbod_webhook_token();
-    let Some(raw) = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(hdr) = req.headers().get(header::AUTHORIZATION) else {
         return false;
     };
-    let trimmed = raw.trim();
+    let trimmed = hdr.as_bytes().trim_ascii();
     let Some(token) = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("bearer "))
+        .strip_prefix(b"Bearer ")
+        .or_else(|| trimmed.strip_prefix(b"bearer "))
     else {
         return false;
     };
-    token.trim() == expected.trim()
+    token.trim_ascii() == expected.trim().as_bytes()
 }
 
 fn content_type_is_json(req: &HttpRequest) -> (bool, Option<String>) {
     let raw = req
         .headers()
         .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
+        .and_then(|v| std::str::from_utf8(v.as_bytes().trim_ascii()).ok())
         .map(String::from);
     let ok = raw
         .as_deref()
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+        .is_some_and(|ct| ct.len() >= 16 && ct[..16].eq_ignore_ascii_case("application/json"));
     (ok, raw)
 }
 

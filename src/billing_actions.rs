@@ -204,12 +204,54 @@ fn collect_vehicle_history_identities(
     vnum: &str,
 ) -> (HashSet<String>, HashSet<String>) {
     let vid_clean = narayani_core::normalize_ascii_digits(vid.trim()).to_ascii_lowercase();
-    if !cache.is_history_dirty() && vid_clean.is_empty() {
-        let vnum_opt = (!vnum.trim().is_empty()).then_some(vnum.trim());
-        let (vids, plates, _, _, _) = cache
-            .derived()
-            .history_search_unscoped
-            .collect_identities(None, None, vnum_opt);
+    let vnum_ascii = narayani_core::normalize_ascii_digits(vnum.trim());
+    if !cache.is_history_dirty() {
+        let derived = cache.derived_snapshot();
+        if vid_clean.is_empty() {
+            let vnum_opt = (!vnum.trim().is_empty()).then_some(vnum.trim());
+            let (vids, plates, _, _, _) = derived
+                .history_search_unscoped
+                .collect_identities(None, None, vnum_opt);
+            return (vids, plates);
+        }
+        let (mut vids, mut plates, _, _, _) = derived
+            .history_search_index
+            .collect_identities(None, Some(&vid_clean), None);
+        vids.insert(vid_clean.clone());
+        let vnum_norm = normalize_vehicle_number(&vnum_ascii);
+        if !vnum_norm.is_empty() {
+            plates.insert(vnum_norm.clone());
+        }
+        if let Some(canon) = narayani_plate::canonical_normalized_key(&vnum_ascii) {
+            plates.insert(canon);
+        }
+        if !vnum_ascii.is_empty() {
+            if let Some(res) = cache.find_vehicle_history_indexed(
+                None,
+                None,
+                Some(&vid_clean),
+                Some(vnum_ascii.as_str()),
+            ) {
+                if let Some(inner) = res.inner_content.as_ref() {
+                    let (_, h_vids, h_norms) =
+                        crate::vehicle_history::extract_all_identifiers_from_history(inner);
+                    for v in h_vids {
+                        let vl = narayani_core::normalize_ascii_digits(v.trim()).to_ascii_lowercase();
+                        if !vl.is_empty() {
+                            vids.insert(vl);
+                        }
+                    }
+                    for n in h_norms {
+                        if !n.is_empty() {
+                            plates.insert(n.clone());
+                            if let Some(c) = narayani_plate::canonical_normalized_key(&n) {
+                                plates.insert(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return (vids, plates);
     }
 
@@ -740,6 +782,19 @@ async fn persist_bill_receipt_metadata(
     updated_resource
 }
 
+fn counter_bill_bg_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let cap = std::env::var("COUNTER_BILL_BG_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(16)
+            .clamp(1, 64);
+        Arc::new(tokio::sync::Semaphore::new(cap))
+    })
+}
+
 fn spawn_counter_bill_pdf_and_webhook(
     s_data: Arc<ServerData>,
     bill_id: i32,
@@ -822,7 +877,9 @@ fn spawn_counter_bill_pdf_and_webhook(
 
     match get_pdf_broker().publish(job) {
         Ok(sub) => {
+            let bg_sem = Arc::clone(counter_bill_bg_semaphore());
             tokio::spawn(async move {
+                let _permit = bg_sem.acquire_owned().await.ok();
                 let (receipt_status, receipt_url) = match sub.recv().await {
                     Some(event) if matches!(event.status, PdfRenderStatus::Generated) => {
                         ("GENERATED", event.receipt_url)
@@ -844,7 +901,9 @@ fn spawn_counter_bill_pdf_and_webhook(
             });
         }
         Err(_) => {
+            let bg_sem = Arc::clone(counter_bill_bg_semaphore());
             tokio::spawn(async move {
+                let _permit = bg_sem.acquire_owned().await.ok();
                 let updated_resource =
                     persist_bill_receipt_metadata(&s_data, bill_id, "FAILED", None).await;
                 let webhook_bill = updated_resource.as_ref().unwrap_or(&resource);
@@ -1093,6 +1152,34 @@ pub(crate) fn resolve_bill_billing_entity_id_from_cache(
                     .or_else(|| item.get("billing_entity_id")),
             ) {
                 return id;
+            }
+        }
+        if !cache.is_reports_dirty() {
+            let derived = cache.derived_snapshot();
+            for item in items {
+                let Some(rule_id) = narayani_core::extract_string_or_int(
+                    item.get("ruleId")
+                        .or_else(|| item.get("billingRuleId"))
+                        .or_else(|| item.get("rule_id")),
+                ) else {
+                    continue;
+                };
+                if let Ok(rid_num) = rule_id.parse::<i32>() {
+                    if let Some(rule) = derived.billing_rule_index.by_id.get(&rid_num) {
+                        let res_slug = normalize_bill_counter_tenant_slug(rule);
+                        if tenant_slug.is_empty() || res_slug.is_empty() || res_slug == tenant_slug {
+                            if let Some(r_inner) = rule.inner_content.as_ref() {
+                                if let Some(be_id) = narayani_core::extract_string_or_int(
+                                    r_inner
+                                        .get("billingEntityId")
+                                        .or_else(|| r_inner.get("billing_entity_id")),
+                                ) {
+                                    return be_id;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if let Some(rules_map) = cache.cache.get(&ResourceName::BillingRuleResource) {
@@ -4573,6 +4660,205 @@ pub async fn get_payment_receipt_status(
 // 5. Standard Bill CRUD & Rollback Functionalities
 // =========================================================================
 
+enum CreateBillRuleError {
+    BranchUnavailable,
+    DuplicateBill(i32),
+    ValidityPeriodOverlap(ValidityOverlapError),
+    OutstandingPreviousPeriods(Vec<PaymentSequenceViolation>),
+    FiscalYearDenied(crate::settings::FiscalYearBillingAccessResult),
+    LinkedFeeDuplicate(Vec<String>),
+    LinkedFeeMissing(Vec<crate::settings::MissingLinkedFee>),
+    VehicleBlacklisted {
+        reason: Option<String>,
+        matched_via: String,
+    },
+    VehicleVersionConflict {
+        current_version: i64,
+        expected_version: i64,
+    },
+    ReconciliationRequired {
+        vehicle_uid: String,
+        diff_count: usize,
+    },
+}
+
+#[cold]
+#[inline(never)]
+fn build_create_bill_rule_error_response(
+    err: CreateBillRuleError,
+    req: &HttpRequest,
+    started_at: std::time::Instant,
+    after_state: Option<Value>,
+) -> HttpResponse {
+    let req_id = extract_request_id(req);
+    let resp = match err {
+        CreateBillRuleError::BranchUnavailable => branch_unavailable_response(req_id.clone()),
+        CreateBillRuleError::FiscalYearDenied(fy_access) => {
+            HttpResponse::Forbidden().json(ApiErrorResponse {
+                success: false,
+                error: ApiErrorDetails {
+                    code: fy_access.code,
+                    message: fy_access.reason,
+                    details: vec![],
+                },
+                request_id: req_id.clone(),
+            })
+        }
+        CreateBillRuleError::LinkedFeeDuplicate(fee_ids) => {
+            HttpResponse::Conflict().json(ApiErrorResponse {
+                success: false,
+                error: ApiErrorDetails {
+                    code: "LINKED_FEE_ALREADY_PAID_IN_FISCAL_YEAR".to_string(),
+                    message:
+                        "Linked fee is restricted to once per fiscal year and was already paid"
+                            .to_string(),
+                    details: fee_ids,
+                },
+                request_id: req_id.clone(),
+            })
+        }
+        CreateBillRuleError::LinkedFeeMissing(missing) => {
+            let details: Vec<String> = missing
+                .iter()
+                .map(|m| {
+                    format!(
+                        "FeeHead {} requires linked FeeHead {}",
+                        m.source_fee_head_id, m.linked_fee_head_id
+                    )
+                })
+                .collect();
+            HttpResponse::BadRequest().json(ApiErrorResponse {
+                success: false,
+                error: ApiErrorDetails {
+                    code: "LINKED_FEE_REQUIRED".to_string(),
+                    message: "One or more linked fees are required for the selected fee heads"
+                        .to_string(),
+                    details,
+                },
+                request_id: req_id.clone(),
+            })
+        }
+        CreateBillRuleError::DuplicateBill(existing_id) => {
+            HttpResponse::Conflict().json(ApiErrorResponse {
+                success: false,
+                error: ApiErrorDetails {
+                    code: "DUPLICATE_BILL".to_string(),
+                    message: "A bill for the same vehicle, date, and payment already exists"
+                        .to_string(),
+                    details: vec![format!("Duplicate of existing bill ID {}", existing_id)],
+                },
+                request_id: req_id.clone(),
+            })
+        }
+        CreateBillRuleError::ValidityPeriodOverlap(overlap) => {
+            HttpResponse::Conflict().json(serde_json::json!({
+                "success": false,
+                "code": "VALIDITY_PERIOD_OVERLAP",
+                "message": overlap.message,
+                "existingValidUntil": overlap.existing_valid_until,
+                "requestedPeriodEnd": overlap.requested_period_end,
+                "requestId": req_id,
+            }))
+        }
+        CreateBillRuleError::OutstandingPreviousPeriods(violations) => {
+            let details = format_sequence_violation_details(&violations);
+            HttpResponse::BadRequest().json(ApiErrorResponse {
+                success: false,
+                error: ApiErrorDetails {
+                    code: "OUTSTANDING_PREVIOUS_PERIODS".to_string(),
+                    message: "Previous outstanding monthly payments must be cleared before paying for later months (pass forced=true to override)".to_string(),
+                    details,
+                },
+                request_id: req_id.clone(),
+            })
+        }
+        CreateBillRuleError::VehicleBlacklisted {
+            reason,
+            matched_via,
+        } => HttpResponse::Conflict().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "VEHICLE_BLACKLISTED".to_string(),
+                message: "Cannot create bill for a blacklisted vehicle".to_string(),
+                details: vec![format!(
+                    "Matched via {}{}",
+                    matched_via,
+                    reason.map(|r| format!(": {r}")).unwrap_or_default()
+                )],
+            },
+            request_id: req_id.clone(),
+        }),
+        CreateBillRuleError::VehicleVersionConflict {
+            current_version,
+            expected_version,
+        } => HttpResponse::Conflict().json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "VERSION_CONFLICT".to_string(),
+                message: "VehicleResource version changed before billing commit".to_string(),
+                details: vec![format!(
+                    "expectedVehicleResourceVersion={expected_version}, currentVersion={current_version}"
+                )],
+            },
+            request_id: req_id.clone(),
+        }),
+        CreateBillRuleError::ReconciliationRequired {
+            vehicle_uid,
+            diff_count,
+        } => HttpResponse::build(StatusCode::PRECONDITION_REQUIRED).json(ApiErrorResponse {
+            success: false,
+            error: ApiErrorDetails {
+                code: "RECONCILIATION_REQUIRED".to_string(),
+                message:
+                    "Vehicle has unresolved TQMS diffs and strict reconciliation billing gate is active"
+                        .to_string(),
+                details: vec![format!("vehicleUid={vehicle_uid}, diffs={diff_count}")],
+            },
+            request_id: req_id.clone(),
+        }),
+    };
+    let status_code = resp.status().as_u16();
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: Some(req),
+        category: crate::audit::AuditCategory::Billing,
+        action: if status_code == StatusCode::FORBIDDEN.as_u16() {
+            crate::audit::AuditAction::AccessDenied
+        } else {
+            crate::audit::AuditAction::Create
+        },
+        status_code,
+        started_at: Some(started_at),
+        resource_name: Some("BillResource".to_string()),
+        summary: format!("Bill creation rejected with HTTP {}", status_code),
+        after_state,
+        request_id_override: Some(req_id),
+        ..Default::default()
+    });
+    resp
+}
+
+#[cold]
+#[inline(never)]
+fn create_bill_db_error_response(
+    req: &HttpRequest,
+    started_at: std::time::Instant,
+    err: impl std::fmt::Debug,
+    after_state: Option<Value>,
+) -> HttpResponse {
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: Some(req),
+        category: crate::audit::AuditCategory::Billing,
+        action: crate::audit::AuditAction::Create,
+        status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+        started_at: Some(started_at),
+        resource_name: Some("BillResource".to_string()),
+        summary: format!("Failed to create bill: {:?}", err),
+        after_state,
+        ..Default::default()
+    });
+    HttpResponse::InternalServerError().body(format!("Failed to create bill: {:?}", err))
+}
+
 /// Create a new bill resource
 /// POST /api/v1/bills/create
 pub async fn create_bill(
@@ -4636,31 +4922,26 @@ pub async fn create_bill(
     if let Some(ref mut candidate_inner) = resource.inner_content {
         let (cand_vid, cand_vnum) = extract_bill_vehicle_identity(candidate_inner);
         let req_branch = extract_bill_sangh_branch(candidate_inner);
-
-        enum CreateBillRuleError {
-            BranchUnavailable,
-            DuplicateBill(i32),
-            ValidityPeriodOverlap(ValidityOverlapError),
-            OutstandingPreviousPeriods(Vec<PaymentSequenceViolation>),
-            FiscalYearDenied(crate::settings::FiscalYearBillingAccessResult),
-            LinkedFeeDuplicate(Vec<String>),
-            LinkedFeeMissing(Vec<crate::settings::MissingLinkedFee>),
-            VehicleBlacklisted {
-                reason: Option<String>,
-                matched_via: String,
-            },
-            VehicleVersionConflict {
-                current_version: i64,
-                expected_version: i64,
-            },
-            ReconciliationRequired {
-                vehicle_uid: String,
-                diff_count: usize,
-            },
-        }
         let forced = parse_forced_query_param(&req).unwrap_or(false);
 
-        let validation_err: Option<CreateBillRuleError> = {
+        crate::views::ensure_reports_fresh_if_needed(&s_data).await;
+
+        enum BillingRulesSnapshot {
+            Indexed(Arc<narayani_storage::DerivedReadIndexes>),
+            Fallback(Vec<DatabaseResource>),
+        }
+
+        struct CreateBillSnapshot {
+            rules: BillingRulesSnapshot,
+            hist_vids: HashSet<String>,
+            hist_norms: HashSet<String>,
+            candidate_bills: Vec<DatabaseResource>,
+            app_settings: Option<crate::settings::AppSettings>,
+            current_fy_start: i32,
+            settings_rows: Vec<DatabaseResource>,
+        }
+
+        let snap_or_err: Result<CreateBillSnapshot, CreateBillRuleError> = {
             let cache = s_data.cache.read().await;
             match resolve_and_validate_cached_vehicle_branch(
                 &cache,
@@ -4668,7 +4949,7 @@ pub async fn create_bill(
                 &cand_vnum,
                 req_branch.as_deref(),
             ) {
-                Err(_) => Some(CreateBillRuleError::BranchUnavailable),
+                Err(_) => Err(CreateBillRuleError::BranchUnavailable),
                 Ok((_, resolved_branch)) => {
                     if req_branch.is_none() {
                         if let Some(branch) = resolved_branch {
@@ -4676,7 +4957,7 @@ pub async fn create_bill(
                         }
                     }
 
-                    let mut rule_err: Option<CreateBillRuleError> =
+                    let mut gate_err: Option<CreateBillRuleError> =
                         match crate::vehicle_reconciliation::check_vehicle_gate_for_bill(
                             &cache,
                             &tenant_ctx,
@@ -4707,447 +4988,311 @@ pub async fn create_bill(
                             }),
                         };
 
-                    let cand_norm_global = normalize_vehicle_number(&cand_vnum);
-                    let (hist_vids, hist_norms, candidate_bills_narrowed): (
-                        HashSet<String>,
-                        HashSet<String>,
-                        Option<Vec<&DatabaseResource>>,
-                    ) = if rule_err.is_none() {
+                    if let Some(err) = gate_err.take() {
+                        Err(err)
+                    } else {
+                        let derived = cache.derived_snapshot();
+                        let cand_norm_global = normalize_vehicle_number(&cand_vnum);
                         let (hv, hn, hist_uids, hist_db_ids) =
                             if !cache.is_history_dirty() && cand_vid.trim().is_empty() {
-                            let cand_uid = candidate_inner
-                                .get("vehicleUid")
-                                .or_else(|| candidate_inner.pointer("/vehicle/vehicleUid"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty());
-                            let vid_opt =
-                                (!cand_vid.trim().is_empty()).then_some(cand_vid.trim());
-                            let vnum_opt =
-                                (!cand_vnum.trim().is_empty()).then_some(cand_vnum.trim());
-                            let (hv, hn, hdb, ruid, _) = cache
-                                .derived()
-                                .history_search_unscoped
-                                .collect_identities(cand_uid, vid_opt, vnum_opt);
-                            let mut uids = HashSet::new();
-                            if let Some(u) = cand_uid {
-                                uids.insert(u.to_string());
-                            }
-                            if let Some(u) = ruid {
-                                uids.insert(u);
-                            }
-                            (hv, hn, uids, hdb)
-                        } else {
-                            let (hv, hn) =
-                                collect_vehicle_history_identities(&cache, &cand_vid, &cand_vnum);
-                            let mut uids = HashSet::new();
-                            if let Some(u) = candidate_inner
-                                .get("vehicleUid")
-                                .or_else(|| candidate_inner.pointer("/vehicle/vehicleUid"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                uids.insert(u.to_string());
-                            }
-                            (hv, hn, uids, HashSet::new())
-                        };
-                        let narrowed = cache.cache.get(&ResourceName::BillResource).and_then(
-                            |bills_map| {
-                                if cache.report_index.receipts.len() != bills_map.len() {
-                                    return None;
+                                let cand_uid = candidate_inner
+                                    .get("vehicleUid")
+                                    .or_else(|| candidate_inner.pointer("/vehicle/vehicleUid"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let vnum_opt =
+                                    (!cand_vnum.trim().is_empty()).then_some(cand_vnum.trim());
+                                let (hv, hn, hdb, ruid, _) = derived
+                                    .history_search_unscoped
+                                    .collect_identities(cand_uid, None, vnum_opt);
+                                let mut uids = HashSet::new();
+                                if let Some(u) = cand_uid {
+                                    uids.insert(u.to_string());
                                 }
-                                let mut lookup_vids = hv.clone();
-                                if !cand_vid.trim().is_empty() {
-                                    lookup_vids.insert(cand_vid.trim().to_ascii_lowercase());
-                                    lookup_vids.insert(
-                                        narayani_core::normalize_ascii_digits(cand_vid.trim())
-                                            .to_ascii_lowercase(),
-                                    );
+                                if let Some(u) = ruid {
+                                    uids.insert(u);
                                 }
-                                let mut lookup_norms = hn.clone();
-                                if !cand_vnum.trim().is_empty() {
-                                    lookup_norms.insert(cand_vnum.trim().to_string());
-                                }
-                                if !cand_norm_global.is_empty() {
-                                    lookup_norms.insert(cand_norm_global.clone());
-                                }
-                                if lookup_vids.is_empty()
-                                    && lookup_norms.is_empty()
-                                    && hist_uids.is_empty()
-                                    && hist_db_ids.is_empty()
-                                {
-                                    return None;
-                                }
-                                let ids = cache.report_index.receipt_ids_for_vehicle_and_uids(
-                                    &hist_uids,
-                                    &lookup_vids,
-                                    &hist_db_ids,
-                                    &lookup_norms,
-                                );
-                                Some(ids.into_iter().filter_map(|id| bills_map.get(&id)).collect())
-                            },
-                        );
-                        (hv, hn, narrowed)
-                    } else {
-                        (HashSet::new(), HashSet::new(), None)
-                    };
-
-                    if rule_err.is_none() {
-                    if let Some(app_settings) =
-                        crate::settings::load_settings_for_tenant_from_cache(&cache, &tenant_ctx)
-                    {
-                        let bill_fy_str = candidate_inner
-                            .get("fiscalYear")
-                            .or_else(|| candidate_inner.get("fiscalYearId"))
-                            .and_then(|v| {
-                                v.as_str()
+                                (hv, hn, uids, hdb)
+                            } else {
+                                let (hv, hn) =
+                                    collect_vehicle_history_identities(&cache, &cand_vid, &cand_vnum);
+                                let mut uids = HashSet::new();
+                                if let Some(u) = candidate_inner
+                                    .get("vehicleUid")
+                                    .or_else(|| candidate_inner.pointer("/vehicle/vehicleUid"))
+                                    .and_then(Value::as_str)
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
-                                    .map(String::from)
-                            });
-
-                        if let Some(ref fy) = bill_fy_str {
-                            if crate::dashboard_statistics::parse_fiscal_year_start(fy).is_some() {
-                                let bill_branch = extract_bill_sangh_branch(candidate_inner);
-                                let current_start = cache
-                                    .active_fiscal_year_for_branch(bill_branch.as_deref())
-                                    .start_year;
-                                let fy_access = crate::settings::check_fiscal_year_billing_access(
-                                    &app_settings.fiscal_year,
-                                    fy,
-                                    current_start,
-                                );
-                                if !fy_access.allowed {
-                                    rule_err = Some(CreateBillRuleError::FiscalYearDenied(fy_access));
+                                {
+                                    uids.insert(u.to_string());
                                 }
-                            }
-                        }
-
-                        if rule_err.is_none() && app_settings.billing.linked_fee_rules.enabled {
-                            if let Some(items) =
-                                candidate_inner.get("items").and_then(Value::as_array)
-                            {
-                                let billing_rules = cache
-                                    .read_all(ResourceName::BillingRuleResource)
-                                    .unwrap_or_default();
-                                let requested_fh =
-                                    crate::settings::extract_requested_fee_head_ids_from_items(
-                                        items,
-                                        &billing_rules,
-                                    );
-                                let cand_branch = extract_bill_sangh_branch(candidate_inner);
-                                let all_bills_fallback;
-                                let bills_slice: &[&DatabaseResource] =
-                                    match candidate_bills_narrowed.as_deref() {
-                                        Some(narrowed) => narrowed,
-                                        None => {
-                                            all_bills_fallback = cache
-                                                .read_all(ResourceName::BillResource)
-                                                .unwrap_or_default();
-                                            &all_bills_fallback
-                                        }
-                                    };
-                                let vehicle_bills: Vec<&DatabaseResource> = bills_slice
-                                    .iter()
-                                    .copied()
-                                    .filter(|b| {
-                                        b.inner_content.as_ref().is_some_and(|inner| {
-                                            if crate::dashboard_statistics::is_bill_ignored(inner) {
-                                                return false;
-                                            }
-                                            let bill_branch = extract_bill_sangh_branch(inner);
-                                            let same_branch =
-                                                match (cand_branch.as_deref(), bill_branch.as_deref())
-                                                {
-                                                    (Some(cb), Some(eb)) => branch_matches(cb, eb),
-                                                    (None, None) => true,
-                                                    _ => false,
-                                                };
-                                            if !same_branch {
-                                                return false;
-                                            }
-                                            let (b_vid, b_vnum) = extract_bill_vehicle_identity(inner);
-                                            (!cand_vid.is_empty() && b_vid == cand_vid)
-                                                || (!cand_norm_global.is_empty()
-                                                    && normalize_vehicle_number(&b_vnum)
-                                                        == cand_norm_global)
-                                        })
-                                    })
-                                    .collect();
-
-                                let linked_eval = crate::settings::evaluate_linked_fee_rules(
-                                    &app_settings.billing.linked_fee_rules,
-                                    bill_fy_str.as_deref(),
-                                    &requested_fh,
-                                    &vehicle_bills,
-                                    &billing_rules,
-                                );
-                                if !linked_eval.duplicate_once_per_fy_fee_heads.is_empty() {
-                                    rule_err = Some(CreateBillRuleError::LinkedFeeDuplicate(
-                                        linked_eval.duplicate_once_per_fy_fee_heads,
-                                    ));
-                                } else if !linked_eval.missing_linked_fee_heads.is_empty() {
-                                    rule_err = Some(CreateBillRuleError::LinkedFeeMissing(
-                                        linked_eval.missing_linked_fee_heads,
-                                    ));
-                                }
-                            }
-                        }
-
-                        if rule_err.is_none() && candidate_inner.get("vatAmount").is_none() {
-                            if let Some(items) = candidate_inner
-                                .get("items")
-                                .and_then(Value::as_array)
-                                .cloned()
-                            {
-                                let discount = candidate_inner
-                                    .get("discount")
-                                    .and_then(Value::as_f64)
-                                    .unwrap_or(0.0);
-                                let vat_res = crate::settings::calculate_vat(
-                                    &app_settings.billing.vat,
-                                    &items,
-                                    discount,
-                                );
-                                if candidate_inner.get("subtotal").is_none() {
-                                    candidate_inner["subtotal"] = serde_json::json!(vat_res.subtotal);
-                                }
-                                if candidate_inner.get("vatRatePct").is_none() {
-                                    candidate_inner["vatRatePct"] =
-                                        serde_json::json!(vat_res.vat_rate_pct);
-                                }
-                                candidate_inner["vatAmount"] =
-                                    serde_json::json!(vat_res.vat_amount);
-                                if candidate_inner.get("vatBillingEntityIds").is_none() {
-                                    candidate_inner["vatBillingEntityIds"] =
-                                        serde_json::json!(vat_res.vat_billing_entity_ids);
-                                }
-                                if candidate_inner.get("total").is_none() {
-                                    candidate_inner["total"] = serde_json::json!(vat_res.total);
-                                }
-                            }
-                        }
-                    }
-                    }
-
-                    if rule_err.is_none() {
-                        let dup_id_opt = match candidate_bills_narrowed.as_deref() {
-                            Some(narrowed) => {
-                                find_duplicate_bill(candidate_inner, narrowed.iter().copied())
-                                    .map(|b| b.id.unwrap_or(0))
-                            }
-                            None => cache
-                                .cache
-                                .get(&ResourceName::BillResource)
-                                .and_then(|bills_map| {
-                                    find_duplicate_bill(candidate_inner, bills_map.values())
-                                })
-                                .map(|b| b.id.unwrap_or(0)),
-                        };
-                        if let Some(dup_id) = dup_id_opt {
-                            rule_err = Some(CreateBillRuleError::DuplicateBill(dup_id));
-                        }
-                    }
-
-                    if rule_err.is_none() {
-                        // New 1: Hard-block periodic/validity-extending bills overlapping or regressing paid validity.
-                        // Never bypassable via ?forced=true.
-                        let existing_bills_for_validity: Vec<&DatabaseResource> =
-                            match candidate_bills_narrowed.as_deref() {
-                                Some(narrowed) => narrowed.to_vec(),
-                                None => cache
-                                    .read_all(ResourceName::BillResource)
-                                    .unwrap_or_default(),
+                                (hv, hn, uids, HashSet::new())
                             };
-                        if let Some(overlap) = check_periodic_validity_overlap(
-                            candidate_inner,
-                            existing_bills_for_validity,
-                            &hist_vids,
-                            &hist_norms,
-                        ) {
-                            rule_err = Some(CreateBillRuleError::ValidityPeriodOverlap(overlap));
-                        }
-                    }
 
-                    if rule_err.is_none() && !forced {
-                        let existing_bills: Vec<&DatabaseResource> = match candidate_bills_narrowed
-                        {
-                            Some(narrowed) => narrowed,
-                            None => cache
-                                .read_all(ResourceName::BillResource)
-                                .unwrap_or_default(),
+                        let candidate_bills: Vec<DatabaseResource> = cache
+                            .cache
+                            .get(&ResourceName::BillResource)
+                            .map(|bills_map| {
+                                if cache.report_index.receipts.len() == bills_map.len() {
+                                    let mut lookup_vids = hv.clone();
+                                    if !cand_vid.trim().is_empty() {
+                                        lookup_vids.insert(cand_vid.trim().to_ascii_lowercase());
+                                        lookup_vids.insert(
+                                            narayani_core::normalize_ascii_digits(cand_vid.trim())
+                                                .to_ascii_lowercase(),
+                                        );
+                                    }
+                                    let mut lookup_norms = hn.clone();
+                                    if !cand_vnum.trim().is_empty() {
+                                        lookup_norms.insert(cand_vnum.trim().to_string());
+                                    }
+                                    if !cand_norm_global.is_empty() {
+                                        lookup_norms.insert(cand_norm_global.clone());
+                                    }
+                                    if !lookup_vids.is_empty()
+                                        || !lookup_norms.is_empty()
+                                        || !hist_uids.is_empty()
+                                        || !hist_db_ids.is_empty()
+                                    {
+                                        let ids = cache.report_index.receipt_ids_for_vehicle_and_uids(
+                                            &hist_uids,
+                                            &lookup_vids,
+                                            &hist_db_ids,
+                                            &lookup_norms,
+                                        );
+                                        return ids
+                                            .into_iter()
+                                            .filter_map(|id| bills_map.get(&id).cloned())
+                                            .collect();
+                                    }
+                                }
+                                bills_map.values().cloned().collect()
+                            })
+                            .unwrap_or_default();
+
+                        let app_settings =
+                            crate::settings::load_settings_for_tenant_from_cache(&cache, &tenant_ctx);
+                        let bill_branch = extract_bill_sangh_branch(candidate_inner);
+                        let current_fy_start = cache
+                            .active_fiscal_year_for_branch(bill_branch.as_deref())
+                            .start_year;
+                        let settings_rows = if !forced {
+                            cache
+                                .read_all(ResourceName::SettingResource)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .cloned()
+                                .collect()
+                        } else {
+                            Vec::new()
                         };
-                        let settings = cache
-                            .read_all(ResourceName::SettingResource)
-                            .unwrap_or_default();
-                        let billing_rules = cache
-                            .read_all(ResourceName::BillingRuleResource)
-                            .unwrap_or_default();
-                        if let Err(violations) = validate_monthly_payment_sequence_with_context(
-                            candidate_inner,
-                            existing_bills,
-                            &hist_vids,
-                            &hist_norms,
-                            &settings,
-                            &billing_rules,
-                        ) {
-                            rule_err = Some(CreateBillRuleError::OutstandingPreviousPeriods(
-                                violations,
-                            ));
-                        }
-                    }
 
-                    rule_err
+                        let rules = if !cache.is_reports_dirty() {
+                            BillingRulesSnapshot::Indexed(derived)
+                        } else {
+                            BillingRulesSnapshot::Fallback(
+                                cache
+                                    .read_all_scoped(ResourceName::BillingRuleResource, &tenant_ctx)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .cloned()
+                                    .collect(),
+                            )
+                        };
+
+                        Ok(CreateBillSnapshot {
+                            rules,
+                            hist_vids: hv,
+                            hist_norms: hn,
+                            candidate_bills,
+                            app_settings,
+                            current_fy_start,
+                            settings_rows,
+                        })
+                    }
                 }
             }
         };
 
-        if let Some(err) = validation_err {
-            let req_id = extract_request_id(&req);
-            let resp = match err {
-                CreateBillRuleError::BranchUnavailable => {
-                    branch_unavailable_response(req_id.clone())
-                }
-                CreateBillRuleError::FiscalYearDenied(fy_access) => {
-                    HttpResponse::Forbidden().json(ApiErrorResponse {
-                        success: false,
-                        error: ApiErrorDetails {
-                            code: fy_access.code,
-                            message: fy_access.reason,
-                            details: vec![],
-                        },
-                        request_id: req_id.clone(),
-                    })
-                }
-                CreateBillRuleError::LinkedFeeDuplicate(fee_ids) => {
-                    HttpResponse::Conflict().json(ApiErrorResponse {
-                        success: false,
-                        error: ApiErrorDetails {
-                            code: "LINKED_FEE_ALREADY_PAID_IN_FISCAL_YEAR".to_string(),
-                            message: "Linked fee is restricted to once per fiscal year and was already paid".to_string(),
-                            details: fee_ids,
-                        },
-                        request_id: req_id.clone(),
-                    })
-                }
-                CreateBillRuleError::LinkedFeeMissing(missing) => {
-                    let details: Vec<String> = missing
+        let validation_err: Option<CreateBillRuleError> = match snap_or_err {
+            Err(e) => Some(e),
+            Ok(snap) => {
+                let mut rule_err: Option<CreateBillRuleError> = None;
+                let cand_norm_global = normalize_vehicle_number(&cand_vnum);
+                let bill_refs: Vec<&DatabaseResource> = snap.candidate_bills.iter().collect();
+                let rule_refs: Vec<&DatabaseResource> = match &snap.rules {
+                    BillingRulesSnapshot::Indexed(derived) => derived
+                        .billing_rule_index
+                        .all_rules
                         .iter()
-                        .map(|m| {
-                            format!(
-                                "FeeHead {} requires linked FeeHead {}",
-                                m.source_fee_head_id, m.linked_fee_head_id
-                            )
-                        })
-                        .collect();
-                    HttpResponse::BadRequest().json(ApiErrorResponse {
-                        success: false,
-                        error: ApiErrorDetails {
-                            code: "LINKED_FEE_REQUIRED".to_string(),
-                            message: "One or more linked fees are required for the selected fee heads".to_string(),
-                            details,
-                        },
-                        request_id: req_id.clone(),
-                    })
+                        .map(Arc::as_ref)
+                        .collect(),
+                    BillingRulesSnapshot::Fallback(rules) => rules.iter().collect(),
+                };
+
+                if let Some(ref app_settings) = snap.app_settings {
+                    let bill_fy_str = candidate_inner
+                        .get("fiscalYear")
+                        .or_else(|| candidate_inner.get("fiscalYearId"))
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        });
+
+                    if let Some(ref fy) = bill_fy_str {
+                        if crate::dashboard_statistics::parse_fiscal_year_start(fy).is_some() {
+                            let fy_access = crate::settings::check_fiscal_year_billing_access(
+                                &app_settings.fiscal_year,
+                                fy,
+                                snap.current_fy_start,
+                            );
+                            if !fy_access.allowed {
+                                rule_err = Some(CreateBillRuleError::FiscalYearDenied(fy_access));
+                            }
+                        }
+                    }
+
+                    if rule_err.is_none() && app_settings.billing.linked_fee_rules.enabled {
+                        if let Some(items) = candidate_inner.get("items").and_then(Value::as_array)
+                        {
+                            let requested_fh =
+                                crate::settings::extract_requested_fee_head_ids_from_items(
+                                    items,
+                                    &rule_refs,
+                                );
+                            let cand_branch = extract_bill_sangh_branch(candidate_inner);
+                            let vehicle_bills: Vec<&DatabaseResource> = bill_refs
+                                .iter()
+                                .copied()
+                                .filter(|b| {
+                                    b.inner_content.as_ref().is_some_and(|inner| {
+                                        if crate::dashboard_statistics::is_bill_ignored(inner) {
+                                            return false;
+                                        }
+                                        let bill_branch = extract_bill_sangh_branch(inner);
+                                        let same_branch =
+                                            match (cand_branch.as_deref(), bill_branch.as_deref()) {
+                                                (Some(cb), Some(eb)) => branch_matches(cb, eb),
+                                                (None, None) => true,
+                                                _ => false,
+                                            };
+                                        if !same_branch {
+                                            return false;
+                                        }
+                                        let (b_vid, b_vnum) = extract_bill_vehicle_identity(inner);
+                                        (!cand_vid.is_empty() && b_vid == cand_vid)
+                                            || (!cand_norm_global.is_empty()
+                                                && normalize_vehicle_number(&b_vnum)
+                                                    == cand_norm_global)
+                                    })
+                                })
+                                .collect();
+
+                            let linked_eval = crate::settings::evaluate_linked_fee_rules(
+                                &app_settings.billing.linked_fee_rules,
+                                bill_fy_str.as_deref(),
+                                &requested_fh,
+                                &vehicle_bills,
+                                &rule_refs,
+                            );
+                            if !linked_eval.duplicate_once_per_fy_fee_heads.is_empty() {
+                                rule_err = Some(CreateBillRuleError::LinkedFeeDuplicate(
+                                    linked_eval.duplicate_once_per_fy_fee_heads,
+                                ));
+                            } else if !linked_eval.missing_linked_fee_heads.is_empty() {
+                                rule_err = Some(CreateBillRuleError::LinkedFeeMissing(
+                                    linked_eval.missing_linked_fee_heads,
+                                ));
+                            }
+                        }
+                    }
+
+                    if rule_err.is_none() && candidate_inner.get("vatAmount").is_none() {
+                        if let Some(items) = candidate_inner
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .cloned()
+                        {
+                            let discount = candidate_inner
+                                .get("discount")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0);
+                            let vat_res = crate::settings::calculate_vat(
+                                &app_settings.billing.vat,
+                                &items,
+                                discount,
+                            );
+                            if candidate_inner.get("subtotal").is_none() {
+                                candidate_inner["subtotal"] = serde_json::json!(vat_res.subtotal);
+                            }
+                            if candidate_inner.get("vatRatePct").is_none() {
+                                candidate_inner["vatRatePct"] =
+                                    serde_json::json!(vat_res.vat_rate_pct);
+                            }
+                            candidate_inner["vatAmount"] = serde_json::json!(vat_res.vat_amount);
+                            if candidate_inner.get("vatBillingEntityIds").is_none() {
+                                candidate_inner["vatBillingEntityIds"] =
+                                    serde_json::json!(vat_res.vat_billing_entity_ids);
+                            }
+                            if candidate_inner.get("total").is_none() {
+                                candidate_inner["total"] = serde_json::json!(vat_res.total);
+                            }
+                        }
+                    }
                 }
-                CreateBillRuleError::DuplicateBill(existing_id) => {
-                    HttpResponse::Conflict().json(ApiErrorResponse {
-                        success: false,
-                        error: ApiErrorDetails {
-                            code: "DUPLICATE_BILL".to_string(),
-                            message: "A bill for the same vehicle, date, and payment already exists"
-                                .to_string(),
-                            details: vec![format!("Duplicate of existing bill ID {}", existing_id)],
-                        },
-                        request_id: req_id.clone(),
-                    })
+
+                if rule_err.is_none() {
+                    if let Some(dup_id) = find_duplicate_bill(candidate_inner, bill_refs.iter().copied())
+                        .map(|b| b.id.unwrap_or(0))
+                    {
+                        rule_err = Some(CreateBillRuleError::DuplicateBill(dup_id));
+                    }
                 }
-                CreateBillRuleError::ValidityPeriodOverlap(overlap) => {
-                    HttpResponse::Conflict().json(serde_json::json!({
-                        "success": false,
-                        "code": "VALIDITY_PERIOD_OVERLAP",
-                        "message": overlap.message,
-                        "existingValidUntil": overlap.existing_valid_until,
-                        "requestedPeriodEnd": overlap.requested_period_end,
-                        "requestId": req_id,
-                    }))
+
+                if rule_err.is_none() {
+                    // New 1: Hard-block periodic/validity-extending bills overlapping or regressing paid validity.
+                    // Never bypassable via ?forced=true.
+                    if let Some(overlap) = check_periodic_validity_overlap(
+                        candidate_inner,
+                        bill_refs.clone(),
+                        &snap.hist_vids,
+                        &snap.hist_norms,
+                    ) {
+                        rule_err = Some(CreateBillRuleError::ValidityPeriodOverlap(overlap));
+                    }
                 }
-                CreateBillRuleError::OutstandingPreviousPeriods(violations) => {
-                    let details = format_sequence_violation_details(&violations);
-                    HttpResponse::BadRequest().json(ApiErrorResponse {
-                        success: false,
-                        error: ApiErrorDetails {
-                            code: "OUTSTANDING_PREVIOUS_PERIODS".to_string(),
-                            message: "Previous outstanding monthly payments must be cleared before paying for later months (pass forced=true to override)".to_string(),
-                            details,
-                        },
-                        request_id: req_id.clone(),
-                    })
+
+                if rule_err.is_none() && !forced {
+                    let settings_refs: Vec<&DatabaseResource> =
+                        snap.settings_rows.iter().collect();
+                    if let Err(violations) = validate_monthly_payment_sequence_with_context(
+                        candidate_inner,
+                        bill_refs,
+                        &snap.hist_vids,
+                        &snap.hist_norms,
+                        &settings_refs,
+                        &rule_refs,
+                    ) {
+                        rule_err = Some(CreateBillRuleError::OutstandingPreviousPeriods(
+                            violations,
+                        ));
+                    }
                 }
-                CreateBillRuleError::VehicleBlacklisted {
-                    reason,
-                    matched_via,
-                } => HttpResponse::Conflict().json(ApiErrorResponse {
-                    success: false,
-                    error: ApiErrorDetails {
-                        code: "VEHICLE_BLACKLISTED".to_string(),
-                        message: "Cannot create bill for a blacklisted vehicle".to_string(),
-                        details: vec![format!(
-                            "Matched via {}{}",
-                            matched_via,
-                            reason
-                                .map(|r| format!(": {r}"))
-                                .unwrap_or_default()
-                        )],
-                    },
-                    request_id: req_id.clone(),
-                }),
-                CreateBillRuleError::VehicleVersionConflict {
-                    current_version,
-                    expected_version,
-                } => HttpResponse::Conflict().json(ApiErrorResponse {
-                    success: false,
-                    error: ApiErrorDetails {
-                        code: "VERSION_CONFLICT".to_string(),
-                        message: "VehicleResource version changed before billing commit".to_string(),
-                        details: vec![format!(
-                            "expectedVehicleResourceVersion={expected_version}, currentVersion={current_version}"
-                        )],
-                    },
-                    request_id: req_id.clone(),
-                }),
-                CreateBillRuleError::ReconciliationRequired {
-                    vehicle_uid,
-                    diff_count,
-                } => HttpResponse::build(StatusCode::PRECONDITION_REQUIRED).json(ApiErrorResponse {
-                    success: false,
-                    error: ApiErrorDetails {
-                        code: "RECONCILIATION_REQUIRED".to_string(),
-                        message: "Vehicle has unresolved TQMS diffs and strict reconciliation billing gate is active".to_string(),
-                        details: vec![format!("vehicleUid={vehicle_uid}, diffs={diff_count}")],
-                    },
-                    request_id: req_id.clone(),
-                }),
-            };
-            let status_code = resp.status().as_u16();
-            crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
-                req: Some(&req),
-                category: crate::audit::AuditCategory::Billing,
-                action: if status_code == StatusCode::FORBIDDEN.as_u16() {
-                    crate::audit::AuditAction::AccessDenied
-                } else {
-                    crate::audit::AuditAction::Create
-                },
-                status_code,
-                started_at: Some(started_at),
-                resource_name: Some("BillResource".to_string()),
-                summary: format!("Bill creation rejected with HTTP {}", status_code),
-                after_state: resource.inner_content.clone(),
-                request_id_override: Some(req_id),
-                ..Default::default()
-            });
-            return resp;
+
+                rule_err
+            }
+        };
+
+        if let Some(err) = validation_err {
+            return build_create_bill_rule_error_response(
+                err,
+                &req,
+                started_at,
+                resource.inner_content.clone(),
+            );
         }
     }
 
@@ -5163,19 +5308,12 @@ pub async fn create_bill(
     let id = match s_data.db.create_resource(ResourceName::BillResource, &resource).await {
         Ok(id) => id,
         Err(err) => {
-            crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
-                req: Some(&req),
-                category: crate::audit::AuditCategory::Billing,
-                action: crate::audit::AuditAction::Create,
-                status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                started_at: Some(started_at),
-                resource_name: Some("BillResource".to_string()),
-                summary: format!("Failed to create bill: {:?}", err),
-                after_state: resource.inner_content.clone(),
-                ..Default::default()
-            });
-            return HttpResponse::InternalServerError()
-                .body(format!("Failed to create bill: {:?}", err));
+            return create_bill_db_error_response(
+                &req,
+                started_at,
+                err,
+                resource.inner_content.clone(),
+            );
         }
     };
 
@@ -5761,6 +5899,39 @@ async fn enforce_bill_mutation_access(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn modify_bill_fy_denied_response(
+    req: &HttpRequest,
+    started_at: std::time::Instant,
+    old_id: i32,
+    access: crate::settings::FiscalYearBillingAccessResult,
+) -> HttpResponse {
+    let req_id = extract_request_id(req);
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: Some(req),
+        category: crate::audit::AuditCategory::Billing,
+        action: crate::audit::AuditAction::AccessDenied,
+        status_code: StatusCode::FORBIDDEN.as_u16(),
+        started_at: Some(started_at),
+        resource_name: Some("BillResource".to_string()),
+        resource_id: Some(old_id.to_string()),
+        summary: format!("Bill modify denied: {}", access.reason),
+        request_id_override: Some(req_id.clone()),
+        metadata: Some(serde_json::json!({ "code": access.code })),
+        ..Default::default()
+    });
+    HttpResponse::Forbidden().json(ApiErrorResponse {
+        success: false,
+        error: ApiErrorDetails {
+            code: access.code,
+            message: access.reason,
+            details: vec![],
+        },
+        request_id: req_id,
+    })
+}
+
 /// Modify a bill resource while keeping original intact
 /// PUT /api/v1/bills/modify/{id}
 pub async fn modify_bill(
@@ -5869,29 +6040,7 @@ pub async fn modify_bill(
             (b_res, fy_err)
         };
         if let Some(access) = fy_denied {
-            let req_id = extract_request_id(&req);
-            crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
-                req: Some(&req),
-                category: crate::audit::AuditCategory::Billing,
-                action: crate::audit::AuditAction::AccessDenied,
-                status_code: StatusCode::FORBIDDEN.as_u16(),
-                started_at: Some(started_at),
-                resource_name: Some("BillResource".to_string()),
-                resource_id: Some(old_id.to_string()),
-                summary: format!("Bill modify denied: {}", access.reason),
-                request_id_override: Some(req_id.clone()),
-                metadata: Some(serde_json::json!({ "code": access.code })),
-                ..Default::default()
-            });
-            return HttpResponse::Forbidden().json(ApiErrorResponse {
-                success: false,
-                error: ApiErrorDetails {
-                    code: access.code,
-                    message: access.reason,
-                    details: vec![],
-                },
-                request_id: req_id,
-            });
+            return modify_bill_fy_denied_response(&req, started_at, old_id, access);
         }
         match branch_res {
             Ok(Some(branch)) => {
@@ -6728,6 +6877,42 @@ pub async fn repair_bill(
     }))
 }
 
+#[cold]
+#[inline(never)]
+fn delete_bill_cancel_blocked_response(
+    req: &HttpRequest,
+    started_at: std::time::Instant,
+    id: i32,
+    check: crate::settings::ReceiptCancellationCheck,
+) -> HttpResponse {
+    let req_id = extract_request_id(req);
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: Some(req),
+        category: crate::audit::AuditCategory::Billing,
+        action: crate::audit::AuditAction::AccessDenied,
+        status_code: StatusCode::FORBIDDEN.as_u16(),
+        started_at: Some(started_at),
+        resource_name: Some("BillResource".to_string()),
+        resource_id: Some(id.to_string()),
+        summary: format!("Bill {} cancellation denied: {}", id, check.reason),
+        request_id_override: Some(req_id.clone()),
+        metadata: Some(serde_json::json!({
+            "code": "RECEIPT_CANCELLATION_WINDOW_EXPIRED",
+            "windowHours": check.window_hours,
+        })),
+        ..Default::default()
+    });
+    HttpResponse::Forbidden().json(ApiErrorResponse {
+        success: false,
+        error: ApiErrorDetails {
+            code: "RECEIPT_CANCELLATION_WINDOW_EXPIRED".to_string(),
+            message: check.reason,
+            details: vec![format!("Cancellation allowed within {} hours", check.window_hours)],
+        },
+        request_id: req_id,
+    })
+}
+
 /// Soft delete a bill resource by updating status to DELETED without removing from DB
 /// DELETE /api/v1/bills/delete/{id}
 pub async fn delete_bill(
@@ -6795,32 +6980,7 @@ pub async fn delete_bill(
     };
 
     if let Some(check) = cancel_blocked {
-        let req_id = extract_request_id(&req);
-        crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
-            req: Some(&req),
-            category: crate::audit::AuditCategory::Billing,
-            action: crate::audit::AuditAction::AccessDenied,
-            status_code: StatusCode::FORBIDDEN.as_u16(),
-            started_at: Some(started_at),
-            resource_name: Some("BillResource".to_string()),
-            resource_id: Some(id.to_string()),
-            summary: format!("Bill {} cancellation denied: {}", id, check.reason),
-            request_id_override: Some(req_id.clone()),
-            metadata: Some(serde_json::json!({
-                "code": "RECEIPT_CANCELLATION_WINDOW_EXPIRED",
-                "windowHours": check.window_hours,
-            })),
-            ..Default::default()
-        });
-        return HttpResponse::Forbidden().json(ApiErrorResponse {
-            success: false,
-            error: ApiErrorDetails {
-                code: "RECEIPT_CANCELLATION_WINDOW_EXPIRED".to_string(),
-                message: check.reason,
-                details: vec![format!("Cancellation allowed within {} hours", check.window_hours)],
-            },
-            request_id: req_id,
-        });
+        return delete_bill_cancel_blocked_response(&req, started_at, id, check);
     }
 
     let orig_inner = resource.inner_content.clone();
@@ -6877,6 +7037,32 @@ pub async fn delete_bill(
     });
 
     HttpResponse::Ok().json(format!("Bill {} marked as deleted", id))
+}
+
+#[cold]
+#[inline(never)]
+fn rollback_bill_error_response(
+    req: &HttpRequest,
+    started_at: std::time::Instant,
+    log_or_bill_id: &str,
+    err: String,
+) -> HttpResponse {
+    crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
+        req: Some(req),
+        category: crate::audit::AuditCategory::Billing,
+        action: crate::audit::AuditAction::Rollback,
+        status_code: StatusCode::BAD_REQUEST.as_u16(),
+        started_at: Some(started_at),
+        resource_name: Some("BillResource".to_string()),
+        resource_id: Some(log_or_bill_id.to_string()),
+        summary: format!("Rollback failed for '{}': {}", log_or_bill_id, err),
+        metadata: Some(serde_json::json!({ "targetId": log_or_bill_id })),
+        ..Default::default()
+    });
+    HttpResponse::BadRequest().json(serde_json::json!({
+        "success": false,
+        "error": err
+    }))
 }
 
 /// Rollback a bill action (allowed for Admin)
@@ -6989,24 +7175,7 @@ pub async fn rollback_bill(
                 "data": restored_resource
             }))
         }
-        Err(err) => {
-            crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
-                req: Some(&req),
-                category: crate::audit::AuditCategory::Billing,
-                action: crate::audit::AuditAction::Rollback,
-                status_code: StatusCode::BAD_REQUEST.as_u16(),
-                started_at: Some(started_at),
-                resource_name: Some("BillResource".to_string()),
-                resource_id: Some(log_or_bill_id.clone()),
-                summary: format!("Rollback failed for '{}': {}", log_or_bill_id, err),
-                metadata: Some(serde_json::json!({ "targetId": log_or_bill_id })),
-                ..Default::default()
-            });
-            HttpResponse::BadRequest().json(serde_json::json!({
-                "success": false,
-                "error": err
-            }))
-        }
+        Err(err) => rollback_bill_error_response(&req, started_at, &log_or_bill_id, err),
     }
 }
 

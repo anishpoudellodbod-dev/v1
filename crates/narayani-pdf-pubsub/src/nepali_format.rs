@@ -8,13 +8,20 @@ pub fn kathmandu_offset() -> FixedOffset {
 
 /// Convert ASCII digits `0-9` to Nepali Devanagari digits `०-९`.
 pub fn to_nepali_digits(input: &str) -> String {
-    input
-        .chars()
-        .map(|ch| match ch {
-            '0'..='9' => char::from_u32(0x0966 + (ch as u32 - '0' as u32)).unwrap_or(ch),
-            _ => ch,
-        })
-        .collect()
+    let mut out = String::with_capacity(input.len() * 3);
+    for ch in input.chars() {
+        match ch {
+            '0'..='9' => out.push(char::from_u32(0x0966 + (ch as u32 - '0' as u32)).unwrap_or(ch)),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[inline]
+fn push_nepali_ascii_digit(out: &mut String, d: u8) {
+    debug_assert!(d.is_ascii_digit());
+    out.push(char::from_u32(0x0966 + (d - b'0') as u32).unwrap());
 }
 
 fn format_nepali_currency_with_sep(amount: f64, sep: char) -> String {
@@ -24,31 +31,46 @@ fn format_nepali_currency_with_sep(amount: f64, sep: char) -> String {
     let rupees = total_paisa / 100;
     let paisa = total_paisa % 100;
 
-    let int_str = rupees.to_string();
-    let grouped = if int_str.len() <= 3 {
-        int_str
-    } else {
-        let split = int_str.len() - 3;
-        let (head, tail) = int_str.split_at(split);
-        let head_bytes = head.as_bytes();
-        let mut parts = Vec::new();
-        let mut end = head_bytes.len();
-        while end > 0 {
-            let start = end.saturating_sub(2);
-            parts.push(&head[start..end]);
-            end = start;
+    let mut ibuf = itoa::Buffer::new();
+    let int_bytes = ibuf.format(rupees).as_bytes();
+    let len = int_bytes.len();
+    let mut out = String::with_capacity(len * 3 + len + 12);
+    if is_neg {
+        out.push('-');
+    }
+    if len <= 3 {
+        for &b in int_bytes {
+            push_nepali_ascii_digit(&mut out, b);
         }
-        parts.reverse();
-        format!("{},{}", parts.join(","), tail)
-    };
-
-    let ascii = format!(
-        "{}{}{sep}{:02}",
-        if is_neg { "-" } else { "" },
-        grouped,
-        paisa
-    );
-    to_nepali_digits(&ascii)
+    } else {
+        let split = len - 3;
+        let head = &int_bytes[..split];
+        let tail = &int_bytes[split..];
+        let mut idx = 0usize;
+        if head.len() % 2 == 1 {
+            push_nepali_ascii_digit(&mut out, head[0]);
+            idx = 1;
+            if idx < head.len() {
+                out.push(',');
+            }
+        }
+        while idx < head.len() {
+            push_nepali_ascii_digit(&mut out, head[idx]);
+            push_nepali_ascii_digit(&mut out, head[idx + 1]);
+            idx += 2;
+            if idx < head.len() {
+                out.push(',');
+            }
+        }
+        out.push(',');
+        for &b in tail {
+            push_nepali_ascii_digit(&mut out, b);
+        }
+    }
+    out.push(sep);
+    push_nepali_ascii_digit(&mut out, b'0' + (paisa / 10) as u8);
+    push_nepali_ascii_digit(&mut out, b'0' + (paisa % 10) as u8);
+    out
 }
 
 /// Format numeric amount using Indian digit grouping (`1,23,456.00`), 2 decimal places,
@@ -214,7 +236,7 @@ pub fn amount_to_nepali_words(amount: f64) -> String {
     let rupees = total_paisa / 100;
     let paisa = total_paisa % 100;
 
-    let mut parts: Vec<&'static str> = Vec::new();
+    let mut parts: Vec<&'static str> = Vec::with_capacity(12);
     convert_integer_to_nepali_words(rupees, &mut parts);
     parts.push("रुपैयाँ");
     if paisa > 0 {
@@ -226,13 +248,14 @@ pub fn amount_to_nepali_words(amount: f64) -> String {
 }
 
 fn parse_first_ymd_token(raw: &str) -> Option<(i32, u32, u32)> {
-    let normalized = narayani_core::normalize_ascii_digits(raw.trim());
-    let prefix: String = normalized
-        .chars()
-        .take(10)
-        .map(|c| if c == '/' { '-' } else { c })
-        .collect();
-    let mut split = prefix.split('-');
+    let normalized = narayani_core::ascii_digits_cow(raw.trim());
+    let s = normalized.as_ref();
+    let end = s
+        .char_indices()
+        .nth(10)
+        .map_or(s.len(), |(idx, _)| idx);
+    let prefix = &s[..end];
+    let mut split = prefix.split(['-', '/']);
     let y: i32 = split.next()?.parse().ok()?;
     let m: u32 = split.next()?.parse().ok()?;
     let d: u32 = split.next()?.parse().ok()?;
@@ -242,6 +265,20 @@ fn parse_first_ymd_token(raw: &str) -> Option<(i32, u32, u32)> {
     Some((y, m, d))
 }
 
+#[inline]
+fn format_ymd_slash_nepali(y: i32, m: u32, d: u32) -> String {
+    let stack = narayani_date::format_ymd_stack(y, m, d);
+    let mut out = String::with_capacity(26);
+    for &b in &stack {
+        if b == b'-' {
+            out.push('/');
+        } else {
+            push_nepali_ascii_digit(&mut out, b);
+        }
+    }
+    out
+}
+
 /// Format an AD ISO date or BS date string into Nepali BS `YYYY/MM/DD` with Nepali digits.
 pub fn format_ad_or_bs_to_bs_nepali(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -249,11 +286,11 @@ pub fn format_ad_or_bs_to_bs_nepali(raw: &str) -> Option<String> {
         return None;
     }
     if let Some((by, bm, bd)) = ad_date_str_to_bs_ymd(trimmed) {
-        return Some(to_nepali_digits(&format!("{by:04}/{bm:02}/{bd:02}")));
+        return Some(format_ymd_slash_nepali(by, bm, bd));
     }
     if let Some((y, m, d)) = parse_first_ymd_token(trimmed) {
         if y >= 2050 {
-            return Some(to_nepali_digits(&format!("{y:04}/{m:02}/{d:02}")));
+            return Some(format_ymd_slash_nepali(y, m, d));
         }
     }
     None

@@ -1,8 +1,10 @@
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::audit::{AuditAction, AuditOutcome, AuditTrailEntry};
 use crate::log::{ActionLogEntry, ResourceActionKind};
@@ -66,7 +68,7 @@ impl Default for UserLoginSummary {
 #[derive(Debug, Clone, Default)]
 pub struct UserLoginSnapshot {
     pub version: u64,
-    pub by_user_id: HashMap<i32, Arc<UserLoginSummary>>,
+    pub by_user_id: FxHashMap<i32, Arc<UserLoginSummary>>,
     pub by_email: HashMap<String, Arc<UserLoginSummary>>,
 }
 
@@ -89,10 +91,10 @@ impl UserLoginSnapshot {
 
 #[derive(Debug, Clone, Default)]
 struct UserBucket {
-    user_ids: HashSet<i32>,
-    emails: HashSet<String>,
-    seen_audit_ids: HashSet<String>,
-    seen_action_ids: HashSet<String>,
+    user_ids: FxHashSet<i32>,
+    emails: FxHashSet<String>,
+    seen_audit_ids: FxHashSet<String>,
+    seen_action_ids: FxHashSet<String>,
     last_login: Option<UserLoginEvent>,
     last_successful_login: Option<UserLoginEvent>,
     total_logins: usize,
@@ -257,8 +259,8 @@ fn merge_events(target: &mut UserLoginEvent, incoming: UserLoginEvent) {
 #[derive(Debug, Default)]
 struct UserLoginMutableState {
     next_bucket_id: u64,
-    buckets: HashMap<u64, UserBucket>,
-    by_user_id: HashMap<i32, u64>,
+    buckets: FxHashMap<u64, UserBucket>,
+    by_user_id: FxHashMap<i32, u64>,
     by_email: HashMap<String, u64>,
 }
 
@@ -332,7 +334,7 @@ impl UserLoginMutableState {
     }
 
     fn build_snapshot(&self, version: u64) -> UserLoginSnapshot {
-        let mut by_user_id = HashMap::with_capacity(self.by_user_id.len());
+        let mut by_user_id = FxHashMap::with_capacity_and_hasher(self.by_user_id.len(), Default::default());
         for (&uid, &bid) in &self.by_user_id {
             if let Some(bucket) = self.buckets.get(&bid) {
                 by_user_id.insert(uid, Arc::clone(&bucket.summary));
@@ -390,7 +392,7 @@ impl UserLoginIndex {
         let Some((user_id, email_lower, ev)) = audit_entry_to_login_event(entry) else {
             return;
         };
-        let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.write_lock.lock();
         let Some(bid) = guard.resolve_or_create_bucket(user_id, email_lower.as_deref()) else {
             return;
         };
@@ -411,7 +413,7 @@ impl UserLoginIndex {
         let Some((user_id, email_lower, ev)) = action_entry_to_login_event(entry) else {
             return;
         };
-        let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.write_lock.lock();
         let Some(bid) = guard.resolve_or_create_bucket(user_id, email_lower.as_deref()) else {
             return;
         };
@@ -426,7 +428,7 @@ impl UserLoginIndex {
     }
 
     pub fn ingest_audit_entries(&self, entries: &[AuditTrailEntry]) {
-        let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.write_lock.lock();
         let mut any_changed = false;
         for entry in entries {
             if entry.action != AuditAction::Login {
@@ -453,7 +455,7 @@ impl UserLoginIndex {
     }
 
     pub fn ingest_action_log_entries(&self, entries: &[ActionLogEntry]) {
-        let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.write_lock.lock();
         let mut any_changed = false;
         for entry in entries {
             if entry.action != ResourceActionKind::Login {

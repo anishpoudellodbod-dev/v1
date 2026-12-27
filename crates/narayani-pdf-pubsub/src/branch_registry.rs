@@ -1,6 +1,6 @@
 use narayani_core::normalize_tenant_slug;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 const LOADBOARD_MANIFEST_JSON: &str =
@@ -80,6 +80,22 @@ pub struct BranchTemplateManifest {
 pub struct BranchReceiptTemplate {
     pub manifest: BranchTemplateManifest,
     pub logo_jpeg: Option<(Arc<Vec<u8>>, u32, u32)>,
+    pub(crate) logo_xobject_body: Option<Arc<Vec<u8>>>,
+}
+
+pub(crate) fn build_logo_xobject_body(jpeg: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let mut ibuf = itoa::Buffer::new();
+    let mut body = Vec::with_capacity(jpeg.len() + 160);
+    body.extend_from_slice(b"<< /Type /XObject /Subtype /Image /Width ");
+    body.extend_from_slice(ibuf.format(w).as_bytes());
+    body.extend_from_slice(b" /Height ");
+    body.extend_from_slice(ibuf.format(h).as_bytes());
+    body.extend_from_slice(b" /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ");
+    body.extend_from_slice(ibuf.format(jpeg.len()).as_bytes());
+    body.extend_from_slice(b" >>\nstream\n");
+    body.extend_from_slice(jpeg);
+    body.extend_from_slice(b"\nendstream");
+    body
 }
 
 impl BranchReceiptTemplate {
@@ -87,17 +103,19 @@ impl BranchReceiptTemplate {
         manifest: BranchTemplateManifest,
         logo_bytes: Option<&[u8]>,
     ) -> Result<Self, String> {
-        let logo_jpeg = match logo_bytes {
+        let (logo_jpeg, logo_xobject_body) = match logo_bytes {
             Some(bytes) if !bytes.is_empty() => {
                 let (w, h) = parse_jpeg_dimensions(bytes)
                     .ok_or_else(|| "invalid JPEG logo header".to_string())?;
-                Some((Arc::new(bytes.to_vec()), w, h))
+                let xobj = Arc::new(build_logo_xobject_body(bytes, w, h));
+                (Some((Arc::new(bytes.to_vec()), w, h)), Some(xobj))
             }
-            _ => None,
+            _ => (None, None),
         };
         Ok(Self {
             manifest,
             logo_jpeg,
+            logo_xobject_body,
         })
     }
 
@@ -153,7 +171,7 @@ pub fn parse_jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
 #[derive(Debug, Clone)]
 pub struct BranchTemplateRegistry {
     templates: Vec<Option<std::sync::Arc<BranchReceiptTemplate>>>,
-    slug_index: HashMap<String, usize>,
+    slug_index: FxHashMap<String, usize>,
     default_index: Option<usize>,
     fallback_to_default: bool,
 }
@@ -162,7 +180,7 @@ impl BranchTemplateRegistry {
     pub fn empty(fallback_to_default: bool) -> Self {
         Self {
             templates: Vec::new(),
-            slug_index: HashMap::new(),
+            slug_index: FxHashMap::default(),
             default_index: None,
             fallback_to_default,
         }

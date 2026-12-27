@@ -329,17 +329,22 @@ fn take_search_batch(
 fn resources_to_ndjson_chunks(
     resources: Vec<DatabaseResource>,
 ) -> VecDeque<Result<Bytes, Error>> {
-    resources
-        .into_iter()
-        .map(|resource| {
-            serde_json::to_vec(&resource)
-                .map(|mut json| {
-                    json.push(b'\n');
-                    Bytes::from(json)
-                })
-                .map_err(ErrorInternalServerError)
-        })
-        .collect()
+    let mut chunks = VecDeque::with_capacity(resources.len());
+    crate::http_cache::with_scratch_buf(|buf| {
+        for resource in &resources {
+            buf.clear();
+            match serde_json::to_writer(&mut *buf, resource) {
+                Ok(()) => {
+                    buf.push(b'\n');
+                    chunks.push_back(Ok(Bytes::copy_from_slice(buf)));
+                }
+                Err(err) => {
+                    chunks.push_back(Err(ErrorInternalServerError(err)));
+                }
+            }
+        }
+    });
+    chunks
 }
 
 const DEFAULT_SSE_BATCH_SIZE: usize = 25;
@@ -394,10 +399,17 @@ fn parse_batch_count(raw: Option<&str>) -> Result<Option<usize>, &'static str> {
 }
 
 fn sse_frame(event_name: &str, event_id: u64, value: &serde_json::Value) -> Result<Bytes, Error> {
-    let json_str = serde_json::to_string(value).map_err(ErrorInternalServerError)?;
-    Ok(Bytes::from(format!(
-        "id: {event_id}\nevent: {event_name}\ndata: {json_str}\n\n"
-    )))
+    crate::http_cache::with_scratch_buf(|buf| {
+        let mut id_buf = itoa::Buffer::new();
+        buf.extend_from_slice(b"id: ");
+        buf.extend_from_slice(id_buf.format(event_id).as_bytes());
+        buf.extend_from_slice(b"\nevent: ");
+        buf.extend_from_slice(event_name.as_bytes());
+        buf.extend_from_slice(b"\ndata: ");
+        serde_json::to_writer(&mut *buf, value).map_err(ErrorInternalServerError)?;
+        buf.extend_from_slice(b"\n\n");
+        Ok(Bytes::copy_from_slice(buf))
+    })
 }
 
 fn collect_sse_row_metadata(

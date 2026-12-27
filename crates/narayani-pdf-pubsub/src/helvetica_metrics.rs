@@ -39,12 +39,21 @@ pub fn encode_winansi_byte(ch: char) -> u8 {
     }
 }
 
-pub fn encode_winansi_hex(text: &str) -> String {
-    let mut out = String::with_capacity(text.chars().count() * 2);
+pub(crate) fn write_winansi_hex_into(text: &str, out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.reserve(text.len() * 2);
     for ch in text.chars() {
-        out.push_str(&format!("{:02X}", encode_winansi_byte(ch)));
+        let b = encode_winansi_byte(ch);
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0F) as usize]);
     }
-    out
+}
+
+pub fn encode_winansi_hex(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.chars().count() * 2);
+    write_winansi_hex_into(text, &mut bytes);
+    // SAFETY: `write_winansi_hex_into` only pushes ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(bytes) }
 }
 
 /// Official Adobe AFM width (1/1000 em) for Helvetica regular (`0x20..=0x7E`).

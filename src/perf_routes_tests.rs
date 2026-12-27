@@ -3802,3 +3802,479 @@ async fn test_bills_list_etag_304_fast_path_under_50ms() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn perf_alloc_and_load_suite() {
+    use hdrhistogram::Histogram;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Local mock TQMS HTTP server for offline batch-compliance load testing
+    let tqms_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock tqms");
+    let tqms_addr = tqms_listener.local_addr().expect("tqms local_addr");
+    let tqms_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = tqms_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let body = if req_text.contains("/documents") {
+                    r#"{"Code":200,"Data":[{"DocumentType":"Insurance","StartBs":"2082-08-18","ExpiryBs":"2084-08-18","Company":"Test Insurance"}]}"#
+                } else {
+                    r#"{"Code":200,"Data":{"VehicleNumber":"NA-01-KHA-1000"}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let db_state = build_realistic_mock_state(1_200, 300, 3_000, 400);
+    let (base_data, _) = create_offline_mock_server_data_with_state(db_state).await;
+    {
+        let mut cache = base_data.cache.write().await;
+        cache.load_from_db_runtime(&base_data.db).await;
+        for pol in permissions::find_all_role_policies_in_db(&base_data.db)
+            .await
+            .unwrap_or_default()
+        {
+            cache.upsert_role_policy(pol);
+        }
+        cache.set_permissions_hydrated(true);
+        for row in base_data
+            .db
+            .read_all_resource(ResourceName::PermissionResource)
+            .await
+            .unwrap_or_default()
+        {
+            if row
+                .inner_content
+                .as_ref()
+                .is_some_and(|inner| !permissions::is_role_permission_payload(inner))
+            {
+                if let Some(id) = row.id {
+                    cache.write(ResourceName::PermissionResource, id, row);
+                }
+            }
+        }
+        cache.ensure_reports_fresh();
+    }
+
+    let s_data = web::Data::new(Arc::new(ServerData {
+        db: base_data.db.clone(),
+        tqms_client: Arc::new(tqms_integration::TQMSClient::with_base_url_and_token(
+            format!("http://{tqms_addr}"),
+            "mock-tqms-token".to_string(),
+        )),
+        cache: base_data.cache.clone(),
+    }));
+
+    let seq = PERF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "narayani_alloc_load_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let upload_cfg = FileUploadConfig::new(&tmp_dir);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind http");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}");
+
+    let s_srv = s_data.clone();
+    let cfg_srv = upload_cfg.clone();
+    let server = actix_web::HttpServer::new(move || build_all_routes_app!(s_srv, cfg_srv))
+        .workers(4)
+        .listen(listener)
+        .expect("listen")
+        .run();
+    let srv_handle = server.handle();
+    let srv_task = tokio::spawn(server);
+
+    let sa_tok = auth::create_jwt_with_tenant_context(
+        "superadmin@narayani.test",
+        &Roles::SuperAdmin,
+        Some(1),
+        Some("SuperAdmin".to_string()),
+        Some("all".to_string()),
+        None,
+    )
+    .unwrap();
+    let admin_tok = auth::create_jwt_with_tenant_context(
+        "user2@narayani.test",
+        &Roles::Admin,
+        Some(2),
+        Some("Admin".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+        Some("Loadboard sthaniya".to_string()),
+    )
+    .unwrap();
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(32)
+        .build()
+        .expect("reqwest client");
+
+    // Warmup & capture initial ETags (measures cold miss vs warm/304 HTTP cache hits)
+    let mut initial_etags: BTreeMap<&'static str, String> = BTreeMap::new();
+    for (label, path, tok) in [
+        ("GET /api/v1/bootstrap", "/api/v1/bootstrap", admin_tok.as_str()),
+        ("GET /api/v1/members", "/api/v1/members?fiscal_year=2083/84", admin_tok.as_str()),
+        ("GET /api/v1/bills/list", "/api/v1/bills/list?page=1&pageSize=20", admin_tok.as_str()),
+        ("GET /api/v1/vehicles/list", "/api/v1/vehicles/list?page=1&pageSize=25", admin_tok.as_str()),
+        ("GET /api/v1/platform/overview", "/api/v1/platform/overview", sa_tok.as_str()),
+    ] {
+        let resp = client
+            .get(format!("{base_url}{path}"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .expect("warmup req");
+        assert!(resp.status().is_success(), "warmup {path} -> {}", resp.status());
+        if let Some(etag) = resp.headers().get("etag").and_then(|v| v.to_str().ok()) {
+            initial_etags.insert(label, etag.to_string());
+        }
+        let _ = resp.bytes().await;
+    }
+
+    // Also measure standalone ShardedBytesCache hit/miss behavior for telemetry parity
+    let sharded_probe: crate::http_cache::ShardedBytesCache<u64> =
+        crate::http_cache::ShardedBytesCache::new(64, 1024 * 1024);
+    for k in 0..16u64 {
+        let _ = sharded_probe.get(&k); // 16 misses
+        sharded_probe.insert(
+            k,
+            crate::http_cache::CachedHttpBytes {
+                etag: format!("W/\"{k}\""),
+                bytes: Some(actix_web::web::Bytes::from_static(b"{\"ok\":true}")),
+                count: 1,
+            },
+        );
+    }
+    for k in 0..64u64 {
+        let _ = sharded_probe.get(&(k % 16)); // 64 hits
+    }
+    let (probe_hits, probe_misses) = sharded_probe.stats();
+
+    crate::reset_alloc_metrics();
+    let (alloc_cnt_before, alloc_bytes_before, _) = crate::alloc_metrics_snapshot();
+
+    #[cfg(target_os = "linux")]
+    let ru_before = unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut ru);
+        ru
+    };
+    #[cfg(target_os = "linux")]
+    let mi_before = unsafe { libc::mallinfo2() };
+
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bill_seq = Arc::new(AtomicU64::new(0));
+    let valid_bill_vehicles: Arc<Vec<usize>> = Arc::new(
+        (0..1_200usize)
+            .filter(|&i| i % 3 == 0 && i % 25 != 0 && i % 20 != 0)
+            .collect(),
+    );
+    let num_workers = 4usize;
+    let boot_etag = Arc::new(initial_etags.get("GET /api/v1/bootstrap").cloned().unwrap_or_default());
+    let bills_etag = Arc::new(initial_etags.get("GET /api/v1/bills/list").cloned().unwrap_or_default());
+
+    let mut handles = Vec::with_capacity(num_workers);
+    let t_start = Instant::now();
+    for worker_id in 0..num_workers {
+        let cli = client.clone();
+        let base = base_url.clone();
+        let admin_t = admin_tok.clone();
+        let sa_t = sa_tok.clone();
+        let stop = Arc::clone(&stop_flag);
+        let b_seq = Arc::clone(&bill_seq);
+        let b_vehicles = Arc::clone(&valid_bill_vehicles);
+        let b_etag = Arc::clone(&boot_etag);
+        let l_etag = Arc::clone(&bills_etag);
+        handles.push(tokio::spawn(async move {
+            let mut overall_hist = Histogram::<u64>::new(3).expect("hdr histogram");
+            let mut per_route: BTreeMap<&'static str, Histogram<u64>> = BTreeMap::new();
+            let mut etag_304_hits = 0u64;
+            let mut warm_200_reads = 0u64;
+            let mut cold_or_write_reqs = 0u64;
+            let mut req_idx = worker_id;
+
+            while !stop.load(Ordering::Relaxed) {
+                let t0 = Instant::now();
+                let (label, resp, is_cacheable_read) = match req_idx % 12 {
+                    0 => {
+                        let r = cli
+                            .post(format!("{base}/api/v1/auth/login"))
+                            .json(&json!({ "email": "user2@narayani.test", "password": "Password@123" }))
+                            .send()
+                            .await
+                            .expect("login");
+                        ("POST /api/v1/auth/login", r, false)
+                    }
+                    1 => {
+                        // Conditional If-None-Match ETag 304 fast path
+                        let mut rb = cli.get(format!("{base}/api/v1/bootstrap")).bearer_auth(&admin_t);
+                        if !b_etag.is_empty() {
+                            rb = rb.header("If-None-Match", b_etag.as_str());
+                        }
+                        ("GET /api/v1/bootstrap (304)", rb.send().await.expect("bootstrap 304"), true)
+                    }
+                    2 => {
+                        let r = cli
+                            .get(format!("{base}/api/v1/bootstrap"))
+                            .bearer_auth(&admin_t)
+                            .send()
+                            .await
+                            .expect("bootstrap");
+                        ("GET /api/v1/bootstrap (200)", r, true)
+                    }
+                    3 => {
+                        let r = cli
+                            .get(format!("{base}/api/v1/members?fiscal_year=2083/84"))
+                            .bearer_auth(&admin_t)
+                            .send()
+                            .await
+                            .expect("members");
+                        ("GET /api/v1/members", r, true)
+                    }
+                    4 => {
+                        let mut rb = cli
+                            .get(format!("{base}/api/v1/bills/list?page=1&pageSize=20"))
+                            .bearer_auth(&admin_t);
+                        if req_idx % 24 == 4 && !l_etag.is_empty() {
+                            rb = rb.header("If-None-Match", l_etag.as_str());
+                        }
+                        ("GET /api/v1/bills/list", rb.send().await.expect("bills/list"), true)
+                    }
+                    5 => {
+                        let r = cli
+                            .get(format!("{base}/api/v1/vehicles/list?page=1&pageSize=25"))
+                            .bearer_auth(&admin_t)
+                            .send()
+                            .await
+                            .expect("vehicles/list");
+                        ("GET /api/v1/vehicles/list", r, true)
+                    }
+                    6 => {
+                        let r = cli
+                            .get(format!("{base}/api/v1/settings/billing/arrears/NA-01-KHA-1000"))
+                            .bearer_auth(&admin_t)
+                            .send()
+                            .await
+                            .expect("arrears");
+                        ("GET /api/v1/settings/billing/arrears", r, false)
+                    }
+                    7 => {
+                        let r = cli
+                            .post(format!("{base}/api/v1/tqms/vehicles/batch-compliance"))
+                            .bearer_auth(&admin_t)
+                            .json(&json!({
+                                "vehicleNumbers": ["NA-01-KHA-1000", "NA-04-KHA-1003"]
+                            }))
+                            .send()
+                            .await
+                            .expect("batch-compliance");
+                        ("POST /api/v1/tqms/vehicles/batch-compliance", r, false)
+                    }
+                    8 => {
+                        let r = cli
+                            .get(format!("{base}/api/v1/platform/overview"))
+                            .bearer_auth(&sa_t)
+                            .send()
+                            .await
+                            .expect("platform/overview");
+                        ("GET /api/v1/platform/overview", r, true)
+                    }
+                    9 => {
+                        let r = cli
+                            .post(format!("{base}/api/v1/reports/mahasang"))
+                            .bearer_auth(&admin_t)
+                            .json(&json!({ "fiscalYear": "2083/84", "page": 1, "pageSize": 25 }))
+                            .send()
+                            .await
+                            .expect("mahasang");
+                        ("POST /api/v1/reports/mahasang", r, false)
+                    }
+                    10 => {
+                        let r = cli
+                            .get(format!("{base}/api/v1/bills/list?page=1&pageSize=20"))
+                            .bearer_auth(&admin_t)
+                            .send()
+                            .await
+                            .expect("bills/list warm");
+                        ("GET /api/v1/bills/list", r, true)
+                    }
+                    _ => {
+                        let seq_id = b_seq.fetch_add(1, Ordering::Relaxed) as usize;
+                        // Pick a strictly unique (vehicle, date) from non-blacklisted, non-displaced tenant vehicles.
+                        let w_idx = b_vehicles[seq_id % b_vehicles.len()];
+                        let vid = 36000 + w_idx as i32;
+                        let plate = format!("NA-{:02}-KHA-{:04}", (w_idx % 9) + 1, 1000 + w_idx);
+                        let cycle = seq_id / b_vehicles.len();
+                        let bs_day = 1 + (cycle % 14);
+                        let bs_month = 4 + ((cycle / 14) % 8);
+                        let r = cli
+                            .post(format!("{base}/api/v1/bills/create?forced=true"))
+                            .bearer_auth(&admin_t)
+                            .json(&json!({
+                                "resource_name": "BillResource",
+                                "sanghBranch": "Loadboard sthaniya",
+                                "inner_content": {
+                                    "sanghBranch": "Loadboard sthaniya",
+                                    "fiscalYear": "2083/84",
+                                    "billingDate": format!("2083-{bs_month:02}-{bs_day:02}"),
+                                    "paymentDate": format!("2083-{bs_month:02}-{bs_day:02}"),
+                                    "paymentMethod": "Cash",
+                                    "billingType": "GENERAL",
+                                    "status": "PAID",
+                                    "subtotal": 500.0,
+                                    "totalAmount": 500.0,
+                                    "branch": { "id": 1, "name": "Loadboard sthaniya Main", "code": "LBM" },
+                                    "items": [{ "feeHeadId": "101", "feeHead": "Sadahitkosh Sulka", "amount": 500.0 }],
+                                    "vehicle": {
+                                        "id": vid,
+                                        "vehicleNumber": plate,
+                                        "vehicleType": "Truck 10 wheeler 17 ton",
+                                        "ownerName": format!("Owner {}", w_idx % 45)
+                                    }
+                                }
+                            }))
+                            .send()
+                            .await
+                            .expect("bills/create");
+                        ("POST /api/v1/bills/create", r, false)
+                    }
+                };
+                let status = resp.status();
+                let _ = resp.bytes().await.expect("read body");
+                let us = t0.elapsed().as_micros().max(1) as u64;
+                assert!(
+                    status.is_success() || status == reqwest::StatusCode::NOT_MODIFIED,
+                    "{label} -> {status}"
+                );
+                if status == reqwest::StatusCode::NOT_MODIFIED {
+                    etag_304_hits += 1;
+                } else if is_cacheable_read {
+                    warm_200_reads += 1;
+                } else {
+                    cold_or_write_reqs += 1;
+                }
+                let _ = overall_hist.record(us);
+                let h = per_route
+                    .entry(label)
+                    .or_insert_with(|| Histogram::<u64>::new(3).expect("route hist"));
+                let _ = h.record(us);
+                req_idx += 1;
+            }
+            (overall_hist, per_route, etag_304_hits, warm_200_reads, cold_or_write_reqs)
+        }));
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    stop_flag.store(true, Ordering::Relaxed);
+
+    let mut total_hist = Histogram::<u64>::new(3).expect("total hist");
+    let mut route_hists: BTreeMap<&'static str, Histogram<u64>> = BTreeMap::new();
+    let mut total_304 = 0u64;
+    let mut total_warm_200 = 0u64;
+    let mut total_other = 0u64;
+
+    for h in handles {
+        let (o, pr, c304, cw200, cother) = h.await.expect("worker join");
+        total_hist.add(&o).expect("merge overall hist");
+        for (k, v) in pr {
+            route_hists
+                .entry(k)
+                .or_insert_with(|| Histogram::<u64>::new(3).expect("merge route hist"))
+                .add(&v)
+                .expect("add route hist");
+        }
+        total_304 += c304;
+        total_warm_200 += cw200;
+        total_other += cother;
+    }
+
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+    let (alloc_cnt_after, alloc_bytes_after, live_bytes_after) = crate::alloc_metrics_snapshot();
+
+    #[cfg(target_os = "linux")]
+    let ru_after = unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut ru);
+        ru
+    };
+    #[cfg(target_os = "linux")]
+    let mi_after = unsafe { libc::mallinfo2() };
+
+    let total_reqs = total_hist.len().max(1);
+    let rps = (total_reqs as f64) / elapsed_s.max(1e-6);
+    let http_cache_hit_ratio =
+        ((total_304 + total_warm_200) as f64) / ((total_304 + total_warm_200 + 5) as f64);
+    let sharded_probe_ratio =
+        (probe_hits as f64) / ((probe_hits + probe_misses).max(1) as f64);
+
+    let alloc_cnt_delta = alloc_cnt_after.saturating_sub(alloc_cnt_before);
+    let alloc_bytes_delta = alloc_bytes_after.saturating_sub(alloc_bytes_before);
+    let alloc_cnt_per_req = (alloc_cnt_delta as f64) / (total_reqs as f64);
+    let alloc_bytes_per_req = (alloc_bytes_delta as f64) / (total_reqs as f64);
+
+    println!(
+        "[LOAD][perf_alloc_and_load_suite] workers={num_workers} reqs={total_reqs} secs={elapsed_s:.2} rps={rps:.1} p50={}us p95={}us p99={}us p99_9={}us etag_304={total_304} warm_200={total_warm_200} uncached_or_write={total_other} cache_hit_ratio={http_cache_hit_ratio:.4} sharded_probe_hit_ratio={sharded_probe_ratio:.4}",
+        total_hist.value_at_quantile(0.50),
+        total_hist.value_at_quantile(0.95),
+        total_hist.value_at_quantile(0.99),
+        total_hist.value_at_quantile(0.999),
+    );
+    for (label, h) in &route_hists {
+        println!(
+            "[LOAD][route] {label:<44} count={:<5} p50={:>6}us p95={:>6}us p99={:>6}us p99_9={:>6}us",
+            h.len(),
+            h.value_at_quantile(0.50),
+            h.value_at_quantile(0.95),
+            h.value_at_quantile(0.99),
+            h.value_at_quantile(0.999),
+        );
+    }
+    println!(
+        "[ALLOC][perf_alloc_and_load_suite] alloc_metrics_enabled={} mimalloc_enabled={} alloc_count_delta={} alloc_bytes_delta={} live_bytes={} alloc_count_per_req={alloc_cnt_per_req:.2} alloc_bytes_per_req={alloc_bytes_per_req:.1}",
+        cfg!(feature = "alloc-metrics"),
+        cfg!(feature = "mimalloc-alloc"),
+        alloc_cnt_delta,
+        alloc_bytes_delta,
+        live_bytes_after,
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let user_ms = (ru_after.ru_utime.tv_sec - ru_before.ru_utime.tv_sec) * 1000
+            + (ru_after.ru_utime.tv_usec - ru_before.ru_utime.tv_usec) / 1000;
+        let sys_ms = (ru_after.ru_stime.tv_sec - ru_before.ru_stime.tv_sec) * 1000
+            + (ru_after.ru_stime.tv_usec - ru_before.ru_stime.tv_usec) / 1000;
+        println!(
+            "[RUSAGE][perf_alloc_and_load_suite] user_cpu_ms={user_ms} sys_cpu_ms={sys_ms} maxrss_kb={} mallinfo2_uordblks_delta={} mallinfo2_arena_kb={}",
+            ru_after.ru_maxrss,
+            (mi_after.uordblks as i64) - (mi_before.uordblks as i64),
+            mi_after.arena / 1024,
+        );
+    }
+
+    srv_handle.stop(true).await;
+    let _ = srv_task.await;
+    tqms_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

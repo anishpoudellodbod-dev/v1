@@ -102,11 +102,11 @@ fn requested_branch_filter(req: &actix_web::HttpRequest, query_branch: Option<&s
     let sangh_hdr = req
         .headers()
         .get("X-Sangh-Branch")
-        .and_then(|v| v.to_str().ok());
+        .and_then(|v| std::str::from_utf8(v.as_bytes().trim_ascii()).ok());
     let tenant_hdr = req
         .headers()
         .get("X-Tenant-Id")
-        .and_then(|v| v.to_str().ok());
+        .and_then(|v| std::str::from_utf8(v.as_bytes().trim_ascii()).ok());
     if let Some(hdr) = narayani_core::resolve_tenant_header_pair(sangh_hdr, tenant_hdr) {
         let trimmed = hdr.trim();
         if !trimmed.is_empty() && !is_all_branches_token(trimmed) {
@@ -390,8 +390,8 @@ const READ_ALL_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 const SEARCH_CACHE_MAX_ENTRIES: usize = 512;
 const SEARCH_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
-type ReadAllCacheKey = (u64, ResourceName, u64, String);
-type SearchCacheKey = (u64, ResourceName, u64, u64, String);
+type ReadAllCacheKey = (u64, ResourceName, u64, u64);
+type SearchCacheKey = (u64, ResourceName, u64, u64, u64);
 
 static READ_ALL_BYTES_CACHE: std::sync::OnceLock<
     crate::http_cache::ShardedBytesCache<ReadAllCacheKey>,
@@ -421,20 +421,115 @@ fn search_bytes_cache() -> &'static crate::http_cache::ShardedBytesCache<SearchC
 }
 
 #[inline]
-fn bytes_response_with_cache_control(
-    etag: &str,
-    cache_control: &str,
-    bytes: actix_web::web::Bytes,
-) -> HttpResponse {
-    HttpResponse::Ok()
-        .content_type("application/json")
-        .insert_header((actix_web::http::header::ETAG, etag))
-        .insert_header((actix_web::http::header::CACHE_CONTROL, cache_control))
-        .insert_header((
-            actix_web::http::header::VARY,
-            "Authorization, X-Sangh-Branch, X-Tenant-Id",
-        ))
-        .body(bytes)
+pub fn http_json_limit_bytes() -> usize {
+    std::env::var("HTTP_JSON_LIMIT_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1024)
+        .unwrap_or(4 * 1024 * 1024)
+}
+
+#[inline]
+fn push_len_prefixed_part(buf: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+    buf.push(tag);
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+#[inline]
+fn push_tenant_ctx_canonical(buf: &mut Vec<u8>, tenant_ctx: &TenantContext) {
+    match tenant_ctx {
+        TenantContext::SuperAdmin => push_len_prefixed_part(buf, 0, b""),
+        TenantContext::SuperAdminScoped(s) => push_len_prefixed_part(buf, 1, s.as_bytes()),
+        TenantContext::AllBranches => push_len_prefixed_part(buf, 2, b""),
+        TenantContext::AllBranchesScoped(s) => push_len_prefixed_part(buf, 3, s.as_bytes()),
+        TenantContext::Tenant(s) => push_len_prefixed_part(buf, 4, s.as_bytes()),
+    }
+}
+
+fn build_verified_cache_key(
+    kind: u8,
+    resource_label: &str,
+    tenant_ctx: &TenantContext,
+    bool_flag: bool,
+    extra_parts: &[&[u8]],
+) -> (u64, actix_web::web::Bytes) {
+    crate::http_cache::with_scratch_buf(|buf| {
+        use std::hash::Hasher;
+        push_len_prefixed_part(buf, kind, resource_label.as_bytes());
+        push_tenant_ctx_canonical(buf, tenant_ctx);
+        buf.push(u8::from(bool_flag));
+        for part in extra_parts {
+            push_len_prefixed_part(buf, 0xff, part);
+        }
+        let mut hasher = rustc_hash::FxHasher::default();
+        hasher.write(buf);
+        (hasher.finish(), actix_web::web::Bytes::copy_from_slice(buf))
+    })
+}
+
+#[inline]
+fn early_auth_shortcircuit_disabled() -> bool {
+    std::env::var_os("DISABLE_EARLY_AUTH_SHORTCIRCUIT").is_some_and(|v| v == "1")
+}
+
+async fn read_json_payload_presized<T: serde::de::DeserializeOwned>(
+    req: &actix_web::HttpRequest,
+    mut payload: web::Payload,
+    max_bytes: usize,
+) -> Result<T, HttpResponse> {
+    use futures_util::StreamExt;
+
+    let content_len = req
+        .headers()
+        .get(actix_web::http::header::CONTENT_LENGTH)
+        .and_then(|v| std::str::from_utf8(v.as_bytes().trim_ascii()).ok())
+        .and_then(|s| s.parse::<usize>().ok());
+
+    if let Some(cl) = content_len {
+        if cl > max_bytes {
+            return Err(HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                "success": false,
+                "error": "PAYLOAD_TOO_LARGE",
+                "message": format!("Payload size {cl} bytes exceeds limit of {max_bytes} bytes"),
+            })));
+        }
+    }
+
+    let init_cap = content_len
+        .map(|cl| cl.min(max_bytes))
+        .unwrap_or(8 * 1024)
+        .max(256);
+    let mut buf = actix_web::web::BytesMut::with_capacity(init_cap);
+
+    while let Some(chunk_res) = payload.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(err) => {
+                return Err(HttpResponse::BadRequest().json(serde_json::json!({
+                    "success": false,
+                    "error": "PAYLOAD_READ_ERROR",
+                    "message": format!("Failed to read request payload: {err}"),
+                })));
+            }
+        };
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                "success": false,
+                "error": "PAYLOAD_TOO_LARGE",
+                "message": format!("Payload exceeds limit of {max_bytes} bytes"),
+            })));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice::<T>(&buf).map_err(|err| {
+        HttpResponse::BadRequest().json(serde_json::json!({
+            "success": false,
+            "error": "INVALID_JSON",
+            "message": format!("Json deserialize error: {err}"),
+        }))
+    })
 }
 
 async fn read_uncached_resource_from_db(
@@ -486,21 +581,28 @@ async fn read_uncached_resource_from_db(
         }
         let count = db_resources.len();
         let fields = crate::http_cache::parse_fields_param(req);
-        let payload = if let Some(ref f) = fields {
-            serde_json::Value::Array(
-                db_resources
+        let (bytes, etag) = crate::http_cache::with_scratch_buf(|buf| {
+            if let Some(ref f) = fields {
+                let projected: Vec<serde_json::Value> = db_resources
                     .iter()
                     .map(|r| crate::http_cache::project_resource_fields(r, f))
-                    .collect(),
-            )
-        } else {
-            serde_json::to_value(&db_resources).unwrap_or_else(|_| serde_json::json!([]))
-        };
-        let resp = crate::http_cache::json_value_response_with_cache_control(
+                    .collect();
+                let _ = serde_json::to_writer(&mut *buf, &projected);
+            } else {
+                let _ = serde_json::to_writer(&mut *buf, &db_resources);
+            }
+            let tag_hash = crate::http_cache::hash_etag_parts(&[resource_label.as_bytes(), buf]);
+            let mut stack = [0u8; 20];
+            let etag = crate::http_cache::format_etag_stack(tag_hash, &mut stack).to_owned();
+            (actix_web::web::Bytes::copy_from_slice(buf), etag)
+        });
+        let gz = crate::http_cache::maybe_precompress_gzip(&bytes);
+        let resp = crate::http_cache::bytes_response_with_cache_control_req(
             req,
-            resource_label,
+            &etag,
             read_all_cache_control(resource_name),
-            &payload,
+            bytes,
+            gz.as_ref(),
         );
         return (
             resp,
@@ -799,23 +901,34 @@ async fn search_inner(
     } else {
         0
     };
-    let res_ver = res_ver_u64.to_string();
+    let fields = crate::http_cache::parse_fields_param(req);
+    let fields_joined = fields
+        .as_ref()
+        .map(|f| f.join(","))
+        .unwrap_or_default();
+    let mut ver_buf = itoa::Buffer::new();
+    let res_ver = ver_buf.format(res_ver_u64);
+    let mut hist_buf = itoa::Buffer::new();
     let hist_ver = if resource_name == ResourceName::VehicleResource {
-        hist_ver_u64.to_string()
+        hist_buf.format(hist_ver_u64)
     } else {
-        String::new()
+        ""
     };
+    let mut t_buf = itoa::Buffer::new();
+    let t_hash_str = t_buf.format(crate::http_cache::tenant_ctx_hash(&tenant_ctx));
+    let sa_flag = if is_super_admin_caller { "1" } else { "0" };
     let etag = crate::http_cache::make_etag(&[
         "search",
         &resource_label,
-        &res_ver,
-        &hist_ver,
-        &format!("{tenant_ctx:?}"),
-        &is_super_admin_caller.to_string(),
+        res_ver,
+        hist_ver,
+        t_hash_str,
+        sa_flag,
         branch_fp,
         &search_item,
         &search_query,
         &limit,
+        &fields_joined,
     ]);
 
     if crate::http_cache::if_none_match_matches(req, &etag) {
@@ -834,14 +947,29 @@ async fn search_inner(
         );
     }
 
+    let (search_key_hash, search_canonical_key) = build_verified_cache_key(
+        b'S',
+        &resource_label,
+        &tenant_ctx,
+        is_super_admin_caller,
+        &[
+            branch_fp.as_bytes(),
+            search_item.as_bytes(),
+            search_query.as_bytes(),
+            limit.as_bytes(),
+            fields_joined.as_bytes(),
+        ],
+    );
     let search_cache_key: SearchCacheKey = (
         cache.instance_id(),
         resource_name,
         res_ver_u64,
         hist_ver_u64,
-        etag.clone(),
+        search_key_hash,
     );
-    if let Some(entry) = search_bytes_cache().get(&search_cache_key) {
+    if let Some((entry, gz)) =
+        search_bytes_cache().get_verified(&search_cache_key, &search_canonical_key)
+    {
         let metadata = Some(serde_json::json!({
             "searchItem": search_item,
             "searchQuery": search_query,
@@ -850,7 +978,13 @@ async fn search_inner(
         }));
         if let Some(b) = entry.bytes {
             return (
-                bytes_response_with_cache_control(&etag, "private, no-cache", b),
+                crate::http_cache::bytes_response_with_cache_control_req(
+                    req,
+                    &etag,
+                    "private, no-cache",
+                    b,
+                    gz.as_ref(),
+                ),
                 resource_label,
                 Some(format!("Matched {} resource(s)", entry.count)),
                 metadata,
@@ -924,8 +1058,9 @@ async fn search_inner(
     }));
 
     if result_count == 0 {
-        search_bytes_cache().insert(
+        search_bytes_cache().insert_verified(
             search_cache_key,
+            search_canonical_key,
             crate::http_cache::CachedHttpBytes {
                 etag: etag.clone(),
                 bytes: None,
@@ -943,19 +1078,38 @@ async fn search_inner(
             false,
         )
     } else {
-        let bytes = actix_web::web::Bytes::from(
-            serde_json::to_vec(&db_resources).unwrap_or_else(|_| b"[[],0]".to_vec()),
-        );
-        search_bytes_cache().insert(
+        let bytes = crate::http_cache::with_scratch_buf(|buf| {
+            if let Some(ref f) = fields {
+                let projected: Vec<serde_json::Value> = db_resources
+                    .0
+                    .iter()
+                    .map(|r| crate::http_cache::project_resource_fields(r, f))
+                    .collect();
+                let _ = serde_json::to_writer(&mut *buf, &(&projected, result_count));
+            } else {
+                let _ = serde_json::to_writer(&mut *buf, &db_resources);
+            }
+            if buf.is_empty() {
+                actix_web::web::Bytes::from_static(b"[[],0]")
+            } else {
+                actix_web::web::Bytes::copy_from_slice(buf)
+            }
+        });
+        let (_entry, gz) = search_bytes_cache().insert_bytes_verified(
             search_cache_key,
-            crate::http_cache::CachedHttpBytes {
-                etag: etag.clone(),
-                bytes: Some(bytes.clone()),
-                count: result_count,
-            },
+            search_canonical_key,
+            etag.clone(),
+            bytes.clone(),
+            result_count,
         );
         (
-            bytes_response_with_cache_control(&etag, "private, no-cache", bytes),
+            crate::http_cache::bytes_response_with_cache_control_req(
+                req,
+                &etag,
+                "private, no-cache",
+                bytes,
+                gz.as_ref(),
+            ),
             resource_label,
             Some(format!("Matched {} resource(s)", result_count)),
             metadata,
@@ -964,6 +1118,7 @@ async fn search_inner(
     }
 }
 
+#[allow(dead_code)]
 pub async fn update(
     path: web::Path<(ResourceName, i32)>,
     db_resource: web::Json<DatabaseResource>,
@@ -973,6 +1128,7 @@ pub async fn update(
     update_with_resource(path, db_resource.into_inner(), req, s_data).await
 }
 
+#[allow(dead_code)]
 pub async fn update_http(
     path: web::Path<(ResourceName, i32)>,
     payload: web::Json<serde_json::Value>,
@@ -982,6 +1138,54 @@ pub async fn update_http(
     let (_, id) = path.as_ref();
     let raw = payload.into_inner();
     let db_resource = parse_update_payload_value(raw, *id);
+    update_with_resource(path, db_resource, req, s_data).await
+}
+
+pub async fn update_http_payload(
+    path: web::Path<(ResourceName, i32)>,
+    payload: web::Payload,
+    req: actix_web::HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let (resource_name, id) = *path.as_ref();
+    if !early_auth_shortcircuit_disabled() {
+        if resource_name == ResourceName::AuditTrailResource {
+            let msg = if is_super_admin(&req) {
+                "AuditTrailResource is immutable and cannot be modified."
+            } else {
+                "Access to modify AuditTrailResource is forbidden (requires SuperAdmin read-only log access; audit trails cannot be edited)."
+            };
+            let body = crate::permissions::build_role_denied_body(
+                crate::permissions::caller_role_name(&req).as_deref(),
+                &[Roles::SuperAdmin],
+                Some(format!("{} {}", req.method(), req.path())),
+                Some("AuditTrailResource"),
+                Some(crate::permissions::action::UPDATE),
+                Some(msg),
+            );
+            return crate::permissions::forbidden_response(body);
+        }
+        let req_branch = crate::permissions::extract_branch_id_from_req(&req);
+        let outcome = crate::permissions::enforce_request_permission(
+            &req,
+            &s_data,
+            crate::permissions::canonical_resource_name(resource_name),
+            crate::permissions::action::UPDATE,
+            req_branch,
+        )
+        .await;
+        if let Some(denied_body) = outcome.denied_body() {
+            if denied_body.code != "BRANCH_NOT_ALLOWED" {
+                return crate::permissions::forbidden_response(denied_body);
+            }
+        }
+    }
+    let max_bytes = http_json_limit_bytes();
+    let raw: serde_json::Value = match read_json_payload_presized(&req, payload, max_bytes).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let db_resource = parse_update_payload_value(raw, id);
     update_with_resource(path, db_resource, req, s_data).await
 }
 
@@ -2144,17 +2348,58 @@ async fn update_inner(
     )
 }
 
+#[allow(dead_code)]
 pub async fn write(
     path: web::Path<ResourceName>,
     db_resource: web::Json<DatabaseResource>,
     req: actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let started_at = std::time::Instant::now();
+    write_with_resource(path.into_inner(), db_resource.into_inner(), req, s_data).await
+}
+
+pub async fn write_http_payload(
+    path: web::Path<ResourceName>,
+    payload: web::Payload,
+    req: actix_web::HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
     let resource_name = path.into_inner();
+    if !early_auth_shortcircuit_disabled() {
+        let req_branch = crate::permissions::extract_branch_id_from_req(&req);
+        let outcome = crate::permissions::enforce_request_permission(
+            &req,
+            &s_data,
+            crate::permissions::canonical_resource_name(resource_name),
+            crate::permissions::action::CREATE,
+            req_branch,
+        )
+        .await;
+        if let Some(denied_body) = outcome.denied_body() {
+            if denied_body.code != "BRANCH_NOT_ALLOWED" {
+                return crate::permissions::forbidden_response(denied_body);
+            }
+        }
+    }
+    let max_bytes = http_json_limit_bytes();
+    let db_resource: DatabaseResource =
+        match read_json_payload_presized(&req, payload, max_bytes).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    write_with_resource(resource_name, db_resource, req, s_data).await
+}
+
+async fn write_with_resource(
+    resource_name: ResourceName,
+    db_resource: DatabaseResource,
+    req: actix_web::HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let started_at = std::time::Instant::now();
     let resource_label = resource_name.to_string();
     let (response, created_id, details, after_state, policy_denied, audit_required) =
-        write_inner(resource_name, db_resource.into_inner(), &req, s_data).await;
+        write_inner(resource_name, db_resource, &req, s_data).await;
 
     let status_code = response.status().as_u16();
     crate::log::record_http_action_async(
@@ -3441,12 +3686,13 @@ async fn read_inner(
 
         if id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
             let fields = crate::http_cache::parse_fields_param(req);
+            let fields_joined = fields.as_ref().map(|f| f.join(",")).unwrap_or_default();
             let qfp = crate::http_cache::query_fingerprint(req);
             let scope_key = format!(
                 "{:?}:{}:{}",
                 tenant_ctx,
                 allow_sms_secrets,
-                fields.as_ref().map(|f| f.join(",")).unwrap_or_default()
+                fields_joined
             );
 
             let fast_res: Option<(HttpResponse, String)> = {
@@ -3472,12 +3718,27 @@ async fn read_inner(
                             "Read UserResource from cache (304 Not Modified)".to_string(),
                         ))
                     } else {
+                        let (key_hash, canonical_key) = build_verified_cache_key(
+                            b'U',
+                            &resource_label,
+                            &tenant_ctx,
+                            allow_sms_secrets,
+                            &[fields_joined.as_bytes(), qfp.as_bytes()],
+                        );
                         let cache_key: ReadAllCacheKey =
-                            (cache.instance_id(), resource_name, user_ver_u64, etag.clone());
-                        if let Some(entry) = read_all_bytes_cache().get(&cache_key) {
+                            (cache.instance_id(), resource_name, user_ver_u64, key_hash);
+                        if let Some((entry, gz)) =
+                            read_all_bytes_cache().get_verified(&cache_key, &canonical_key)
+                        {
                             if let Some(b) = entry.bytes {
                                 Some((
-                                    bytes_response_with_cache_control(&etag, cache_control, b),
+                                    crate::http_cache::bytes_response_with_cache_control_req(
+                                        req,
+                                        &etag,
+                                        cache_control,
+                                        b,
+                                        gz.as_ref(),
+                                    ),
                                     format!("Read {} UserResource row(s)", entry.count),
                                 ))
                             } else {
@@ -3510,8 +3771,9 @@ async fn read_inner(
                             if count == 0 {
                                 drop(derived);
                                 drop(cache);
-                                read_all_bytes_cache().insert(
+                                read_all_bytes_cache().insert_verified(
                                     cache_key,
+                                    canonical_key,
                                     crate::http_cache::CachedHttpBytes {
                                         etag: etag.clone(),
                                         bytes: None,
@@ -3526,28 +3788,35 @@ async fn read_inner(
                                     "No UserResource rows found".to_string(),
                                 ))
                             } else {
-                                let raw_vec = if let Some(ref f) = fields {
-                                    let projected: Vec<serde_json::Value> = scoped
-                                        .iter()
-                                        .map(|r| crate::http_cache::project_resource_fields(r, f))
-                                        .collect();
-                                    serde_json::to_vec(&projected).unwrap_or_default()
-                                } else {
-                                    serde_json::to_vec(&scoped).unwrap_or_default()
-                                };
+                                let bytes = crate::http_cache::with_scratch_buf(|buf| {
+                                    if let Some(ref f) = fields {
+                                        let projected: Vec<serde_json::Value> = scoped
+                                            .iter()
+                                            .map(|r| crate::http_cache::project_resource_fields(r, f))
+                                            .collect();
+                                        let _ = serde_json::to_writer(&mut *buf, &projected);
+                                    } else {
+                                        let _ = serde_json::to_writer(&mut *buf, &scoped);
+                                    }
+                                    actix_web::web::Bytes::copy_from_slice(buf)
+                                });
                                 drop(derived);
                                 drop(cache);
-                                let bytes = actix_web::web::Bytes::from(raw_vec);
-                                read_all_bytes_cache().insert(
+                                let (_entry, gz) = read_all_bytes_cache().insert_bytes_verified(
                                     cache_key,
-                                    crate::http_cache::CachedHttpBytes {
-                                        etag: etag.clone(),
-                                        bytes: Some(bytes.clone()),
-                                        count,
-                                    },
+                                    canonical_key,
+                                    etag.clone(),
+                                    bytes.clone(),
+                                    count,
                                 );
                                 Some((
-                                    bytes_response_with_cache_control(&etag, cache_control, bytes),
+                                    crate::http_cache::bytes_response_with_cache_control_req(
+                                        req,
+                                        &etag,
+                                        cache_control,
+                                        bytes,
+                                        gz.as_ref(),
+                                    ),
                                     format!("Read {} UserResource row(s)", count),
                                 ))
                             }
@@ -3652,12 +3921,13 @@ async fn read_inner(
         let is_all_req = id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all"));
         if is_all_req {
             let fields = crate::http_cache::parse_fields_param(req);
+            let fields_joined = fields.as_ref().map(|f| f.join(",")).unwrap_or_default();
             let qfp = crate::http_cache::query_fingerprint(req);
             let scope_key = format!(
                 "{:?}:{}:{}",
                 tenant_ctx,
                 allow_sms_secrets,
-                fields.as_ref().map(|f| f.join(",")).unwrap_or_default()
+                fields_joined
             );
             let cache = s_data.cache.read().await;
             if cache.is_permission_rows_hydrated() {
@@ -3684,12 +3954,27 @@ async fn read_inner(
                         false,
                     );
                 }
+                let (key_hash, canonical_key) = build_verified_cache_key(
+                    b'P',
+                    &resource_label,
+                    &tenant_ctx,
+                    allow_sms_secrets,
+                    &[fields_joined.as_bytes(), qfp.as_bytes()],
+                );
                 let cache_key: ReadAllCacheKey =
-                    (cache.instance_id(), resource_name, res_ver_u64, etag.clone());
-                if let Some(entry) = read_all_bytes_cache().get(&cache_key) {
+                    (cache.instance_id(), resource_name, res_ver_u64, key_hash);
+                if let Some((entry, gz)) =
+                    read_all_bytes_cache().get_verified(&cache_key, &canonical_key)
+                {
                     if let Some(b) = entry.bytes {
                         return (
-                            bytes_response_with_cache_control(&etag, cache_control, b),
+                            crate::http_cache::bytes_response_with_cache_control_req(
+                                req,
+                                &etag,
+                                cache_control,
+                                b,
+                                gz.as_ref(),
+                            ),
                             resource_label,
                             resource_id_log,
                             Some(format!("Read {} row(s) from cache", entry.count)),
@@ -3718,8 +4003,9 @@ async fn read_inner(
                     let count = rows.len();
                     if count == 0 {
                         drop(cache);
-                        read_all_bytes_cache().insert(
+                        read_all_bytes_cache().insert_verified(
                             cache_key,
+                            canonical_key,
                             crate::http_cache::CachedHttpBytes {
                                 etag: etag.clone(),
                                 bytes: None,
@@ -3737,27 +4023,34 @@ async fn read_inner(
                             false,
                         );
                     }
-                    let raw_vec = if let Some(ref f) = fields {
-                        let projected: Vec<serde_json::Value> = rows
-                            .into_iter()
-                            .map(|r| crate::http_cache::project_resource_fields(r, f))
-                            .collect();
-                        serde_json::to_vec(&projected).unwrap_or_default()
-                    } else {
-                        serde_json::to_vec(&rows).unwrap_or_default()
-                    };
+                    let bytes = crate::http_cache::with_scratch_buf(|buf| {
+                        if let Some(ref f) = fields {
+                            let projected: Vec<serde_json::Value> = rows
+                                .into_iter()
+                                .map(|r| crate::http_cache::project_resource_fields(r, f))
+                                .collect();
+                            let _ = serde_json::to_writer(&mut *buf, &projected);
+                        } else {
+                            let _ = serde_json::to_writer(&mut *buf, &rows);
+                        }
+                        actix_web::web::Bytes::copy_from_slice(buf)
+                    });
                     drop(cache);
-                    let bytes = actix_web::web::Bytes::from(raw_vec);
-                    read_all_bytes_cache().insert(
+                    let (_entry, gz) = read_all_bytes_cache().insert_bytes_verified(
                         cache_key,
-                        crate::http_cache::CachedHttpBytes {
-                            etag: etag.clone(),
-                            bytes: Some(bytes.clone()),
-                            count,
-                        },
+                        canonical_key,
+                        etag.clone(),
+                        bytes.clone(),
+                        count,
                     );
                     return (
-                        bytes_response_with_cache_control(&etag, cache_control, bytes),
+                        crate::http_cache::bytes_response_with_cache_control_req(
+                            req,
+                            &etag,
+                            cache_control,
+                            bytes,
+                            gz.as_ref(),
+                        ),
                         resource_label,
                         resource_id_log,
                         Some(format!("Read {} row(s) from cache", count)),
@@ -3807,12 +4100,13 @@ async fn read_inner(
 
     if id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
         let fields = crate::http_cache::parse_fields_param(req);
+        let fields_joined = fields.as_ref().map(|f| f.join(",")).unwrap_or_default();
         let qfp = crate::http_cache::query_fingerprint(req);
         let scope_key = format!(
             "{:?}:{}:{}",
             tenant_ctx,
             allow_sms_secrets,
-            fields.as_ref().map(|f| f.join(",")).unwrap_or_default()
+            fields_joined
         );
         {
             let cache = s_data.cache.read().await;
@@ -3851,12 +4145,31 @@ async fn read_inner(
                     );
                 }
 
+                let (key_hash, canonical_key) = build_verified_cache_key(
+                    b'R',
+                    &resource_label,
+                    &tenant_ctx,
+                    allow_sms_secrets,
+                    &[
+                        fields_joined.as_bytes(),
+                        branch_fp.as_bytes(),
+                        qfp.as_bytes(),
+                    ],
+                );
                 let cache_key: ReadAllCacheKey =
-                    (cache.instance_id(), resource_name, res_ver_u64, etag.clone());
-                if let Some(entry) = read_all_bytes_cache().get(&cache_key) {
+                    (cache.instance_id(), resource_name, res_ver_u64, key_hash);
+                if let Some((entry, gz)) =
+                    read_all_bytes_cache().get_verified(&cache_key, &canonical_key)
+                {
                     if let Some(b) = entry.bytes {
                         return (
-                            bytes_response_with_cache_control(&etag, cache_control, b),
+                            crate::http_cache::bytes_response_with_cache_control_req(
+                                req,
+                                &etag,
+                                cache_control,
+                                b,
+                                gz.as_ref(),
+                            ),
                             resource_label,
                             resource_id_log,
                             Some(format!("Read {} row(s) from cache", entry.count)),
@@ -3910,66 +4223,74 @@ async fn read_inner(
                 if let Some(cache_result) = scoped_rows_opt {
                     if !cache_result.is_empty() {
                         let count = cache_result.len();
-                        let raw_vec = if let Some(ref f) = fields {
-                            let projected: Vec<serde_json::Value> = if resource_name
-                                == ResourceName::SettingResource
+                        let bytes = crate::http_cache::with_scratch_buf(|buf| {
+                            if let Some(ref f) = fields {
+                                let projected: Vec<serde_json::Value> = if resource_name
+                                    == ResourceName::SettingResource
+                                    && !allow_sms_secrets
+                                {
+                                    cache_result
+                                        .into_iter()
+                                        .map(|orig| {
+                                            let mut r = orig.clone();
+                                            redact_sms_secrets_on_resource(&mut r, false);
+                                            crate::http_cache::project_resource_fields(&r, f)
+                                        })
+                                        .collect()
+                                } else {
+                                    cache_result
+                                        .into_iter()
+                                        .map(|r| crate::http_cache::project_resource_fields(r, f))
+                                        .collect()
+                                };
+                                let _ = serde_json::to_writer(&mut *buf, &projected);
+                            } else if resource_name == ResourceName::SettingResource
                                 && !allow_sms_secrets
                             {
-                                cache_result
-                                    .into_iter()
-                                    .map(|orig| {
-                                        let mut r = orig.clone();
-                                        redact_sms_secrets_on_resource(&mut r, false);
-                                        crate::http_cache::project_resource_fields(&r, f)
-                                    })
-                                    .collect()
+                                let mut sanitized: Vec<DatabaseResource> =
+                                    cache_result.into_iter().cloned().collect();
+                                for r in &mut sanitized {
+                                    redact_sms_secrets_on_resource(r, false);
+                                }
+                                let _ = serde_json::to_writer(&mut *buf, &sanitized);
                             } else {
-                                cache_result
-                                    .into_iter()
-                                    .map(|r| crate::http_cache::project_resource_fields(r, f))
-                                    .collect()
-                            };
-                            serde_json::to_vec(&projected).unwrap_or_default()
-                        } else if resource_name == ResourceName::SettingResource
-                            && !allow_sms_secrets
-                        {
-                            let mut sanitized: Vec<DatabaseResource> =
-                                cache_result.into_iter().cloned().collect();
-                            for r in &mut sanitized {
-                                redact_sms_secrets_on_resource(r, false);
+                                let _ = serde_json::to_writer(&mut *buf, &cache_result);
                             }
-                            serde_json::to_vec(&sanitized).unwrap_or_default()
-                        } else {
-                            serde_json::to_vec(&cache_result).unwrap_or_default()
-                        };
+                            actix_web::web::Bytes::copy_from_slice(buf)
+                        });
                         drop(cache);
-                        let bytes = actix_web::web::Bytes::from(raw_vec);
-                        read_all_bytes_cache().insert(
+                        let (_entry, gz) = read_all_bytes_cache().insert_bytes_verified(
                             cache_key,
-                            crate::http_cache::CachedHttpBytes {
-                                etag: etag.clone(),
-                                bytes: Some(bytes.clone()),
-                                count,
-                            },
+                            canonical_key,
+                            etag.clone(),
+                            bytes.clone(),
+                            count,
                         );
                         return (
-                            bytes_response_with_cache_control(&etag, cache_control, bytes),
+                            crate::http_cache::bytes_response_with_cache_control_req(
+                                req,
+                                &etag,
+                                cache_control,
+                                bytes,
+                                gz.as_ref(),
+                            ),
                             resource_label,
                             resource_id_log,
                             Some(format!("Read {} row(s) from cache", count)),
                             false,
                         );
                     }
+                    // Fully loaded cache already contains all tenants' rows; 0 scoped rows means empty for this tenant.
                     drop(cache);
-                    read_all_bytes_cache().insert(
+                    read_all_bytes_cache().insert_verified(
                         cache_key,
+                        canonical_key,
                         crate::http_cache::CachedHttpBytes {
                             etag: etag.clone(),
                             bytes: None,
                             count: 0,
                         },
                     );
-                    // Fully loaded cache already contains all tenants' rows; 0 scoped rows means empty for this tenant.
                     return (
                         HttpResponse::NotFound().body(format!(
                             "No resources found for resource name: {:?} in database",
@@ -4148,13 +4469,15 @@ async fn read_inner(
                     }
                 }
             }
-            let res_ver = cache.resource_version(resource_name).to_string();
+            let mut id_buf = itoa::Buffer::new();
+            let mut ver_buf = itoa::Buffer::new();
+            let mut t_buf = itoa::Buffer::new();
             let etag = crate::http_cache::make_etag(&[
                 &resource_label,
-                &parsed_id.to_string(),
-                &res_ver,
-                &format!("{tenant_ctx:?}"),
-                &allow_sms_secrets.to_string(),
+                id_buf.format(parsed_id),
+                ver_buf.format(cache.resource_version(resource_name)),
+                t_buf.format(crate::http_cache::tenant_ctx_hash(&tenant_ctx)),
+                if allow_sms_secrets { "1" } else { "0" },
             ]);
             if crate::http_cache::if_none_match_matches(req, &etag) {
                 return (
@@ -4258,13 +4581,15 @@ async fn read_inner(
         if !is_uncached_resource(resource_name) {
             cache.write(resource_name, parsed_id, db_resource);
         }
-        let res_ver = cache.resource_version(resource_name).to_string();
+        let mut id_buf = itoa::Buffer::new();
+        let mut ver_buf = itoa::Buffer::new();
+        let mut t_buf = itoa::Buffer::new();
         let etag = crate::http_cache::make_etag(&[
             &resource_label,
-            &parsed_id.to_string(),
-            &res_ver,
-            &format!("{tenant_ctx:?}"),
-            &allow_sms_secrets.to_string(),
+            id_buf.format(parsed_id),
+            ver_buf.format(cache.resource_version(resource_name)),
+            t_buf.format(crate::http_cache::tenant_ctx_hash(&tenant_ctx)),
+            if allow_sms_secrets { "1" } else { "0" },
         ]);
         crate::http_cache::json_response_with_etag(req, &etag, &response_resource)
     };
@@ -4818,7 +5143,7 @@ fn bill_has_creator_fields(inner: &serde_json::Value) -> bool {
 /// Bulk-creates up to 1,000 resources in a single PostgreSQL `UNNEST` insert and a single cache write lock.
 pub async fn write_batch(
     path: web::Path<ResourceName>,
-    body: web::Json<serde_json::Value>,
+    payload: web::Payload,
     req: actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
@@ -4864,8 +5189,39 @@ pub async fn write_batch(
         }
     }
 
+    let skip_temp_perm_check = TEMP_ALLOW_BATCH_CREATE_ALL_RESOURCES
+        && matches!(
+            resource_name,
+            ResourceName::PermissionResource
+                | ResourceName::AuditTrailResource
+                | ResourceName::ArchivedBillResource
+        );
+
+    if !early_auth_shortcircuit_disabled() && !skip_temp_perm_check {
+        let req_branch = crate::permissions::extract_branch_id_from_req(&req);
+        let outcome = crate::permissions::enforce_request_permission(
+            &req,
+            &s_data,
+            crate::permissions::canonical_resource_name(resource_name),
+            crate::permissions::action::CREATE,
+            req_branch,
+        )
+        .await;
+        if let Some(denied_body) = outcome.denied_body() {
+            if denied_body.code != "BRANCH_NOT_ALLOWED" {
+                return crate::permissions::forbidden_response(denied_body);
+            }
+        }
+    }
+
+    let raw_body: serde_json::Value =
+        match read_json_payload_presized(&req, payload, 16 * 1024 * 1024).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
     let (mut items, preserve_receipt_number, skip_vehicle_history) =
-        match parse_batch_create_payload(body.into_inner()) {
+        match parse_batch_create_payload(raw_body) {
             Ok(parsed) => parsed,
             Err((code, message)) => {
                 return HttpResponse::BadRequest().json(serde_json::json!({

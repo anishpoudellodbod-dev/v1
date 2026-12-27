@@ -4,13 +4,14 @@ use jsonwebtoken::{
     Header, Validation,
 };
 use narayani_core::Roles;
+use parking_lot::RwLock;
+use ring::digest;
 use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA512};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 static JTI_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -55,15 +56,20 @@ pub struct Claims {
 }
 
 impl Claims {
-    pub fn effective_role_name(&self) -> String {
+    #[inline]
+    pub fn effective_role_name_str(&self) -> &str {
         self.role_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| String::from(self.role.clone()))
+            .unwrap_or_else(|| self.role.as_str())
     }
 
+    pub fn effective_role_name(&self) -> String {
+        self.effective_role_name_str().to_string()
+    }
+
+    #[inline]
     pub fn is_super_admin(&self) -> bool {
         self.role.is_super_admin()
             || self
@@ -73,6 +79,7 @@ impl Claims {
                 .is_some_and(crate::policy::is_super_admin_role)
     }
 
+    #[inline]
     pub fn effective_sangh_branch(&self) -> Option<&str> {
         self.sangh_branch
             .as_deref()
@@ -80,6 +87,7 @@ impl Claims {
             .filter(|s| !s.is_empty())
     }
 
+    #[inline]
     pub fn has_all_branches(&self) -> bool {
         self.is_super_admin()
             || self
@@ -97,6 +105,7 @@ impl Claims {
         }
     }
 
+    #[inline]
     pub fn allows_route(&self, path: &str) -> bool {
         if self.is_super_admin() {
             return true;
@@ -127,31 +136,36 @@ impl Claims {
     }
 }
 
-/// TTL-pruned revoked token store mapping revoked JWT strings (or `jti`s) to their unix `exp`,
+#[inline]
+fn token_sha256_key(token: &str) -> [u8; 32] {
+    let d = digest::digest(&digest::SHA256, token.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+/// TTL-pruned revoked token store mapping SHA-256 digests of revoked JWTs to their unix `exp`,
 /// plus per-user `revoked_before` timestamps to invalidate all active sessions on password reset.
 #[derive(Debug, Default)]
 pub struct RevokedTokenStore {
-    entries: RwLock<HashMap<Box<str>, i64>>,
+    entries: RwLock<FxHashMap<[u8; 32], i64>>,
     approx_len: AtomicUsize,
-    revoked_before_by_user_id: RwLock<HashMap<i32, i64>>,
+    revoked_before_by_user_id: RwLock<FxHashMap<i32, i64>>,
     has_user_revocations: AtomicUsize,
 }
 
 impl RevokedTokenStore {
     pub fn new() -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            entries: RwLock::new(FxHashMap::default()),
             approx_len: AtomicUsize::new(0),
-            revoked_before_by_user_id: RwLock::new(HashMap::new()),
+            revoked_before_by_user_id: RwLock::new(FxHashMap::default()),
             has_user_revocations: AtomicUsize::new(0),
         }
     }
 
     pub fn revoke_user_sessions_before(&self, user_id: i32, unix_ts: i64) {
-        let mut guard = self
-            .revoked_before_by_user_id
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.revoked_before_by_user_id.write();
         let entry = guard.entry(user_id).or_insert(unix_ts);
         if unix_ts > *entry {
             *entry = unix_ts;
@@ -161,6 +175,7 @@ impl RevokedTokenStore {
         evict_user_from_verified_jwt_cache(user_id);
     }
 
+    #[inline]
     pub fn is_user_revoked(&self, user_id: Option<i32>, token_iat: i64) -> bool {
         if self.has_user_revocations.load(Ordering::Acquire) == 0 {
             return false;
@@ -168,10 +183,7 @@ impl RevokedTokenStore {
         let Some(uid) = user_id else {
             return false;
         };
-        let guard = self
-            .revoked_before_by_user_id
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.revoked_before_by_user_id.read();
         guard.get(&uid).is_some_and(|&cutoff| token_iat <= cutoff)
     }
 
@@ -180,12 +192,13 @@ impl RevokedTokenStore {
         if trimmed.is_empty() {
             return;
         }
+        let key = token_sha256_key(trimmed);
         let now = Utc::now().timestamp();
         let fallback_exp = now + 86_400;
         let expiry = exp.unwrap_or(fallback_exp);
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.entries.write();
         guard.retain(|_, v| *v > now);
-        guard.insert(trimmed.into(), expiry);
+        guard.insert(key, expiry);
         self.approx_len.store(guard.len(), Ordering::Release);
     }
 
@@ -194,6 +207,7 @@ impl RevokedTokenStore {
         self.revoke_with_exp(token, exp);
     }
 
+    #[inline]
     pub fn is_revoked(&self, token: &str) -> bool {
         if self.approx_len.load(Ordering::Acquire) == 0 {
             return false;
@@ -202,15 +216,17 @@ impl RevokedTokenStore {
         if trimmed.is_empty() {
             return false;
         }
+        let key = token_sha256_key(trimmed);
         let now = Utc::now().timestamp();
-        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(trimmed).is_some_and(|exp| *exp > now)
+        let guard = self.entries.read();
+        guard.get(&key).is_some_and(|exp| *exp > now)
     }
 
     pub fn len(&self) -> usize {
-        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.entries.read().len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.approx_len.load(Ordering::Acquire) == 0 || self.len() == 0
     }
@@ -519,7 +535,7 @@ const JWT_CACHE_SHARDS: usize = 32;
 const MAX_VERIFIED_JWT_PER_SHARD: usize = 128;
 
 #[repr(align(64))]
-struct JwtCacheShard(RwLock<HashMap<Box<str>, Claims>>);
+struct JwtCacheShard(RwLock<FxHashMap<[u8; 32], Arc<Claims>>>);
 
 static JWT_VALIDATION: OnceLock<Validation> = OnceLock::new();
 static VERIFIED_JWT_CACHE: OnceLock<[JwtCacheShard; JWT_CACHE_SHARDS]> = OnceLock::new();
@@ -532,14 +548,19 @@ fn jwt_validation() -> &'static Validation {
     })
 }
 
-fn verified_jwt_shard(token: &str) -> &'static RwLock<HashMap<Box<str>, Claims>> {
+#[inline]
+fn verified_jwt_shard_and_key(
+    token: &str,
+) -> (&'static RwLock<FxHashMap<[u8; 32], Arc<Claims>>>, [u8; 32]) {
     let shards = VERIFIED_JWT_CACHE.get_or_init(|| {
-        std::array::from_fn(|_| JwtCacheShard(RwLock::new(HashMap::new())))
+        std::array::from_fn(|_| JwtCacheShard(RwLock::new(FxHashMap::default())))
     });
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    token.hash(&mut hasher);
-    let idx = (hasher.finish() as usize) & (JWT_CACHE_SHARDS - 1);
-    &shards[idx].0
+    let key = token_sha256_key(token);
+    let idx = (u64::from_le_bytes([
+        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+    ]) as usize)
+        & (JWT_CACHE_SHARDS - 1);
+    (&shards[idx].0, key)
 }
 
 /// Removes all cached verified JWTs belonging to `user_id` across every shard.
@@ -548,53 +569,65 @@ pub fn evict_user_from_verified_jwt_cache(user_id: i32) {
         return;
     };
     for shard in shards.iter() {
-        if let Ok(mut guard) = shard.0.write() {
-            guard.retain(|_, claims| claims.user_id != Some(user_id));
-        }
+        let mut guard = shard.0.write();
+        guard.retain(|_, claims| claims.user_id != Some(user_id));
     }
 }
 
-pub fn verify_jwt(token: &str) -> Result<Claims, JwtError> {
+#[cold]
+#[inline(never)]
+fn on_jwt_decode_error(token: &str, err: JwtError) -> JwtError {
+    if let Ok(header) = decode_header(token) {
+        if !matches!(
+            header.alg,
+            Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512
+        ) {
+            eprintln!(
+                "Warning: Token header uses non-RSA algorithm: {:?} (did the client send an old HS256 token?)",
+                header.alg
+            );
+        }
+    }
+    err
+}
+
+/// Verifies `token` (using the sharded verified-JWT cache) and returns a shared `Arc<Claims>`
+/// without cloning `Claims` on cache hits.
+#[inline]
+pub fn verify_jwt_arc(token: &str) -> Result<Arc<Claims>, JwtError> {
     let now = Utc::now().timestamp();
-    let shard = verified_jwt_shard(token);
-    if let Ok(guard) = shard.read() {
-        if let Some(claims) = guard.get(token) {
+    let (shard, key) = verified_jwt_shard_and_key(token);
+    {
+        let guard = shard.read();
+        if let Some(claims) = guard.get(&key) {
             if now + 1 < claims.exp {
-                return Ok(claims.clone());
+                return Ok(Arc::clone(claims));
             }
         }
     }
 
     match decode::<Claims>(token, get_decoding_key(), jwt_validation()) {
         Ok(token_data) => {
-            if now + 1 < token_data.claims.exp {
-                if let Ok(mut guard) = shard.write() {
+            let claims_arc = Arc::new(token_data.claims);
+            if now + 1 < claims_arc.exp {
+                let mut guard = shard.write();
+                if guard.len() >= MAX_VERIFIED_JWT_PER_SHARD {
+                    guard.retain(|_, c| now + 1 < c.exp);
                     if guard.len() >= MAX_VERIFIED_JWT_PER_SHARD {
-                        guard.retain(|_, c| now + 1 < c.exp);
-                        if guard.len() >= MAX_VERIFIED_JWT_PER_SHARD {
-                            guard.clear();
-                        }
+                        guard.clear();
                     }
-                    guard.insert(token.into(), token_data.claims.clone());
                 }
+                guard.insert(key, Arc::clone(&claims_arc));
             }
-            Ok(token_data.claims)
+            Ok(claims_arc)
         }
-        Err(err) => {
-            if let Ok(header) = decode_header(token) {
-                if !matches!(
-                    header.alg,
-                    Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512
-                ) {
-                    eprintln!(
-                        "Warning: Token header uses non-RSA algorithm: {:?} (did the client send an old HS256 token?)",
-                        header.alg
-                    );
-                }
-            }
-            Err(err)
-        }
+        Err(err) => Err(on_jwt_decode_error(token, err)),
     }
+}
+
+#[inline]
+pub fn verify_jwt(token: &str) -> Result<Claims, JwtError> {
+    verify_jwt_arc(token).map(|arc| (*arc).clone())
 }
 
 #[allow(dead_code)]
@@ -755,6 +788,10 @@ mod tests {
         .expect("token creation failed");
 
         let claims = verify_jwt(&token).expect("token verification failed");
+        let arc1 = verify_jwt_arc(&token).expect("arc verify 1");
+        let arc2 = verify_jwt_arc(&token).expect("arc verify 2");
+        assert!(Arc::ptr_eq(&arc1, &arc2));
+        assert_eq!(claims.effective_role_name_str(), "Operator");
         assert!(claims.has_all_branches());
         assert!(claims.allows_route("/api/integrations/lodbod/v1/vehicles/billing-details"));
         assert!(claims.allows_route("/api/integrations/lodbod/v1/payments/all/vehicle-receipts"));

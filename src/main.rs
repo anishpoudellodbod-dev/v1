@@ -1,3 +1,147 @@
+#[cfg(all(feature = "mimalloc-alloc", not(feature = "alloc-metrics")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "alloc-metrics")]
+mod alloc_metrics_impl {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+    #[repr(align(64))]
+    pub(super) struct PaddedU64(pub AtomicU64);
+
+    #[repr(align(64))]
+    pub(super) struct PaddedI64(pub AtomicI64);
+
+    pub(super) static ALLOC_COUNT: PaddedU64 = PaddedU64(AtomicU64::new(0));
+    pub(super) static ALLOC_BYTES: PaddedU64 = PaddedU64(AtomicU64::new(0));
+    pub(super) static LIVE_BYTES: PaddedI64 = PaddedI64(AtomicI64::new(0));
+
+    pub struct TrackingAllocator;
+
+    #[cfg(feature = "mimalloc-alloc")]
+    static INNER_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+    #[inline]
+    unsafe fn inner_alloc(layout: Layout) -> *mut u8 {
+        #[cfg(feature = "mimalloc-alloc")]
+        {
+            unsafe { INNER_ALLOC.alloc(layout) }
+        }
+        #[cfg(not(feature = "mimalloc-alloc"))]
+        {
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+    }
+
+    #[inline]
+    unsafe fn inner_alloc_zeroed(layout: Layout) -> *mut u8 {
+        #[cfg(feature = "mimalloc-alloc")]
+        {
+            unsafe { INNER_ALLOC.alloc_zeroed(layout) }
+        }
+        #[cfg(not(feature = "mimalloc-alloc"))]
+        {
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+    }
+
+    #[inline]
+    unsafe fn inner_dealloc(ptr: *mut u8, layout: Layout) {
+        #[cfg(feature = "mimalloc-alloc")]
+        {
+            unsafe { INNER_ALLOC.dealloc(ptr, layout) }
+        }
+        #[cfg(not(feature = "mimalloc-alloc"))]
+        {
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[inline]
+    unsafe fn inner_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        #[cfg(feature = "mimalloc-alloc")]
+        {
+            unsafe { INNER_ALLOC.realloc(ptr, layout, new_size) }
+        }
+        #[cfg(not(feature = "mimalloc-alloc"))]
+        {
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    unsafe impl GlobalAlloc for TrackingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { inner_alloc(layout) };
+            if !ptr.is_null() {
+                ALLOC_COUNT.0.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.0.fetch_add(layout.size() as u64, Ordering::Relaxed);
+                LIVE_BYTES.0.fetch_add(layout.size() as i64, Ordering::Relaxed);
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { inner_alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                ALLOC_COUNT.0.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.0.fetch_add(layout.size() as u64, Ordering::Relaxed);
+                LIVE_BYTES.0.fetch_add(layout.size() as i64, Ordering::Relaxed);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            LIVE_BYTES.0.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+            unsafe { inner_dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new_ptr = unsafe { inner_realloc(ptr, layout, new_size) };
+            if !new_ptr.is_null() {
+                ALLOC_COUNT.0.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.0.fetch_add(new_size as u64, Ordering::Relaxed);
+                let delta = new_size as i64 - layout.size() as i64;
+                LIVE_BYTES.0.fetch_add(delta, Ordering::Relaxed);
+            }
+            new_ptr
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: TrackingAllocator = TrackingAllocator;
+}
+
+/// Returns `(alloc_count, alloc_bytes, live_bytes)` when built with `--features alloc-metrics`.
+#[inline]
+pub fn alloc_metrics_snapshot() -> (u64, u64, i64) {
+    #[cfg(feature = "alloc-metrics")]
+    {
+        use std::sync::atomic::Ordering;
+        (
+            alloc_metrics_impl::ALLOC_COUNT.0.load(Ordering::Relaxed),
+            alloc_metrics_impl::ALLOC_BYTES.0.load(Ordering::Relaxed),
+            alloc_metrics_impl::LIVE_BYTES.0.load(Ordering::Relaxed),
+        )
+    }
+    #[cfg(not(feature = "alloc-metrics"))]
+    {
+        (0, 0, 0)
+    }
+}
+
+/// Resets `alloc-metrics` counters to zero.
+#[inline]
+pub fn reset_alloc_metrics() {
+    #[cfg(feature = "alloc-metrics")]
+    {
+        use std::sync::atomic::Ordering;
+        alloc_metrics_impl::ALLOC_COUNT.0.store(0, Ordering::Relaxed);
+        alloc_metrics_impl::ALLOC_BYTES.0.store(0, Ordering::Relaxed);
+        alloc_metrics_impl::LIVE_BYTES.0.store(0, Ordering::Relaxed);
+    }
+}
+
 use actix_cors::Cors;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use dotenv::dotenv;
@@ -51,6 +195,17 @@ pub struct ServerData {
 }
 
 impl ServerData {
+    /// Non-blocking fast path to acquire the unified `Arc<DerivedReadIndexes>` snapshot
+    /// (`try_read()` first, `.read().await` fallback only under writer contention).
+    #[inline]
+    pub async fn derived_snapshot(&self) -> Arc<narayani_storage::DerivedReadIndexes> {
+        let guard = match self.cache.try_read() {
+            Ok(g) => g,
+            Err(_) => self.cache.read().await,
+        };
+        guard.derived_snapshot()
+    }
+
     /// Unified mutation & cache/index invalidation hub so mutations anywhere in the backend
     /// update `Cache`, `DerivedReadIndexes`, `UserDirectory`, `DB_VEHICLES_CACHE`,
     /// `PDF_TEMPLATE_REGISTRY`, and the async `ReportProjectionWorker` in lockstep.
@@ -2970,6 +3125,18 @@ async fn main() -> std::io::Result<()> {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n > 0);
+    let keep_alive_secs = env::var("HTTP_KEEP_ALIVE_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(75);
+    let http_backlog = env::var("HTTP_BACKLOG")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(2048);
+    let json_body_limit = actions::http_json_limit_bytes();
+    let pin_cores = env::var_os("ACTIX_PIN_CORES").is_some_and(|v| v == "1");
+    let worker_pin_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     #[cfg(debug_assertions)]
     eprintln!(
         "WARNING: running a debug build; deploy with `cargo build --release` (`target/release/v1`) for production throughput."
@@ -2978,6 +3145,24 @@ async fn main() -> std::io::Result<()> {
     let mock_webhook_store = web::Data::new(Arc::new(mock_webhook::MockWebhookStore::new()));
     // Create and start HTTP server
     let mut server = HttpServer::new(move || {
+        #[cfg(target_os = "linux")]
+        if pin_cores {
+            let worker_idx = worker_pin_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n_cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .max(1);
+            let core_id = worker_idx % n_cpus;
+            unsafe {
+                let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_ZERO(&mut cpuset);
+                libc::CPU_SET(core_id, &mut cpuset);
+                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (pin_cores, &worker_pin_seq);
+
         let cors = Cors::default()
             .allow_any_origin()
             .allow_any_method()
@@ -3002,6 +3187,8 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .wrap(actix_web::middleware::Compress::default())
             .wrap(cors)
+            .app_data(web::JsonConfig::default().limit(json_body_limit))
+            .app_data(web::PayloadConfig::new(json_body_limit))
             //.app_data(web::Data::new(server_data.clone()))
             .app_data(web::Data::new(Arc::new(server_data.clone())))
             .app_data(mock_webhook_store.clone())
@@ -3461,7 +3648,7 @@ async fn main() -> std::io::Result<()> {
                 web::scope("/api/v1")
                     .route(
                         "/update/{resource_name}/{id}",
-                        web::put().to(actions::update_http),
+                        web::put().to(actions::update_http_payload),
                     )
                     .route(
                         "/delete/{resource_name}/{id}",
@@ -3479,7 +3666,7 @@ async fn main() -> std::io::Result<()> {
                 .app_data(web::PayloadConfig::new(16 * 1024 * 1024))
                 .route(web::post().to(actions::write_batch)),
         )
-        .route("/create/{resource_name}", web::post().to(actions::write))
+        .route("/create/{resource_name}", web::post().to(actions::write_http_payload))
                     .route(
                         "/search/{resource_name}/{search_query}/{search_item}/{limit}",
                         web::get().to(actions::search),
@@ -3494,7 +3681,11 @@ async fn main() -> std::io::Result<()> {
                         web::get().to(tqms_integration::get_vehicle_from_tqms),
                     ),
             )
-    });
+    })
+    .keep_alive(std::time::Duration::from_secs(keep_alive_secs))
+    .backlog(http_backlog)
+    .client_request_timeout(std::time::Duration::from_secs(30))
+    .max_connections(25_000);
     if let Some(workers) = actix_workers {
         server = server.workers(workers);
     }

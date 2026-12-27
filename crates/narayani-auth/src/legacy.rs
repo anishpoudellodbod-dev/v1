@@ -13,6 +13,7 @@ pub enum ScopeId {
 }
 
 impl ScopeId {
+    #[inline]
     pub fn matches(&self, target: &str) -> bool {
         let needle = target.trim();
         match self {
@@ -30,6 +31,7 @@ pub enum AllowedScope {
 }
 
 impl AllowedScope {
+    #[inline]
     pub fn allows(&self, target: &str) -> bool {
         match self {
             AllowedScope::All => true,
@@ -141,6 +143,7 @@ pub struct AllowedRule {
 }
 
 impl AllowedRule {
+    #[inline]
     pub fn allows(&self, action: &str, resource: &str) -> bool {
         self.actions.allows(action) && self.resources.allows(resource)
     }
@@ -229,6 +232,7 @@ impl PermissionInnerContent {
         }
     }
 
+    #[inline]
     pub fn is_allowed(&self, action: &str, resource: &str) -> bool {
         self.allowed
             .iter()

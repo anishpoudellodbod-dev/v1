@@ -1,6 +1,7 @@
 use narayani_core::{DatabaseResource, ResourceName};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 pub const PERMISSION_SCHEMA_VERSION: &str = "1.0";
@@ -24,6 +25,7 @@ pub enum BranchScope {
 }
 
 impl BranchScope {
+    #[inline]
     pub fn as_str(self) -> &'static str {
         match self {
             BranchScope::Inherit => "INHERIT",
@@ -262,6 +264,7 @@ pub const ACTION_CATALOG: &[ResourceActionCatalogEntry] = &[
 ];
 
 /// Returns PascalCase canonical resource name (fixes `VehicleResource::to_string()` returning `"vehicleresource"`).
+#[inline]
 pub fn canonical_resource_name(resource_name: ResourceName) -> &'static str {
     match resource_name {
         ResourceName::VehicleResource => "VehicleResource",
@@ -288,6 +291,7 @@ pub fn action_catalog() -> &'static [ResourceActionCatalogEntry] {
     ACTION_CATALOG
 }
 
+#[inline]
 pub fn resolve_catalog_resource_name(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed == action::WILDCARD {
@@ -296,6 +300,7 @@ pub fn resolve_catalog_resource_name(raw: &str) -> Option<&'static str> {
     ResourceName::from_str_case_insensitive(trimmed).map(canonical_resource_name)
 }
 
+#[inline]
 pub fn catalog_entry_for(resource: &str) -> Option<&'static ResourceActionCatalogEntry> {
     let trimmed = resource.trim();
     ACTION_CATALOG
@@ -303,45 +308,67 @@ pub fn catalog_entry_for(resource: &str) -> Option<&'static ResourceActionCatalo
         .find(|e| e.resource.eq_ignore_ascii_case(trimmed))
 }
 
+#[inline]
+fn normalize_action_cow<'a>(raw: &'a str, buf: &'a mut [u8; 48]) -> Cow<'a, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_ascii()
+        && trimmed.len() <= buf.len()
+        && trimmed.bytes().all(|b| !b.is_ascii_lowercase())
+    {
+        return Cow::Borrowed(trimmed);
+    }
+    if trimmed.is_ascii() && trimmed.len() <= buf.len() {
+        for (i, &b) in trimmed.as_bytes().iter().enumerate() {
+            buf[i] = b.to_ascii_uppercase();
+        }
+        // SAFETY: all bytes are ASCII.
+        return Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(&buf[..trimmed.len()]) });
+    }
+    Cow::Owned(trimmed.to_ascii_uppercase())
+}
+
+#[inline]
 pub fn normalize_action_token(raw: &str) -> String {
     raw.trim().to_ascii_uppercase()
 }
 
 pub fn is_known_action_token(action_name: &str) -> bool {
-    let norm = normalize_action_token(action_name);
-    if norm == action::WILDCARD {
+    let mut buf = [0u8; 48];
+    let norm = normalize_action_cow(action_name, &mut buf);
+    if norm.as_ref() == action::WILDCARD {
         return true;
     }
     ACTION_CATALOG.iter().any(|entry| {
-        entry.basic_actions.contains(&norm.as_str())
-            || entry.domain_actions.contains(&norm.as_str())
+        entry.basic_actions.contains(&norm.as_ref())
+            || entry.domain_actions.contains(&norm.as_ref())
     })
 }
 
+#[inline]
 pub fn is_valid_action_for_resource(resource: &str, action_name: &str) -> bool {
-    let norm_act = normalize_action_token(action_name);
+    let mut buf = [0u8; 48];
+    let norm_act = normalize_action_cow(action_name, &mut buf);
     if resource.trim() == action::WILDCARD {
-        return is_known_action_token(&norm_act);
+        return is_known_action_token(norm_act.as_ref());
     }
-    if norm_act == action::WILDCARD {
+    if norm_act.as_ref() == action::WILDCARD {
         return catalog_entry_for(resource).is_some();
     }
     catalog_entry_for(resource).is_some_and(|entry| {
-        entry.basic_actions.contains(&norm_act.as_str())
-            || entry.domain_actions.contains(&norm_act.as_str())
+        entry.basic_actions.contains(&norm_act.as_ref())
+            || entry.domain_actions.contains(&norm_act.as_ref())
     })
 }
 
 /// System-generated audit/log tables can never be created, updated, or deleted via role permissions.
+#[inline]
 pub fn is_system_immutable_blocked(resource: &str, action_name: &str) -> bool {
-    let norm_act = normalize_action_token(action_name);
-    catalog_entry_for(resource).is_some_and(|entry| {
-        entry.immutable_write_blocked
-            && matches!(
-                norm_act.as_str(),
-                action::CREATE | action::UPDATE | action::DELETE
-            )
-    })
+    let mut buf = [0u8; 48];
+    let norm_act = normalize_action_cow(action_name, &mut buf);
+    is_system_immutable_blocked_norm(
+        resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim()),
+        norm_act.as_ref(),
+    )
 }
 
 /// Normalizes tenant/branch strings into a canonical lowercase slug (`"Loadboard sthaniya"` -> `"loadboard-sthaniya"`).
@@ -363,6 +390,7 @@ pub fn normalize_tenant_id(raw: &str) -> String {
     slug
 }
 
+#[inline]
 pub fn is_super_admin_role(role: &str) -> bool {
     const TARGET: &[u8] = b"superadmin";
     let mut idx = 0usize;
@@ -1029,6 +1057,29 @@ fn action_map_matches(m: &BTreeMap<String, Vec<String>>, canon_res: &str, norm_a
         .any(|(_, acts)| acts.iter().any(|x| action_token_eq(x, norm_act)))
 }
 
+#[cold]
+#[inline(never)]
+fn build_policy_denial_detail(
+    code: PolicyDenialCode,
+    canon_res: &str,
+    norm_act: &str,
+    tenant: &str,
+    role: &str,
+    branch: Option<i64>,
+    allowed_branch_ids: Vec<i64>,
+) -> PolicyDenialDetail {
+    PolicyDenialDetail {
+        code,
+        resource: canon_res.to_string(),
+        action: norm_act.to_string(),
+        required_permission: format!("{}:{}", canon_res, norm_act),
+        tenant_id: normalize_tenant_id(tenant),
+        role: role.to_string(),
+        branch_id: branch,
+        allowed_branch_ids,
+    }
+}
+
 /// Evaluates `RolePermissionPolicy` and returns `None` when allowed or the exact denial reason.
 pub fn evaluate_policy_denial(
     p: &RolePermissionPolicy,
@@ -1038,47 +1089,83 @@ pub fn evaluate_policy_denial(
     branch: Option<i64>,
 ) -> Option<PolicyDenialDetail> {
     let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
-    let norm_act_owned = normalize_action_token(action_name);
-    let norm_act = norm_act_owned.as_str();
-
-    let detail = |code: PolicyDenialCode| {
-        let required_permission = format!("{}:{}", canon_res, norm_act);
-        PolicyDenialDetail {
-            code,
-            resource: canon_res.to_string(),
-            action: norm_act_owned.clone(),
-            required_permission,
-            tenant_id: normalize_tenant_id(tenant),
-            role: p.role.clone(),
-            branch_id: branch,
-            allowed_branch_ids: p.branch_ids.clone(),
-        }
-    };
+    let mut buf = [0u8; 48];
+    let norm_act_cow = normalize_action_cow(action_name, &mut buf);
+    let norm_act = norm_act_cow.as_ref();
 
     if !p.status.eq_ignore_ascii_case("ACTIVE") {
-        return Some(detail(PolicyDenialCode::PolicyInactive));
+        return Some(build_policy_denial_detail(
+            PolicyDenialCode::PolicyInactive,
+            canon_res,
+            norm_act,
+            tenant,
+            &p.role,
+            branch,
+            p.branch_ids.clone(),
+        ));
     }
     if !tenant_id_eq(&p.tenant_id, tenant) {
-        return Some(detail(PolicyDenialCode::TenantMismatch));
+        return Some(build_policy_denial_detail(
+            PolicyDenialCode::TenantMismatch,
+            canon_res,
+            norm_act,
+            tenant,
+            &p.role,
+            branch,
+            p.branch_ids.clone(),
+        ));
     }
     if let Some(b) = branch {
         if !p.branch_ids.is_empty() && !p.branch_ids.contains(&b) {
-            return Some(detail(PolicyDenialCode::BranchNotAllowed));
+            return Some(build_policy_denial_detail(
+                PolicyDenialCode::BranchNotAllowed,
+                canon_res,
+                norm_act,
+                tenant,
+                &p.role,
+                branch,
+                p.branch_ids.clone(),
+            ));
         }
     }
     if is_system_immutable_blocked_norm(canon_res, norm_act) {
-        return Some(detail(PolicyDenialCode::SystemImmutableResource));
+        return Some(build_policy_denial_detail(
+            PolicyDenialCode::SystemImmutableResource,
+            canon_res,
+            norm_act,
+            tenant,
+            &p.role,
+            branch,
+            p.branch_ids.clone(),
+        ));
     }
     if action_map_matches(&p.deny, canon_res, norm_act) {
-        return Some(detail(PolicyDenialCode::ExplicitlyDenied));
+        return Some(build_policy_denial_detail(
+            PolicyDenialCode::ExplicitlyDenied,
+            canon_res,
+            norm_act,
+            tenant,
+            &p.role,
+            branch,
+            p.branch_ids.clone(),
+        ));
     }
     if !action_map_matches(&p.allow, canon_res, norm_act) {
-        return Some(detail(PolicyDenialCode::PermissionNotGranted));
+        return Some(build_policy_denial_detail(
+            PolicyDenialCode::PermissionNotGranted,
+            canon_res,
+            norm_act,
+            tenant,
+            &p.role,
+            branch,
+            p.branch_ids.clone(),
+        ));
     }
     None
 }
 
 /// Core permission evaluator: deny-by-default, deny-always-wins, wildcard-aware, branch-scoped.
+#[inline]
 pub fn is_allowed(
     p: &RolePermissionPolicy,
     tenant: &str,
@@ -1090,13 +1177,15 @@ pub fn is_allowed(
 }
 
 /// Returns true if `(resource, action)` is configured in `p.require_audit`.
+#[inline]
 pub fn requires_audit(p: &RolePermissionPolicy, resource: &str, action_name: &str) -> bool {
     let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
-    let norm_act = normalize_action_token(action_name);
+    let mut buf = [0u8; 48];
+    let norm_act = normalize_action_cow(action_name, &mut buf);
     p.require_audit.iter().any(|pair| {
         if let Some((r, a)) = pair.split_once(':') {
             (r.eq_ignore_ascii_case(canon_res) || r.trim() == action::WILDCARD)
-                && a.trim().eq_ignore_ascii_case(&norm_act)
+                && a.trim().eq_ignore_ascii_case(norm_act.as_ref())
         } else {
             false
         }
@@ -1719,6 +1808,32 @@ pub fn resolve_effective_policy(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn build_effective_denial_detail(
+    code: PolicyDenialCode,
+    canon_res: &str,
+    norm_act: &str,
+    tenant: &str,
+    role: &str,
+    branch: Option<i64>,
+    branch_ids: &[String],
+) -> PolicyDenialDetail {
+    let allowed_branch_ids = branch_ids
+        .iter()
+        .filter_map(|b| b.trim().parse::<i64>().ok())
+        .collect();
+    build_policy_denial_detail(
+        code,
+        canon_res,
+        norm_act,
+        tenant,
+        role,
+        branch,
+        allowed_branch_ids,
+    )
+}
+
 /// Evaluates an `EffectivePermissionPolicy` (including `branchScope` semantics) and returns `None` if allowed.
 pub fn evaluate_effective_policy_denial(
     p: &EffectivePermissionPolicy,
@@ -1728,85 +1843,128 @@ pub fn evaluate_effective_policy_denial(
     branch: Option<i64>,
 ) -> Option<PolicyDenialDetail> {
     let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
-    let norm_act_owned = normalize_action_token(action_name);
-    let norm_act = norm_act_owned.as_str();
+    let mut buf = [0u8; 48];
+    let norm_act_cow = normalize_action_cow(action_name, &mut buf);
+    let norm_act = norm_act_cow.as_ref();
 
     if is_system_immutable_blocked_norm(canon_res, norm_act) {
-        let required_permission = format!("{}:{}", canon_res, norm_act);
-        return Some(PolicyDenialDetail {
-            code: PolicyDenialCode::SystemImmutableResource,
-            resource: canon_res.to_string(),
-            action: norm_act_owned,
-            required_permission,
-            tenant_id: normalize_tenant_id(tenant),
-            role: p.role.clone(),
-            branch_id: branch,
-            allowed_branch_ids: p
-                .branch_ids
-                .iter()
-                .filter_map(|b| b.parse::<i64>().ok())
-                .collect(),
-        });
+        return Some(build_effective_denial_detail(
+            PolicyDenialCode::SystemImmutableResource,
+            canon_res,
+            norm_act,
+            tenant,
+            &p.role,
+            branch,
+            &p.branch_ids,
+        ));
     }
 
     if p.super_admin || is_super_admin_role(&p.role) {
         return None;
     }
 
-    let allowed_i64: Vec<i64> = p
-        .branch_ids
-        .iter()
-        .filter_map(|b| b.trim().parse::<i64>().ok())
-        .collect();
-
-    let detail = |code: PolicyDenialCode| PolicyDenialDetail {
-        code,
-        resource: canon_res.to_string(),
-        action: norm_act_owned.clone(),
-        required_permission: format!("{}:{}", canon_res, norm_act),
-        tenant_id: normalize_tenant_id(tenant),
-        role: p.role.clone(),
-        branch_id: branch,
-        allowed_branch_ids: allowed_i64.clone(),
-    };
-
     if !p.status.eq_ignore_ascii_case("ACTIVE") {
-        return Some(detail(PolicyDenialCode::PolicyInactive));
+        return Some(build_effective_denial_detail(
+            PolicyDenialCode::PolicyInactive,
+            canon_res,
+            norm_act,
+            tenant,
+            &p.role,
+            branch,
+            &p.branch_ids,
+        ));
     }
     if !tenant_id_eq(&p.tenant_id, tenant) {
-        return Some(detail(PolicyDenialCode::TenantMismatch));
+        return Some(build_effective_denial_detail(
+            PolicyDenialCode::TenantMismatch,
+            canon_res,
+            norm_act,
+            tenant,
+            &p.role,
+            branch,
+            &p.branch_ids,
+        ));
     }
 
     let scope = BranchScope::parse_str(&p.branch_scope).unwrap_or(BranchScope::OwnBranch);
     if scope != BranchScope::AllBranches && !p.branch_ids.iter().any(|b| b.trim() == "*") {
         if let Some(b) = branch {
-            let b_str = b.to_string();
+            let mut ibuf = [0u8; 24];
+            let b_str = format_i64_stack(b, &mut ibuf);
             if !p.branch_ids.iter().any(|allowed| allowed.trim() == b_str) {
-                return Some(detail(PolicyDenialCode::BranchNotAllowed));
+                return Some(build_effective_denial_detail(
+                    PolicyDenialCode::BranchNotAllowed,
+                    canon_res,
+                    norm_act,
+                    tenant,
+                    &p.role,
+                    branch,
+                    &p.branch_ids,
+                ));
             }
         }
     }
 
     if action_map_matches(&p.deny, canon_res, norm_act) {
-        return Some(detail(PolicyDenialCode::ExplicitlyDenied));
+        return Some(build_effective_denial_detail(
+            PolicyDenialCode::ExplicitlyDenied,
+            canon_res,
+            norm_act,
+            tenant,
+            &p.role,
+            branch,
+            &p.branch_ids,
+        ));
     }
     if !action_map_matches(&p.allow, canon_res, norm_act) {
-        return Some(detail(PolicyDenialCode::PermissionNotGranted));
+        return Some(build_effective_denial_detail(
+            PolicyDenialCode::PermissionNotGranted,
+            canon_res,
+            norm_act,
+            tenant,
+            &p.role,
+            branch,
+            &p.branch_ids,
+        ));
     }
     None
 }
 
+#[inline]
+fn format_i64_stack(mut v: i64, buf: &mut [u8; 24]) -> &str {
+    if v == 0 {
+        return "0";
+    }
+    let neg = v < 0;
+    let mut u = v.unsigned_abs();
+    let mut pos = buf.len();
+    while u > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (u % 10) as u8;
+        u /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    let _ = &mut v;
+    // SAFETY: pure ASCII digits and optional '-'.
+    unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }
+}
+
+#[inline]
 pub fn effective_requires_audit(
     p: &EffectivePermissionPolicy,
     resource: &str,
     action_name: &str,
 ) -> bool {
     let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
-    let norm_act = normalize_action_token(action_name);
+    let mut buf = [0u8; 48];
+    let norm_act = normalize_action_cow(action_name, &mut buf);
     p.require_audit.iter().any(|pair| {
         if let Some((r, a)) = pair.split_once(':') {
             (r.eq_ignore_ascii_case(canon_res) || r.trim() == action::WILDCARD)
-                && a.trim().eq_ignore_ascii_case(&norm_act)
+                && a.trim().eq_ignore_ascii_case(norm_act.as_ref())
         } else {
             false
         }

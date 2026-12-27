@@ -1,22 +1,30 @@
+use crate::http_cache::{
+    bytes_response_with_cache_control_req, format_etag_stack, hash_etag_parts,
+    if_none_match_matches, query_fingerprint_hash, tenant_ctx_hash, with_scratch_buf,
+    CachedHttpBytes, ShardedBytesCache, SingleFlight,
+};
 use crate::resource::{DatabaseResource, ResourceName};
 use crate::ServerData;
-use actix_web::{web, HttpResponse};
+use actix_web::{
+    web::{self, Bytes},
+    HttpResponse,
+};
 pub use narayani_analytics::dashboard::*;
 pub use narayani_date::parse_fiscal_year_start;
+use parking_lot::RwLock as ParkingRwLock;
+use rustc_hash::{FxHashMap, FxHasher};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock};
+use smallvec::SmallVec;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 
-static DB_VEHICLES_CACHE: OnceLock<RwLock<HashMap<usize, Arc<Vec<DatabaseResource>>>>> =
+static DB_VEHICLES_CACHE: OnceLock<ParkingRwLock<FxHashMap<usize, Arc<Vec<DatabaseResource>>>>> =
     OnceLock::new();
-static DB_VEHICLES_LOAD_LOCKS: OnceLock<RwLock<HashMap<usize, Arc<tokio::sync::Mutex<()>>>>> =
-    OnceLock::new();
+static DB_VEHICLES_SF: OnceLock<SingleFlight<usize, Arc<Vec<DatabaseResource>>>> = OnceLock::new();
 
 pub fn invalidate_db_vehicles_cache() {
     if let Some(cache_lock) = DB_VEHICLES_CACHE.get() {
-        if let Ok(mut guard) = cache_lock.write() {
-            guard.clear();
-        }
+        cache_lock.write().clear();
     }
 }
 
@@ -55,83 +63,151 @@ pub(crate) fn try_get_cached_db_vehicles(
     let db_key = Arc::as_ptr(&s_data.db) as usize;
     DB_VEHICLES_CACHE
         .get()
-        .and_then(|lock| lock.read().ok().and_then(|g| g.get(&db_key).cloned()))
+        .and_then(|lock| lock.read().get(&db_key).cloned())
 }
 
 pub(crate) async fn get_cached_db_vehicles(s_data: &Arc<ServerData>) -> Arc<Vec<DatabaseResource>> {
     let db_key = Arc::as_ptr(&s_data.db) as usize;
-    let cache_lock = DB_VEHICLES_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(hit) = cache_lock.read().ok().and_then(|g| g.get(&db_key).cloned()) {
+    let cache_lock = DB_VEHICLES_CACHE.get_or_init(|| ParkingRwLock::new(FxHashMap::default()));
+    if let Some(hit) = cache_lock.read().get(&db_key).cloned() {
         return hit;
     }
 
-    let key_mutex = {
-        let locks_map = DB_VEHICLES_LOAD_LOCKS.get_or_init(|| RwLock::new(HashMap::new()));
-        if let Some(m) = locks_map.read().ok().and_then(|g| g.get(&db_key).cloned()) {
-            m
-        } else if let Ok(mut g) = locks_map.write() {
-            Arc::clone(
-                g.entry(db_key)
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-            )
-        } else {
-            Arc::new(tokio::sync::Mutex::new(()))
+    let sf = DB_VEHICLES_SF.get_or_init(SingleFlight::new);
+    sf.do_work(db_key, || async move {
+        if let Some(hit) = cache_lock.read().get(&db_key).cloned() {
+            return hit;
         }
-    };
-
-    let _singleflight = key_mutex.lock().await;
-    if let Some(hit) = cache_lock.read().ok().and_then(|g| g.get(&db_key).cloned()) {
-        return hit;
-    }
-
-    let arc = match s_data.db.read_all_resource(ResourceName::VehicleResource).await {
-        Ok(vehicles) => {
-            let compact: Vec<DatabaseResource> =
-                vehicles.into_iter().filter_map(compact_db_vehicle).collect();
-            Arc::new(compact)
-        }
-        Err(_) => {
-            let cache = s_data.cache.read().await;
-            let fallback: Vec<DatabaseResource> = cache
-                .read_all(ResourceName::VehicleResource)
-                .unwrap_or_default()
-                .into_iter()
-                .cloned()
-                .filter_map(compact_db_vehicle)
-                .collect();
-            Arc::new(fallback)
-        }
-    };
-
-    if let Ok(mut guard) = cache_lock.write() {
-        guard.insert(db_key, Arc::clone(&arc));
-    }
-    arc
+        let arc = match s_data.db.read_all_resource(ResourceName::VehicleResource).await {
+            Ok(vehicles) => {
+                let compact: Vec<DatabaseResource> =
+                    vehicles.into_iter().filter_map(compact_db_vehicle).collect();
+                Arc::new(compact)
+            }
+            Err(_) => {
+                let cache = s_data.cache.read().await;
+                let fallback: Vec<DatabaseResource> = cache
+                    .read_all(ResourceName::VehicleResource)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .cloned()
+                    .filter_map(compact_db_vehicle)
+                    .collect();
+                Arc::new(fallback)
+            }
+        };
+        cache_lock.write().insert(db_key, Arc::clone(&arc));
+        arc
+    })
+    .await
 }
 
-fn dashboard_stats_etag(
-    cache: &crate::cache::Cache,
+const DASHBOARD_STATS_RESOURCES: &[ResourceName] = &[
+    ResourceName::VehicleResource,
+    ResourceName::BillResource,
+    ResourceName::MemberResource,
+    ResourceName::SettingResource,
+    ResourceName::VehicleHistoryResource,
+    ResourceName::BillingRuleResource,
+];
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DashboardQueryKey {
+    fiscal_year: Option<String>,
+    fiscal_year_camel: Option<String>,
+    fiscal_year_id: Option<String>,
+    start_date: Option<String>,
+    start_date_camel: Option<String>,
+    end_date: Option<String>,
+    end_date_camel: Option<String>,
+    start_month: Option<u32>,
+    start_month_camel: Option<u32>,
+    start_day: Option<u32>,
+    start_day_camel: Option<u32>,
+    sangh_branch: Option<String>,
+    sangh_branch_camel: Option<String>,
+}
+
+impl DashboardQueryKey {
+    pub(crate) fn from_query(q: &DashboardQuery) -> Self {
+        Self {
+            fiscal_year: q.fiscal_year.clone(),
+            fiscal_year_camel: q.fiscal_year_camel.clone(),
+            fiscal_year_id: q.fiscal_year_id.clone(),
+            start_date: q.start_date.clone(),
+            start_date_camel: q.start_date_camel.clone(),
+            end_date: q.end_date.clone(),
+            end_date_camel: q.end_date_camel.clone(),
+            start_month: q.start_month,
+            start_month_camel: q.start_month_camel,
+            start_day: q.start_day,
+            start_day_camel: q.start_day_camel,
+            sangh_branch: q.sangh_branch.clone(),
+            sangh_branch_camel: q.sangh_branch_camel.clone(),
+        }
+    }
+}
+
+#[inline]
+fn dashboard_stats_etag_and_canon(
+    derived: &narayani_storage::DerivedReadIndexes,
     tenant_ctx: &narayani_core::TenantContext,
     req: &actix_web::HttpRequest,
     extra: &str,
-) -> String {
-    let ver = cache.resources_version_fingerprint(&[
-        ResourceName::VehicleResource,
-        ResourceName::BillResource,
-        ResourceName::MemberResource,
-        ResourceName::SettingResource,
-        ResourceName::VehicleHistoryResource,
-        ResourceName::BillingRuleResource,
+    today: narayani_date::Date,
+) -> (u64, [u8; 20], SmallVec<[u8; 256]>) {
+    let ver_hash = derived.resources_version_hash(DASHBOARD_STATS_RESOURCES);
+    let t_hash = tenant_ctx_hash(tenant_ctx);
+    let q_hash = query_fingerprint_hash(req);
+    let ymd = [
+        (today.date.year as i32).to_le_bytes(),
+        today.date.month.to_le_bytes(),
+        today.date.day.to_le_bytes(),
+    ];
+    let ver_b = ver_hash.to_le_bytes();
+    let t_b = t_hash.to_le_bytes();
+    let q_b = q_hash.to_le_bytes();
+    let etag_hash = hash_etag_parts(&[
+        b"dashboard-stats/v3",
+        &ver_b,
+        &ymd[0],
+        &ymd[1],
+        &ymd[2],
+        &t_b,
+        extra.as_bytes(),
+        &q_b,
     ]);
-    let today = current_date().to_string();
-    let t_key = format!("{tenant_ctx:?}");
-    let qfp = crate::http_cache::query_fingerprint(req);
-    crate::http_cache::make_etag(&["dashboard-stats/v2", &ver, &today, &t_key, extra, &qfp])
+    let mut stack = [0u8; 20];
+    let _ = format_etag_stack(etag_hash, &mut stack);
+
+    let mut canon = SmallVec::<[u8; 256]>::new();
+    canon.extend_from_slice(&ver_b);
+    canon.extend_from_slice(&ymd[0]);
+    canon.extend_from_slice(&ymd[1]);
+    canon.extend_from_slice(&ymd[2]);
+    canon.push(if tenant_ctx.is_unrestricted_all_branches() { 1 } else { 0 });
+    canon.extend_from_slice(tenant_ctx.rls_is_super_admin_flag().as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(tenant_ctx.rls_sangh_branch_setting().as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(extra.as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(req.query_string().as_bytes());
+
+    (etag_hash, stack, canon)
 }
 
-type DashboardStatsCacheKey = (u64, String, String, (i32, i32, i32), usize, String);
-static DASHBOARD_STATS_CACHE: OnceLock<RwLock<HashMap<DashboardStatsCacheKey, DashBoardStatistics>>> =
-    OnceLock::new();
+type DashboardStatsCacheKey = (
+    u64,
+    narayani_core::TenantContext,
+    DashboardQueryKey,
+    (i32, i32, i32),
+    usize,
+    u64,
+);
+static DASHBOARD_STATS_CACHE: OnceLock<
+    ParkingRwLock<FxHashMap<DashboardStatsCacheKey, Arc<DashBoardStatistics>>>,
+> = OnceLock::new();
 
 pub(crate) fn get_or_compute_dashboard_statistics_cached(
     query: &DashboardQuery,
@@ -140,49 +216,158 @@ pub(crate) fn get_or_compute_dashboard_statistics_cached(
     today_date: narayani_date::Date,
     tenant_ctx: &narayani_core::TenantContext,
 ) -> DashBoardStatistics {
-    let ver_fp = cache.resources_version_fingerprint(&[
-        ResourceName::VehicleResource,
-        ResourceName::BillResource,
-        ResourceName::MemberResource,
-        ResourceName::SettingResource,
-        ResourceName::VehicleHistoryResource,
-        ResourceName::BillingRuleResource,
-    ]);
+    let ver_hash = {
+        let mut h = FxHasher::default();
+        for &r in DASHBOARD_STATS_RESOURCES {
+            (r as u64).hash(&mut h);
+            cache.resource_version(r).hash(&mut h);
+        }
+        h.finish()
+    };
     let key: DashboardStatsCacheKey = (
         cache.instance_id(),
-        format!("{tenant_ctx:?}"),
-        format!("{query:?}"),
+        tenant_ctx.clone(),
+        DashboardQueryKey::from_query(query),
         (today_date.date.year, today_date.date.month, today_date.date.day),
         db_vehicles.len(),
-        ver_fp,
+        ver_hash,
     );
-    let lock = DASHBOARD_STATS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(guard) = lock.read() {
-        if let Some(hit) = guard.get(&key) {
-            return hit.clone();
-        }
+    let lock = DASHBOARD_STATS_CACHE.get_or_init(|| ParkingRwLock::new(FxHashMap::default()));
+    if let Some(hit) = lock.read().get(&key) {
+        return (**hit).clone();
     }
-    let stats =
-        compute_statistics_with_query_and_tenant(query, cache, db_vehicles, today_date, tenant_ctx);
-    if let Ok(mut guard) = lock.write() {
-        if guard.len() >= 64 {
-            guard.clear();
-        }
-        guard.insert(key, stats.clone());
+    let stats = Arc::new(compute_statistics_with_query_and_tenant(
+        query,
+        cache,
+        db_vehicles,
+        today_date,
+        tenant_ctx,
+    ));
+    let mut guard = lock.write();
+    if guard.len() >= 64 {
+        guard.clear();
     }
-    stats
+    guard.insert(key, Arc::clone(&stats));
+    (*stats).clone()
 }
 
-static DASHBOARD_STATS_BYTES_CACHE: std::sync::OnceLock<
-    crate::http_cache::ShardedBytesCache<(u64, String)>,
-> = std::sync::OnceLock::new();
+static DASHBOARD_STATS_BYTES_CACHE: OnceLock<ShardedBytesCache<(u64, &'static str, u64)>> =
+    OnceLock::new();
+static DASHBOARD_STATS_SF: OnceLock<
+    SingleFlight<(u64, &'static str, u64), (CachedHttpBytes, Option<Bytes>)>,
+> = OnceLock::new();
 
 #[inline]
-fn dashboard_stats_bytes_cache(
-) -> &'static crate::http_cache::ShardedBytesCache<(u64, String)> {
-    DASHBOARD_STATS_BYTES_CACHE.get_or_init(|| {
-        crate::http_cache::ShardedBytesCache::new(512, 32 * 1024 * 1024)
-    })
+fn dashboard_stats_bytes_cache() -> &'static ShardedBytesCache<(u64, &'static str, u64)> {
+    DASHBOARD_STATS_BYTES_CACHE.get_or_init(|| ShardedBytesCache::new(512, 64 * 1024 * 1024))
+}
+
+#[inline]
+fn dashboard_stats_sf(
+) -> &'static SingleFlight<(u64, &'static str, u64), (CachedHttpBytes, Option<Bytes>)> {
+    DASHBOARD_STATS_SF.get_or_init(SingleFlight::new)
+}
+
+async fn respond_dashboard_statistics(
+    q: DashboardQuery,
+    req: actix_web::HttpRequest,
+    s_data: Arc<ServerData>,
+    extra: &str,
+    route_tag: &'static str,
+) -> HttpResponse {
+    let today = current_date();
+    let (instance_id, derived, tenant_ctx, is_dirty) = {
+        let cache = s_data.cache.read().await;
+        let dirty = cache.is_reports_dirty();
+        let instance_id = cache.instance_id();
+        let derived = cache.derived_snapshot();
+        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
+            &req,
+            &cache,
+            q.requested_sangh_branch(),
+        );
+        (instance_id, derived, tenant_ctx, dirty)
+    };
+
+    let (derived, tenant_ctx) = if is_dirty {
+        crate::views::ensure_reports_fresh_if_needed(&s_data).await;
+        let cache = s_data.cache.read().await;
+        let d = cache.derived_snapshot();
+        let tc = crate::actions::resolve_request_tenant_context_from_cache(
+            &req,
+            &cache,
+            q.requested_sangh_branch(),
+        );
+        (d, tc)
+    } else {
+        (derived, tenant_ctx)
+    };
+
+    let (etag_hash, etag_stack, canon) =
+        dashboard_stats_etag_and_canon(&derived, &tenant_ctx, &req, extra, today);
+    let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
+    if if_none_match_matches(&req, etag_str) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            etag_str,
+            "private, no-cache",
+            Bytes::new(),
+            None,
+        );
+    }
+
+    let cache_key = (instance_id, route_tag, etag_hash);
+    if let Some((hit, gz)) = dashboard_stats_bytes_cache().get_verified(&cache_key, &canon) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            &hit.etag,
+            "private, no-cache",
+            hit.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        );
+    }
+
+    let etag_owned = etag_str.to_owned();
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let (entry, gz) = dashboard_stats_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) =
+                dashboard_stats_bytes_cache().get_verified(&cache_key, &canon_bytes)
+            {
+                return (hit, gz);
+            }
+            let db_vehicles = get_cached_db_vehicles(&s_data).await;
+            let stats = {
+                let cache = s_data.cache.read().await;
+                get_or_compute_dashboard_statistics_cached(
+                    &q,
+                    &cache,
+                    &db_vehicles,
+                    today,
+                    &tenant_ctx,
+                )
+            };
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &stats);
+                Bytes::copy_from_slice(buf)
+            });
+            dashboard_stats_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                0,
+            )
+        })
+        .await;
+
+    bytes_response_with_cache_control_req(
+        &req,
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
+    )
 }
 
 pub async fn get_dashboard_statistics(
@@ -190,86 +375,14 @@ pub async fn get_dashboard_statistics(
     req: actix_web::HttpRequest,
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
-    let q = query.into_inner();
-    if let Some(db_vehicles) = try_get_cached_db_vehicles(&s_data) {
-        let cache = s_data.cache.read().await;
-        let instance_id = cache.instance_id();
-        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-            &req,
-            &cache,
-            q.requested_sangh_branch(),
-        );
-        let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, "");
-        if crate::http_cache::if_none_match_matches(&req, &etag) {
-            return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
-        }
-        if let Some(hit) = dashboard_stats_bytes_cache().get(&(instance_id, etag.clone())) {
-            if let Some(bytes) = hit.bytes {
-                return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
-            }
-        }
-        let stats = get_or_compute_dashboard_statistics_cached(
-            &q,
-            &cache,
-            &db_vehicles,
-            current_date(),
-            &tenant_ctx,
-        );
-        drop(cache);
-        let cached = dashboard_stats_bytes_cache().insert_json(
-            (instance_id, etag.clone()),
-            etag.clone(),
-            &stats,
-        );
-        return crate::http_cache::bytes_response_with_etag(
-            &req,
-            &etag,
-            cached.bytes.unwrap_or_default(),
-        );
-    }
-
-    {
-        let cache = s_data.cache.read().await;
-        let instance_id = cache.instance_id();
-        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-            &req,
-            &cache,
-            q.requested_sangh_branch(),
-        );
-        let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, "");
-        if crate::http_cache::if_none_match_matches(&req, &etag) {
-            return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
-        }
-        if let Some(hit) = dashboard_stats_bytes_cache().get(&(instance_id, etag.clone())) {
-            if let Some(bytes) = hit.bytes {
-                return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
-            }
-        }
-    }
-
-    let db_vehicles = get_cached_db_vehicles(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let instance_id = cache.instance_id();
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-        &req,
-        &cache,
-        q.requested_sangh_branch(),
-    );
-    let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, "");
-    let stats = get_or_compute_dashboard_statistics_cached(
-        &q,
-        &cache,
-        &db_vehicles,
-        current_date(),
-        &tenant_ctx,
-    );
-    drop(cache);
-    let cached = dashboard_stats_bytes_cache().insert_json(
-        (instance_id, etag.clone()),
-        etag.clone(),
-        &stats,
-    );
-    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
+    respond_dashboard_statistics(
+        query.into_inner(),
+        req,
+        Arc::clone(&s_data),
+        "",
+        "dashboard-stats/root",
+    )
+    .await
 }
 
 pub async fn get_dashboard_statistics_by_fy(
@@ -287,86 +400,14 @@ pub async fn get_dashboard_statistics_by_fy(
     };
     let effective_query = query.into_inner().with_path_fiscal_year(requested);
     let path_tag = effective_query.fiscal_year.as_deref().unwrap_or("").to_string();
-
-    if let Some(db_vehicles) = try_get_cached_db_vehicles(&s_data) {
-        let cache = s_data.cache.read().await;
-        let instance_id = cache.instance_id();
-        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-            &req,
-            &cache,
-            effective_query.requested_sangh_branch(),
-        );
-        let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, &path_tag);
-        if crate::http_cache::if_none_match_matches(&req, &etag) {
-            return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
-        }
-        if let Some(hit) = dashboard_stats_bytes_cache().get(&(instance_id, etag.clone())) {
-            if let Some(bytes) = hit.bytes {
-                return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
-            }
-        }
-        let stats = get_or_compute_dashboard_statistics_cached(
-            &effective_query,
-            &cache,
-            &db_vehicles,
-            current_date(),
-            &tenant_ctx,
-        );
-        drop(cache);
-        let cached = dashboard_stats_bytes_cache().insert_json(
-            (instance_id, etag.clone()),
-            etag.clone(),
-            &stats,
-        );
-        return crate::http_cache::bytes_response_with_etag(
-            &req,
-            &etag,
-            cached.bytes.unwrap_or_default(),
-        );
-    }
-
-    {
-        let cache = s_data.cache.read().await;
-        let instance_id = cache.instance_id();
-        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-            &req,
-            &cache,
-            effective_query.requested_sangh_branch(),
-        );
-        let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, &path_tag);
-        if crate::http_cache::if_none_match_matches(&req, &etag) {
-            return crate::http_cache::json_response_with_etag(&req, &etag, &Value::Null);
-        }
-        if let Some(hit) = dashboard_stats_bytes_cache().get(&(instance_id, etag.clone())) {
-            if let Some(bytes) = hit.bytes {
-                return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
-            }
-        }
-    }
-
-    let db_vehicles = get_cached_db_vehicles(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let instance_id = cache.instance_id();
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-        &req,
-        &cache,
-        effective_query.requested_sangh_branch(),
-    );
-    let etag = dashboard_stats_etag(&cache, &tenant_ctx, &req, &path_tag);
-    let stats = get_or_compute_dashboard_statistics_cached(
-        &effective_query,
-        &cache,
-        &db_vehicles,
-        current_date(),
-        &tenant_ctx,
-    );
-    drop(cache);
-    let cached = dashboard_stats_bytes_cache().insert_json(
-        (instance_id, etag.clone()),
-        etag.clone(),
-        &stats,
-    );
-    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
+    respond_dashboard_statistics(
+        effective_query,
+        req,
+        Arc::clone(&s_data),
+        &path_tag,
+        "dashboard-stats/fy",
+    )
+    .await
 }
 
 #[cfg(test)]

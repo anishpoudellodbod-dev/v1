@@ -139,14 +139,26 @@ impl From<std::io::Error> for FileUploadError {
 }
 
 /// Validates that a stored filename refers to a single flat file inside the upload directory.
+#[inline]
 pub fn is_safe_stored_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 255
-        && !name.starts_with('.')
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
-        && !name.contains("..")
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 255 || bytes[0] == b'.' {
+        return false;
+    }
+    let mut prev_dot = false;
+    for &b in bytes {
+        match b {
+            b'/' | b'\\' | b'\0' => return false,
+            b'.' => {
+                if prev_dot {
+                    return false;
+                }
+                prev_dot = true;
+            }
+            _ => prev_dot = false,
+        }
+    }
+    true
 }
 
 /// Sanitizes an arbitrary client-supplied filename into a safe ASCII filename.
@@ -188,54 +200,103 @@ pub fn sanitize_filename(name: &str) -> String {
     safe.chars().take(MAX_SANITIZED_FILENAME_LEN).collect()
 }
 
+#[inline]
 pub fn detect_content_type_from_ext(filename: &str) -> &'static str {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
+    let ext = match Path::new(filename).extension().and_then(|e| e.to_str()) {
+        Some(e) => e,
+        None => return "application/octet-stream",
+    };
 
-    match ext.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        Some("bmp") => "image/bmp",
-        Some("ico") => "image/x-icon",
-        Some("pdf") => "application/pdf",
-        Some("txt") | Some("log") => "text/plain; charset=utf-8",
-        Some("csv") => "text/csv; charset=utf-8",
-        Some("json") => "application/json",
-        Some("xml") => "application/xml",
-        Some("html") | Some("htm") => "text/html; charset=utf-8",
-        Some("mp4") => "video/mp4",
-        Some("webm") => "video/webm",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("zip") => "application/zip",
-        Some("doc") => "application/msword",
-        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        Some("xls") => "application/vnd.ms-excel",
-        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        _ => "application/octet-stream",
+    if ext.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        "image/jpeg"
+    } else if ext.eq_ignore_ascii_case("gif") {
+        "image/gif"
+    } else if ext.eq_ignore_ascii_case("webp") {
+        "image/webp"
+    } else if ext.eq_ignore_ascii_case("svg") {
+        "image/svg+xml"
+    } else if ext.eq_ignore_ascii_case("bmp") {
+        "image/bmp"
+    } else if ext.eq_ignore_ascii_case("ico") {
+        "image/x-icon"
+    } else if ext.eq_ignore_ascii_case("pdf") {
+        "application/pdf"
+    } else if ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("log") {
+        "text/plain; charset=utf-8"
+    } else if ext.eq_ignore_ascii_case("csv") {
+        "text/csv; charset=utf-8"
+    } else if ext.eq_ignore_ascii_case("json") {
+        "application/json"
+    } else if ext.eq_ignore_ascii_case("xml") {
+        "application/xml"
+    } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+        "text/html; charset=utf-8"
+    } else if ext.eq_ignore_ascii_case("mp4") {
+        "video/mp4"
+    } else if ext.eq_ignore_ascii_case("webm") {
+        "video/webm"
+    } else if ext.eq_ignore_ascii_case("mp3") {
+        "audio/mpeg"
+    } else if ext.eq_ignore_ascii_case("wav") {
+        "audio/wav"
+    } else if ext.eq_ignore_ascii_case("zip") {
+        "application/zip"
+    } else if ext.eq_ignore_ascii_case("doc") {
+        "application/msword"
+    } else if ext.eq_ignore_ascii_case("docx") {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    } else if ext.eq_ignore_ascii_case("xls") {
+        "application/vnd.ms-excel"
+    } else if ext.eq_ignore_ascii_case("xlsx") {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    } else {
+        "application/octet-stream"
     }
 }
 
+#[inline]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut pos = 0usize;
+    let end = haystack.len() - needle.len();
+    while pos <= end {
+        if let Some(rel) = haystack[pos..=end].iter().position(|&b| b == first) {
+            let idx = pos + rel;
+            if &haystack[idx..idx + needle.len()] == needle {
+                return Some(idx);
+            }
+            pos = idx + 1;
+        } else {
+            break;
+        }
+    }
+    None
 }
 
-fn extract_boundary(content_type: &str) -> Option<String> {
+#[inline]
+fn is_multipart_content_type(ct: &str) -> bool {
+    let trimmed = ct.trim_start();
+    const PREFIX: &[u8] = b"multipart/form-data";
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= PREFIX.len() && bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+}
+
+fn extract_boundary(content_type: &str) -> Option<&str> {
     for param in content_type.split(';').skip(1) {
         let trimmed = param.trim();
         if let Some((k, v)) = trimmed.split_once('=') {
             if k.trim().eq_ignore_ascii_case("boundary") {
                 let boundary = v.trim().trim_matches('"').trim();
                 if !boundary.is_empty() {
-                    return Some(boundary.to_string());
+                    return Some(boundary);
                 }
             }
         }
@@ -243,17 +304,22 @@ fn extract_boundary(content_type: &str) -> Option<String> {
     None
 }
 
-fn parse_disposition_param(header_val: &str, key: &str) -> Option<String> {
+fn parse_disposition_param<'a>(header_val: &'a str, key: &str) -> Option<&'a str> {
     for part in header_val.split(';').skip(1) {
         let trimmed = part.trim();
         if let Some((k, v)) = trimmed.split_once('=') {
             if k.trim().eq_ignore_ascii_case(key) {
-                let val = v.trim().trim_matches('"').to_string();
-                return Some(val);
+                return Some(v.trim().trim_matches('"'));
             }
         }
     }
     None
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_multipart(msg: impl Into<String>) -> FileUploadError {
+    FileUploadError::InvalidMultipart(msg.into())
 }
 
 /// Parses either a `multipart/form-data` request body or a raw binary upload body.
@@ -266,13 +332,7 @@ pub fn parse_upload_payload(
         return Err(FileUploadError::EmptyFile);
     }
 
-    let is_multipart = content_type_header
-        .map(|ct| {
-            ct.trim()
-                .to_ascii_lowercase()
-                .starts_with("multipart/form-data")
-        })
-        .unwrap_or(false);
+    let is_multipart = content_type_header.is_some_and(is_multipart_content_type);
 
     if !is_multipart {
         let filename = fallback_filename
@@ -282,8 +342,9 @@ pub fn parse_upload_payload(
             .to_string();
         let content_type = content_type_header
             .and_then(|ct| ct.split(';').next())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         return Ok(ParsedUpload {
             filename,
             content_type,
@@ -293,11 +354,24 @@ pub fn parse_upload_payload(
 
     let boundary = content_type_header
         .and_then(extract_boundary)
-        .ok_or_else(|| FileUploadError::InvalidMultipart("missing boundary parameter".into()))?;
+        .ok_or_else(|| invalid_multipart("missing boundary parameter"))?;
 
-    let delimiter = format!("--{boundary}").into_bytes();
-    let mut cursor = find_subslice(body, &delimiter)
-        .ok_or_else(|| FileUploadError::InvalidMultipart("multipart boundary not found".into()))?;
+    let mut stack_delim = [0u8; 130];
+    let mut heap_delim = Vec::new();
+    let delimiter: &[u8] = if boundary.len() <= 128 {
+        stack_delim[0] = b'-';
+        stack_delim[1] = b'-';
+        stack_delim[2..2 + boundary.len()].copy_from_slice(boundary.as_bytes());
+        &stack_delim[..2 + boundary.len()]
+    } else {
+        heap_delim.reserve(boundary.len() + 2);
+        heap_delim.extend_from_slice(b"--");
+        heap_delim.extend_from_slice(boundary.as_bytes());
+        &heap_delim
+    };
+
+    let mut cursor = find_subslice(body, delimiter)
+        .ok_or_else(|| invalid_multipart("multipart boundary not found"))?;
 
     let mut fallback_file_part: Option<ParsedUpload> = None;
 
@@ -317,9 +391,8 @@ pub fn parse_upload_payload(
         }
 
         let remaining = &body[cursor..];
-        let next_delim_rel = find_subslice(remaining, &delimiter).ok_or_else(|| {
-            FileUploadError::InvalidMultipart("unterminated multipart section".into())
-        })?;
+        let next_delim_rel = find_subslice(remaining, delimiter)
+            .ok_or_else(|| invalid_multipart("unterminated multipart section"))?;
         let part_slice = &remaining[..next_delim_rel];
         cursor += next_delim_rel;
 
@@ -338,20 +411,24 @@ pub fn parse_upload_payload(
             data = stripped;
         }
 
-        let headers_str = String::from_utf8_lossy(header_bytes);
-        let mut disposition_filename: Option<String> = None;
-        let mut disposition_name: Option<String> = None;
-        let mut part_content_type: Option<String> = None;
+        let headers_cow = match std::str::from_utf8(header_bytes) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(header_bytes),
+        };
+        let mut disposition_filename: Option<&str> = None;
+        let mut disposition_name: Option<&str> = None;
+        let mut part_content_type: Option<&str> = None;
 
-        for line in headers_str.lines() {
+        for line in headers_cow.lines() {
             if let Some((name, val)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("content-disposition") {
+                let name_t = name.trim();
+                if name_t.eq_ignore_ascii_case("content-disposition") {
                     disposition_filename = parse_disposition_param(val, "filename");
                     disposition_name = parse_disposition_param(val, "name");
-                } else if name.trim().eq_ignore_ascii_case("content-type") {
+                } else if name_t.eq_ignore_ascii_case("content-type") {
                     let ct = val.trim();
                     if !ct.is_empty() {
-                        part_content_type = Some(ct.to_string());
+                        part_content_type = Some(ct);
                     }
                 }
             }
@@ -362,13 +439,13 @@ pub fn parse_upload_payload(
                 return Err(FileUploadError::EmptyFile);
             }
             return Ok(ParsedUpload {
-                filename: fname,
-                content_type: part_content_type,
+                filename: fname.to_string(),
+                content_type: part_content_type.map(String::from),
                 data: data.to_vec(),
             });
         }
 
-        if disposition_name.as_deref() == Some("file") && !data.is_empty() {
+        if disposition_name == Some("file") && !data.is_empty() {
             let fname = fallback_filename
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -376,15 +453,13 @@ pub fn parse_upload_payload(
                 .to_string();
             fallback_file_part = Some(ParsedUpload {
                 filename: fname,
-                content_type: part_content_type,
+                content_type: part_content_type.map(String::from),
                 data: data.to_vec(),
             });
         }
     }
 
-    fallback_file_part.ok_or_else(|| {
-        FileUploadError::InvalidMultipart("no file part found in multipart/form-data".into())
-    })
+    fallback_file_part.ok_or_else(|| invalid_multipart("no file part found in multipart/form-data"))
 }
 
 struct PreparedFileWrite {

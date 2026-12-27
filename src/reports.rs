@@ -1,7 +1,16 @@
 use crate::auth::Claims;
+use crate::http_cache::{
+    bytes_response_with_cache_control_req, format_etag_stack, hash_etag_parts,
+    if_none_match_matches, query_fingerprint_hash, tenant_ctx_hash, with_scratch_buf,
+    CachedHttpBytes, ShardedBytesCache, SingleFlight,
+};
 use crate::resource::{DatabaseResource, ResourceName};
 use crate::ServerData;
-use actix_web::{http::header, web, HttpMessage, HttpRequest, HttpResponse};
+use actix_web::{
+    http::header,
+    web::{self, Bytes},
+    HttpMessage, HttpRequest, HttpResponse,
+};
 use narayani_analytics::reports::{
     export::{
         export_fee_head_wise, export_income, export_mahasang, export_member_transactions,
@@ -32,9 +41,12 @@ use narayani_analytics::reports::{
     },
     CallerBranchContext,
 };
+use narayani_core::TenantContext;
+use parking_lot::RwLock as ParkingRwLock;
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock};
+use smallvec::SmallVec;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -61,18 +73,96 @@ struct ProjectionSyncTask {
     deleted_snapshot: Option<DatabaseResource>,
 }
 
-fn projection_worker_tx() -> &'static tokio::sync::mpsc::UnboundedSender<ProjectionSyncTask> {
-    static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<ProjectionSyncTask>> =
-        std::sync::OnceLock::new();
-    WORKER_TX.get_or_init(|| {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProjectionSyncTask>();
-        tokio::spawn(async move {
-            while let Some(job) = rx.recv().await {
-                execute_projection_sync_task(job).await;
+struct ProjectionQueueInner {
+    tasks: Vec<ProjectionSyncTask>,
+    key_to_pos: FxHashMap<(ResourceName, i32), usize>,
+    flush_waiters: Vec<tokio::sync::oneshot::Sender<()>>,
+}
+
+struct ProjectionQueue {
+    inner: parking_lot::Mutex<ProjectionQueueInner>,
+    notify: tokio::sync::Notify,
+    worker_exited: tokio::sync::Notify,
+    worker_spawned: std::sync::atomic::AtomicBool,
+}
+
+struct WorkerResetGuard(Arc<ProjectionQueue>);
+
+impl Drop for WorkerResetGuard {
+    fn drop(&mut self) {
+        self.0
+            .worker_spawned
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.0.worker_exited.notify_waiters();
+    }
+}
+
+fn projection_queue() -> &'static Arc<ProjectionQueue> {
+    static QUEUE: OnceLock<Arc<ProjectionQueue>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        Arc::new(ProjectionQueue {
+            inner: parking_lot::Mutex::new(ProjectionQueueInner {
+                tasks: Vec::with_capacity(64),
+                key_to_pos: FxHashMap::default(),
+                flush_waiters: Vec::new(),
+            }),
+            notify: tokio::sync::Notify::new(),
+            worker_exited: tokio::sync::Notify::new(),
+            worker_spawned: std::sync::atomic::AtomicBool::new(false),
+        })
+    })
+}
+
+fn ensure_projection_worker_spawned(queue: &Arc<ProjectionQueue>) {
+    if queue.worker_spawned.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if queue
+        .worker_spawned
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        let q = Arc::clone(queue);
+        let reset_guard = WorkerResetGuard(Arc::clone(&q));
+        handle.spawn(async move {
+            let _guard = reset_guard;
+            loop {
+                let notified = q.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let work_opt = {
+                    let mut guard = q.inner.lock();
+                    if guard.tasks.is_empty() && guard.flush_waiters.is_empty() {
+                        None
+                    } else {
+                        let tasks = std::mem::take(&mut guard.tasks);
+                        guard.key_to_pos.clear();
+                        let waiters = std::mem::take(&mut guard.flush_waiters);
+                        Some((tasks, waiters))
+                    }
+                };
+                let Some((tasks, waiters)) = work_opt else {
+                    notified.await;
+                    continue;
+                };
+
+                for job in tasks {
+                    execute_projection_sync_task(job).await;
+                }
+                for reply in waiters {
+                    let _ = reply.send(());
+                }
             }
         });
-        tx
-    })
+    }
 }
 
 async fn execute_projection_sync_task(job: ProjectionSyncTask) {
@@ -271,14 +361,66 @@ pub fn enqueue_report_projection_sync(
     ) {
         return;
     }
-    let _ = projection_worker_tx().send(ProjectionSyncTask {
+    let job = ProjectionSyncTask {
         db,
         cache,
         resource_name,
         id,
         deleted,
         deleted_snapshot,
-    });
+    };
+    let queue = projection_queue();
+    {
+        let mut guard = queue.inner.lock();
+        let key = (job.resource_name, job.id);
+        if let Some(&pos) = guard.key_to_pos.get(&key) {
+            // Keep latest state for coalesced (resource_name, id); preserve
+            // earlier deleted_snapshot if the newer message lacks one.
+            let prev_snap = guard.tasks[pos].deleted_snapshot.take();
+            guard.tasks[pos] = job;
+            if guard.tasks[pos].deleted_snapshot.is_none() {
+                guard.tasks[pos].deleted_snapshot = prev_snap;
+            }
+        } else {
+            let pos = guard.tasks.len();
+            guard.key_to_pos.insert(key, pos);
+            guard.tasks.push(job);
+        }
+    }
+    ensure_projection_worker_spawned(queue);
+    queue.notify.notify_one();
+}
+
+/// Flushes pending report projection sync tasks queued so far.
+#[allow(dead_code)]
+pub async fn flush_report_projection_queue() {
+    let queue = projection_queue();
+    let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+    {
+        let mut guard = queue.inner.lock();
+        guard.flush_waiters.push(reply_tx);
+    }
+    loop {
+        let exited = queue.worker_exited.notified();
+        tokio::pin!(exited);
+        exited.as_mut().enable();
+        ensure_projection_worker_spawned(queue);
+        queue.notify.notify_one();
+        tokio::select! {
+            res = &mut reply_rx => {
+                if res.is_ok() {
+                    break;
+                }
+                let (next_tx, next_rx) = tokio::sync::oneshot::channel();
+                {
+                    let mut guard = queue.inner.lock();
+                    guard.flush_waiters.push(next_tx);
+                }
+                reply_rx = next_rx;
+            }
+            _ = &mut exited => {}
+        }
+    }
 }
 
 /// Keeps `report_receipts` / `report_receipt_items` / `report_vehicle_aliases` synced on mutations
@@ -485,50 +627,110 @@ fn export_result_to_response(res: Result<ExportOutput, ExportError>) -> HttpResp
     }
 }
 
-fn report_etag(
-    cache: &crate::cache::Cache,
+const REPORTS_RESOURCES: &[ResourceName] = &[
+    ResourceName::BillResource,
+    ResourceName::VehicleResource,
+    ResourceName::BillingRuleResource,
+    ResourceName::VehicleHistoryResource,
+    ResourceName::SettingResource,
+    ResourceName::BranchResource,
+    ResourceName::VehicleCategoryResource,
+    ResourceName::MemberResource,
+    ResourceName::PermissionResource,
+];
+
+fn report_etag_and_canon(
+    derived: &narayani_storage::DerivedReadIndexes,
+    assign_ver: u64,
     caller: &CallerBranchContext,
-    endpoint_tag: &str,
+    tenant_ctx: &TenantContext,
+    endpoint_tag: &[u8],
+    extra_bytes: &[u8],
     req: &HttpRequest,
-) -> String {
-    let ver = cache.resources_version_fingerprint(&[
-        ResourceName::BillResource,
-        ResourceName::VehicleResource,
-        ResourceName::BillingRuleResource,
-        ResourceName::VehicleHistoryResource,
-        ResourceName::SettingResource,
-        ResourceName::BranchResource,
-        ResourceName::VehicleCategoryResource,
-        ResourceName::MemberResource,
-        ResourceName::PermissionResource,
+) -> (u64, [u8; 20], SmallVec<[u8; 256]>) {
+    let ver_hash = derived.resources_version_hash(REPORTS_RESOURCES);
+    let user_ver = derived.version_epoch.user_version;
+    let t_hash = tenant_ctx_hash(tenant_ctx);
+    let q_hash = query_fingerprint_hash(req);
+
+    let caller_flags: u8 = ((caller.is_admin as u8) << 0)
+        | ((caller.is_super_admin as u8) << 1)
+        | ((caller.all_branches as u8) << 2);
+
+    let mut canon = SmallVec::<[u8; 256]>::new();
+    canon.extend_from_slice(endpoint_tag);
+    canon.push(b'|');
+    canon.extend_from_slice(&ver_hash.to_le_bytes());
+    canon.extend_from_slice(&user_ver.to_le_bytes());
+    canon.extend_from_slice(&assign_ver.to_le_bytes());
+    canon.push(caller_flags);
+    canon.push(b'|');
+    canon.extend_from_slice(caller.tenant_sangh_branch.as_deref().unwrap_or("").as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(caller.assigned_branch_id.as_deref().unwrap_or("").as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(caller.assigned_branch_name.as_deref().unwrap_or("").as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(caller.policy_branch_scope.as_deref().unwrap_or("").as_bytes());
+    canon.push(b'|');
+    for (i, b) in caller.allowed_branch_ids.iter().enumerate() {
+        if i > 0 {
+            canon.push(b',');
+        }
+        canon.extend_from_slice(b.as_bytes());
+    }
+    canon.push(b'|');
+    canon.push(if tenant_ctx.is_unrestricted_all_branches() { 1 } else { 0 });
+    canon.extend_from_slice(tenant_ctx.rls_is_super_admin_flag().as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(tenant_ctx.rls_sangh_branch_setting().as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(extra_bytes);
+    canon.push(b'|');
+    canon.extend_from_slice(req.query_string().as_bytes());
+
+    let ver_b = ver_hash.to_le_bytes();
+    let uv_b = user_ver.to_le_bytes();
+    let av_b = assign_ver.to_le_bytes();
+    let t_b = t_hash.to_le_bytes();
+    let q_b = q_hash.to_le_bytes();
+    let c_hash = hash_etag_parts(&[
+        &[caller_flags],
+        caller.tenant_sangh_branch.as_deref().unwrap_or("").as_bytes(),
+        caller.assigned_branch_id.as_deref().unwrap_or("").as_bytes(),
+        caller.assigned_branch_name.as_deref().unwrap_or("").as_bytes(),
+        caller.policy_branch_scope.as_deref().unwrap_or("").as_bytes(),
+        &canon,
     ]);
-    let branches_fp = caller.allowed_branch_ids.join(",");
-    let caller_key = format!(
-        "{}:{}:{}:{}:{}:{}:{}:u{}:mn{}:{}",
-        caller.is_admin,
-        caller.is_super_admin,
-        caller.all_branches,
-        caller.tenant_sangh_branch.as_deref().unwrap_or(""),
-        caller.assigned_branch_id.as_deref().unwrap_or(""),
-        caller.assigned_branch_name.as_deref().unwrap_or(""),
-        caller.policy_branch_scope.as_deref().unwrap_or(""),
-        cache.user_version(),
-        cache.member_number_assignments_version(),
-        branches_fp,
-    );
-    let qfp = crate::http_cache::query_fingerprint(req);
-    crate::http_cache::make_etag(&[endpoint_tag, &ver, &caller_key, &qfp])
+    let c_b = c_hash.to_le_bytes();
+    let etag_hash = hash_etag_parts(&[
+        endpoint_tag,
+        &ver_b,
+        &uv_b,
+        &av_b,
+        &t_b,
+        &q_b,
+        extra_bytes,
+        &c_b,
+    ]);
+    let mut stack = [0u8; 20];
+    let _ = format_etag_stack(etag_hash, &mut stack);
+    (etag_hash, stack, canon)
 }
 
-type ReportsBytesCacheKey = (u64, &'static str, String);
-static REPORTS_BYTES_CACHE: OnceLock<crate::http_cache::ShardedBytesCache<ReportsBytesCacheKey>> =
+type ReportsBytesCacheKey = (u64, &'static str, u64);
+static REPORTS_BYTES_CACHE: OnceLock<ShardedBytesCache<ReportsBytesCacheKey>> = OnceLock::new();
+static REPORTS_SF: OnceLock<SingleFlight<ReportsBytesCacheKey, (CachedHttpBytes, Option<Bytes>)>> =
     OnceLock::new();
 
 #[inline]
-fn reports_bytes_cache() -> &'static crate::http_cache::ShardedBytesCache<ReportsBytesCacheKey> {
-    REPORTS_BYTES_CACHE.get_or_init(|| {
-        crate::http_cache::ShardedBytesCache::new(1024, 128 * 1024 * 1024)
-    })
+fn reports_bytes_cache() -> &'static ShardedBytesCache<ReportsBytesCacheKey> {
+    REPORTS_BYTES_CACHE.get_or_init(|| ShardedBytesCache::new(1024, 128 * 1024 * 1024))
+}
+
+#[inline]
+fn reports_sf() -> &'static SingleFlight<ReportsBytesCacheKey, (CachedHttpBytes, Option<Bytes>)> {
+    REPORTS_SF.get_or_init(SingleFlight::new)
 }
 
 async fn ensure_reports_fresh_if_dirty(s_data: &ServerData) {
@@ -544,41 +746,93 @@ pub async fn get_filter_options_handler(
     crate::views::ensure_cache_buckets_loaded(&s_data, &[ResourceName::BranchResource]).await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
-    let etag_tag = format!("reports/filter-options/v4|{tenant_ctx:?}");
-    let etag = report_etag(&cache, &caller, &etag_tag, &req);
-    let instance_id = cache.instance_id();
-    if crate::http_cache::if_none_match_matches(&req, &etag) {
-        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
-    }
-    if let Some(hit) =
-        reports_bytes_cache().get(&(instance_id, "reports/filter-options", etag.clone()))
-    {
-        if let Some(bytes) = hit.bytes {
-            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
-        }
-    }
-    let settings = cache.cached_settings_for_tenant(&tenant_ctx);
-    let vehicles = cache
-        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-        .unwrap_or_default();
-    let resp = compute_filter_options(
-        &query.into_inner(),
+    let (instance_id, derived, assign_ver, tenant_ctx, caller) = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        (
+            cache.instance_id(),
+            cache.derived_snapshot(),
+            cache.member_number_assignments_version(),
+            tenant_ctx,
+            caller,
+        )
+    };
+    let (etag_hash, etag_stack, canon) = report_etag_and_canon(
+        &derived,
+        assign_ver,
         &caller,
-        &cache.report_index,
-        &users,
-        &vehicles,
-        &settings,
+        &tenant_ctx,
+        b"reports/filter-options/v5",
+        b"",
+        &req,
     );
-    drop(cache);
-    let cached = reports_bytes_cache().insert_json(
-        (instance_id, "reports/filter-options", etag.clone()),
-        etag.clone(),
-        &resp,
-    );
-    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
+    let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
+    if if_none_match_matches(&req, etag_str) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            etag_str,
+            "private, no-cache",
+            Bytes::new(),
+            None,
+        );
+    }
+    let cache_key = (instance_id, "reports/filter-options", etag_hash);
+    if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            &hit.etag,
+            "private, no-cache",
+            hit.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        );
+    }
+
+    let etag_owned = etag_str.to_owned();
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let q = query.into_inner();
+    let s_data_c = Arc::clone(&s_data);
+    let (entry, gz) = reports_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon_bytes) {
+                return (hit, gz);
+            }
+            let resp = {
+                let cache = s_data_c.cache.read().await;
+                let settings = cache.cached_settings_for_tenant(&tenant_ctx);
+                let vehicles = cache
+                    .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+                    .unwrap_or_default();
+                compute_filter_options(
+                    &q,
+                    &caller,
+                    &cache.report_index,
+                    &users,
+                    &vehicles,
+                    &settings,
+                )
+            };
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &resp);
+                Bytes::copy_from_slice(buf)
+            });
+            reports_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                0,
+            )
+        })
+        .await;
+    bytes_response_with_cache_control_req(
+        &req,
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
+    )
 }
 
 pub async fn get_income_report_handler(
@@ -591,39 +845,96 @@ pub async fn get_income_report_handler(
         .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
-    if let Some(denied) = enforce_report_branch_scope(&caller, query.branch.as_deref(), &cache.report_index) {
-        return denied;
-    }
-    let etag = report_etag(&cache, &caller, "reports/income/v4", &req);
-    let instance_id = cache.instance_id();
-    if crate::http_cache::if_none_match_matches(&req, &etag) {
-        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
-    }
-    if let Some(hit) = reports_bytes_cache().get(&(instance_id, "reports/income", etag.clone())) {
-        if let Some(bytes) = hit.bytes {
-            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+    let q = query.into_inner();
+    let (instance_id, derived, assign_ver, tenant_ctx, caller) = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        if let Some(denied) =
+            enforce_report_branch_scope(&caller, q.branch.as_deref(), &cache.report_index)
+        {
+            return denied;
         }
-    }
-    let derived = cache.derived();
-    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-    let resp = compute_income_report_with_latest_plates(
-        &query.into_inner(),
+        (
+            cache.instance_id(),
+            cache.derived_snapshot(),
+            cache.member_number_assignments_version(),
+            tenant_ctx,
+            caller,
+        )
+    };
+    let (etag_hash, etag_stack, canon) = report_etag_and_canon(
+        &derived,
+        assign_ver,
         &caller,
-        &cache.report_index,
-        &users,
-        Some(latest_plate_index),
+        &tenant_ctx,
+        b"reports/income/v5",
+        b"",
+        &req,
     );
-    drop(derived);
-    drop(cache);
-    let cached = reports_bytes_cache().insert_json(
-        (instance_id, "reports/income", etag.clone()),
-        etag.clone(),
-        &resp,
-    );
-    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
+    let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
+    if if_none_match_matches(&req, etag_str) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            etag_str,
+            "private, no-cache",
+            Bytes::new(),
+            None,
+        );
+    }
+    let cache_key = (instance_id, "reports/income", etag_hash);
+    if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            &hit.etag,
+            "private, no-cache",
+            hit.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        );
+    }
+
+    let etag_owned = etag_str.to_owned();
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let s_data_c = Arc::clone(&s_data);
+    let derived_c = Arc::clone(&derived);
+    let (entry, gz) = reports_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon_bytes) {
+                return (hit, gz);
+            }
+            let latest_plate_index =
+                derived_c.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+            let resp = {
+                let cache = s_data_c.cache.read().await;
+                compute_income_report_with_latest_plates(
+                    &q,
+                    &caller,
+                    &cache.report_index,
+                    &users,
+                    Some(latest_plate_index),
+                )
+            };
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &resp);
+                Bytes::copy_from_slice(buf)
+            });
+            reports_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                0,
+            )
+        })
+        .await;
+    bytes_response_with_cache_control_req(
+        &req,
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
+    )
 }
 
 pub async fn export_income_report_handler(
@@ -678,41 +989,96 @@ pub async fn get_fee_head_wise_handler(
         .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
-    if let Some(denied) = enforce_report_branch_scope(&caller, query.branch.as_deref(), &cache.report_index) {
-        return denied;
-    }
-    let etag = report_etag(&cache, &caller, "reports/fee-head-wise/v5", &req);
-    let instance_id = cache.instance_id();
-    if crate::http_cache::if_none_match_matches(&req, &etag) {
-        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
-    }
-    if let Some(hit) =
-        reports_bytes_cache().get(&(instance_id, "reports/fee-head-wise", etag.clone()))
-    {
-        if let Some(bytes) = hit.bytes {
-            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+    let q = query.into_inner();
+    let (instance_id, derived, assign_ver, tenant_ctx, caller) = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        if let Some(denied) =
+            enforce_report_branch_scope(&caller, q.branch.as_deref(), &cache.report_index)
+        {
+            return denied;
         }
-    }
-    let derived = cache.derived();
-    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-    let resp = compute_fee_head_wise_report_with_latest_plates(
-        &query.into_inner(),
+        (
+            cache.instance_id(),
+            cache.derived_snapshot(),
+            cache.member_number_assignments_version(),
+            tenant_ctx,
+            caller,
+        )
+    };
+    let (etag_hash, etag_stack, canon) = report_etag_and_canon(
+        &derived,
+        assign_ver,
         &caller,
-        &cache.report_index,
-        &users,
-        Some(latest_plate_index),
+        &tenant_ctx,
+        b"reports/fee-head-wise/v6",
+        b"",
+        &req,
     );
-    drop(derived);
-    drop(cache);
-    let cached = reports_bytes_cache().insert_json(
-        (instance_id, "reports/fee-head-wise", etag.clone()),
-        etag.clone(),
-        &resp,
-    );
-    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
+    let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
+    if if_none_match_matches(&req, etag_str) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            etag_str,
+            "private, no-cache",
+            Bytes::new(),
+            None,
+        );
+    }
+    let cache_key = (instance_id, "reports/fee-head-wise", etag_hash);
+    if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            &hit.etag,
+            "private, no-cache",
+            hit.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        );
+    }
+
+    let etag_owned = etag_str.to_owned();
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let s_data_c = Arc::clone(&s_data);
+    let derived_c = Arc::clone(&derived);
+    let (entry, gz) = reports_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon_bytes) {
+                return (hit, gz);
+            }
+            let latest_plate_index =
+                derived_c.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+            let resp = {
+                let cache = s_data_c.cache.read().await;
+                compute_fee_head_wise_report_with_latest_plates(
+                    &q,
+                    &caller,
+                    &cache.report_index,
+                    &users,
+                    Some(latest_plate_index),
+                )
+            };
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &resp);
+                Bytes::copy_from_slice(buf)
+            });
+            reports_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                0,
+            )
+        })
+        .await;
+    bytes_response_with_cache_control_req(
+        &req,
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
+    )
 }
 
 pub async fn export_fee_head_wise_handler(
@@ -767,42 +1133,97 @@ pub async fn get_vehicle_category_handler(
         .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
-    if let Some(denied) = enforce_report_branch_scope(&caller, query.branch.as_deref(), &cache.report_index) {
-        return denied;
-    }
-    let etag = report_etag(&cache, &caller, "reports/vehicle-category/v4", &req);
-    let instance_id = cache.instance_id();
-    if crate::http_cache::if_none_match_matches(&req, &etag) {
-        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
-    }
-    if let Some(hit) =
-        reports_bytes_cache().get(&(instance_id, "reports/vehicle-category", etag.clone()))
-    {
-        if let Some(bytes) = hit.bytes {
-            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
+    let q = query.into_inner();
+    let (instance_id, derived, assign_ver, tenant_ctx, caller) = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        if let Some(denied) =
+            enforce_report_branch_scope(&caller, q.branch.as_deref(), &cache.report_index)
+        {
+            return denied;
         }
-    }
-    let derived = cache.derived();
-    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-    let resp = compute_vehicle_category_report_with_users(
-        &query.into_inner(),
+        (
+            cache.instance_id(),
+            cache.derived_snapshot(),
+            cache.member_number_assignments_version(),
+            tenant_ctx,
+            caller,
+        )
+    };
+    let (etag_hash, etag_stack, canon) = report_etag_and_canon(
+        &derived,
+        assign_ver,
         &caller,
-        &cache.report_index,
-        &cache.vehicle_aliases,
-        Some(latest_plate_index),
-        &users,
+        &tenant_ctx,
+        b"reports/vehicle-category/v5",
+        b"",
+        &req,
     );
-    drop(derived);
-    drop(cache);
-    let cached = reports_bytes_cache().insert_json(
-        (instance_id, "reports/vehicle-category", etag.clone()),
-        etag.clone(),
-        &resp,
-    );
-    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
+    let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
+    if if_none_match_matches(&req, etag_str) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            etag_str,
+            "private, no-cache",
+            Bytes::new(),
+            None,
+        );
+    }
+    let cache_key = (instance_id, "reports/vehicle-category", etag_hash);
+    if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            &hit.etag,
+            "private, no-cache",
+            hit.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        );
+    }
+
+    let etag_owned = etag_str.to_owned();
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let s_data_c = Arc::clone(&s_data);
+    let derived_c = Arc::clone(&derived);
+    let (entry, gz) = reports_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon_bytes) {
+                return (hit, gz);
+            }
+            let latest_plate_index =
+                derived_c.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+            let resp = {
+                let cache = s_data_c.cache.read().await;
+                compute_vehicle_category_report_with_users(
+                    &q,
+                    &caller,
+                    &cache.report_index,
+                    &derived_c.vehicle_aliases,
+                    Some(latest_plate_index),
+                    &users,
+                )
+            };
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &resp);
+                Bytes::copy_from_slice(buf)
+            });
+            reports_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                0,
+            )
+        })
+        .await;
+    bytes_response_with_cache_control_req(
+        &req,
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
+    )
 }
 
 pub async fn export_vehicle_category_handler(
@@ -960,7 +1381,7 @@ pub async fn post_mahasang_handler(
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let (instance_id, etag) = {
+    let (instance_id, derived, assign_ver, tenant_ctx, caller) = {
         let cache = s_data.cache.read().await;
         let instance_id = cache.instance_id();
         let tenant_ctx =
@@ -971,39 +1392,97 @@ pub async fn post_mahasang_handler(
         {
             return denied;
         }
-        let body_json = serde_json::to_string(&filter_req).unwrap_or_default();
-        let body_etag = crate::http_cache::make_etag(&[
-            "reports/mahasang/post/v4",
-            tenant_ctx.sangh_branch().unwrap_or(""),
-            &body_json,
-        ]);
-        let etag = report_etag(&cache, &caller, &body_etag, &req);
-        if crate::http_cache::if_none_match_matches(&req, &etag) {
-            return crate::http_cache::json_response_with_etag(
-                &req,
-                &etag,
-                &serde_json::Value::Null,
-            );
-        }
-        (instance_id, etag)
+        (
+            instance_id,
+            cache.derived_snapshot(),
+            cache.member_number_assignments_version(),
+            tenant_ctx,
+            caller,
+        )
     };
-    if let Some(hit) =
-        reports_bytes_cache().get(&(instance_id, "reports/mahasang/post", etag.clone()))
-    {
-        if let Some(bytes) = hit.bytes {
-            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
-        }
-    }
-    let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, Some(&users), |caller, index, aliases, settings, active_ctx| {
-        compute_mahasang_report_with_context(&filter_req, caller, index, aliases, settings, active_ctx)
-    })
-    .await;
-    let cached = reports_bytes_cache().insert_json(
-        (instance_id, "reports/mahasang/post", etag.clone()),
-        etag.clone(),
-        &resp,
+    let today = crate::dashboard_statistics::current_date();
+    let extra_bytes = with_scratch_buf(|buf| {
+        buf.extend_from_slice(&(today.date.year as i32).to_le_bytes());
+        buf.extend_from_slice(&today.date.month.to_le_bytes());
+        buf.extend_from_slice(&today.date.day.to_le_bytes());
+        let _ = serde_json::to_writer(&mut *buf, &filter_req);
+        Bytes::copy_from_slice(buf)
+    });
+    let (etag_hash, etag_stack, canon) = report_etag_and_canon(
+        &derived,
+        assign_ver,
+        &caller,
+        &tenant_ctx,
+        b"reports/mahasang/post/v6",
+        &extra_bytes,
+        &req,
     );
-    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
+    let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
+    if if_none_match_matches(&req, etag_str) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            etag_str,
+            "private, no-cache",
+            Bytes::new(),
+            None,
+        );
+    }
+    let cache_key = (instance_id, "reports/mahasang/post", etag_hash);
+    if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            &hit.etag,
+            "private, no-cache",
+            hit.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        );
+    }
+    let etag_owned = etag_str.to_owned();
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let req_c = req.clone();
+    let s_data_c = Arc::clone(&s_data);
+    let (entry, gz) = reports_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon_bytes) {
+                return (hit, gz);
+            }
+            let resp = run_mahasang_with_active_context(
+                &req_c,
+                &s_data_c,
+                &filter_req,
+                Some(&users),
+                |caller, index, aliases, settings, active_ctx| {
+                    compute_mahasang_report_with_context(
+                        &filter_req,
+                        caller,
+                        index,
+                        aliases,
+                        settings,
+                        active_ctx,
+                    )
+                },
+            )
+            .await;
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &resp);
+                Bytes::copy_from_slice(buf)
+            });
+            reports_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                0,
+            )
+        })
+        .await;
+    bytes_response_with_cache_control_req(
+        &req,
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
+    )
 }
 
 fn percent_decode_form(raw: &str) -> String {
@@ -1124,7 +1603,7 @@ pub async fn get_mahasang_handler(
     let claims = req.extensions().get::<Claims>().cloned();
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
-    let (instance_id, etag) = {
+    let (instance_id, derived, assign_ver, tenant_ctx, caller) = {
         let cache = s_data.cache.read().await;
         let instance_id = cache.instance_id();
         let tenant_ctx =
@@ -1135,34 +1614,94 @@ pub async fn get_mahasang_handler(
         {
             return denied;
         }
-        let etag_tag = format!("reports/mahasang/v8|{tenant_ctx:?}");
-        let etag = report_etag(&cache, &caller, &etag_tag, &req);
-        if crate::http_cache::if_none_match_matches(&req, &etag) {
-            return crate::http_cache::json_response_with_etag(
-                &req,
-                &etag,
-                &serde_json::Value::Null,
-            );
-        }
-        (instance_id, etag)
+        (
+            instance_id,
+            cache.derived_snapshot(),
+            cache.member_number_assignments_version(),
+            tenant_ctx,
+            caller,
+        )
     };
-    if let Some(hit) =
-        reports_bytes_cache().get(&(instance_id, "reports/mahasang/get", etag.clone()))
-    {
-        if let Some(bytes) = hit.bytes {
-            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
-        }
-    }
-    let resp = run_mahasang_with_active_context(&req, &s_data, &filter_req, Some(&users), |caller, index, aliases, settings, active_ctx| {
-        compute_mahasang_report_with_context(&filter_req, caller, index, aliases, settings, active_ctx)
-    })
-    .await;
-    let cached = reports_bytes_cache().insert_json(
-        (instance_id, "reports/mahasang/get", etag.clone()),
-        etag.clone(),
-        &resp,
+    let today = crate::dashboard_statistics::current_date();
+    let mut ymd_buf = SmallVec::<[u8; 16]>::new();
+    ymd_buf.extend_from_slice(&(today.date.year as i32).to_le_bytes());
+    ymd_buf.extend_from_slice(&today.date.month.to_le_bytes());
+    ymd_buf.extend_from_slice(&today.date.day.to_le_bytes());
+    let (etag_hash, etag_stack, canon) = report_etag_and_canon(
+        &derived,
+        assign_ver,
+        &caller,
+        &tenant_ctx,
+        b"reports/mahasang/v10",
+        &ymd_buf,
+        &req,
     );
-    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
+    let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
+    if if_none_match_matches(&req, etag_str) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            etag_str,
+            "private, no-cache",
+            Bytes::new(),
+            None,
+        );
+    }
+    let cache_key = (instance_id, "reports/mahasang/get", etag_hash);
+    if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            &hit.etag,
+            "private, no-cache",
+            hit.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        );
+    }
+    let etag_owned = etag_str.to_owned();
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let req_c = req.clone();
+    let s_data_c = Arc::clone(&s_data);
+    let (entry, gz) = reports_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon_bytes) {
+                return (hit, gz);
+            }
+            let resp = run_mahasang_with_active_context(
+                &req_c,
+                &s_data_c,
+                &filter_req,
+                Some(&users),
+                |caller, index, aliases, settings, active_ctx| {
+                    compute_mahasang_report_with_context(
+                        &filter_req,
+                        caller,
+                        index,
+                        aliases,
+                        settings,
+                        active_ctx,
+                    )
+                },
+            )
+            .await;
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &resp);
+                Bytes::copy_from_slice(buf)
+            });
+            reports_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                0,
+            )
+        })
+        .await;
+    bytes_response_with_cache_control_req(
+        &req,
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
+    )
 }
 
 pub async fn post_mahasang_export_handler(
@@ -1243,45 +1782,61 @@ pub async fn post_mahasang_export_handler(
     export_result_to_response(res)
 }
 
-type MemberTxCacheKey = (u64, String, String, usize);
+const MEMBER_TX_RESOURCES: &[ResourceName] = &[
+    ResourceName::SettingResource,
+    ResourceName::BranchResource,
+    ResourceName::BillResource,
+    ResourceName::VehicleResource,
+    ResourceName::MemberResource,
+    ResourceName::VehicleHistoryResource,
+];
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CallerScopeKey {
+    is_super_admin: bool,
+    all_branches: bool,
+    is_admin: bool,
+    tenant_sangh_branch: Option<String>,
+    assigned_branch_lower: Option<String>,
+    allowed_branch_ids: Vec<String>,
+}
+
+impl CallerScopeKey {
+    fn from_caller(caller: &CallerBranchContext) -> Self {
+        Self {
+            is_super_admin: caller.is_super_admin,
+            all_branches: caller.all_branches,
+            is_admin: caller.is_admin,
+            tenant_sangh_branch: caller.tenant_sangh_branch.clone(),
+            assigned_branch_lower: caller.assigned_branch_lower.clone(),
+            allowed_branch_ids: caller.allowed_branch_ids.clone(),
+        }
+    }
+}
+
+type MemberTxCacheKey = (u64, CallerScopeKey, TenantContext, u64, u64);
 static MEMBER_TX_PREBUILT_CACHE: OnceLock<
-    RwLock<HashMap<MemberTxCacheKey, Arc<PrebuiltMemberTransactionsData>>>,
+    ParkingRwLock<FxHashMap<MemberTxCacheKey, Arc<PrebuiltMemberTransactionsData>>>,
 > = OnceLock::new();
 
 fn get_or_build_member_tx_prebuilt(
     cache: &crate::cache::Cache,
+    derived: &narayani_storage::DerivedReadIndexes,
     caller: &CallerBranchContext,
-    tenant_ctx: &narayani_core::TenantContext,
+    tenant_ctx: &TenantContext,
 ) -> Arc<PrebuiltMemberTransactionsData> {
-    let ver_fp = cache.resources_version_fingerprint(&[
-        ResourceName::SettingResource,
-        ResourceName::BranchResource,
-        ResourceName::BillResource,
-        ResourceName::VehicleResource,
-        ResourceName::MemberResource,
-        ResourceName::VehicleHistoryResource,
-    ]);
-    let caller_scope_key = format!(
-        "{}|{}|{}|{}|{}|{}|{:?}",
-        caller.is_super_admin,
-        caller.all_branches,
-        caller.is_admin,
-        caller.tenant_sangh_branch.as_deref().unwrap_or(""),
-        caller.assigned_branch_lower.as_deref().unwrap_or(""),
-        caller.allowed_branch_ids.join(","),
-        tenant_ctx
-    );
+    let ver_hash = derived.resources_version_hash(MEMBER_TX_RESOURCES);
+    let assign_ver = cache.member_number_assignments_version();
     let key: MemberTxCacheKey = (
         cache.instance_id(),
-        caller_scope_key,
-        ver_fp,
-        cache.member_number_assignments.len(),
+        CallerScopeKey::from_caller(caller),
+        tenant_ctx.clone(),
+        ver_hash,
+        assign_ver,
     );
-    let lock = MEMBER_TX_PREBUILT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(guard) = lock.read() {
-        if let Some(hit) = guard.get(&key) {
-            return Arc::clone(hit);
-        }
+    let lock = MEMBER_TX_PREBUILT_CACHE.get_or_init(|| ParkingRwLock::new(FxHashMap::default()));
+    if let Some(hit) = lock.read().get(&key) {
+        return Arc::clone(hit);
     }
 
     let members = cache
@@ -1293,24 +1848,22 @@ fn get_or_build_member_tx_prebuilt(
     let histories = cache
         .read_all(ResourceName::VehicleHistoryResource)
         .unwrap_or_default();
-    let derived = cache.derived();
     let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
     let built = Arc::new(build_prebuilt_member_transactions(
         caller,
         &cache.report_index,
-        &cache.vehicle_aliases,
+        &derived.vehicle_aliases,
         &members,
         &vehicles,
         Some(latest_plate_index),
         &histories,
         Some(&cache.member_number_assignments),
     ));
-    if let Ok(mut guard) = lock.write() {
-        if guard.len() >= 32 {
-            guard.clear();
-        }
-        guard.insert(key, Arc::clone(&built));
+    let mut guard = lock.write();
+    if guard.len() >= 32 {
+        guard.clear();
     }
+    guard.insert(key, Arc::clone(&built));
     built
 }
 
@@ -1335,41 +1888,70 @@ pub async fn search_member_transactions_handler(
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     crate::views::ensure_all_billed_member_numbers_assigned(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let instance_id = cache.instance_id();
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
-    let ep_tag = format!("reports/member-transactions/search/v1|{tenant_ctx:?}");
-    let cache_key_str = report_etag(&cache, &caller, &ep_tag, &req);
-    if let Some(hit) = reports_bytes_cache().get(&(
-        instance_id,
-        "reports/member-transactions/search",
-        cache_key_str.clone(),
-    )) {
+    let (instance_id, derived, assign_ver, tenant_ctx, caller) = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
+        (
+            cache.instance_id(),
+            cache.derived_snapshot(),
+            cache.member_number_assignments_version(),
+            tenant_ctx,
+            caller,
+        )
+    };
+    let (etag_hash, etag_stack, canon) = report_etag_and_canon(
+        &derived,
+        assign_ver,
+        &caller,
+        &tenant_ctx,
+        b"reports/member-transactions/search/v2",
+        b"",
+        &req,
+    );
+    let etag_owned = unsafe { std::str::from_utf8_unchecked(&etag_stack) }.to_owned();
+    let cache_key = (instance_id, "reports/member-transactions/search", etag_hash);
+    if let Some((hit, _gz)) = reports_bytes_cache().get_verified(&cache_key, &canon) {
         if let Some(bytes) = hit.bytes {
             return HttpResponse::Ok()
                 .content_type("application/json")
                 .body(bytes);
         }
     }
-    let prebuilt = get_or_build_member_tx_prebuilt(&cache, &caller, &tenant_ctx);
-    let histories = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let resp = search_member_transactions_prebuilt(&query.into_inner(), &prebuilt, &histories);
-    drop(cache);
-    let cached = reports_bytes_cache().insert_json(
-        (
-            instance_id,
-            "reports/member-transactions/search",
-            cache_key_str.clone(),
-        ),
-        cache_key_str,
-        &resp,
-    );
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let q = query.into_inner();
+    let s_data_c = Arc::clone(&s_data);
+    let (entry, _gz) = reports_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon_bytes) {
+                return (hit, gz);
+            }
+            let resp = {
+                let cache = s_data_c.cache.read().await;
+                let prebuilt =
+                    get_or_build_member_tx_prebuilt(&cache, &derived, &caller, &tenant_ctx);
+                let histories = cache
+                    .read_all(ResourceName::VehicleHistoryResource)
+                    .unwrap_or_default();
+                search_member_transactions_prebuilt(&q, &prebuilt, &histories)
+            };
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &resp);
+                Bytes::copy_from_slice(buf)
+            });
+            reports_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                0,
+            )
+        })
+        .await;
     HttpResponse::Ok()
         .content_type("application/json")
-        .body(cached.bytes.unwrap_or_default())
+        .body(entry.bytes.unwrap_or_default())
 }
 
 pub async fn get_member_transactions_handler(
@@ -1395,64 +1977,110 @@ pub async fn get_member_transactions_handler(
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     crate::views::ensure_all_billed_member_numbers_assigned(&s_data).await;
-    let cache = s_data.cache.read().await;
-    let instance_id = cache.instance_id();
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
-    let ep_tag = format!("reports/member-transactions/v4/{vehicle_key}");
-    let etag = report_etag(&cache, &caller, &ep_tag, &req);
-    if crate::http_cache::if_none_match_matches(&req, &etag) {
-        return crate::http_cache::json_response_with_etag(&req, &etag, &serde_json::Value::Null);
-    }
-    if let Some(hit) = reports_bytes_cache().get(&(
-        instance_id,
-        "reports/member-transactions/detail",
-        etag.clone(),
-    )) {
-        if let Some(bytes) = hit.bytes {
-            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
-        }
-    }
-    let prebuilt = get_or_build_member_tx_prebuilt(&cache, &caller, &tenant_ctx);
-    let histories = cache
-        .read_all(ResourceName::VehicleHistoryResource)
-        .unwrap_or_default();
-    let derived = cache.derived();
-    let latest_plate_index = derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-    let use_vri = cache.is_vehicles_index_fresh();
-    let vehicles_fallback = if use_vri {
-        Vec::new()
-    } else {
-        cache
-            .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
-            .unwrap_or_default()
-    };
-    let resp = compute_member_transactions_prebuilt(
-        &vehicle_key,
-        &query.into_inner(),
-        &caller,
-        &cache.report_index,
-        &cache.vehicle_aliases,
-        &prebuilt,
-        use_vri.then_some(&derived.vehicle_read_index),
-        cache.cache.get(&ResourceName::VehicleResource),
-        &vehicles_fallback,
-        Some(latest_plate_index),
-        &histories,
-        true,
-    );
-    drop(derived);
-    drop(cache);
-    let cached = reports_bytes_cache().insert_json(
+    let (instance_id, derived, assign_ver, tenant_ctx, caller) = {
+        let cache = s_data.cache.read().await;
+        let tenant_ctx =
+            crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
         (
-            instance_id,
-            "reports/member-transactions/detail",
-            etag.clone(),
-        ),
-        etag.clone(),
-        &resp,
+            cache.instance_id(),
+            cache.derived_snapshot(),
+            cache.member_number_assignments_version(),
+            tenant_ctx,
+            caller,
+        )
+    };
+    let (etag_hash, etag_stack, canon) = report_etag_and_canon(
+        &derived,
+        assign_ver,
+        &caller,
+        &tenant_ctx,
+        b"reports/member-transactions/v5",
+        vehicle_key.as_bytes(),
+        &req,
     );
-    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
+    let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
+    if if_none_match_matches(&req, etag_str) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            etag_str,
+            "private, no-cache",
+            Bytes::new(),
+            None,
+        );
+    }
+    let cache_key = (instance_id, "reports/member-transactions/detail", etag_hash);
+    if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            &hit.etag,
+            "private, no-cache",
+            hit.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        );
+    }
+    let etag_owned = etag_str.to_owned();
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let q = query.into_inner();
+    let s_data_c = Arc::clone(&s_data);
+    let derived_c = Arc::clone(&derived);
+    let (entry, gz) = reports_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) = reports_bytes_cache().get_verified(&cache_key, &canon_bytes) {
+                return (hit, gz);
+            }
+            let resp = {
+                let cache = s_data_c.cache.read().await;
+                let prebuilt =
+                    get_or_build_member_tx_prebuilt(&cache, &derived_c, &caller, &tenant_ctx);
+                let histories = cache
+                    .read_all(ResourceName::VehicleHistoryResource)
+                    .unwrap_or_default();
+                let latest_plate_index =
+                    derived_c.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
+                let use_vri = cache.is_vehicles_index_fresh();
+                let vehicles_fallback = if use_vri {
+                    Vec::new()
+                } else {
+                    cache
+                        .read_all_scoped(ResourceName::VehicleResource, &tenant_ctx)
+                        .unwrap_or_default()
+                };
+                compute_member_transactions_prebuilt(
+                    &vehicle_key,
+                    &q,
+                    &caller,
+                    &cache.report_index,
+                    &derived_c.vehicle_aliases,
+                    &prebuilt,
+                    use_vri.then_some(&derived_c.vehicle_read_index),
+                    cache.cache.get(&ResourceName::VehicleResource),
+                    &vehicles_fallback,
+                    Some(latest_plate_index),
+                    &histories,
+                    true,
+                )
+            };
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &resp);
+                Bytes::copy_from_slice(buf)
+            });
+            reports_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                0,
+            )
+        })
+        .await;
+    bytes_response_with_cache_control_req(
+        &req,
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
+    )
 }
 
 pub async fn export_member_transactions_handler(
@@ -1487,11 +2115,11 @@ pub async fn export_member_transactions_handler(
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
         let caller = resolve_report_caller(&req, &cache, &tenant_ctx, claims.as_ref(), &users);
-        let prebuilt = get_or_build_member_tx_prebuilt(&cache, &caller, &tenant_ctx);
+        let derived = cache.derived_snapshot();
+        let prebuilt = get_or_build_member_tx_prebuilt(&cache, &derived, &caller, &tenant_ctx);
         let histories = cache
             .read_all(ResourceName::VehicleHistoryResource)
             .unwrap_or_default();
-        let derived = cache.derived();
         let latest_plate_index =
             derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
         let use_vri = cache.is_vehicles_index_fresh();
@@ -1510,7 +2138,7 @@ pub async fn export_member_transactions_handler(
             },
             &caller,
             &cache.report_index,
-            &cache.vehicle_aliases,
+            &derived.vehicle_aliases,
             &prebuilt,
             use_vri.then_some(&derived.vehicle_read_index),
             cache.cache.get(&ResourceName::VehicleResource),

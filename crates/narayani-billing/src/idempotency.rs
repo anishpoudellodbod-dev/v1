@@ -36,24 +36,22 @@ impl<Req, Res> BoundedIdempotencyMap<Req, Res> {
     }
 
     pub fn prune_expired_at(&mut self, now: i64) {
-        let expired_buckets: Vec<i64> = self
-            .expiry_order
-            .range(..=now)
-            .map(|(&ts, _)| ts)
-            .collect();
-        for ts in expired_buckets {
-            if let Some(keys) = self.expiry_order.remove(&ts) {
-                for key in keys {
-                    if let Some(entry) = self.entries.get(&key) {
-                        if entry.expires_at <= now {
-                            self.entries.remove(&key);
-                        }
+        while let Some(first) = self.expiry_order.first_entry() {
+            if *first.key() > now {
+                break;
+            }
+            let keys = first.remove();
+            for key in keys {
+                if let Some(entry) = self.entries.get(&key) {
+                    if entry.expires_at <= now {
+                        self.entries.remove(&key);
                     }
                 }
             }
         }
     }
 
+    #[inline]
     pub fn get(&self, key: &str) -> Option<&(Req, Res)> {
         let now = Utc::now().timestamp();
         let entry = self.entries.get(key)?;
@@ -63,23 +61,28 @@ impl<Req, Res> BoundedIdempotencyMap<Req, Res> {
         Some(&entry.pair)
     }
 
+    #[inline]
     pub fn get_pair(&self, key: &str) -> Option<(&Req, &Res)> {
         let (r, res) = self.get(key)?;
         Some((r, res))
     }
 
-    pub fn insert_pair(&mut self, key: String, req: Req, res: Res) {
-        let now = Utc::now().timestamp();
+    pub fn insert_pair_at(&mut self, key: String, req: Req, res: Res, now: i64) {
         self.prune_expired_at(now);
-        while self.entries.len() >= self.max_entries {
-            if let Some((&oldest_ts, _)) = self.expiry_order.iter().next() {
-                if let Some(keys) = self.expiry_order.remove(&oldest_ts) {
-                    for old_k in keys {
-                        self.entries.remove(&old_k);
-                    }
-                }
-            } else {
+        let is_existing = self.entries.contains_key(&key);
+        let cap_target = if is_existing {
+            self.max_entries
+        } else {
+            self.max_entries.saturating_sub(1)
+        };
+        while self.entries.len() > cap_target {
+            let Some((exp, keys)) = self.expiry_order.pop_first() else {
                 break;
+            };
+            for old_k in keys {
+                if self.entries.get(&old_k).is_some_and(|e| e.expires_at == exp) {
+                    self.entries.remove(&old_k);
+                }
             }
         }
         let exp = now + self.ttl_secs;
@@ -93,14 +96,22 @@ impl<Req, Res> BoundedIdempotencyMap<Req, Res> {
         self.expiry_order.entry(exp).or_default().push(key);
     }
 
+    pub fn insert_pair(&mut self, key: String, req: Req, res: Res) {
+        let now = Utc::now().timestamp();
+        self.insert_pair_at(key, req, res, now);
+    }
+
+    #[inline]
     pub fn insert(&mut self, key: String, pair: (Req, Res)) {
         self.insert_pair(key, pair.0, pair.1);
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -161,6 +172,25 @@ mod tests {
         let far_future = Utc::now().timestamp() + 120;
         map.prune_expired_at(far_future);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn bounded_idempotency_overwrite_later_expiry_not_prematurely_evicted() {
+        let base = Utc::now().timestamp();
+        let mut map = BoundedIdempotencyMap::new(60, 2);
+        map.insert_pair_at("k1".into(), 1, "r1", base);
+        map.insert_pair_at("k2".into(), 2, "r2", base + 1);
+        // Overwrite k1 with a later expiry (+2); k1 must not be evicted when k3 triggers cap (+3)
+        map.insert_pair_at("k1".into(), 10, "r1-new", base + 2);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get_pair("k1"), Some((&10, &"r1-new")));
+        assert_eq!(map.get_pair("k2"), Some((&2, &"r2")));
+
+        map.insert_pair_at("k3".into(), 3, "r3", base + 3);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get_pair("k1"), Some((&10, &"r1-new")));
+        assert_eq!(map.get_pair("k2"), None);
+        assert_eq!(map.get_pair("k3"), Some((&3, &"r3")));
     }
 
     #[test]

@@ -4,11 +4,15 @@ use crate::cache::Cache;
 use crate::resource::ResourceName;
 use crate::roles::Roles;
 use crate::ServerData;
-use actix_web::{http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse};
+use actix_web::{http::header::HeaderValue, http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse};
+use compact_str::CompactString;
 pub use narayani_auth::policy::*;
+use parking_lot::RwLock as ParkingRwLock;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 
 pub async fn find_all_role_policies_in_db(
     db: &crate::db::Database,
@@ -220,11 +224,22 @@ pub async fn update_role_policy_in_db(
 }
 
 
+#[inline]
+fn header_trimmed_str(val: &HeaderValue) -> Option<&str> {
+    let trimmed = val.as_bytes().trim_ascii();
+    if trimmed.is_empty() {
+        None
+    } else {
+        std::str::from_utf8(trimmed).ok()
+    }
+}
+
+#[inline]
 pub fn extract_branch_id_from_req(req: &HttpRequest) -> Option<i64> {
     req.headers()
         .get("X-Branch-Id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<i64>().ok())
+        .and_then(header_trimmed_str)
+        .and_then(|s| s.parse::<i64>().ok())
 }
 
 fn resolve_tenant_from_cache(cache: &Cache) -> Option<String> {
@@ -244,24 +259,20 @@ fn resolve_tenant_from_cache(cache: &Cache) -> Option<String> {
 
 fn resolve_request_tenant_id_from_req(req: Option<&HttpRequest>) -> Option<String> {
     let r = req?;
-    let claims_opt = r.extensions().get::<crate::auth::Claims>().cloned();
     let sangh_hdr = r
         .headers()
         .get("X-Sangh-Branch")
-        .and_then(|v| v.to_str().ok());
-    let tid_hdr = r
-        .headers()
-        .get("X-Tenant-Id")
-        .and_then(|v| v.to_str().ok());
+        .and_then(header_trimmed_str);
+    let tid_hdr = r.headers().get("X-Tenant-Id").and_then(header_trimmed_str);
     let paired_hdr = narayani_core::resolve_tenant_header_pair(sangh_hdr, tid_hdr);
     let hdr_raw = paired_hdr
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !narayani_core::is_all_branches_token(s));
 
-    let allow_header_override = claims_opt
-        .as_ref()
-        .is_none_or(|c| c.has_all_branches());
+    let ext = r.extensions();
+    let claims_opt = ext.get::<crate::auth::Claims>();
+    let allow_header_override = claims_opt.is_none_or(|c| c.has_all_branches());
 
     if allow_header_override {
         if let Some(raw_hdr) = hdr_raw {
@@ -328,10 +339,14 @@ pub async fn resolve_request_tenant_id(req: Option<&HttpRequest>, s_data: &Serve
         return resolved;
     }
 
-    if let Some(t) = {
-        let cache = s_data.cache.read().await;
+    let t_opt = {
+        let cache = match s_data.cache.try_read() {
+            Ok(g) => g,
+            Err(_) => s_data.cache.read().await,
+        };
         resolve_tenant_from_cache(&cache)
-    } {
+    };
+    if let Some(t) = t_opt {
         return t;
     }
 
@@ -387,6 +402,28 @@ pub fn resolve_user_branch_id_from_value(inner: &Value) -> Option<String> {
         }
     }
     None
+}
+
+#[inline]
+fn resolve_caller_assigned_branch_id_from_derived(
+    claims: &crate::auth::Claims,
+    derived: &narayani_storage::DerivedReadIndexes,
+) -> Option<String> {
+    if let Some(user_arc) = derived
+        .user_directory
+        .find_user(claims.user_id, &claims.sub)
+    {
+        return user_arc
+            .inner_content
+            .as_ref()
+            .and_then(resolve_user_branch_id_from_value);
+    }
+    claims
+        .branch_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 pub fn resolve_caller_assigned_branch_id_from_cache(
@@ -510,6 +547,8 @@ fn support_guidance_for(contact: &str, requested: &str) -> String {
     )
 }
 
+#[cold]
+#[inline(never)]
 pub fn build_unauthorized_body(
     code: &str,
     reason: &str,
@@ -545,6 +584,8 @@ pub fn build_unauthorized_body(
     }
 }
 
+#[cold]
+#[inline(never)]
 pub fn build_role_denied_body(
     current_role: Option<&str>,
     required_roles: &[Roles],
@@ -607,6 +648,8 @@ pub fn build_role_denied_body(
     }
 }
 
+#[cold]
+#[inline(never)]
 pub fn build_tenant_denied_body(
     reason: &str,
     resource: Option<&str>,
@@ -663,6 +706,8 @@ pub fn build_tenant_denied_body(
     }
 }
 
+#[cold]
+#[inline(never)]
 pub fn build_feature_denied_body(
     reason: &str,
     resource: &str,
@@ -694,6 +739,8 @@ pub fn build_feature_denied_body(
     }
 }
 
+#[cold]
+#[inline(never)]
 pub fn build_route_denied_body(
     current_role: Option<&str>,
     endpoint: &str,
@@ -737,10 +784,14 @@ pub fn build_route_denied_body(
     }
 }
 
+#[cold]
+#[inline(never)]
 pub fn unauthorized_response(body: AccessDeniedBody) -> HttpResponse {
     HttpResponse::Unauthorized().json(body)
 }
 
+#[cold]
+#[inline(never)]
 pub fn forbidden_response(body: AccessDeniedBody) -> HttpResponse {
     HttpResponse::Forbidden().json(body)
 }
@@ -790,6 +841,8 @@ impl PermissionCheckOutcome {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn emit_access_denied_audit(
     req: &HttpRequest,
     tenant_id: &str,
@@ -998,6 +1051,599 @@ pub fn resolve_effective_bill_branch_filter(
     })
 }
 
+const MAX_AUTHZ_RESULT_CACHE_ENTRIES: usize = 4096;
+
+#[inline]
+fn perm_snapshot_cache_disabled() -> bool {
+    std::env::var_os("DISABLE_PERM_SNAPSHOT_CACHE").is_some_and(|v| v == "1")
+}
+
+#[inline]
+fn neg_authz_cache_disabled() -> bool {
+    std::env::var_os("DISABLE_NEG_AUTHZ_CACHE").is_some_and(|v| v == "1")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AuthzResultCacheKey {
+    cache_instance_id: u64,
+    perm_version: u64,
+    user_version: u64,
+    has_claims: bool,
+    tenant_id: CompactString,
+    role_name: CompactString,
+    user_id: Option<i32>,
+    assigned_branch_id: Option<CompactString>,
+    resource: CompactString,
+    action: CompactString,
+    branch_id: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDeniedPayload {
+    code: String,
+    message: String,
+    missing_access: MissingAccessInfo,
+    support_contact: String,
+    support_guidance: String,
+}
+
+#[derive(Debug, Clone)]
+enum CachedAuthzOutcome {
+    FallbackLegacy,
+    Allowed {
+        audit_required: bool,
+        super_admin: bool,
+    },
+    Denied(Arc<CachedDeniedPayload>),
+}
+
+#[derive(Default)]
+struct AuthzResultCacheInner {
+    map: FxHashMap<AuthzResultCacheKey, CachedAuthzOutcome>,
+    order: VecDeque<AuthzResultCacheKey>,
+}
+
+static AUTHZ_RESULT_CACHE: OnceLock<ParkingRwLock<AuthzResultCacheInner>> = OnceLock::new();
+
+#[inline]
+fn authz_result_cache() -> &'static ParkingRwLock<AuthzResultCacheInner> {
+    AUTHZ_RESULT_CACHE.get_or_init(|| ParkingRwLock::new(AuthzResultCacheInner::default()))
+}
+
+fn authz_cache_get(key: &AuthzResultCacheKey) -> Option<CachedAuthzOutcome> {
+    if neg_authz_cache_disabled() {
+        return None;
+    }
+    authz_result_cache().read().map.get(key).cloned()
+}
+
+fn authz_cache_insert(key: AuthzResultCacheKey, val: CachedAuthzOutcome) {
+    if neg_authz_cache_disabled() {
+        return;
+    }
+    let mut guard = authz_result_cache().write();
+    if guard.map.contains_key(&key) {
+        guard.map.insert(key, val);
+        return;
+    }
+    while guard.map.len() >= MAX_AUTHZ_RESULT_CACHE_ENTRIES {
+        if let Some(evict) = guard.order.pop_front() {
+            guard.map.remove(&evict);
+        } else {
+            guard.map.clear();
+            break;
+        }
+    }
+    guard.order.push_back(key.clone());
+    guard.map.insert(key, val);
+}
+
+#[cold]
+#[inline(never)]
+fn materialize_denied_from_cache(
+    req: &HttpRequest,
+    tenant_id: &str,
+    role_name: &str,
+    canon_res: &str,
+    norm_act: &str,
+    branch: Option<i64>,
+    emit_audit: bool,
+    cached: &CachedDeniedPayload,
+) -> PermissionCheckOutcome {
+    if emit_audit {
+        emit_access_denied_audit(
+            req,
+            tenant_id,
+            role_name,
+            canon_res,
+            norm_act,
+            branch,
+            &cached.message,
+        );
+    }
+    let mut missing = cached.missing_access.clone();
+    missing.endpoint = Some(format!("{} {}", req.method(), req.path()));
+    PermissionCheckOutcome::Denied {
+        code: cached.code.clone(),
+        message: cached.message.clone(),
+        tenant_id: tenant_id.to_string(),
+        role: role_name.to_string(),
+        missing_access: missing,
+        support_contact: cached.support_contact.clone(),
+        support_guidance: cached.support_guidance.clone(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn build_super_admin_immutable_denial(
+    req: &HttpRequest,
+    tenant_id: &str,
+    role_name: &str,
+    canon_res: &str,
+    norm_act: &str,
+    branch: Option<i64>,
+) -> CachedDeniedPayload {
+    let req_perm = format!("{}:{}", canon_res, norm_act);
+    let contact = "SuperAdmin".to_string();
+    let reason = format!(
+        "System resource '{}' forbids '{}' even for Platform SuperAdmin because audit/log records are immutable",
+        canon_res, norm_act
+    );
+    let guidance = support_guidance_for(
+        &contact,
+        &format!("read/export access instead of '{}'", req_perm),
+    );
+    let msg = format!("Access denied: {}. {}", reason, guidance);
+    CachedDeniedPayload {
+        code: "SYSTEM_IMMUTABLE_RESOURCE".to_string(),
+        message: msg,
+        missing_access: MissingAccessInfo {
+            access_type: "system_restriction".to_string(),
+            required_permission: Some(req_perm),
+            resource: Some(canon_res.to_string()),
+            action: Some(norm_act.to_string()),
+            current_role: Some(role_name.to_string()),
+            required_roles: Vec::new(),
+            tenant_id: Some(tenant_id.to_string()),
+            requested_branch: branch.map(|b| b.to_string()),
+            allowed_branches: Vec::new(),
+            endpoint: Some(format!("{} {}", req.method(), req.path())),
+            reason,
+        },
+        support_contact: contact,
+        support_guidance: guidance,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn build_missing_claims_denial(
+    req: &HttpRequest,
+    tenant_id: &str,
+    canon_res: &str,
+    norm_act: &str,
+    branch: Option<i64>,
+) -> CachedDeniedPayload {
+    let req_perm = format!("{}:{}", canon_res, norm_act);
+    let contact = support_contact_for_permission(canon_res, norm_act, None).to_string();
+    let reason = format!(
+        "Missing authenticated session/claims for '{}' on tenant '{}'",
+        req_perm, tenant_id
+    );
+    let guidance = support_guidance_for(
+        &contact,
+        &format!("authenticated access with '{}'", req_perm),
+    );
+    let msg = format!("Access denied: {}. {}", reason, guidance);
+    CachedDeniedPayload {
+        code: "MISSING_AUTH_CLAIMS".to_string(),
+        message: msg,
+        missing_access: MissingAccessInfo {
+            access_type: "authentication".to_string(),
+            required_permission: Some(req_perm),
+            resource: Some(canon_res.to_string()),
+            action: Some(norm_act.to_string()),
+            current_role: Some("Anonymous".to_string()),
+            required_roles: Vec::new(),
+            tenant_id: Some(tenant_id.to_string()),
+            requested_branch: branch.map(|b| b.to_string()),
+            allowed_branches: Vec::new(),
+            endpoint: Some(format!("{} {}", req.method(), req.path())),
+            reason,
+        },
+        support_contact: contact,
+        support_guidance: guidance,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn build_missing_policy_denial(
+    req: &HttpRequest,
+    tenant_id: &str,
+    role_name: &str,
+    canon_res: &str,
+    norm_act: &str,
+    branch: Option<i64>,
+) -> CachedDeniedPayload {
+    let req_perm = format!("{}:{}", canon_res, norm_act);
+    let contact = support_contact_for_permission(canon_res, norm_act, None).to_string();
+    let reason = format!(
+        "No PermissionResource policy is configured for role '{}' on tenant '{}' (required for '{}')",
+        role_name, tenant_id, req_perm
+    );
+    let guidance = support_guidance_for(
+        &contact,
+        &format!(
+            "a PermissionResource policy granting '{}' to role '{}'",
+            req_perm, role_name
+        ),
+    );
+    let msg = format!("Access denied: {}. {}", reason, guidance);
+    CachedDeniedPayload {
+        code: "MISSING_ROLE_POLICY".to_string(),
+        message: msg,
+        missing_access: MissingAccessInfo {
+            access_type: "permission".to_string(),
+            required_permission: Some(req_perm),
+            resource: Some(canon_res.to_string()),
+            action: Some(norm_act.to_string()),
+            current_role: Some(role_name.to_string()),
+            required_roles: Vec::new(),
+            tenant_id: Some(tenant_id.to_string()),
+            requested_branch: branch.map(|b| b.to_string()),
+            allowed_branches: Vec::new(),
+            endpoint: Some(format!("{} {}", req.method(), req.path())),
+            reason,
+        },
+        support_contact: contact,
+        support_guidance: guidance,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn build_policy_denial_payload(
+    req: &HttpRequest,
+    tenant_id: &str,
+    canon_res: &str,
+    norm_act: &str,
+    branch: Option<i64>,
+    denial: narayani_auth::PolicyDenialDetail,
+) -> CachedDeniedPayload {
+    let contact =
+        support_contact_for_permission(canon_res, norm_act, Some(&denial.code)).to_string();
+    let allowed_branch_strs: Vec<String> = denial
+        .allowed_branch_ids
+        .iter()
+        .map(|b| b.to_string())
+        .collect();
+    let (code_str, reason, requested_help) = match denial.code {
+        PolicyDenialCode::PolicyInactive => (
+            "POLICY_INACTIVE".to_string(),
+            format!(
+                "PermissionResource policy for role '{}' on tenant '{}' is INACTIVE (required for '{}')",
+                denial.role, denial.tenant_id, denial.required_permission
+            ),
+            format!(
+                "reactivation of the '{}' role policy for '{}'",
+                denial.role, denial.required_permission
+            ),
+        ),
+        PolicyDenialCode::TenantMismatch => (
+            "TENANT_MISMATCH".to_string(),
+            format!(
+                "PermissionResource policy for role '{}' belongs to another tenant and does not cover tenant '{}' (required for '{}')",
+                denial.role, denial.tenant_id, denial.required_permission
+            ),
+            format!(
+                "tenant access for '{}' on '{}'",
+                denial.tenant_id, denial.required_permission
+            ),
+        ),
+        PolicyDenialCode::BranchNotAllowed => (
+            "BRANCH_NOT_ALLOWED".to_string(),
+            format!(
+                "Role '{}' is only allowed on branch IDs [{}], not branch {} (required for '{}' on tenant '{}')",
+                denial.role,
+                allowed_branch_strs.join(", "),
+                denial.branch_id.map(|b| b.to_string()).unwrap_or_else(|| "unknown".to_string()),
+                denial.required_permission,
+                denial.tenant_id
+            ),
+            format!(
+                "branch {} access for '{}'",
+                denial.branch_id.map(|b| b.to_string()).unwrap_or_else(|| "requested".to_string()),
+                denial.required_permission
+            ),
+        ),
+        PolicyDenialCode::SystemImmutableResource => (
+            "SYSTEM_IMMUTABLE_RESOURCE".to_string(),
+            format!(
+                "System resource '{}' forbids '{}' because audit/log records are immutable",
+                denial.resource, denial.action
+            ),
+            format!("read/export access instead of '{}'", denial.required_permission),
+        ),
+        PolicyDenialCode::ExplicitlyDenied => (
+            "PERMISSION_EXPLICITLY_DENIED".to_string(),
+            format!(
+                "Permission '{}' is explicitly listed under 'deny' for role '{}' on tenant '{}'",
+                denial.required_permission, denial.role, denial.tenant_id
+            ),
+            format!(
+                "removal of '{}' from role '{}''s deny rules",
+                denial.required_permission, denial.role
+            ),
+        ),
+        PolicyDenialCode::PermissionNotGranted => (
+            "PERMISSION_NOT_GRANTED".to_string(),
+            format!(
+                "Role '{}' is missing permission '{}' on tenant '{}'",
+                denial.role, denial.required_permission, denial.tenant_id
+            ),
+            format!("permission '{}' for role '{}'", denial.required_permission, denial.role),
+        ),
+    };
+    let guidance = support_guidance_for(&contact, &requested_help);
+    let msg = format!("Access denied: {}. {}", reason, guidance);
+    CachedDeniedPayload {
+        code: code_str,
+        message: msg,
+        missing_access: MissingAccessInfo {
+            access_type: if denial.code == PolicyDenialCode::BranchNotAllowed {
+                "branch_scope".to_string()
+            } else {
+                "permission".to_string()
+            },
+            required_permission: Some(denial.required_permission),
+            resource: Some(denial.resource),
+            action: Some(denial.action),
+            current_role: Some(denial.role),
+            required_roles: Vec::new(),
+            tenant_id: Some(tenant_id.to_string()),
+            requested_branch: denial.branch_id.map(|b| b.to_string()).or_else(|| branch.map(|b| b.to_string())),
+            allowed_branches: allowed_branch_strs,
+            endpoint: Some(format!("{} {}", req.method(), req.path())),
+            reason,
+        },
+        support_contact: contact,
+        support_guidance: guidance,
+    }
+}
+
+fn check_request_permission_from_derived_internal(
+    req: &HttpRequest,
+    cache_instance_id: u64,
+    derived: &narayani_storage::DerivedReadIndexes,
+    fallback_tenant: Option<&str>,
+    resource: &str,
+    action_name: &str,
+    branch: Option<i64>,
+    emit_audit: bool,
+) -> PermissionCheckOutcome {
+    let canon_res = resolve_catalog_resource_name(resource).unwrap_or_else(|| resource.trim());
+    let norm_act = normalize_action_token(action_name);
+
+    let tenant_id = resolve_request_tenant_id_from_req(Some(req))
+        .or_else(|| fallback_tenant.map(str::to_string))
+        .unwrap_or_else(|| "default".to_string());
+
+    let (has_claims, user_id, role_name, is_super_admin, assigned_branch_id) = {
+        let ext = req.extensions();
+        match ext.get::<crate::auth::Claims>() {
+            Some(c) => {
+                let rn = c.effective_role_name();
+                let sa = c.is_super_admin() || is_super_admin_role(&rn);
+                let ab = if sa {
+                    None
+                } else {
+                    resolve_caller_assigned_branch_id_from_derived(c, derived)
+                };
+                (true, c.user_id, rn, sa, ab)
+            }
+            None => (false, None, "Anonymous".to_string(), false, None),
+        }
+    };
+
+    let cache_key = if !neg_authz_cache_disabled() {
+        Some(AuthzResultCacheKey {
+            cache_instance_id,
+            perm_version: derived.effective_permissions.permission_version,
+            user_version: derived.version_epoch.user_version,
+            has_claims,
+            tenant_id: CompactString::from(&tenant_id),
+            role_name: CompactString::from(&role_name),
+            user_id,
+            assigned_branch_id: assigned_branch_id.as_deref().map(CompactString::from),
+            resource: CompactString::from(canon_res),
+            action: CompactString::from(&norm_act),
+            branch_id: branch,
+        })
+    } else {
+        None
+    };
+
+    if let Some(ref k) = cache_key {
+        if let Some(cached) = authz_cache_get(k) {
+            return match cached {
+                CachedAuthzOutcome::FallbackLegacy => PermissionCheckOutcome::FallbackLegacy,
+                CachedAuthzOutcome::Allowed {
+                    audit_required,
+                    super_admin,
+                } => PermissionCheckOutcome::Allowed {
+                    audit_required,
+                    tenant_id,
+                    role: role_name,
+                    super_admin,
+                },
+                CachedAuthzOutcome::Denied(info) => materialize_denied_from_cache(
+                    req,
+                    &tenant_id,
+                    &role_name,
+                    canon_res,
+                    &norm_act,
+                    branch,
+                    emit_audit,
+                    &info,
+                ),
+            };
+        }
+    }
+
+    if is_super_admin {
+        if is_system_immutable_blocked(canon_res, &norm_act) {
+            let info = Arc::new(build_super_admin_immutable_denial(
+                req,
+                &tenant_id,
+                &role_name,
+                canon_res,
+                &norm_act,
+                branch,
+            ));
+            if let Some(k) = cache_key {
+                authz_cache_insert(k, CachedAuthzOutcome::Denied(Arc::clone(&info)));
+            }
+            return materialize_denied_from_cache(
+                req,
+                &tenant_id,
+                &role_name,
+                canon_res,
+                &norm_act,
+                branch,
+                emit_audit,
+                &info,
+            );
+        }
+        if let Some(k) = cache_key {
+            authz_cache_insert(
+                k,
+                CachedAuthzOutcome::Allowed {
+                    audit_required: true,
+                    super_admin: true,
+                },
+            );
+        }
+        return PermissionCheckOutcome::Allowed {
+            audit_required: true,
+            tenant_id,
+            role: role_name,
+            super_admin: true,
+        };
+    }
+
+    let eff_idx = &derived.effective_permissions;
+    if !has_claims {
+        if eff_idx.has_v1_for_tenant(&tenant_id) {
+            let info = Arc::new(build_missing_claims_denial(
+                req,
+                &tenant_id,
+                canon_res,
+                &norm_act,
+                branch,
+            ));
+            if let Some(k) = cache_key {
+                authz_cache_insert(k, CachedAuthzOutcome::Denied(Arc::clone(&info)));
+            }
+            return materialize_denied_from_cache(
+                req,
+                &tenant_id,
+                "Anonymous",
+                canon_res,
+                &norm_act,
+                branch,
+                emit_audit,
+                &info,
+            );
+        } else {
+            if let Some(k) = cache_key {
+                authz_cache_insert(k, CachedAuthzOutcome::FallbackLegacy);
+            }
+            return PermissionCheckOutcome::FallbackLegacy;
+        }
+    }
+
+    if !eff_idx.has_v1_for_tenant(&tenant_id) {
+        if let Some(k) = cache_key {
+            authz_cache_insert(k, CachedAuthzOutcome::FallbackLegacy);
+        }
+        return PermissionCheckOutcome::FallbackLegacy;
+    }
+
+    let Some(eff_arc) = eff_idx.resolve_effective_policy(
+        &tenant_id,
+        user_id,
+        &role_name,
+        assigned_branch_id.as_deref(),
+    ) else {
+        let info = Arc::new(build_missing_policy_denial(
+            req,
+            &tenant_id,
+            &role_name,
+            canon_res,
+            &norm_act,
+            branch,
+        ));
+        if let Some(k) = cache_key {
+            authz_cache_insert(k, CachedAuthzOutcome::Denied(Arc::clone(&info)));
+        }
+        return materialize_denied_from_cache(
+            req,
+            &tenant_id,
+            &role_name,
+            canon_res,
+            &norm_act,
+            branch,
+            emit_audit,
+            &info,
+        );
+    };
+
+    if let Some(denial) =
+        evaluate_effective_policy_denial(&eff_arc, &tenant_id, canon_res, &norm_act, branch)
+    {
+        let info = Arc::new(build_policy_denial_payload(
+            req,
+            &tenant_id,
+            canon_res,
+            &norm_act,
+            branch,
+            denial,
+        ));
+        if let Some(k) = cache_key {
+            authz_cache_insert(k, CachedAuthzOutcome::Denied(Arc::clone(&info)));
+        }
+        return materialize_denied_from_cache(
+            req,
+            &tenant_id,
+            &role_name,
+            canon_res,
+            &norm_act,
+            branch,
+            emit_audit,
+            &info,
+        );
+    }
+
+    let audit_required = effective_requires_audit(&eff_arc, canon_res, &norm_act);
+    if let Some(k) = cache_key {
+        authz_cache_insert(
+            k,
+            CachedAuthzOutcome::Allowed {
+                audit_required,
+                super_admin: false,
+            },
+        );
+    }
+    PermissionCheckOutcome::Allowed {
+        audit_required,
+        tenant_id,
+        role: role_name,
+        super_admin: false,
+    }
+}
+
 /// Async effective resolver: also checks DB for `(tenant, role)` and `(tenant, userId)` when
 /// cache has not yet hydrated those entries.
 pub async fn resolve_effective_policy_for_request(
@@ -1009,7 +1655,16 @@ pub async fn resolve_effective_policy_for_request(
     let role_name = claims.effective_role_name();
 
     if claims.is_super_admin() || is_super_admin_role(&role_name) {
-        let assigned_branch_id = {
+        let assigned_branch_id = if !perm_snapshot_cache_disabled() {
+            let derived = {
+                let guard = match s_data.cache.try_read() {
+                    Ok(g) => g,
+                    Err(_) => s_data.cache.read().await,
+                };
+                guard.derived_snapshot()
+            };
+            resolve_caller_assigned_branch_id_from_derived(&claims, &derived)
+        } else {
             let cache = s_data.cache.read().await;
             resolve_caller_assigned_branch_id_from_cache(&claims, &cache)
         };
@@ -1021,6 +1676,40 @@ pub async fn resolve_effective_policy_for_request(
             None,
             None,
         ));
+    }
+
+    if !perm_snapshot_cache_disabled() {
+        let derived = {
+            let guard = match s_data.cache.try_read() {
+                Ok(g) => g,
+                Err(_) => s_data.cache.read().await,
+            };
+            guard.derived_snapshot()
+        };
+        let eff_idx = &derived.effective_permissions;
+        let assigned_branch_id = resolve_caller_assigned_branch_id_from_derived(&claims, &derived);
+        if eff_idx.has_v1_for_tenant(&tenant_id) {
+            return eff_idx
+                .resolve_effective_policy(
+                    &tenant_id,
+                    claims.user_id,
+                    &role_name,
+                    assigned_branch_id.as_deref(),
+                )
+                .map(|arc| (*arc).clone());
+        } else if eff_idx.permissions_hydrated {
+            if synthesize_safe_role_baseline(&tenant_id, &role_name).is_none() {
+                return None;
+            }
+            return Some(resolve_effective_policy(
+                &tenant_id,
+                claims.user_id,
+                &role_name,
+                assigned_branch_id.as_deref(),
+                None,
+                None,
+            ));
+        }
     }
 
     let (
@@ -1483,6 +2172,48 @@ pub async fn enforce_any_request_permission(
     actions: &[&str],
     branch: Option<i64>,
 ) -> PermissionCheckOutcome {
+    if !perm_snapshot_cache_disabled() {
+        let req_tenant_known = resolve_request_tenant_id_from_req(Some(req)).is_some();
+        let (instance_id, derived, fallback_tenant) = {
+            let guard = match s_data.cache.try_read() {
+                Ok(g) => g,
+                Err(_) => s_data.cache.read().await,
+            };
+            let ft = if !req_tenant_known {
+                resolve_tenant_from_cache(&guard)
+            } else {
+                None
+            };
+            (guard.instance_id(), guard.derived_snapshot(), ft)
+        };
+        for act in actions {
+            let outcome = check_request_permission_from_derived_internal(
+                req,
+                instance_id,
+                &derived,
+                fallback_tenant.as_deref(),
+                resource,
+                act,
+                branch,
+                false,
+            );
+            if !matches!(outcome, PermissionCheckOutcome::Denied { .. }) {
+                return outcome;
+            }
+        }
+        let primary = actions.first().copied().unwrap_or(action::READ);
+        return check_request_permission_from_derived_internal(
+            req,
+            instance_id,
+            &derived,
+            fallback_tenant.as_deref(),
+            resource,
+            primary,
+            branch,
+            true,
+        );
+    }
+
     let cache = s_data.cache.read().await;
     for act in actions {
         let outcome = check_request_permission_from_cache_internal(
@@ -1510,6 +2241,32 @@ pub async fn enforce_request_permission(
     action_name: &str,
     branch: Option<i64>,
 ) -> PermissionCheckOutcome {
+    if !perm_snapshot_cache_disabled() {
+        let req_tenant_known = resolve_request_tenant_id_from_req(Some(req)).is_some();
+        let (instance_id, derived, fallback_tenant) = {
+            let guard = match s_data.cache.try_read() {
+                Ok(g) => g,
+                Err(_) => s_data.cache.read().await,
+            };
+            let ft = if !req_tenant_known {
+                resolve_tenant_from_cache(&guard)
+            } else {
+                None
+            };
+            (guard.instance_id(), guard.derived_snapshot(), ft)
+        };
+        return check_request_permission_from_derived_internal(
+            req,
+            instance_id,
+            &derived,
+            fallback_tenant.as_deref(),
+            resource,
+            action_name,
+            branch,
+            true,
+        );
+    }
+
     let cache = s_data.cache.read().await;
     enforce_request_permission_from_cache(req, &cache, resource, action_name, branch)
 }
@@ -1684,7 +2441,10 @@ pub async fn get_my_role_permission(
     };
 
     let (perm_ver, user_ver) = {
-        let c = s_data.cache.read().await;
+        let c = match s_data.cache.try_read() {
+            Ok(g) => g,
+            Err(_) => s_data.cache.read().await,
+        };
         (
             c.resource_version(ResourceName::PermissionResource),
             c.user_version(),
@@ -1698,6 +2458,7 @@ pub async fn get_my_role_permission(
         perm_ver,
         user_ver
     );
+    let _ = &caller.sub;
     crate::http_cache::json_value_response_with_etag(&req, &etag_key, &payload)
 }
 
@@ -4546,5 +5307,61 @@ mod tests {
         )
         .await;
         assert_eq!(bills_after_reset.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[actix_web::test]
+    async fn test_resolve_effective_policy_for_request_hydrated_without_v1_synthesizes_baseline() {
+        let (s_data, _) = crate::access::test_helpers::create_mock_server_data_with_state(
+            crate::access::test_helpers::MockDbState::default(),
+        )
+        .await;
+        hydrate_role_policies(&s_data).await;
+
+        {
+            let derived = s_data.cache.read().await.derived_snapshot();
+            assert!(derived.effective_permissions.permissions_hydrated);
+            assert!(!derived
+                .effective_permissions
+                .has_v1_for_tenant("unseeded-tenant"));
+        }
+
+        let admin_req = actix_web::test::TestRequest::default().to_http_request();
+        admin_req.extensions_mut().insert(crate::auth::Claims {
+            sub: "admin@unseeded.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::Admin,
+            user_id: Some(77),
+            jti: None,
+            role_name: Some("Admin".to_string()),
+            tenant_id: Some("unseeded-tenant".to_string()),
+            sangh_branch: Some("unseeded-tenant".to_string()),
+            allowed_routes: None,
+            branch_id: None,
+        });
+
+        let eff = resolve_effective_policy_for_request(&admin_req, &s_data)
+            .await
+            .expect("hydrated tenant without explicit v1 rows must still synthesize baseline");
+        assert_eq!(eff.tenant_id, "unseeded-tenant");
+        assert_eq!(eff.role, "Admin");
+
+        let unknown_role_req = actix_web::test::TestRequest::default().to_http_request();
+        unknown_role_req.extensions_mut().insert(crate::auth::Claims {
+            sub: "ghost@unseeded.com".to_string(),
+            exp: 9999999999,
+            iat: 1000000000,
+            role: crate::roles::Roles::User,
+            user_id: Some(78),
+            jti: None,
+            role_name: Some("CustomNonExistentRole".to_string()),
+            tenant_id: Some("unseeded-tenant".to_string()),
+            sangh_branch: Some("unseeded-tenant".to_string()),
+            allowed_routes: None,
+            branch_id: None,
+        });
+        assert!(resolve_effective_policy_for_request(&unknown_role_req, &s_data)
+            .await
+            .is_none());
     }
 }

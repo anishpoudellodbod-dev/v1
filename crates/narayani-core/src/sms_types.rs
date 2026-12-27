@@ -1,5 +1,5 @@
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashSet;
 
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +115,7 @@ pub struct SettingSmsTemplate {
 /// Extracts unique `{placeholder}` variable names in appearance order from an SMS template body.
 pub fn extract_template_placeholders(content: &str) -> Vec<String> {
     let mut placeholders = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut rest = content;
 
     while let Some(open_idx) = rest.find('{') {

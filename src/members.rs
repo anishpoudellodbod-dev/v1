@@ -1,13 +1,27 @@
-use crate::dashboard_statistics::{get_cached_db_vehicles, DashboardQuery};
+use crate::dashboard_statistics::{
+    current_date, get_cached_db_vehicles, DashboardQuery, DashboardQueryKey,
+};
+use crate::http_cache::{
+    bytes_response_with_cache_control_req, format_etag_stack, hash_etag_parts,
+    if_none_match_matches, query_fingerprint_hash, tenant_ctx_hash, with_scratch_buf,
+    CachedHttpBytes, ShardedBytesCache, SingleFlight,
+};
 use crate::resource::ResourceName;
 use crate::views::MemberRowDto;
 use crate::ServerData;
-use actix_web::{web, HttpRequest, HttpResponse};
+use actix_web::{
+    web::{self, Bytes},
+    HttpRequest, HttpResponse,
+};
 pub use narayani_analytics::members::*;
+use narayani_core::TenantContext;
 use narayani_date::{Date, FiscalYearDateRange};
+use parking_lot::RwLock as ParkingRwLock;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock};
+use smallvec::SmallVec;
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardMemberRows {
@@ -32,40 +46,96 @@ enum MemberBucketKind {
     Inactive,
 }
 
-async fn load_enrichment_context(
-    query: &DashboardQuery,
+const MEMBERS_RESOURCES: &[ResourceName] = &[
+    ResourceName::SettingResource,
+    ResourceName::BillingRuleResource,
+    ResourceName::BillResource,
+    ResourceName::VehicleResource,
+    ResourceName::MemberResource,
+    ResourceName::VehicleHistoryResource,
+    ResourceName::VehicleCategoryResource,
+    ResourceName::BranchResource,
+];
+
+#[inline]
+fn worker_local_cache_disabled() -> bool {
+    std::env::var_os("DISABLE_WORKER_LOCAL_CACHE").is_some_and(|v| v == "1")
+}
+
+async fn ensure_members_ready_and_snapshot(
     req: &HttpRequest,
     s_data: &Arc<ServerData>,
-) -> crate::views::MemberEnrichmentContext {
-    crate::views::ensure_cache_buckets_loaded(
-        s_data,
-        &[
-            ResourceName::SettingResource,
-            ResourceName::BillingRuleResource,
-            ResourceName::BillResource,
-            ResourceName::VehicleResource,
-            ResourceName::MemberResource,
-            ResourceName::VehicleHistoryResource,
-            ResourceName::VehicleCategoryResource,
-            ResourceName::BranchResource,
-        ],
-    )
-    .await;
-    crate::views::ensure_reports_fresh_if_needed(s_data).await;
-    let db_vehicles = get_cached_db_vehicles(s_data).await;
-    let tenant_ctx = {
+    requested_sangh: Option<&str>,
+) -> (u64, Arc<narayani_storage::DerivedReadIndexes>, u64, TenantContext) {
+    let (
+        buckets_missing,
+        reports_dirty,
+        backfill_needed,
+        instance_id,
+        derived,
+        assign_ver,
+        tenant_ctx,
+    ) = {
         let cache = s_data.cache.read().await;
-        crate::actions::resolve_request_tenant_context_from_cache(
+        let buckets_missing = MEMBERS_RESOURCES.iter().any(|&res| {
+            let empty_in_cache = cache.read_all(res).map(|v| v.is_empty()).unwrap_or(true);
+            !cache.is_fully_loaded(res) && empty_in_cache
+        });
+        let reports_dirty = cache.is_reports_dirty();
+        let backfill_needed = !crate::views::is_member_number_backfill_up_to_date(&cache);
+        let instance_id = cache.instance_id();
+        let derived = cache.derived_snapshot();
+        let assign_ver = cache.member_number_assignments_version();
+        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
             req,
             &cache,
-            query.requested_sangh_branch(),
+            requested_sangh,
+        );
+        (
+            buckets_missing,
+            reports_dirty,
+            backfill_needed,
+            instance_id,
+            derived,
+            assign_ver,
+            tenant_ctx,
         )
     };
+
+    if !buckets_missing && !reports_dirty && !backfill_needed {
+        return (instance_id, derived, assign_ver, tenant_ctx);
+    }
+
+    if buckets_missing {
+        crate::views::ensure_cache_buckets_loaded(s_data, MEMBERS_RESOURCES).await;
+    }
+    if buckets_missing || reports_dirty {
+        crate::views::ensure_reports_fresh_if_needed(s_data).await;
+    }
+    if buckets_missing || reports_dirty || backfill_needed {
+        crate::views::ensure_all_billed_member_numbers_assigned(s_data).await;
+    }
+
+    let cache = s_data.cache.read().await;
+    let instance_id = cache.instance_id();
+    let derived = cache.derived_snapshot();
+    let assign_ver = cache.member_number_assignments_version();
+    let tenant_ctx =
+        crate::actions::resolve_request_tenant_context_from_cache(req, &cache, requested_sangh);
+    (instance_id, derived, assign_ver, tenant_ctx)
+}
+
+async fn load_enrichment_context_fast(
+    query: &DashboardQuery,
+    s_data: &Arc<ServerData>,
+    tenant_ctx: &TenantContext,
+) -> crate::views::MemberEnrichmentContext {
+    let db_vehicles = get_cached_db_vehicles(s_data).await;
     crate::views::prepare_member_enrichment_context(
         s_data,
         query,
         &db_vehicles,
-        &tenant_ctx,
+        tenant_ctx,
         None,
     )
     .await
@@ -92,91 +162,118 @@ fn member_source_key(res: &crate::resource::DatabaseResource) -> (i32, String, S
     (id, vid, vnum)
 }
 
-type DashboardMemberRowsCacheKey = (u64, String, String, (i32, i32, i32), usize, String, usize);
+type DashboardMemberRowsCacheKey = (
+    u64,
+    TenantContext,
+    DashboardQueryKey,
+    (i32, i32, i32),
+    usize,
+    u64,
+    u64,
+);
 static DASHBOARD_MEMBER_ROWS_CACHE: OnceLock<
-    RwLock<HashMap<DashboardMemberRowsCacheKey, Arc<DashboardMemberRows>>>,
+    ParkingRwLock<FxHashMap<DashboardMemberRowsCacheKey, Arc<DashboardMemberRows>>>,
 > = OnceLock::new();
 
-async fn dashboard_member_rows_cache_key(
+#[inline]
+fn member_rows_cache_key(
+    instance_id: u64,
+    derived: &narayani_storage::DerivedReadIndexes,
+    assign_ver: u64,
+    tenant_ctx: &TenantContext,
     query: &DashboardQuery,
-    req: &HttpRequest,
-    s_data: &Arc<ServerData>,
+    today: narayani_date::Date,
     db_vehicles_len: usize,
 ) -> DashboardMemberRowsCacheKey {
-    let cache = s_data.cache.read().await;
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-        req,
-        &cache,
-        query.requested_sangh_branch(),
-    );
-    let ver_fp = cache.resources_version_fingerprint(&[
-        ResourceName::SettingResource,
-        ResourceName::BillingRuleResource,
-        ResourceName::BillResource,
-        ResourceName::VehicleResource,
-        ResourceName::MemberResource,
-        ResourceName::VehicleHistoryResource,
-        ResourceName::VehicleCategoryResource,
-        ResourceName::BranchResource,
-    ]);
-    let today = crate::dashboard_statistics::current_date();
+    let ver_hash = derived.resources_version_hash(MEMBERS_RESOURCES);
     (
-        cache.instance_id(),
-        format!("{tenant_ctx:?}"),
-        format!("{query:?}"),
+        instance_id,
+        tenant_ctx.clone(),
+        DashboardQueryKey::from_query(query),
         (today.date.year, today.date.month, today.date.day),
         db_vehicles_len,
-        ver_fp,
-        cache.member_number_assignments.len(),
+        ver_hash,
+        assign_ver,
     )
 }
 
-async fn load_members_for_query(
-    query: &DashboardQuery,
-    req: &HttpRequest,
-    s_data: &Arc<ServerData>,
-) -> Arc<DashboardMemberRows> {
-    crate::views::ensure_cache_buckets_loaded(
-        s_data,
-        &[
-            ResourceName::SettingResource,
-            ResourceName::BillingRuleResource,
-            ResourceName::BillResource,
-            ResourceName::VehicleResource,
-            ResourceName::MemberResource,
-            ResourceName::VehicleHistoryResource,
-            ResourceName::VehicleCategoryResource,
-            ResourceName::BranchResource,
-        ],
-    )
-    .await;
-    crate::views::ensure_reports_fresh_if_needed(s_data).await;
-    crate::views::ensure_all_billed_member_numbers_assigned(s_data).await;
-
-    let db_vehicles = get_cached_db_vehicles(s_data).await;
-    let key = dashboard_member_rows_cache_key(query, req, s_data, db_vehicles.len()).await;
-    let lock = DASHBOARD_MEMBER_ROWS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(guard) = lock.read() {
-        if let Some(hit) = guard.get(&key) {
-            return Arc::clone(hit);
+fn try_get_cached_member_rows(key: &DashboardMemberRowsCacheKey) -> Option<Arc<DashboardMemberRows>> {
+    if !worker_local_cache_disabled() {
+        thread_local! {
+            static WORKER_LOCAL_MEMBER_ROWS: RefCell<Option<(DashboardMemberRowsCacheKey, Arc<DashboardMemberRows>)>> = const { RefCell::new(None) };
         }
+        let local_hit = WORKER_LOCAL_MEMBER_ROWS.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| Arc::clone(v))
+        });
+        if let Some(hit) = local_hit {
+            return Some(hit);
+        }
+        let lock = DASHBOARD_MEMBER_ROWS_CACHE
+            .get_or_init(|| ParkingRwLock::new(FxHashMap::default()));
+        if let Some(hit) = lock.read().get(key).cloned() {
+            WORKER_LOCAL_MEMBER_ROWS.with(|cell| {
+                *cell.borrow_mut() = Some((key.clone(), Arc::clone(&hit)));
+            });
+            return Some(hit);
+        }
+        return None;
+    }
+    let lock =
+        DASHBOARD_MEMBER_ROWS_CACHE.get_or_init(|| ParkingRwLock::new(FxHashMap::default()));
+    lock.read().get(key).cloned()
+}
+
+async fn load_members_for_query_prepared(
+    query: &DashboardQuery,
+    s_data: &Arc<ServerData>,
+    instance_id: u64,
+    derived: &narayani_storage::DerivedReadIndexes,
+    assign_ver: u64,
+    tenant_ctx: &TenantContext,
+) -> Arc<DashboardMemberRows> {
+    let db_vehicles = get_cached_db_vehicles(s_data).await;
+    let today = current_date();
+    let key = member_rows_cache_key(
+        instance_id,
+        derived,
+        assign_ver,
+        tenant_ctx,
+        query,
+        today,
+        db_vehicles.len(),
+    );
+    if let Some(hit) = try_get_cached_member_rows(&key) {
+        return hit;
     }
 
-    let ctx = load_enrichment_context(query, req, s_data).await;
+    let ctx = crate::views::prepare_member_enrichment_context(
+        s_data,
+        query,
+        &db_vehicles,
+        tenant_ctx,
+        None,
+    )
+    .await;
     let mut combined_sources: Vec<crate::resource::DatabaseResource> =
         Vec::with_capacity(ctx.total_users.len() + ctx.scoped_displaced.len());
-    let mut key_to_idx: std::collections::HashMap<(i32, String, String), usize> =
-        std::collections::HashMap::with_capacity(ctx.total_users.len() + ctx.scoped_displaced.len());
+    let mut key_to_idx: FxHashMap<(i32, String, String), usize> =
+        FxHashMap::with_capacity_and_hasher(
+            ctx.total_users.len() + ctx.scoped_displaced.len(),
+            Default::default(),
+        );
 
     for src in &ctx.total_users {
-        let key = member_source_key(src);
+        let skey = member_source_key(src);
         let idx = combined_sources.len();
-        key_to_idx.entry(key).or_insert(idx);
+        key_to_idx.entry(skey).or_insert(idx);
         combined_sources.push(src.clone());
     }
     for src in &ctx.scoped_displaced {
-        let key = member_source_key(src);
-        if let std::collections::hash_map::Entry::Vacant(e) = key_to_idx.entry(key) {
+        let skey = member_source_key(src);
+        if let std::collections::hash_map::Entry::Vacant(e) = key_to_idx.entry(skey) {
             let idx = combined_sources.len();
             e.insert(idx);
             combined_sources.push(src.clone());
@@ -222,7 +319,10 @@ async fn load_members_for_query(
         total_inactive_users,
         date: ctx.buckets.date.clone(),
     });
-    if let Ok(mut guard) = lock.write() {
+    let lock =
+        DASHBOARD_MEMBER_ROWS_CACHE.get_or_init(|| ParkingRwLock::new(FxHashMap::default()));
+    {
+        let mut guard = lock.write();
         if guard.len() >= 32 {
             guard.clear();
         }
@@ -232,8 +332,8 @@ async fn load_members_for_query(
 }
 
 fn normalize_path_fy(path: web::Path<String>) -> Option<String> {
-    let trimmed = path.into_inner();
-    let trimmed = trimmed.trim().trim_matches('/').trim();
+    let raw = path.into_inner();
+    let trimmed = raw.trim().trim_matches('/').trim();
     if trimmed.is_empty() {
         None
     } else {
@@ -249,57 +349,77 @@ struct MemberPaginationQuery {
     pub page_size: Option<usize>,
 }
 
-static MEMBERS_BYTES_CACHE: std::sync::OnceLock<
-    crate::http_cache::ShardedBytesCache<(u64, &'static str, String)>,
-> = std::sync::OnceLock::new();
+// 512 MB total -> 16 MB per shard (fixes silent drop of > 2 MB /api/v1/members payloads!)
+static MEMBERS_BYTES_CACHE: OnceLock<ShardedBytesCache<(u64, &'static str, u64)>> =
+    OnceLock::new();
+static MEMBERS_SF: OnceLock<
+    SingleFlight<(u64, &'static str, u64), (CachedHttpBytes, Option<Bytes>)>,
+> = OnceLock::new();
 
 #[inline]
-fn members_bytes_cache(
-) -> &'static crate::http_cache::ShardedBytesCache<(u64, &'static str, String)> {
-    MEMBERS_BYTES_CACHE.get_or_init(|| {
-        crate::http_cache::ShardedBytesCache::new(512, 64 * 1024 * 1024)
-    })
+fn members_bytes_cache() -> &'static ShardedBytesCache<(u64, &'static str, u64)> {
+    MEMBERS_BYTES_CACHE.get_or_init(|| ShardedBytesCache::new(512, 512 * 1024 * 1024))
 }
 
-async fn compute_members_etag(
+#[inline]
+fn members_sf() -> &'static SingleFlight<(u64, &'static str, u64), (CachedHttpBytes, Option<Bytes>)> {
+    MEMBERS_SF.get_or_init(SingleFlight::new)
+}
+
+#[inline]
+fn compute_members_etag_and_canon(
+    derived: &narayani_storage::DerivedReadIndexes,
+    assign_ver: u64,
+    tenant_ctx: &TenantContext,
     req: &HttpRequest,
-    s_data: &Arc<ServerData>,
-    tag_prefix: &str,
-    requested_sangh: Option<&str>,
-) -> (u64, String) {
-    let cache = s_data.cache.read().await;
-    let instance_id = cache.instance_id();
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(
-        req,
-        &cache,
-        requested_sangh,
-    );
-    let ver_fp = cache.resources_version_fingerprint(&[
-        ResourceName::SettingResource,
-        ResourceName::BillingRuleResource,
-        ResourceName::BillResource,
-        ResourceName::VehicleResource,
-        ResourceName::MemberResource,
-        ResourceName::VehicleHistoryResource,
-        ResourceName::VehicleCategoryResource,
-        ResourceName::BranchResource,
-    ]);
-    let today = crate::dashboard_statistics::current_date();
-    let today_str = format!(
-        "{}-{}-{}",
-        today.date.year, today.date.month, today.date.day
-    );
-    let assign_fp = cache.member_number_assignments.len().to_string();
-    let qfp = crate::http_cache::query_fingerprint(req);
-    let etag = crate::http_cache::make_etag(&[
+    requested_fy: &str,
+    tag_prefix: &[u8],
+) -> (u64, [u8; 20], SmallVec<[u8; 256]>) {
+    let ver_hash = derived.resources_version_hash(MEMBERS_RESOURCES);
+    let today = current_date();
+    let t_hash = tenant_ctx_hash(tenant_ctx);
+    let q_hash = query_fingerprint_hash(req);
+
+    let ver_b = ver_hash.to_le_bytes();
+    let assign_b = assign_ver.to_le_bytes();
+    let y_b = (today.date.year as i32).to_le_bytes();
+    let m_b = today.date.month.to_le_bytes();
+    let d_b = today.date.day.to_le_bytes();
+    let t_b = t_hash.to_le_bytes();
+    let q_b = q_hash.to_le_bytes();
+
+    let etag_hash = hash_etag_parts(&[
         tag_prefix,
-        &ver_fp,
-        &assign_fp,
-        &today_str,
-        &format!("{tenant_ctx:?}"),
-        &qfp,
+        &ver_b,
+        &assign_b,
+        &y_b,
+        &m_b,
+        &d_b,
+        &t_b,
+        &q_b,
+        requested_fy.as_bytes(),
     ]);
-    (instance_id, etag)
+    let mut stack = [0u8; 20];
+    let _ = format_etag_stack(etag_hash, &mut stack);
+
+    let mut canon = SmallVec::<[u8; 256]>::new();
+    canon.extend_from_slice(tag_prefix);
+    canon.push(b'|');
+    canon.extend_from_slice(&ver_b);
+    canon.extend_from_slice(&assign_b);
+    canon.extend_from_slice(&y_b);
+    canon.extend_from_slice(&m_b);
+    canon.extend_from_slice(&d_b);
+    canon.push(if tenant_ctx.is_unrestricted_all_branches() { 1 } else { 0 });
+    canon.extend_from_slice(tenant_ctx.rls_is_super_admin_flag().as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(tenant_ctx.rls_sangh_branch_setting().as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(req.query_string().as_bytes());
+    canon.push(b'|');
+    canon.extend_from_slice(requested_fy.as_bytes());
+
+    (etag_hash, stack, canon)
 }
 
 async fn respond_member_list(
@@ -308,37 +428,28 @@ async fn respond_member_list(
     s_data: &Arc<ServerData>,
     kind: MemberBucketKind,
 ) -> HttpResponse {
-    crate::views::ensure_cache_buckets_loaded(
-        s_data,
-        &[
-            ResourceName::SettingResource,
-            ResourceName::BillingRuleResource,
-            ResourceName::BillResource,
-            ResourceName::VehicleResource,
-            ResourceName::MemberResource,
-            ResourceName::VehicleHistoryResource,
-            ResourceName::VehicleCategoryResource,
-            ResourceName::BranchResource,
-        ],
-    )
-    .await;
-    crate::views::ensure_reports_fresh_if_needed(s_data).await;
-    crate::views::ensure_all_billed_member_numbers_assigned(s_data).await;
+    let (instance_id, derived, assign_ver, tenant_ctx) =
+        ensure_members_ready_and_snapshot(req, s_data, query.requested_sangh_branch()).await;
 
-    let (instance_id, etag) = compute_members_etag(
+    let (etag_hash, etag_stack, canon) = compute_members_etag_and_canon(
+        &derived,
+        assign_ver,
+        &tenant_ctx,
         req,
-        s_data,
-        "members/bucket/v2",
-        query.requested_sangh_branch(),
-    )
-    .await;
-    if crate::http_cache::if_none_match_matches(req, &etag) {
-        return crate::http_cache::json_response_with_etag(
+        query.requested_fiscal_year().unwrap_or(""),
+        b"members/bucket/v3",
+    );
+    let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
+    if if_none_match_matches(req, etag_str) {
+        return bytes_response_with_cache_control_req(
             req,
-            &etag,
-            &serde_json::Value::Null,
+            etag_str,
+            "private, no-cache",
+            Bytes::new(),
+            None,
         );
     }
+
     let route_tag = match kind {
         MemberBucketKind::Total => "members/total",
         MemberBucketKind::Active => "members/active",
@@ -346,57 +457,136 @@ async fn respond_member_list(
         MemberBucketKind::Displaced => "members/displaced",
         MemberBucketKind::Inactive => "members/inactive",
     };
-    if let Some(hit) = members_bytes_cache().get(&(instance_id, route_tag, etag.clone())) {
-        if let Some(bytes) = hit.bytes {
-            return crate::http_cache::bytes_response_with_etag(req, &etag, bytes);
-        }
+    let cache_key = (instance_id, route_tag, etag_hash);
+    if let Some((hit, gz)) = members_bytes_cache().get_verified(&cache_key, &canon) {
+        return bytes_response_with_cache_control_req(
+            req,
+            &hit.etag,
+            "private, no-cache",
+            hit.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        );
     }
 
     let page_q = web::Query::<MemberPaginationQuery>::from_query(req.query_string())
         .map(|q| q.into_inner())
         .unwrap_or_default();
-    if page_q.page.is_some() || page_q.page_size.is_some() {
-        let ctx = load_enrichment_context(query, req, s_data).await;
-        let sources = match kind {
-            MemberBucketKind::Total => &ctx.total_users,
-            MemberBucketKind::Active => &ctx.total_active_users,
-            MemberBucketKind::New => &ctx.new_users,
-            MemberBucketKind::Displaced => &ctx.scoped_displaced,
-            MemberBucketKind::Inactive => &ctx.inactive_year,
-        };
-        let total = sources.len();
-        let page = page_q.page.unwrap_or(1).max(1);
-        let page_size = page_q.page_size.unwrap_or(50).clamp(1, 500);
-        let offset = (page - 1).saturating_mul(page_size).min(total);
-        let end = offset.saturating_add(page_size).min(total);
-        let slice = &sources[offset..end];
-        let rows = crate::views::materialize_member_rows(s_data, &ctx, slice, false).await;
-        let cached = members_bytes_cache().insert_json(
-            (instance_id, route_tag, etag.clone()),
-            etag.clone(),
-            &rows,
-        );
-        return crate::http_cache::bytes_response_with_etag(
-            req,
-            &etag,
-            cached.bytes.unwrap_or_default(),
-        );
-    }
+    let etag_owned = etag_str.to_owned();
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let query_owned = query.clone();
+    let s_data_c = Arc::clone(s_data);
+    let derived_c = Arc::clone(&derived);
+    let tenant_c = tenant_ctx.clone();
 
-    let members = load_members_for_query(query, req, s_data).await;
-    let rows = match kind {
-        MemberBucketKind::Total => &members.total_users,
-        MemberBucketKind::Active => &members.total_active_users,
-        MemberBucketKind::New => &members.new_users,
-        MemberBucketKind::Displaced => &members.displaced_users,
-        MemberBucketKind::Inactive => &members.inactive_year,
-    };
-    let cached = members_bytes_cache().insert_json(
-        (instance_id, route_tag, etag.clone()),
-        etag.clone(),
-        rows,
-    );
-    crate::http_cache::bytes_response_with_etag(req, &etag, cached.bytes.unwrap_or_default())
+    let (entry, gz) = members_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) = members_bytes_cache().get_verified(&cache_key, &canon_bytes) {
+                return (hit, gz);
+            }
+            if page_q.page.is_some() || page_q.page_size.is_some() {
+                let page = page_q.page.unwrap_or(1).max(1);
+                let page_size = page_q.page_size.unwrap_or(50).clamp(1, 500);
+                // Fast check if full materialized rows are already cached in DASHBOARD_MEMBER_ROWS_CACHE
+                if let Some(db_vehicles) =
+                    crate::dashboard_statistics::try_get_cached_db_vehicles(&s_data_c)
+                {
+                    let rkey = member_rows_cache_key(
+                        instance_id,
+                        &derived_c,
+                        assign_ver,
+                        &tenant_c,
+                        &query_owned,
+                        current_date(),
+                        db_vehicles.len(),
+                    );
+                    if let Some(members) = try_get_cached_member_rows(&rkey) {
+                        let all_rows = match kind {
+                            MemberBucketKind::Total => &members.total_users,
+                            MemberBucketKind::Active => &members.total_active_users,
+                            MemberBucketKind::New => &members.new_users,
+                            MemberBucketKind::Displaced => &members.displaced_users,
+                            MemberBucketKind::Inactive => &members.inactive_year,
+                        };
+                        let total = all_rows.len();
+                        let offset = (page - 1).saturating_mul(page_size).min(total);
+                        let end = offset.saturating_add(page_size).min(total);
+                        let bytes = with_scratch_buf(|buf| {
+                            let _ = serde_json::to_writer(&mut *buf, &all_rows[offset..end]);
+                            Bytes::copy_from_slice(buf)
+                        });
+                        return members_bytes_cache().insert_bytes_verified(
+                            cache_key,
+                            canon_bytes,
+                            etag_owned,
+                            bytes,
+                            end - offset,
+                        );
+                    }
+                }
+                let ctx = load_enrichment_context_fast(&query_owned, &s_data_c, &tenant_c).await;
+                let sources = match kind {
+                    MemberBucketKind::Total => &ctx.total_users,
+                    MemberBucketKind::Active => &ctx.total_active_users,
+                    MemberBucketKind::New => &ctx.new_users,
+                    MemberBucketKind::Displaced => &ctx.scoped_displaced,
+                    MemberBucketKind::Inactive => &ctx.inactive_year,
+                };
+                let total = sources.len();
+                let offset = (page - 1).saturating_mul(page_size).min(total);
+                let end = offset.saturating_add(page_size).min(total);
+                let slice = &sources[offset..end];
+                let rows =
+                    crate::views::materialize_member_rows(&s_data_c, &ctx, slice, false).await;
+                let bytes = with_scratch_buf(|buf| {
+                    let _ = serde_json::to_writer(&mut *buf, &rows);
+                    Bytes::copy_from_slice(buf)
+                });
+                return members_bytes_cache().insert_bytes_verified(
+                    cache_key,
+                    canon_bytes,
+                    etag_owned,
+                    bytes,
+                    rows.len(),
+                );
+            }
+
+            let members = load_members_for_query_prepared(
+                &query_owned,
+                &s_data_c,
+                instance_id,
+                &derived_c,
+                assign_ver,
+                &tenant_c,
+            )
+            .await;
+            let rows = match kind {
+                MemberBucketKind::Total => &members.total_users,
+                MemberBucketKind::Active => &members.total_active_users,
+                MemberBucketKind::New => &members.new_users,
+                MemberBucketKind::Displaced => &members.displaced_users,
+                MemberBucketKind::Inactive => &members.inactive_year,
+            };
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, rows);
+                Bytes::copy_from_slice(buf)
+            });
+            members_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                rows.len(),
+            )
+        })
+        .await;
+
+    bytes_response_with_cache_control_req(
+        req,
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
+    )
 }
 
 async fn respond_members_all(
@@ -404,50 +594,76 @@ async fn respond_members_all(
     req: HttpRequest,
     s_data: Arc<ServerData>,
 ) -> HttpResponse {
-    crate::views::ensure_cache_buckets_loaded(
-        &s_data,
-        &[
-            ResourceName::SettingResource,
-            ResourceName::BillingRuleResource,
-            ResourceName::BillResource,
-            ResourceName::VehicleResource,
-            ResourceName::MemberResource,
-            ResourceName::VehicleHistoryResource,
-            ResourceName::VehicleCategoryResource,
-            ResourceName::BranchResource,
-        ],
-    )
-    .await;
-    crate::views::ensure_reports_fresh_if_needed(&s_data).await;
-    crate::views::ensure_all_billed_member_numbers_assigned(&s_data).await;
+    let (instance_id, derived, assign_ver, tenant_ctx) =
+        ensure_members_ready_and_snapshot(&req, &s_data, query.requested_sangh_branch()).await;
 
-    let (instance_id, etag) = compute_members_etag(
+    let (etag_hash, etag_stack, canon) = compute_members_etag_and_canon(
+        &derived,
+        assign_ver,
+        &tenant_ctx,
         &req,
-        &s_data,
-        "members/all/v2",
-        query.requested_sangh_branch(),
-    )
-    .await;
-    if crate::http_cache::if_none_match_matches(&req, &etag) {
-        return crate::http_cache::json_response_with_etag(
+        query.requested_fiscal_year().unwrap_or(""),
+        b"members/all/v3",
+    );
+    let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
+    if if_none_match_matches(&req, etag_str) {
+        return bytes_response_with_cache_control_req(
             &req,
-            &etag,
-            &serde_json::Value::Null,
+            etag_str,
+            "private, no-cache",
+            Bytes::new(),
+            None,
         );
     }
-    if let Some(hit) = members_bytes_cache().get(&(instance_id, "members/all", etag.clone())) {
-        if let Some(bytes) = hit.bytes {
-            return crate::http_cache::bytes_response_with_etag(&req, &etag, bytes);
-        }
+
+    let cache_key = (instance_id, "members/all", etag_hash);
+    if let Some((hit, gz)) = members_bytes_cache().get_verified(&cache_key, &canon) {
+        return bytes_response_with_cache_control_req(
+            &req,
+            &hit.etag,
+            "private, no-cache",
+            hit.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        );
     }
 
-    let members = load_members_for_query(&query, &req, &s_data).await;
-    let cached = members_bytes_cache().insert_json(
-        (instance_id, "members/all", etag.clone()),
-        etag.clone(),
-        &*members,
-    );
-    crate::http_cache::bytes_response_with_etag(&req, &etag, cached.bytes.unwrap_or_default())
+    let etag_owned = etag_str.to_owned();
+    let canon_bytes = Bytes::copy_from_slice(&canon);
+    let (entry, gz) = members_sf()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) = members_bytes_cache().get_verified(&cache_key, &canon_bytes) {
+                return (hit, gz);
+            }
+            let members = load_members_for_query_prepared(
+                &query,
+                &s_data,
+                instance_id,
+                &derived,
+                assign_ver,
+                &tenant_ctx,
+            )
+            .await;
+            let bytes = with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &*members);
+                Bytes::copy_from_slice(buf)
+            });
+            members_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canon_bytes,
+                etag_owned,
+                bytes,
+                members.total_users.len(),
+            )
+        })
+        .await;
+
+    bytes_response_with_cache_control_req(
+        &req,
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
+    )
 }
 
 pub async fn get_members(

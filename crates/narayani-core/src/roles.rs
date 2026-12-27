@@ -1,10 +1,89 @@
 use serde::{Deserialize, Serialize};
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Roles {
     User,
     Admin,
     Operator,
     SuperAdmin,
+}
+
+/// Compact `Copy` bitmask for fast middleware role matching without `Vec<Roles>` allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct RoleMask(u8);
+
+impl RoleMask {
+    pub const EMPTY: Self = Self(0);
+    pub const USER: Self = Self(1 << 0);
+    pub const ADMIN: Self = Self(1 << 1);
+    pub const OPERATOR: Self = Self(1 << 2);
+    pub const SUPER_ADMIN: Self = Self(1 << 3);
+    pub const ADMIN_OR_ABOVE: Self = Self(Self::ADMIN.0 | Self::SUPER_ADMIN.0);
+    pub const ALL: Self = Self(0b1111);
+
+    #[inline]
+    pub const fn from_role(role: &Roles) -> Self {
+        match role {
+            Roles::User => Self::USER,
+            Roles::Admin => Self::ADMIN,
+            Roles::Operator => Self::OPERATOR,
+            Roles::SuperAdmin => Self::SUPER_ADMIN,
+        }
+    }
+
+    #[inline]
+    pub fn from_role_name(name: &str) -> Self {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("User") {
+            Self::USER
+        } else if trimmed.eq_ignore_ascii_case("Admin") {
+            Self::ADMIN
+        } else if trimmed.eq_ignore_ascii_case("Operator") {
+            Self::OPERATOR
+        } else if trimmed.eq_ignore_ascii_case("SuperAdmin") {
+            Self::SUPER_ADMIN
+        } else {
+            Self::EMPTY
+        }
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+impl std::ops::BitOr for RoleMask {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn panic_unknown_role(s: &str) -> ! {
+    panic!("Unknown role: {}", s)
 }
 
 impl From<std::string::String> for Roles {
@@ -14,24 +93,34 @@ impl From<std::string::String> for Roles {
             "Admin" => Roles::Admin,
             "Operator" => Roles::Operator,
             "SuperAdmin" => Roles::SuperAdmin,
-            _ => panic!("Unknown role: {}", s),
+            _ => panic_unknown_role(&s),
         }
     }
 }
 
 impl From<Roles> for std::string::String {
     fn from(role: Roles) -> Self {
-        match role {
-            Roles::User => "User".to_string(),
-            Roles::Admin => "Admin".to_string(),
-            Roles::Operator => "Operator".to_string(),
-            Roles::SuperAdmin => "SuperAdmin".to_string(),
-        }
+        role.as_str().to_string()
     }
 }
 
 //Read jwt secret from environment variable based on role
 impl Roles {
+    #[inline]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Roles::User => "User",
+            Roles::Admin => "Admin",
+            Roles::Operator => "Operator",
+            Roles::SuperAdmin => "SuperAdmin",
+        }
+    }
+
+    #[inline]
+    pub const fn mask(&self) -> RoleMask {
+        RoleMask::from_role(self)
+    }
+
     pub fn jwt_secret(&self) -> String {
         match self {
             Roles::User => std::env::var("JWT_USER_SECRET").expect("JWT_USER_SECRET must be set"),
@@ -46,11 +135,13 @@ impl Roles {
         }
     }
 
-    pub fn is_super_admin(&self) -> bool {
+    #[inline]
+    pub const fn is_super_admin(&self) -> bool {
         matches!(self, Roles::SuperAdmin)
     }
 
-    pub fn is_admin_or_above(&self) -> bool {
+    #[inline]
+    pub const fn is_admin_or_above(&self) -> bool {
         matches!(self, Roles::Admin | Roles::SuperAdmin)
     }
 }
@@ -175,5 +266,16 @@ mod tests {
         assert!(Roles::SuperAdmin.is_admin_or_above());
         assert!(Roles::Admin.is_admin_or_above());
         assert!(!Roles::Operator.is_admin_or_above());
+    }
+
+    #[test]
+    fn test_role_mask_matching() {
+        let mask = RoleMask::ADMIN | RoleMask::OPERATOR;
+        assert!(mask.contains(RoleMask::ADMIN));
+        assert!(mask.intersects(Roles::Operator.mask()));
+        assert!(!mask.intersects(Roles::User.mask()));
+        assert!(RoleMask::ADMIN_OR_ABOVE.contains(RoleMask::from_role_name("admin")));
+        assert!(!RoleMask::ADMIN_OR_ABOVE.contains(RoleMask::from_role_name("User")));
+        assert!(RoleMask::from_role_name("unknown").is_empty());
     }
 }

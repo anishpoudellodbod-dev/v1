@@ -1,6 +1,68 @@
 pub mod fiscal_year;
 pub use fiscal_year::*;
 
+/// Formats `(year, month, day)` as `"YYYY-MM-DD"` into a fixed 10-byte stack buffer with zero
+/// heap allocations (clamped to `0..=9999`, `0..=99`, `0..=99`).
+#[inline]
+pub fn format_ymd_stack(year: i32, month: u32, day: u32) -> [u8; 10] {
+    let y = year.clamp(0, 9999) as u32;
+    let m = month.min(99);
+    let d = day.min(99);
+    [
+        b'0' + (y / 1000) as u8,
+        b'0' + ((y / 100) % 10) as u8,
+        b'0' + ((y / 10) % 10) as u8,
+        b'0' + (y % 10) as u8,
+        b'-',
+        b'0' + (m / 10) as u8,
+        b'0' + (m % 10) as u8,
+        b'-',
+        b'0' + (d / 10) as u8,
+        b'0' + (d % 10) as u8,
+    ]
+}
+
+/// Formats `(year, month, day)` into `buf` and borrows it as `&str` with zero heap allocations.
+#[inline]
+pub fn format_ymd_str(year: i32, month: u32, day: u32, buf: &mut [u8; 10]) -> &str {
+    *buf = format_ymd_stack(year, month, day);
+    // SAFETY: `format_ymd_stack` produces only ASCII digits and `b'-'`.
+    unsafe { std::str::from_utf8_unchecked(buf) }
+}
+
+/// Appends `"YYYY-MM-DD"` into `out` with zero intermediate heap allocations.
+#[inline]
+pub fn format_ymd_into(year: i32, month: u32, day: u32, out: &mut String) {
+    if (0..=9999).contains(&year) && month <= 99 && day <= 99 {
+        let stack = format_ymd_stack(year, month, day);
+        // SAFETY: `format_ymd_stack` produces pure ASCII.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&stack) });
+    } else {
+        let mut ybuf = itoa::Buffer::new();
+        if year < 0 {
+            out.push('-');
+            let abs = year.unsigned_abs();
+            let s = ybuf.format(abs);
+            for _ in s.len()..4 {
+                out.push('0');
+            }
+            out.push_str(s);
+        } else {
+            out.push_str(ybuf.format(year));
+        }
+        out.push('-');
+        if month < 10 {
+            out.push('0');
+        }
+        out.push_str(ybuf.format(month));
+        out.push('-');
+        if day < 10 {
+            out.push('0');
+        }
+        out.push_str(ybuf.format(day));
+    }
+}
+
 #[derive(Debug, PartialEq, Clone, Copy, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DateType{
     AD,
@@ -193,8 +255,11 @@ impl DateParams {
         }
     }
 
+    #[inline]
     pub fn to_date_string(&self) -> String {
-        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+        let mut s = String::with_capacity(10);
+        format_ymd_into(self.year, self.month.max(0) as u32, self.day.max(0) as u32, &mut s);
+        s
     }
 
     //Get End Of Month Date from DateMapper
@@ -710,6 +775,17 @@ mod tests {
 
         let date_params = DateParams { year: 2024, month: 1, day: 1 };
         date_params.get_end_of_month(&mapper);
+    }
+
+    #[test]
+    fn test_format_ymd_stack_and_into() {
+        let stack = format_ymd_stack(2083, 4, 1);
+        assert_eq!(&stack, b"2083-04-01");
+        let mut buf = [0u8; 10];
+        assert_eq!(format_ymd_str(2026, 12, 9, &mut buf), "2026-12-09");
+        let mut out = String::from("date=");
+        format_ymd_into(2026, 1, 5, &mut out);
+        assert_eq!(out, "date=2026-01-05");
     }
 
     #[test]

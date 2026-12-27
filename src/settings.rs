@@ -2,13 +2,14 @@ use crate::cache::Cache;
 use crate::resource::{DatabaseResource, ResourceName};
 use crate::ServerData;
 use actix_web::{web, HttpRequest, HttpResponse};
+use bytes::Bytes;
 use chrono::Utc;
 use narayani_core::{is_bill_ignored, normalize_vehicle_number};
 use narayani_date::parse_naive_date_converting_bs_to_ad;
 pub use narayani_settings::*;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub fn load_settings_from_cache(cache: &Cache) -> Option<AppSettings> {
     let settings = cache.read_all(ResourceName::SettingResource).ok()?;
@@ -130,25 +131,69 @@ pub struct InsuranceEligibilityQuery {
     pub fiscal_year: Option<String>,
 }
 
-fn settings_etag(
+type SettingsBytesCacheKey = (u64, &'static str, u64);
+static SETTINGS_BYTES_CACHE: OnceLock<crate::http_cache::ShardedBytesCache<SettingsBytesCacheKey>> =
+    OnceLock::new();
+static SETTINGS_SINGLEFLIGHT: OnceLock<
+    crate::http_cache::SingleFlight<SettingsBytesCacheKey, (crate::http_cache::CachedHttpBytes, Option<Bytes>)>,
+> = OnceLock::new();
+
+#[inline]
+fn settings_bytes_cache() -> &'static crate::http_cache::ShardedBytesCache<SettingsBytesCacheKey> {
+    SETTINGS_BYTES_CACHE
+        .get_or_init(|| crate::http_cache::ShardedBytesCache::new(512, 32 * 1024 * 1024))
+}
+
+#[inline]
+fn settings_singleflight(
+) -> &'static crate::http_cache::SingleFlight<SettingsBytesCacheKey, (crate::http_cache::CachedHttpBytes, Option<Bytes>)>
+{
+    SETTINGS_SINGLEFLIGHT.get_or_init(crate::http_cache::SingleFlight::new)
+}
+
+#[inline]
+fn settings_ver_and_etag(
     cache: &Cache,
     tenant_ctx: &narayani_core::TenantContext,
-    endpoint: &str,
+    endpoint: &'static str,
     extra: &str,
     allow_secrets: bool,
-) -> String {
-    let ver = format!(
-        "s{}:b{}",
-        cache.resource_version(ResourceName::SettingResource),
-        cache.resource_version(ResourceName::BillingRuleResource),
+) -> (u64, u64, String, Bytes) {
+    let ver_hash = cache.live_resources_version_hash(&[
+        ResourceName::SettingResource,
+        ResourceName::BillingRuleResource,
+    ]);
+    let t_hash = crate::http_cache::tenant_ctx_hash(tenant_ctx);
+    let ver_bytes = ver_hash.to_le_bytes();
+    let t_bytes = t_hash.to_le_bytes();
+    let sec_byte = [u8::from(allow_secrets)];
+    let etag_hash = crate::http_cache::hash_etag_parts(&[
+        endpoint.as_bytes(),
+        &ver_bytes,
+        &t_bytes,
+        extra.as_bytes(),
+        &sec_byte,
+    ]);
+    let mut stack = [0u8; 20];
+    let etag = crate::http_cache::format_etag_stack(etag_hash, &mut stack).to_owned();
+    let mut canon = Vec::with_capacity(
+        endpoint.len() + 64 + extra.len(),
     );
-    crate::http_cache::make_etag(&[
-        endpoint,
-        &ver,
-        &format!("{tenant_ctx:?}"),
-        extra,
-        &allow_secrets.to_string(),
-    ])
+    canon.extend_from_slice(endpoint.as_bytes());
+    canon.push(0x1f);
+    canon.extend_from_slice(&ver_bytes);
+    canon.push(0x1f);
+    canon.extend_from_slice(&t_bytes);
+    canon.push(0x1f);
+    canon.extend_from_slice(extra.as_bytes());
+    canon.push(0x1f);
+    canon.push(sec_byte[0]);
+    if let Some(sb) = tenant_ctx.sangh_branch() {
+        canon.push(0x1f);
+        canon.extend_from_slice(sb.as_bytes());
+    }
+    let key_hash = crate::http_cache::hash_etag_parts(&[&canon]);
+    (ver_hash, key_hash, etag, Bytes::from(canon))
 }
 
 pub async fn get_resolved_settings_handler(
@@ -157,39 +202,97 @@ pub async fn get_resolved_settings_handler(
 ) -> HttpResponse {
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
     let allow_secrets = crate::actions::is_super_admin(&req);
-    {
+    let (instance_id, settings_cached, key_hash, etag, canonical_key) = {
         let cache = s_data.cache.read().await;
-        let etag = settings_etag(&cache, &tenant_ctx, "settings/resolved", "", allow_secrets);
-        if crate::http_cache::if_none_match_matches(&req, &etag) {
-            return crate::http_cache::json_response_with_cache_control(
-                &req,
-                &etag,
-                "private, max-age=60, must-revalidate",
-                &Value::Null,
-            );
+        let settings_cached = cache.is_fully_loaded(ResourceName::SettingResource)
+            || cache.read_all(ResourceName::SettingResource).is_ok();
+        let (_, key_hash, etag, canonical_key) =
+            settings_ver_and_etag(&cache, &tenant_ctx, "settings/resolved", "", allow_secrets);
+        (cache.instance_id(), settings_cached, key_hash, etag, canonical_key)
+    };
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::bytes_response_with_cache_control_req(
+            &req,
+            &etag,
+            "private, max-age=60, must-revalidate",
+            Bytes::new(),
+            None,
+        );
+    }
+
+    let cache_key = (instance_id, "settings/resolved", key_hash);
+    if settings_cached {
+        if let Some((hit, gz)) = settings_bytes_cache().get_verified(&cache_key, &canonical_key) {
+            if let Some(bytes) = hit.bytes {
+                return crate::http_cache::bytes_response_with_cache_control_req(
+                    &req,
+                    &hit.etag,
+                    "private, max-age=60, must-revalidate",
+                    bytes,
+                    gz.as_ref(),
+                );
+            }
         }
     }
 
-    let mut settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
-        .await
-        .unwrap_or_default();
+    let s_data_ref = Arc::clone(s_data.get_ref());
+    let etag_c = etag.clone();
+    let canonical_c = canonical_key.clone();
+    let (entry, gz) = settings_singleflight()
+        .do_work(cache_key, || async move {
+            if settings_cached {
+                if let Some((hit, gz)) =
+                    settings_bytes_cache().get_verified(&cache_key, &canonical_c)
+                {
+                    if hit.bytes.is_some() {
+                        return (hit, gz);
+                    }
+                }
+            }
+            let mut settings = load_settings_for_tenant_from_server_data(&s_data_ref, &tenant_ctx)
+                .await
+                .unwrap_or_default();
 
-    if !allow_secrets {
-        if !settings.notifications.sms.api_key.trim().is_empty() {
-            settings.notifications.sms.api_key = "[REDACTED]".to_string();
-        }
-        if !settings.notifications.sms.api_secret.trim().is_empty() {
-            settings.notifications.sms.api_secret = "[REDACTED]".to_string();
-        }
-    }
+            if !allow_secrets {
+                if !settings.notifications.sms.api_key.trim().is_empty() {
+                    settings.notifications.sms.api_key = "[REDACTED]".to_string();
+                }
+                if !settings.notifications.sms.api_secret.trim().is_empty() {
+                    settings.notifications.sms.api_secret = "[REDACTED]".to_string();
+                }
+            }
 
-    let cache = s_data.cache.read().await;
-    let etag = settings_etag(&cache, &tenant_ctx, "settings/resolved", "", allow_secrets);
-    crate::http_cache::json_response_with_cache_control(
+            let bytes = crate::http_cache::with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &settings);
+                Bytes::copy_from_slice(buf)
+            });
+            if settings_cached {
+                settings_bytes_cache().insert_bytes_verified(
+                    cache_key,
+                    canonical_c,
+                    etag_c,
+                    bytes,
+                    1,
+                )
+            } else {
+                (
+                    crate::http_cache::CachedHttpBytes {
+                        etag: etag_c,
+                        bytes: Some(bytes),
+                        count: 1,
+                    },
+                    None,
+                )
+            }
+        })
+        .await;
+
+    crate::http_cache::bytes_response_with_cache_control_req(
         &req,
-        &etag,
+        &entry.etag,
         "private, max-age=60, must-revalidate",
-        &settings,
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
     )
 }
 
@@ -212,6 +315,20 @@ pub async fn calculate_vat_handler(
     HttpResponse::Ok().json(result)
 }
 
+enum CachedRulesSnapshot {
+    Indexed(Vec<Arc<DatabaseResource>>),
+    Fallback(Vec<DatabaseResource>),
+}
+
+impl CachedRulesSnapshot {
+    fn as_refs(&self) -> Vec<&DatabaseResource> {
+        match self {
+            Self::Indexed(v) => v.iter().map(Arc::as_ref).collect(),
+            Self::Fallback(v) => v.iter().collect(),
+        }
+    }
+}
+
 pub async fn evaluate_vehicle_arrears_handler(
     path: web::Path<String>,
     query: web::Query<ArrearsQuery>,
@@ -219,12 +336,14 @@ pub async fn evaluate_vehicle_arrears_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let vehicle = path.into_inner();
+    let v_trimmed = vehicle.trim();
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
     crate::views::ensure_cache_buckets_loaded(
         &s_data,
         &[ResourceName::BillResource, ResourceName::BillingRuleResource],
     )
     .await;
+    crate::views::ensure_reports_fresh_if_needed(&s_data).await;
     let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
@@ -235,23 +354,81 @@ pub async fn evaluate_vehicle_arrears_handler(
         .and_then(parse_naive_date_converting_bs_to_ad)
         .unwrap_or_else(|| chrono::Local::now().date_naive());
 
-    let cache = s_data.cache.read().await;
-    let bills = cache
-        .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
-        .unwrap_or_default();
-    let billing_rules = cache
-        .read_all_scoped(ResourceName::BillingRuleResource, &tenant_ctx)
-        .unwrap_or_default();
+    if !settings.billing.arrears.monthly_paid.enabled && !settings.billing.arrears.paid_expired.enabled
+    {
+        let result = evaluate_vehicle_arrears(
+            &settings.billing.arrears,
+            Some(v_trimmed),
+            Some(v_trimmed),
+            &[],
+            &[],
+            as_of_ad,
+        );
+        return HttpResponse::Ok().json(result);
+    }
 
+    let (vehicle_bills, rules_snap): (Vec<DatabaseResource>, CachedRulesSnapshot) = {
+        let cache = s_data.cache.read().await;
+        let bills_map_len = cache
+            .cache
+            .get(&ResourceName::BillResource)
+            .map_or(0, |m| m.len());
+        let bills = if cache.report_index.receipts.len() == bills_map_len {
+            let receipts = cache
+                .report_index
+                .receipts_for_vehicle_key(Some(v_trimmed), Some(v_trimmed));
+            let mut out = Vec::with_capacity(receipts.len());
+            for r in receipts {
+                if let Some(b) =
+                    cache.read_scoped(ResourceName::BillResource, r.receipt_id, &tenant_ctx)
+                {
+                    out.push(b.clone());
+                }
+            }
+            out
+        } else {
+            cache
+                .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
+                .unwrap_or_default()
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        let rules = if !cache.is_reports_dirty() {
+            let derived = cache.derived_snapshot();
+            CachedRulesSnapshot::Indexed(
+                derived.billing_rule_index.rules_for_tenant(&tenant_ctx).into_owned(),
+            )
+        } else {
+            CachedRulesSnapshot::Fallback(
+                cache
+                    .read_all_scoped(ResourceName::BillingRuleResource, &tenant_ctx)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+            )
+        };
+        (bills, rules)
+    };
+
+    let bill_refs: Vec<&DatabaseResource> = vehicle_bills.iter().collect();
+    let rule_refs = rules_snap.as_refs();
     let result = evaluate_vehicle_arrears(
         &settings.billing.arrears,
-        Some(vehicle.trim()),
-        Some(vehicle.trim()),
-        &bills,
-        &billing_rules,
+        Some(v_trimmed),
+        Some(v_trimmed),
+        &bill_refs,
+        &rule_refs,
         as_of_ad,
     );
-    HttpResponse::Ok().json(result)
+    let bytes = crate::http_cache::with_scratch_buf(|buf| {
+        let _ = serde_json::to_writer(&mut *buf, &result);
+        Bytes::copy_from_slice(buf)
+    });
+    HttpResponse::Ok()
+        .content_type("application/json")
+        .body(bytes)
 }
 
 pub async fn evaluate_linked_fees_handler(
@@ -265,22 +442,66 @@ pub async fn evaluate_linked_fees_handler(
         &[ResourceName::BillResource, ResourceName::BillingRuleResource],
     )
     .await;
+    crate::views::ensure_reports_fresh_if_needed(&s_data).await;
     let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
     let payload = body.into_inner();
 
-    let cache = s_data.cache.read().await;
-    let all_bills = cache
-        .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
-        .unwrap_or_default();
-    let billing_rules = cache
-        .read_all_scoped(ResourceName::BillingRuleResource, &tenant_ctx)
-        .unwrap_or_default();
+    let (candidate_bills, rules_snap): (Vec<DatabaseResource>, CachedRulesSnapshot) = {
+        let cache = s_data.cache.read().await;
+        let rules = if !cache.is_reports_dirty() {
+            let derived = cache.derived_snapshot();
+            CachedRulesSnapshot::Indexed(
+                derived.billing_rule_index.rules_for_tenant(&tenant_ctx).into_owned(),
+            )
+        } else {
+            CachedRulesSnapshot::Fallback(
+                cache
+                    .read_all_scoped(ResourceName::BillingRuleResource, &tenant_ctx)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+            )
+        };
+        let bills = if payload.vehicle_id.is_some() || payload.vehicle_number.is_some() {
+            let bills_map_len = cache
+                .cache
+                .get(&ResourceName::BillResource)
+                .map_or(0, |m| m.len());
+            if cache.report_index.receipts.len() == bills_map_len {
+                let receipts = cache.report_index.receipts_for_vehicle_key(
+                    payload.vehicle_id.as_deref(),
+                    payload.vehicle_number.as_deref(),
+                );
+                let mut out = Vec::with_capacity(receipts.len());
+                for r in receipts {
+                    if let Some(b) =
+                        cache.read_scoped(ResourceName::BillResource, r.receipt_id, &tenant_ctx)
+                    {
+                        out.push(b.clone());
+                    }
+                }
+                out
+            } else {
+                cache
+                    .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+        (bills, rules)
+    };
 
+    let rule_refs = rules_snap.as_refs();
     let mut requested = payload.requested_fee_head_ids;
     if requested.is_empty() && !payload.items.is_empty() {
-        requested = extract_requested_fee_head_ids_from_items(&payload.items, &billing_rules);
+        requested = extract_requested_fee_head_ids_from_items(&payload.items, &rule_refs);
     }
 
     let target_norm = payload
@@ -289,8 +510,8 @@ pub async fn evaluate_linked_fees_handler(
         .and_then(normalize_vehicle_number);
     let vehicle_bills: Vec<&DatabaseResource> =
         if payload.vehicle_id.is_some() || target_norm.is_some() {
-            all_bills
-                .into_iter()
+            candidate_bills
+                .iter()
                 .filter(|b| {
                     b.inner_content.as_ref().is_some_and(|inner| {
                         !is_bill_ignored(inner)
@@ -317,7 +538,7 @@ pub async fn evaluate_linked_fees_handler(
         canon_fy.as_deref(),
         &requested,
         &vehicle_bills,
-        &billing_rules,
+        &rule_refs,
     );
     HttpResponse::Ok().json(result)
 }
@@ -365,22 +586,61 @@ pub async fn evaluate_insurance_eligibility_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let vehicle = path.into_inner();
+    let v_trimmed = vehicle.trim();
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
+    crate::views::ensure_cache_buckets_loaded(&s_data, &[ResourceName::BillResource]).await;
+    crate::views::ensure_reports_fresh_if_needed(&s_data).await;
     let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
         .await
         .unwrap_or_default();
 
-    let cache = s_data.cache.read().await;
-    let bills = cache
-        .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
-        .unwrap_or_default();
+    if !settings.insurance.eligibility.enabled {
+        let result = evaluate_insurance_eligibility(
+            &settings.insurance.eligibility,
+            Some(v_trimmed),
+            Some(v_trimmed),
+            query.fiscal_year.as_deref(),
+            &[],
+        );
+        return HttpResponse::Ok().json(result);
+    }
 
+    let vehicle_bills: Vec<DatabaseResource> = {
+        let cache = s_data.cache.read().await;
+        let bills_map_len = cache
+            .cache
+            .get(&ResourceName::BillResource)
+            .map_or(0, |m| m.len());
+        if cache.report_index.receipts.len() == bills_map_len {
+            let receipts = cache
+                .report_index
+                .receipts_for_vehicle_key(Some(v_trimmed), Some(v_trimmed));
+            let mut bills = Vec::with_capacity(receipts.len());
+            for r in receipts {
+                if let Some(b) =
+                    cache.read_scoped(ResourceName::BillResource, r.receipt_id, &tenant_ctx)
+                {
+                    bills.push(b.clone());
+                }
+            }
+            bills
+        } else {
+            cache
+                .read_all_scoped(ResourceName::BillResource, &tenant_ctx)
+                .unwrap_or_default()
+                .into_iter()
+                .cloned()
+                .collect()
+        }
+    };
+
+    let bill_refs: Vec<&DatabaseResource> = vehicle_bills.iter().collect();
     let result = evaluate_insurance_eligibility(
         &settings.insurance.eligibility,
-        Some(vehicle.trim()),
-        Some(vehicle.trim()),
+        Some(v_trimmed),
+        Some(v_trimmed),
         query.fiscal_year.as_deref(),
-        &bills,
+        &bill_refs,
     );
     HttpResponse::Ok().json(result)
 }
@@ -390,43 +650,102 @@ pub async fn get_fiscal_year_selector_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
-    let current_start = {
+    let (instance_id, settings_cached, current_start, key_hash, etag, canonical_key) = {
         let cache = s_data.cache.read().await;
+        let settings_cached = cache.is_fully_loaded(ResourceName::SettingResource)
+            || cache.read_all(ResourceName::SettingResource).is_ok();
         let current_start = cache.active_fiscal_year_for_tenant(&tenant_ctx).start_year;
-        let etag = settings_etag(
+        let mut start_buf = itoa::Buffer::new();
+        let (_, key_hash, etag, canonical_key) = settings_ver_and_etag(
             &cache,
             &tenant_ctx,
             "settings/fy-selector",
-            &current_start.to_string(),
+            start_buf.format(current_start),
             false,
         );
-        if crate::http_cache::if_none_match_matches(&req, &etag) {
-            return crate::http_cache::json_response_with_cache_control(
-                &req,
-                &etag,
-                "private, max-age=60, must-revalidate",
-                &Value::Null,
-            );
-        }
-        current_start
+        (
+            cache.instance_id(),
+            settings_cached,
+            current_start,
+            key_hash,
+            etag,
+            canonical_key,
+        )
     };
-    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
-        .await
-        .unwrap_or_default();
-    let result = generate_fiscal_year_selector(&settings.fiscal_year.selector, current_start);
-    let cache = s_data.cache.read().await;
-    let etag = settings_etag(
-        &cache,
-        &tenant_ctx,
-        "settings/fy-selector",
-        &current_start.to_string(),
-        false,
-    );
-    crate::http_cache::json_response_with_cache_control(
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::bytes_response_with_cache_control_req(
+            &req,
+            &etag,
+            "private, max-age=60, must-revalidate",
+            Bytes::new(),
+            None,
+        );
+    }
+
+    let cache_key = (instance_id, "settings/fy-selector", key_hash);
+    if settings_cached {
+        if let Some((hit, gz)) = settings_bytes_cache().get_verified(&cache_key, &canonical_key) {
+            if let Some(bytes) = hit.bytes {
+                return crate::http_cache::bytes_response_with_cache_control_req(
+                    &req,
+                    &hit.etag,
+                    "private, max-age=60, must-revalidate",
+                    bytes,
+                    gz.as_ref(),
+                );
+            }
+        }
+    }
+
+    let s_data_ref = Arc::clone(s_data.get_ref());
+    let etag_c = etag.clone();
+    let canonical_c = canonical_key.clone();
+    let (entry, gz) = settings_singleflight()
+        .do_work(cache_key, || async move {
+            if settings_cached {
+                if let Some((hit, gz)) =
+                    settings_bytes_cache().get_verified(&cache_key, &canonical_c)
+                {
+                    if hit.bytes.is_some() {
+                        return (hit, gz);
+                    }
+                }
+            }
+            let settings = load_settings_for_tenant_from_server_data(&s_data_ref, &tenant_ctx)
+                .await
+                .unwrap_or_default();
+            let result = generate_fiscal_year_selector(&settings.fiscal_year.selector, current_start);
+            let bytes = crate::http_cache::with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &result);
+                Bytes::copy_from_slice(buf)
+            });
+            if settings_cached {
+                settings_bytes_cache().insert_bytes_verified(
+                    cache_key,
+                    canonical_c,
+                    etag_c,
+                    bytes,
+                    1,
+                )
+            } else {
+                (
+                    crate::http_cache::CachedHttpBytes {
+                        etag: etag_c,
+                        bytes: Some(bytes),
+                        count: 1,
+                    },
+                    None,
+                )
+            }
+        })
+        .await;
+
+    crate::http_cache::bytes_response_with_cache_control_req(
         &req,
-        &etag,
+        &entry.etag,
         "private, max-age=60, must-revalidate",
-        &result,
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
     )
 }
 
@@ -437,43 +756,98 @@ pub async fn check_fiscal_year_access_handler(
 ) -> HttpResponse {
     let fy = path.into_inner();
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
-    let current_start = {
+    let (instance_id, settings_cached, current_start, key_hash, etag, canonical_key) = {
         let cache = s_data.cache.read().await;
+        let settings_cached = cache.is_fully_loaded(ResourceName::SettingResource)
+            || cache.read_all(ResourceName::SettingResource).is_ok();
         let current_start = cache.active_fiscal_year_for_tenant(&tenant_ctx).start_year;
-        let etag = settings_etag(
-            &cache,
-            &tenant_ctx,
-            "settings/fy-access",
-            &format!("{current_start}:{fy}"),
-            false,
-        );
-        if crate::http_cache::if_none_match_matches(&req, &etag) {
-            return crate::http_cache::json_response_with_cache_control(
-                &req,
-                &etag,
-                "private, max-age=60, must-revalidate",
-                &Value::Null,
-            );
-        }
-        current_start
+        let mut start_buf = itoa::Buffer::new();
+        let extra = format!("{}:{}", start_buf.format(current_start), fy);
+        let (_, key_hash, etag, canonical_key) =
+            settings_ver_and_etag(&cache, &tenant_ctx, "settings/fy-access", &extra, false);
+        (
+            cache.instance_id(),
+            settings_cached,
+            current_start,
+            key_hash,
+            etag,
+            canonical_key,
+        )
     };
-    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
-        .await
-        .unwrap_or_default();
-    let result = check_fiscal_year_billing_access(&settings.fiscal_year, &fy, current_start);
-    let cache = s_data.cache.read().await;
-    let etag = settings_etag(
-        &cache,
-        &tenant_ctx,
-        "settings/fy-access",
-        &format!("{current_start}:{fy}"),
-        false,
-    );
-    crate::http_cache::json_response_with_cache_control(
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::bytes_response_with_cache_control_req(
+            &req,
+            &etag,
+            "private, max-age=60, must-revalidate",
+            Bytes::new(),
+            None,
+        );
+    }
+
+    let cache_key = (instance_id, "settings/fy-access", key_hash);
+    if settings_cached {
+        if let Some((hit, gz)) = settings_bytes_cache().get_verified(&cache_key, &canonical_key) {
+            if let Some(bytes) = hit.bytes {
+                return crate::http_cache::bytes_response_with_cache_control_req(
+                    &req,
+                    &hit.etag,
+                    "private, max-age=60, must-revalidate",
+                    bytes,
+                    gz.as_ref(),
+                );
+            }
+        }
+    }
+
+    let s_data_ref = Arc::clone(s_data.get_ref());
+    let etag_c = etag.clone();
+    let canonical_c = canonical_key.clone();
+    let (entry, gz) = settings_singleflight()
+        .do_work(cache_key, || async move {
+            if settings_cached {
+                if let Some((hit, gz)) =
+                    settings_bytes_cache().get_verified(&cache_key, &canonical_c)
+                {
+                    if hit.bytes.is_some() {
+                        return (hit, gz);
+                    }
+                }
+            }
+            let settings = load_settings_for_tenant_from_server_data(&s_data_ref, &tenant_ctx)
+                .await
+                .unwrap_or_default();
+            let result = check_fiscal_year_billing_access(&settings.fiscal_year, &fy, current_start);
+            let bytes = crate::http_cache::with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &result);
+                Bytes::copy_from_slice(buf)
+            });
+            if settings_cached {
+                settings_bytes_cache().insert_bytes_verified(
+                    cache_key,
+                    canonical_c,
+                    etag_c,
+                    bytes,
+                    1,
+                )
+            } else {
+                (
+                    crate::http_cache::CachedHttpBytes {
+                        etag: etag_c,
+                        bytes: Some(bytes),
+                        count: 1,
+                    },
+                    None,
+                )
+            }
+        })
+        .await;
+
+    crate::http_cache::bytes_response_with_cache_control_req(
         &req,
-        &etag,
+        &entry.etag,
         "private, max-age=60, must-revalidate",
-        &result,
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
     )
 }
 
@@ -482,30 +856,92 @@ pub async fn get_displaced_tagging_status_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let tenant_ctx = crate::actions::resolve_request_tenant_context(&req, &s_data).await;
-    {
+    let (instance_id, settings_cached, key_hash, etag, canonical_key) = {
         let cache = s_data.cache.read().await;
-        let etag = settings_etag(&cache, &tenant_ctx, "settings/displaced-tagging", "", false);
-        if crate::http_cache::if_none_match_matches(&req, &etag) {
-            return crate::http_cache::json_response_with_cache_control(
-                &req,
-                &etag,
-                "private, max-age=60, must-revalidate",
-                &Value::Null,
-            );
+        let settings_cached = cache.is_fully_loaded(ResourceName::SettingResource)
+            || cache.read_all(ResourceName::SettingResource).is_ok();
+        let (_, key_hash, etag, canonical_key) =
+            settings_ver_and_etag(&cache, &tenant_ctx, "settings/displaced-tagging", "", false);
+        (cache.instance_id(), settings_cached, key_hash, etag, canonical_key)
+    };
+    if crate::http_cache::if_none_match_matches(&req, &etag) {
+        return crate::http_cache::bytes_response_with_cache_control_req(
+            &req,
+            &etag,
+            "private, max-age=60, must-revalidate",
+            Bytes::new(),
+            None,
+        );
+    }
+
+    let cache_key = (instance_id, "settings/displaced-tagging", key_hash);
+    if settings_cached {
+        if let Some((hit, gz)) = settings_bytes_cache().get_verified(&cache_key, &canonical_key) {
+            if let Some(bytes) = hit.bytes {
+                return crate::http_cache::bytes_response_with_cache_control_req(
+                    &req,
+                    &hit.etag,
+                    "private, max-age=60, must-revalidate",
+                    bytes,
+                    gz.as_ref(),
+                );
+            }
         }
     }
-    let settings = load_settings_for_tenant_from_server_data(&s_data, &tenant_ctx)
-        .await
-        .unwrap_or_default();
-    let cache = s_data.cache.read().await;
-    let etag = settings_etag(&cache, &tenant_ctx, "settings/displaced-tagging", "", false);
-    crate::http_cache::json_response_with_cache_control(
+
+    let s_data_ref = Arc::clone(s_data.get_ref());
+    let etag_c = etag.clone();
+    let canonical_c = canonical_key.clone();
+    let (entry, gz) = settings_singleflight()
+        .do_work(cache_key, || async move {
+            if settings_cached {
+                if let Some((hit, gz)) =
+                    settings_bytes_cache().get_verified(&cache_key, &canonical_c)
+                {
+                    if hit.bytes.is_some() {
+                        return (hit, gz);
+                    }
+                }
+            }
+            let settings = load_settings_for_tenant_from_server_data(&s_data_ref, &tenant_ctx)
+                .await
+                .unwrap_or_default();
+            let bytes = crate::http_cache::with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(
+                    &mut *buf,
+                    &serde_json::json!({
+                        "enabled": settings.vehicle_management.displaced_tagging.enabled
+                    }),
+                );
+                Bytes::copy_from_slice(buf)
+            });
+            if settings_cached {
+                settings_bytes_cache().insert_bytes_verified(
+                    cache_key,
+                    canonical_c,
+                    etag_c,
+                    bytes,
+                    1,
+                )
+            } else {
+                (
+                    crate::http_cache::CachedHttpBytes {
+                        etag: etag_c,
+                        bytes: Some(bytes),
+                        count: 1,
+                    },
+                    None,
+                )
+            }
+        })
+        .await;
+
+    crate::http_cache::bytes_response_with_cache_control_req(
         &req,
-        &etag,
+        &entry.etag,
         "private, max-age=60, must-revalidate",
-        &serde_json::json!({
-            "enabled": settings.vehicle_management.displaced_tagging.enabled
-        }),
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
     )
 }
 

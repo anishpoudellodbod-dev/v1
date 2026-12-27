@@ -1,3 +1,4 @@
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
@@ -24,6 +25,7 @@ pub struct ParsedTtfFont {
     pub num_glyphs: u16,
     pub widths_1000: Vec<f64>,
     pub cmap_unicode_to_gid: HashMap<u16, u16>,
+    latin1_gids: [u16; 256],
 }
 
 impl ParsedTtfFont {
@@ -136,6 +138,13 @@ impl ParsedTtfFont {
             }
         }
 
+        let mut latin1_gids = [0u16; 256];
+        for (cp, slot) in latin1_gids.iter_mut().enumerate() {
+            if let Some(&gid) = cmap_unicode_to_gid.get(&(cp as u16)) {
+                *slot = gid;
+            }
+        }
+
         Ok(Self {
             units_per_em,
             bbox,
@@ -144,11 +153,16 @@ impl ParsedTtfFont {
             num_glyphs,
             widths_1000,
             cmap_unicode_to_gid,
+            latin1_gids,
         })
     }
 
+    #[inline]
     pub fn lookup_gid(&self, ch: char) -> u16 {
         let code = ch as u32;
+        if code < 256 {
+            return self.latin1_gids[code as usize];
+        }
         if code <= 0xFFFF {
             if let Some(&gid) = self.cmap_unicode_to_gid.get(&(code as u16)) {
                 return gid;
@@ -157,10 +171,12 @@ impl ParsedTtfFont {
         0
     }
 
+    #[inline]
     pub fn glyph_width_1000(&self, gid: u16) -> f64 {
         self.widths_1000.get(gid as usize).copied().unwrap_or(500.0)
     }
 
+    #[inline]
     pub fn measure_text(&self, fontasy_text: &str, size_pt: f64) -> f64 {
         let units: f64 = fontasy_text
             .chars()
@@ -169,13 +185,23 @@ impl ParsedTtfFont {
         units * size_pt / 1000.0
     }
 
-    pub fn encode_identity_h_hex(&self, fontasy_text: &str) -> String {
-        let mut out = String::with_capacity(fontasy_text.chars().count() * 4);
+    pub(crate) fn write_identity_h_hex_into(&self, fontasy_text: &str, out: &mut Vec<u8>) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        out.reserve(fontasy_text.len() * 4);
         for ch in fontasy_text.chars() {
             let gid = self.lookup_gid(ch);
-            out.push_str(&format!("{gid:04X}"));
+            out.push(HEX[((gid >> 12) & 0xF) as usize]);
+            out.push(HEX[((gid >> 8) & 0xF) as usize]);
+            out.push(HEX[((gid >> 4) & 0xF) as usize]);
+            out.push(HEX[(gid & 0xF) as usize]);
         }
-        out
+    }
+
+    pub fn encode_identity_h_hex(&self, fontasy_text: &str) -> String {
+        let mut bytes = Vec::with_capacity(fontasy_text.chars().count() * 4);
+        self.write_identity_h_hex_into(fontasy_text, &mut bytes);
+        // SAFETY: `write_identity_h_hex_into` only pushes ASCII hex digits.
+        unsafe { String::from_utf8_unchecked(bytes) }
     }
 
     /// Generate a deterministic Adobe-Identity-UCS `/ToUnicode` CMap stream matching all glyphs.
@@ -272,8 +298,11 @@ const DEVANAGARI_VIRAMA: char = '\u{094D}';
 
 /// Split Unicode text into contiguous Devanagari vs non-Devanagari runs, matching JS `splitSegments`.
 pub fn split_script_segments(text: &str) -> Vec<ScriptSegment> {
-    let mut result = Vec::new();
-    let mut current = String::new();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut result = Vec::with_capacity(4);
+    let mut current = String::with_capacity(text.len().min(64));
     let mut is_dev: Option<bool> = None;
 
     for ch in text.chars() {
@@ -459,7 +488,7 @@ const FONTASY_PHRASE_OVERRIDES: &[(&str, &str)] = &[
 fn reverse_table() -> &'static Vec<(Vec<char>, &'static str)> {
     static REVERSE: OnceLock<Vec<(Vec<char>, &'static str)>> = OnceLock::new();
     REVERSE.get_or_init(|| {
-        let mut map: HashMap<String, &'static str> = HashMap::new();
+        let mut map: FxHashMap<String, &'static str> = FxHashMap::default();
         for &(ascii, unicode) in HIMALB_MAP {
             if unicode.is_empty() {
                 continue;

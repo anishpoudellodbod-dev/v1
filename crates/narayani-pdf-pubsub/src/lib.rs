@@ -183,10 +183,15 @@ impl PdfRenderer for BranchPdfRenderer {
             .logo_jpeg
             .as_ref()
             .map(|(bytes, w, h)| (bytes.as_slice(), *w, *h));
+        let cached_xobj = template.logo_xobject_body.as_deref().map(Vec::as_slice);
 
         let bytes = match template.manifest.layout {
             ReceiptLayoutKind::NarayaniA4LandscapeV1 => {
-                render_narayani_receipt_pdf(&data, logo_ref)?
+                narayani_pdf::render_narayani_receipt_pdf_with_cached_xobject(
+                    &data,
+                    logo_ref,
+                    cached_xobj,
+                )?
             }
         };
 

@@ -1,44 +1,318 @@
 use chrono::{Datelike, NaiveDate};
+use compact_str::CompactString;
 use narayani_core::{
-    extract_bill_vehicle, extract_bill_vehicle_type, extract_sangh_branch_from_resource,
-    extract_string_or_int, is_bill_ignored, normalize_ascii_digits, normalize_key,
-    normalize_tenant_slug, normalize_vehicle_alnum_upper, normalize_vehicle_number,
-    resolve_bill_status as core_resolve_bill_status, split_sangh_branches, DatabaseResource,
-    VehicleCategoryLookup,
+    ascii_digits_cow, extract_bill_vehicle, extract_bill_vehicle_type,
+    extract_sangh_branch_from_resource, extract_string_or_int, is_bill_ignored,
+    normalize_ascii_digits, normalize_key, normalize_key_cow, normalize_tenant_slug,
+    normalize_vehicle_alnum_upper, normalize_vehicle_alnum_upper_cow, normalize_vehicle_number,
+    normalize_vehicle_number_cow, resolve_bill_status as core_resolve_bill_status,
+    split_sangh_branches, DatabaseResource, VehicleCategoryLookup,
 };
 use narayani_date::{
     ad_date_str_to_bs_ymd, canonical_fiscal_year_short, parse_naive_date_converting_bs_to_ad,
     resolve_bill_fiscal_year, CompactDateTable, FiscalYearConfig,
 };
-use narayani_plate::canonical_normalized_key;
+use narayani_plate::{canonical_normalized_key, canonical_normalized_key_stack};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Arc, LazyLock};
+
+static EMPTY_ARC_STR: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(""));
+
+/// Lightweight string interner for repeated low-cardinality labels (`tenant_slug`, `branch_id`,
+/// `branch_name`, `vehicle_type`, `payment_method`, `fiscal_year`, `status`, `role`).
+#[derive(Debug, Clone, Default)]
+pub struct StringInterner {
+    pool: FxHashSet<Arc<str>>,
+}
+
+impl StringInterner {
+    #[inline]
+    pub fn empty() -> Arc<str> {
+        Arc::clone(&EMPTY_ARC_STR)
+    }
+
+    #[inline]
+    pub fn intern(&mut self, s: &str) -> Arc<str> {
+        if s.is_empty() {
+            return Self::empty();
+        }
+        if let Some(existing) = self.pool.get(s) {
+            return Arc::clone(existing);
+        }
+        let arc: Arc<str> = Arc::from(s);
+        self.pool.insert(Arc::clone(&arc));
+        arc
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.pool.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pool.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.pool.clear();
+    }
+}
+
+/// Dense index into `ReportIndex::compact_slots` / `ReportIndex::slot_arcs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct ReceiptSlot(pub u32);
+
+/// Compact bitfield packing receipt status flags into 1 byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct ReceiptFlags(pub u8);
+
+impl ReceiptFlags {
+    pub const ACTIVE: u8 = 1 << 0;
+    pub const PAID: u8 = 1 << 1;
+    pub const IGNORED: u8 = 1 << 2;
+    pub const REPAIRED: u8 = 1 << 3;
+    pub const CANCELLED: u8 = 1 << 4;
+
+    #[inline]
+    pub const fn new(active: bool, is_paid: bool, is_ignored: bool, is_repaired: bool, is_cancelled: bool) -> Self {
+        let mut bits = 0u8;
+        if active {
+            bits |= Self::ACTIVE;
+        }
+        if is_paid {
+            bits |= Self::PAID;
+        }
+        if is_ignored {
+            bits |= Self::IGNORED;
+        }
+        if is_repaired {
+            bits |= Self::REPAIRED;
+        }
+        if is_cancelled {
+            bits |= Self::CANCELLED;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        (self.0 & Self::ACTIVE) != 0
+    }
+
+    #[inline]
+    pub const fn is_paid(self) -> bool {
+        (self.0 & Self::PAID) != 0
+    }
+
+    #[inline]
+    pub const fn is_ignored(self) -> bool {
+        (self.0 & Self::IGNORED) != 0
+    }
+
+    #[inline]
+    pub const fn is_repaired(self) -> bool {
+        (self.0 & Self::REPAIRED) != 0
+    }
+
+    #[inline]
+    pub const fn is_cancelled(self) -> bool {
+        (self.0 & Self::CANCELLED) != 0
+    }
+
+    #[inline]
+    pub fn mark_dead(&mut self) {
+        self.0 &= !Self::ACTIVE;
+    }
+}
+
+#[inline]
+pub(crate) fn pack_naive_date(d: Option<NaiveDate>) -> i32 {
+    d.map_or(i32::MIN, |dt| dt.num_days_from_ce())
+}
+
+#[inline]
+pub(crate) fn unpack_naive_date(packed: i32) -> Option<NaiveDate> {
+    if packed == i32::MIN {
+        None
+    } else {
+        NaiveDate::from_num_days_from_ce_opt(packed)
+    }
+}
+
+#[inline]
+pub(crate) fn pack_bs_ym(ym: Option<(i32, u32)>) -> i32 {
+    match ym {
+        Some((y, m)) if (1..=12).contains(&m) => (y << 4) | (m as i32),
+        _ => 0,
+    }
+}
+
+#[inline]
+pub(crate) fn unpack_bs_ym(packed: i32) -> Option<(i32, u32)> {
+    if packed == 0 {
+        None
+    } else {
+        Some((packed >> 4, (packed & 0xF) as u32))
+    }
+}
+
+#[inline]
+fn is_cancelled_status_str(status: &str) -> bool {
+    let t = status.trim();
+    t.eq_ignore_ascii_case("CANCELLED")
+        || t.eq_ignore_ascii_case("CANCELED")
+        || t.eq_ignore_ascii_case("VOID")
+        || t.eq_ignore_ascii_case("DELETED")
+        || t.eq_ignore_ascii_case("AMENDED")
+        || t.eq_ignore_ascii_case("ROLLED_BACK")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectedReceiptItem {
+    pub amount: f64,
     pub item_index: usize,
     pub fee_head_id: String,
     pub fee_title: String,
     pub fee_title_norm: String,
     pub billing_entity: String,
     pub billing_entity_id: String,
-    pub amount: f64,
+}
+
+/// Compact hot-scan receipt projection stored contiguously in `ReportIndex::compact_slots`.
+/// Fields are ordered by alignment descending (`f64` -> `Arc<str>` -> `CompactString` -> `i32` -> `u8`)
+/// with low-cardinality strings interned and status booleans packed into `ReceiptFlags(u8)`.
+#[derive(Debug, Clone)]
+pub struct CompactProjectedReceipt {
+    // 8-byte aligned numeric totals
+    pub subtotal: f64,
+    pub discount: f64,
+    pub vat_amount: f64,
+    pub total_amount: f64,
+    // 8-byte aligned interned Arc<str> (16B each)
+    pub sangh_branch: Arc<str>,
+    pub branch_id: Arc<str>,
+    pub branch_name: Arc<str>,
+    pub branch_name_lower: Arc<str>,
+    pub fiscal_year_canonical: Arc<str>,
+    pub vehicle_type: Arc<str>,
+    pub vehicle_type_norm: Arc<str>,
+    pub payment_method: Arc<str>,
+    pub status: Arc<str>,
+    pub billing_type: Arc<str>,
+    // 8-byte aligned CompactString (24B each, inline for <= 24B)
+    pub receipt_number: CompactString,
+    pub vehicle_id: CompactString,
+    pub vehicle_number_norm: CompactString,
+    pub canonical_plate: CompactString,
+    // 4-byte aligned packed integers & dates
+    pub receipt_id: i32,
+    pub billing_months: i32,
+    pub payment_date_days: i32,
+    pub billing_date_days: i32,
+    pub period_start_days: i32,
+    pub period_end_days: i32,
+    pub payment_bs_ym_packed: i32,
+    pub billing_bs_ym_packed: i32,
+    pub period_end_bs_ym_packed: i32,
+    // 1-byte aligned packed flags
+    pub flags: ReceiptFlags,
+}
+
+impl CompactProjectedReceipt {
+    pub fn from_projected(r: &ProjectedReceipt, interner: &mut StringInterner) -> Self {
+        let is_cancelled = is_cancelled_status_str(&r.status);
+        Self {
+            subtotal: r.subtotal,
+            discount: r.discount,
+            vat_amount: r.vat_amount,
+            total_amount: r.total_amount,
+            sangh_branch: interner.intern(&r.sangh_branch),
+            branch_id: interner.intern(&r.branch_id),
+            branch_name: interner.intern(&r.branch_name),
+            branch_name_lower: interner.intern(&r.branch_name_lower),
+            fiscal_year_canonical: interner.intern(&r.fiscal_year_canonical),
+            vehicle_type: interner.intern(&r.vehicle_type),
+            vehicle_type_norm: interner.intern(&r.vehicle_type_norm),
+            payment_method: interner.intern(&r.payment_method),
+            status: interner.intern(&r.status),
+            billing_type: interner.intern(&r.billing_type),
+            receipt_number: CompactString::from(&r.receipt_number),
+            vehicle_id: CompactString::from(&r.vehicle_id),
+            vehicle_number_norm: CompactString::from(&r.vehicle_number_norm),
+            canonical_plate: CompactString::from(&r.canonical_plate),
+            receipt_id: r.receipt_id,
+            billing_months: r.billing_months,
+            payment_date_days: pack_naive_date(r.payment_date),
+            billing_date_days: pack_naive_date(r.billing_date),
+            period_start_days: pack_naive_date(r.period_start),
+            period_end_days: pack_naive_date(r.period_end),
+            payment_bs_ym_packed: pack_bs_ym(r.payment_bs_ym),
+            billing_bs_ym_packed: pack_bs_ym(r.billing_bs_ym),
+            period_end_bs_ym_packed: pack_bs_ym(r.period_end_bs_ym),
+            flags: ReceiptFlags::new(true, r.is_paid, r.is_ignored, r.is_repaired, is_cancelled),
+        }
+    }
+
+    #[inline]
+    pub fn payment_date(&self) -> Option<NaiveDate> {
+        unpack_naive_date(self.payment_date_days)
+    }
+
+    #[inline]
+    pub fn billing_date(&self) -> Option<NaiveDate> {
+        unpack_naive_date(self.billing_date_days)
+    }
+
+    #[inline]
+    pub fn period_start(&self) -> Option<NaiveDate> {
+        unpack_naive_date(self.period_start_days)
+    }
+
+    #[inline]
+    pub fn period_end(&self) -> Option<NaiveDate> {
+        unpack_naive_date(self.period_end_days)
+    }
+
+    #[inline]
+    pub fn payment_bs_ym(&self) -> Option<(i32, u32)> {
+        unpack_bs_ym(self.payment_bs_ym_packed)
+    }
+
+    #[inline]
+    pub fn billing_bs_ym(&self) -> Option<(i32, u32)> {
+        unpack_bs_ym(self.billing_bs_ym_packed)
+    }
+
+    #[inline]
+    pub fn period_end_bs_ym(&self) -> Option<(i32, u32)> {
+        unpack_bs_ym(self.period_end_bs_ym_packed)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectedReceipt {
-    pub receipt_id: i32,
+    // 8-byte aligned numeric & collection fields first (alignment descending)
+    pub subtotal: f64,
+    pub discount: f64,
+    pub vat_amount: f64,
+    pub total_amount: f64,
+    pub items: Vec<ProjectedReceiptItem>,
+    pub extra_vehicle_ids: Vec<String>,
+    pub extra_plates_norm: Vec<String>,
+    #[serde(default)]
+    pub last_correction: Option<Value>,
     pub receipt_number: String,
     pub billing_type: String,
     pub status: String,
-    pub is_paid: bool,
-    #[serde(default)]
-    pub is_ignored: bool,
     pub branch_id: String,
     pub branch_name: String,
     pub branch_name_lower: String,
@@ -57,10 +331,6 @@ pub struct ProjectedReceipt {
     pub vehicle_number_norm: String,
     #[serde(default)]
     pub canonical_plate: String,
-    #[serde(default)]
-    pub extra_vehicle_ids: Vec<String>,
-    #[serde(default)]
-    pub extra_plates_norm: Vec<String>,
     pub vehicle_type: String,
     pub vehicle_type_norm: String,
     pub customer_name: String,
@@ -70,40 +340,41 @@ pub struct ProjectedReceipt {
     pub route: String,
     pub route_permit_expiry: String,
     pub note: String,
-    pub payment_date: Option<NaiveDate>,
-    pub billing_date: Option<NaiveDate>,
-    pub period_start: Option<NaiveDate>,
-    pub period_end: Option<NaiveDate>,
-    #[serde(default)]
-    pub payment_bs_ym: Option<(i32, u32)>,
-    #[serde(default)]
-    pub billing_bs_ym: Option<(i32, u32)>,
-    #[serde(default)]
-    pub period_end_bs_ym: Option<(i32, u32)>,
     pub payment_date_str: String,
     pub billing_date_str: String,
     pub period_start_str: String,
     pub period_end_str: String,
-    pub billing_months: i32,
-    pub subtotal: f64,
-    pub discount: f64,
-    pub vat_amount: f64,
-    pub total_amount: f64,
     pub payment_method: String,
     pub paid_at: String,
     pub created_at: String,
     pub last_printed_at: Option<String>,
-    #[serde(default)]
-    pub is_repaired: bool,
     #[serde(default)]
     pub repaired_at: Option<String>,
     #[serde(default)]
     pub repaired_reason: Option<String>,
     #[serde(default)]
     pub corrected_by: Option<String>,
+    // 4-byte aligned fields
     #[serde(default)]
-    pub last_correction: Option<Value>,
-    pub items: Vec<ProjectedReceiptItem>,
+    pub payment_bs_ym: Option<(i32, u32)>,
+    #[serde(default)]
+    pub billing_bs_ym: Option<(i32, u32)>,
+    #[serde(default)]
+    pub period_end_bs_ym: Option<(i32, u32)>,
+    pub receipt_id: i32,
+    pub billing_months: i32,
+    pub payment_date: Option<NaiveDate>,
+    pub billing_date: Option<NaiveDate>,
+    pub period_start: Option<NaiveDate>,
+    pub period_end: Option<NaiveDate>,
+    // 1-byte aligned bool/bitfield flags
+    pub is_paid: bool,
+    #[serde(default)]
+    pub is_ignored: bool,
+    #[serde(default)]
+    pub is_repaired: bool,
+    #[serde(skip)]
+    pub flags: ReceiptFlags,
 }
 
 fn default_true() -> bool {
@@ -760,6 +1031,9 @@ impl ProjectedReceipt {
             }
         }
 
+        let is_cancelled = is_cancelled_status_str(&status);
+        let flags = ReceiptFlags::new(true, is_paid, is_ignored, is_repaired, is_cancelled);
+
         Some(Self {
             receipt_id,
             receipt_number,
@@ -767,6 +1041,7 @@ impl ProjectedReceipt {
             status,
             is_paid,
             is_ignored,
+            flags,
             branch_id,
             branch_name,
             branch_name_lower,
@@ -825,26 +1100,44 @@ impl ProjectedReceipt {
 
 #[derive(Debug, Clone, Default)]
 pub struct ReportIndex {
-    pub receipts: HashMap<i32, Arc<ProjectedReceipt>>,
+    pub receipts: FxHashMap<i32, Arc<ProjectedReceipt>>,
     pub by_payment_date: BTreeMap<NaiveDate, Vec<i32>>,
     pub by_billing_date: BTreeMap<NaiveDate, Vec<i32>>,
     pub by_period_end: BTreeMap<NaiveDate, Vec<i32>>,
-    pub by_fiscal_year: HashMap<Box<str>, Vec<i32>>,
-    pub by_branch_lower: HashMap<Box<str>, Vec<i32>>,
-    pub by_sangh_branch_slug: HashMap<Box<str>, Vec<i32>>,
-    pub by_fee_head_id: HashMap<Box<str>, Vec<i32>>,
-    pub by_vehicle_norm: HashMap<Box<str>, Vec<i32>>,
-    pub by_vehicle_alnum: HashMap<Box<str>, Vec<i32>>,
-    pub by_vehicle_id: HashMap<Box<str>, Vec<i32>>,
-    pub by_vehicle_uid: HashMap<Box<str>, Vec<i32>>,
-    pub by_canonical_plate: HashMap<Box<str>, Vec<i32>>,
-    pub fee_heads_by_fy: HashMap<Box<str>, Vec<FeeHeadDef>>,
+    pub by_fiscal_year: FxHashMap<Box<str>, Vec<i32>>,
+    pub by_branch_lower: FxHashMap<Box<str>, Vec<i32>>,
+    pub by_sangh_branch_slug: FxHashMap<Box<str>, Vec<i32>>,
+    pub by_fee_head_id: FxHashMap<Box<str>, Vec<i32>>,
+    pub by_vehicle_norm: FxHashMap<Box<str>, Vec<i32>>,
+    pub by_vehicle_alnum: FxHashMap<Box<str>, Vec<i32>>,
+    pub by_vehicle_id: FxHashMap<Box<str>, Vec<i32>>,
+    pub by_vehicle_uid: FxHashMap<Box<str>, Vec<i32>>,
+    pub by_canonical_plate: FxHashMap<Box<str>, Vec<i32>>,
+    /// Dense contiguous receipt projections for cache-friendly sequential analytics scans.
+    pub compact_slots: Vec<CompactProjectedReceipt>,
+    pub slot_arcs: Vec<Option<Arc<ProjectedReceipt>>>,
+    pub slot_by_receipt_id: FxHashMap<i32, u32>,
+    pub dead_slots: usize,
+    pub slots_by_payment_date: BTreeMap<NaiveDate, Vec<u32>>,
+    pub slots_by_billing_date: BTreeMap<NaiveDate, Vec<u32>>,
+    pub slots_by_period_end: BTreeMap<NaiveDate, Vec<u32>>,
+    pub slots_by_fiscal_year: FxHashMap<Box<str>, Vec<u32>>,
+    pub slots_by_branch_lower: FxHashMap<Box<str>, Vec<u32>>,
+    pub slots_by_sangh_branch_slug: FxHashMap<Box<str>, Vec<u32>>,
+    pub slots_by_fee_head_id: FxHashMap<Box<str>, Vec<u32>>,
+    pub slots_by_vehicle_norm: FxHashMap<Box<str>, Vec<u32>>,
+    pub slots_by_vehicle_alnum: FxHashMap<Box<str>, Vec<u32>>,
+    pub slots_by_vehicle_id: FxHashMap<Box<str>, Vec<u32>>,
+    pub slots_by_vehicle_uid: FxHashMap<Box<str>, Vec<u32>>,
+    pub slots_by_canonical_plate: FxHashMap<Box<str>, Vec<u32>>,
+    pub interner: StringInterner,
+    pub fee_heads_by_fy: FxHashMap<Box<str>, Vec<FeeHeadDef>>,
     pub all_fee_heads: Vec<FeeHeadDef>,
     pub category_lookup: VehicleCategoryLookup,
-    pub category_by_vehicle_type: HashMap<Box<str>, String>,
+    pub category_by_vehicle_type: FxHashMap<Box<str>, String>,
     pub categories_ordered: Vec<String>,
-    pub branches_by_id: HashMap<Box<str>, BranchDef>,
-    pub branches_by_name_lower: HashMap<Box<str>, BranchDef>,
+    pub branches_by_id: FxHashMap<Box<str>, BranchDef>,
+    pub branches_by_name_lower: FxHashMap<Box<str>, BranchDef>,
     pub all_branches: Vec<BranchDef>,
     pub users: Vec<UserDef>,
     pub all_fiscal_years: Vec<String>,
@@ -866,7 +1159,23 @@ fn remove_sorted_vec(vec: &mut Vec<i32>, id: i32) {
     }
 }
 
-fn push_set_idx(map: &mut HashMap<Box<str>, Vec<i32>>, key: &str, id: i32) {
+#[inline]
+fn push_sorted_slot_vec(vec: &mut Vec<u32>, slot: u32) {
+    if vec.last().is_none_or(|&last| slot > last) {
+        vec.push(slot);
+    } else if let Err(pos) = vec.binary_search(&slot) {
+        vec.insert(pos, slot);
+    }
+}
+
+#[inline]
+fn remove_sorted_slot_vec(vec: &mut Vec<u32>, slot: u32) {
+    if let Ok(pos) = vec.binary_search(&slot) {
+        vec.remove(pos);
+    }
+}
+
+fn push_set_idx(map: &mut FxHashMap<Box<str>, Vec<i32>>, key: &str, id: i32) {
     if key.is_empty() {
         return;
     }
@@ -877,9 +1186,29 @@ fn push_set_idx(map: &mut HashMap<Box<str>, Vec<i32>>, key: &str, id: i32) {
     }
 }
 
-fn remove_set_idx(map: &mut HashMap<Box<str>, Vec<i32>>, key: &str, id: i32) {
+fn remove_set_idx(map: &mut FxHashMap<Box<str>, Vec<i32>>, key: &str, id: i32) {
     if let Some(vec) = map.get_mut(key) {
         remove_sorted_vec(vec, id);
+        if vec.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
+fn push_slot_set_idx(map: &mut FxHashMap<Box<str>, Vec<u32>>, key: &str, slot: u32) {
+    if key.is_empty() {
+        return;
+    }
+    if let Some(vec) = map.get_mut(key) {
+        push_sorted_slot_vec(vec, slot);
+    } else {
+        map.insert(key.into(), vec![slot]);
+    }
+}
+
+fn remove_slot_set_idx(map: &mut FxHashMap<Box<str>, Vec<u32>>, key: &str, slot: u32) {
+    if let Some(vec) = map.get_mut(key) {
+        remove_sorted_slot_vec(vec, slot);
         if vec.is_empty() {
             map.remove(key);
         }
@@ -904,7 +1233,25 @@ fn remove_date_idx(map: &mut BTreeMap<NaiveDate, Vec<i32>>, date: Option<NaiveDa
     }
 }
 
-fn retain_sorted_intersection(acc: &mut Vec<i32>, other: &[i32]) {
+fn push_slot_date_idx(map: &mut BTreeMap<NaiveDate, Vec<u32>>, date: Option<NaiveDate>, slot: u32) {
+    if let Some(d) = date {
+        let vec = map.entry(d).or_default();
+        push_sorted_slot_vec(vec, slot);
+    }
+}
+
+fn remove_slot_date_idx(map: &mut BTreeMap<NaiveDate, Vec<u32>>, date: Option<NaiveDate>, slot: u32) {
+    if let Some(d) = date {
+        if let Some(vec) = map.get_mut(&d) {
+            remove_sorted_slot_vec(vec, slot);
+            if vec.is_empty() {
+                map.remove(&d);
+            }
+        }
+    }
+}
+
+fn retain_sorted_intersection_ord<T: Ord + Copy>(acc: &mut Vec<T>, other: &[T]) {
     if acc.is_empty() || other.is_empty() {
         acc.clear();
         return;
@@ -946,6 +1293,115 @@ impl ReportIndex {
         Self::default()
     }
 
+    #[inline]
+    pub fn get_slot(&self, slot: u32) -> Option<&Arc<ProjectedReceipt>> {
+        self.slot_arcs.get(slot as usize)?.as_ref()
+    }
+
+    #[inline]
+    pub fn get_compact_slot(&self, slot: u32) -> Option<&CompactProjectedReceipt> {
+        let c = self.compact_slots.get(slot as usize)?;
+        c.flags.is_active().then_some(c)
+    }
+
+    #[inline]
+    pub fn active_compact_slots(&self) -> impl Iterator<Item = &CompactProjectedReceipt> {
+        self.compact_slots.iter().filter(|c| c.flags.is_active())
+    }
+
+    fn index_arc_into_slot(&mut self, arc: &Arc<ProjectedReceipt>, slot: u32) {
+        let compact = CompactProjectedReceipt::from_projected(arc, &mut self.interner);
+        debug_assert_eq!(self.compact_slots.len(), slot as usize);
+        debug_assert_eq!(self.slot_arcs.len(), slot as usize);
+        self.compact_slots.push(compact);
+        self.slot_arcs.push(Some(Arc::clone(arc)));
+        self.slot_by_receipt_id.insert(arc.receipt_id, slot);
+
+        push_slot_date_idx(&mut self.slots_by_payment_date, arc.payment_date, slot);
+        push_slot_date_idx(&mut self.slots_by_billing_date, arc.billing_date, slot);
+        push_slot_date_idx(&mut self.slots_by_period_end, arc.period_end, slot);
+        push_slot_set_idx(&mut self.slots_by_fiscal_year, &arc.fiscal_year_canonical, slot);
+        push_slot_set_idx(&mut self.slots_by_branch_lower, &arc.branch_name_lower, slot);
+        if !arc.sangh_branch.trim().is_empty() {
+            for tok in split_sangh_branches(&arc.sangh_branch) {
+                let slug = normalize_tenant_slug(&tok);
+                if !slug.is_empty() {
+                    push_slot_set_idx(&mut self.slots_by_sangh_branch_slug, &slug, slot);
+                }
+            }
+        }
+        push_slot_set_idx(&mut self.slots_by_vehicle_norm, &arc.vehicle_number_norm, slot);
+        if !arc.vehicle_number.is_empty() {
+            let alnum_raw = normalize_vehicle_alnum_upper_cow(&arc.vehicle_number);
+            if !alnum_raw.is_empty() {
+                push_slot_set_idx(&mut self.slots_by_vehicle_alnum, alnum_raw.as_ref(), slot);
+            }
+            let ascii_vnum = ascii_digits_cow(&arc.vehicle_number);
+            let alnum_ascii = normalize_vehicle_alnum_upper_cow(ascii_vnum.as_ref());
+            if !alnum_ascii.is_empty() && alnum_ascii.as_ref() != alnum_raw.as_ref() {
+                push_slot_set_idx(&mut self.slots_by_vehicle_alnum, alnum_ascii.as_ref(), slot);
+            }
+        }
+        for extra_p in &arc.extra_plates_norm {
+            push_slot_set_idx(&mut self.slots_by_vehicle_norm, extra_p, slot);
+            push_slot_set_idx(&mut self.slots_by_canonical_plate, extra_p, slot);
+            let extra_alnum = normalize_vehicle_alnum_upper_cow(extra_p);
+            if !extra_alnum.is_empty() {
+                push_slot_set_idx(&mut self.slots_by_vehicle_alnum, extra_alnum.as_ref(), slot);
+            }
+        }
+        if !arc.canonical_plate.is_empty() {
+            push_slot_set_idx(&mut self.slots_by_canonical_plate, &arc.canonical_plate, slot);
+        }
+        if !arc.vehicle_id.is_empty() {
+            let vid_lower = arc.vehicle_id.to_ascii_lowercase();
+            push_slot_set_idx(&mut self.slots_by_vehicle_norm, &vid_lower, slot);
+            let vid_norm = ascii_digits_cow(arc.vehicle_id.trim()).to_ascii_lowercase();
+            push_slot_set_idx(&mut self.slots_by_vehicle_id, &vid_norm, slot);
+        }
+        for extra_vid in &arc.extra_vehicle_ids {
+            push_slot_set_idx(&mut self.slots_by_vehicle_id, extra_vid, slot);
+        }
+        if !arc.vehicle_uid.is_empty() {
+            push_slot_set_idx(&mut self.slots_by_vehicle_uid, &arc.vehicle_uid, slot);
+        }
+        for item in &arc.items {
+            if !item.fee_head_id.is_empty() {
+                push_slot_set_idx(&mut self.slots_by_fee_head_id, &item.fee_head_id, slot);
+            }
+        }
+    }
+
+    pub fn compact_slots_storage(&mut self) {
+        if self.dead_slots == 0 {
+            return;
+        }
+        self.slots_by_payment_date.clear();
+        self.slots_by_billing_date.clear();
+        self.slots_by_period_end.clear();
+        self.slots_by_fiscal_year.clear();
+        self.slots_by_branch_lower.clear();
+        self.slots_by_sangh_branch_slug.clear();
+        self.slots_by_fee_head_id.clear();
+        self.slots_by_vehicle_norm.clear();
+        self.slots_by_vehicle_alnum.clear();
+        self.slots_by_vehicle_id.clear();
+        self.slots_by_vehicle_uid.clear();
+        self.slots_by_canonical_plate.clear();
+        self.slot_by_receipt_id.clear();
+
+        let old_arcs = std::mem::take(&mut self.slot_arcs);
+        self.compact_slots.clear();
+        self.dead_slots = 0;
+
+        for arc_opt in old_arcs {
+            if let Some(arc) = arc_opt {
+                let slot = self.compact_slots.len() as u32;
+                self.index_arc_into_slot(&arc, slot);
+            }
+        }
+    }
+
     pub fn upsert_bill(&mut self, res: &DatabaseResource, fy_config: &mut FiscalYearConfig) {
         let Some(projected) = ProjectedReceipt::from_bill(res, fy_config) else {
             if let Some(id) = res.id {
@@ -972,21 +1428,22 @@ impl ReportIndex {
         }
         push_set_idx(&mut self.by_vehicle_norm, &arc.vehicle_number_norm, id);
         if !arc.vehicle_number.is_empty() {
-            let alnum_raw = normalize_vehicle_alnum_upper(&arc.vehicle_number);
+            let alnum_raw = normalize_vehicle_alnum_upper_cow(&arc.vehicle_number);
             if !alnum_raw.is_empty() {
-                push_set_idx(&mut self.by_vehicle_alnum, &alnum_raw, id);
+                push_set_idx(&mut self.by_vehicle_alnum, alnum_raw.as_ref(), id);
             }
-            let alnum_ascii = normalize_vehicle_alnum_upper(&normalize_ascii_digits(&arc.vehicle_number));
-            if !alnum_ascii.is_empty() && alnum_ascii != alnum_raw {
-                push_set_idx(&mut self.by_vehicle_alnum, &alnum_ascii, id);
+            let ascii_vnum = ascii_digits_cow(&arc.vehicle_number);
+            let alnum_ascii = normalize_vehicle_alnum_upper_cow(ascii_vnum.as_ref());
+            if !alnum_ascii.is_empty() && alnum_ascii.as_ref() != alnum_raw.as_ref() {
+                push_set_idx(&mut self.by_vehicle_alnum, alnum_ascii.as_ref(), id);
             }
         }
         for extra_p in &arc.extra_plates_norm {
             push_set_idx(&mut self.by_vehicle_norm, extra_p, id);
             push_set_idx(&mut self.by_canonical_plate, extra_p, id);
-            let extra_alnum = normalize_vehicle_alnum_upper(extra_p);
+            let extra_alnum = normalize_vehicle_alnum_upper_cow(extra_p);
             if !extra_alnum.is_empty() {
-                push_set_idx(&mut self.by_vehicle_alnum, &extra_alnum, id);
+                push_set_idx(&mut self.by_vehicle_alnum, extra_alnum.as_ref(), id);
             }
         }
         if !arc.canonical_plate.is_empty() {
@@ -995,7 +1452,7 @@ impl ReportIndex {
         if !arc.vehicle_id.is_empty() {
             let vid_lower = arc.vehicle_id.to_ascii_lowercase();
             push_set_idx(&mut self.by_vehicle_norm, &vid_lower, id);
-            let vid_norm = normalize_ascii_digits(arc.vehicle_id.trim()).to_ascii_lowercase();
+            let vid_norm = ascii_digits_cow(arc.vehicle_id.trim()).to_ascii_lowercase();
             push_set_idx(&mut self.by_vehicle_id, &vid_norm, id);
         }
         for extra_vid in &arc.extra_vehicle_ids {
@@ -1009,6 +1466,8 @@ impl ReportIndex {
                 push_set_idx(&mut self.by_fee_head_id, &item.fee_head_id, id);
             }
         }
+        let slot = self.compact_slots.len() as u32;
+        self.index_arc_into_slot(&arc, slot);
         self.receipts.insert(id, arc);
     }
 
@@ -1066,6 +1525,72 @@ impl ReportIndex {
         for item in &old.items {
             if !item.fee_head_id.is_empty() {
                 remove_set_idx(&mut self.by_fee_head_id, &item.fee_head_id, bill_id);
+            }
+        }
+
+        if let Some(slot) = self.slot_by_receipt_id.remove(&bill_id) {
+            remove_slot_date_idx(&mut self.slots_by_payment_date, old.payment_date, slot);
+            remove_slot_date_idx(&mut self.slots_by_billing_date, old.billing_date, slot);
+            remove_slot_date_idx(&mut self.slots_by_period_end, old.period_end, slot);
+            remove_slot_set_idx(&mut self.slots_by_fiscal_year, &old.fiscal_year_canonical, slot);
+            remove_slot_set_idx(&mut self.slots_by_branch_lower, &old.branch_name_lower, slot);
+            if !old.sangh_branch.trim().is_empty() {
+                for tok in split_sangh_branches(&old.sangh_branch) {
+                    let slug = normalize_tenant_slug(&tok);
+                    if !slug.is_empty() {
+                        remove_slot_set_idx(&mut self.slots_by_sangh_branch_slug, &slug, slot);
+                    }
+                }
+            }
+            remove_slot_set_idx(&mut self.slots_by_vehicle_norm, &old.vehicle_number_norm, slot);
+            if !old.vehicle_number.is_empty() {
+                let alnum_raw = normalize_vehicle_alnum_upper_cow(&old.vehicle_number);
+                if !alnum_raw.is_empty() {
+                    remove_slot_set_idx(&mut self.slots_by_vehicle_alnum, alnum_raw.as_ref(), slot);
+                }
+                let ascii_vnum = ascii_digits_cow(&old.vehicle_number);
+                let alnum_ascii = normalize_vehicle_alnum_upper_cow(ascii_vnum.as_ref());
+                if !alnum_ascii.is_empty() && alnum_ascii.as_ref() != alnum_raw.as_ref() {
+                    remove_slot_set_idx(&mut self.slots_by_vehicle_alnum, alnum_ascii.as_ref(), slot);
+                }
+            }
+            for extra_p in &old.extra_plates_norm {
+                remove_slot_set_idx(&mut self.slots_by_vehicle_norm, extra_p, slot);
+                remove_slot_set_idx(&mut self.slots_by_canonical_plate, extra_p, slot);
+                let extra_alnum = normalize_vehicle_alnum_upper_cow(extra_p);
+                if !extra_alnum.is_empty() {
+                    remove_slot_set_idx(&mut self.slots_by_vehicle_alnum, extra_alnum.as_ref(), slot);
+                }
+            }
+            if !old.canonical_plate.is_empty() {
+                remove_slot_set_idx(&mut self.slots_by_canonical_plate, &old.canonical_plate, slot);
+            }
+            if !old.vehicle_id.is_empty() {
+                let vid_lower = old.vehicle_id.to_ascii_lowercase();
+                remove_slot_set_idx(&mut self.slots_by_vehicle_norm, &vid_lower, slot);
+                let vid_norm = ascii_digits_cow(old.vehicle_id.trim()).to_ascii_lowercase();
+                remove_slot_set_idx(&mut self.slots_by_vehicle_id, &vid_norm, slot);
+            }
+            for extra_vid in &old.extra_vehicle_ids {
+                remove_slot_set_idx(&mut self.slots_by_vehicle_id, extra_vid, slot);
+            }
+            if !old.vehicle_uid.is_empty() {
+                remove_slot_set_idx(&mut self.slots_by_vehicle_uid, &old.vehicle_uid, slot);
+            }
+            for item in &old.items {
+                if !item.fee_head_id.is_empty() {
+                    remove_slot_set_idx(&mut self.slots_by_fee_head_id, &item.fee_head_id, slot);
+                }
+            }
+            if let Some(c) = self.compact_slots.get_mut(slot as usize) {
+                c.flags.mark_dead();
+            }
+            if let Some(a) = self.slot_arcs.get_mut(slot as usize) {
+                *a = None;
+            }
+            self.dead_slots += 1;
+            if self.dead_slots > 256 && self.dead_slots * 2 > self.compact_slots.len() {
+                self.compact_slots_storage();
             }
         }
     }
@@ -1142,21 +1667,27 @@ impl ReportIndex {
         self.receipt_ids_for_vehicle_and_uids(&EMPTY_UIDS, vehicle_ids, db_ids, plates_norm_or_canon)
     }
 
-    fn candidate_slices<'a>(
-        &'a self,
+    fn candidate_slices_generic<'a, T: Ord + Clone + 'a>(
         tenant_sangh_branch: Option<&str>,
         fiscal_year_canonical: Option<&str>,
         branch_lower: Option<&str>,
         fee_head_id: Option<&str>,
         vehicle_key: Option<&str>,
-    ) -> Option<Vec<Cow<'a, [i32]>>> {
-        let mut sets: Vec<Cow<'a, [i32]>> = Vec::with_capacity(5);
-        const EMPTY_SLICE: &[i32] = &[];
+        by_sangh_branch_slug: &'a FxHashMap<Box<str>, Vec<T>>,
+        by_branch_lower: &'a FxHashMap<Box<str>, Vec<T>>,
+        by_fiscal_year: &'a FxHashMap<Box<str>, Vec<T>>,
+        by_fee_head_id: &'a FxHashMap<Box<str>, Vec<T>>,
+        by_vehicle_norm: &'a FxHashMap<Box<str>, Vec<T>>,
+        by_canonical_plate: &'a FxHashMap<Box<str>, Vec<T>>,
+        by_vehicle_id: &'a FxHashMap<Box<str>, Vec<T>>,
+    ) -> Option<Vec<Cow<'a, [T]>>> {
+        let mut sets: Vec<Cow<'a, [T]>> = Vec::with_capacity(5);
+        let empty_slice: &'a [T] = &[];
 
         if let Some(raw_t) = tenant_sangh_branch.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut single: Option<&[i32]> = None;
-            let mut tenant_union: Option<Vec<i32>> = None;
-            let mut push_slice = |s: &'a [i32]| {
+            let mut single: Option<&[T]> = None;
+            let mut tenant_union: Option<Vec<T>> = None;
+            let mut push_slice = |s: &'a [T]| {
                 if let Some(ref mut u) = tenant_union {
                     u.extend_from_slice(s);
                 } else if let Some(first) = single {
@@ -1171,11 +1702,12 @@ impl ReportIndex {
             for tok in split_sangh_branches(raw_t) {
                 let slug = normalize_tenant_slug(&tok);
                 if !slug.is_empty() {
-                    if let Some(s) = self.by_sangh_branch_slug.get(slug.as_str()) {
+                    if let Some(s) = by_sangh_branch_slug.get(slug.as_str()) {
                         push_slice(s.as_slice());
                     }
                     // Legacy bills may match by branch_name_lower when sangh_branch column was empty
-                    if let Some(s) = self.by_branch_lower.get(normalize_key(&tok).as_str()) {
+                    let tok_key = normalize_key_cow(&tok);
+                    if let Some(s) = by_branch_lower.get(tok_key.as_ref()) {
                         push_slice(s.as_slice());
                     }
                 }
@@ -1187,38 +1719,31 @@ impl ReportIndex {
             } else if let Some(s) = single {
                 sets.push(Cow::Borrowed(s));
             } else {
-                sets.push(Cow::Borrowed(EMPTY_SLICE));
+                sets.push(Cow::Borrowed(empty_slice));
             }
         }
 
         if let Some(fy) = fiscal_year_canonical.map(str::trim).filter(|s| !s.is_empty()) {
-            let s = self
-                .by_fiscal_year
+            let s = by_fiscal_year
                 .get(canonical_fiscal_year_short(fy).as_str())
-                .map_or(EMPTY_SLICE, Vec::as_slice);
+                .map_or(empty_slice, Vec::as_slice);
             sets.push(Cow::Borrowed(s));
         }
 
         if let Some(bl) = branch_lower.map(str::trim).filter(|s| !s.is_empty()) {
-            let s = self
-                .by_branch_lower
-                .get(bl)
-                .map_or(EMPTY_SLICE, Vec::as_slice);
+            let s = by_branch_lower.get(bl).map_or(empty_slice, Vec::as_slice);
             sets.push(Cow::Borrowed(s));
         }
 
         if let Some(fhid) = fee_head_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let s = self
-                .by_fee_head_id
-                .get(fhid)
-                .map_or(EMPTY_SLICE, Vec::as_slice);
+            let s = by_fee_head_id.get(fhid).map_or(empty_slice, Vec::as_slice);
             sets.push(Cow::Borrowed(s));
         }
 
         if let Some(vk) = vehicle_key.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut single: Option<&[i32]> = None;
-            let mut v_union: Option<Vec<i32>> = None;
-            let mut push_slice = |s: &'a [i32]| {
+            let mut single: Option<&[T]> = None;
+            let mut v_union: Option<Vec<T>> = None;
+            let mut push_slice = |s: &'a [T]| {
                 if let Some(ref mut u) = v_union {
                     u.extend_from_slice(s);
                 } else if let Some(first) = single {
@@ -1230,30 +1755,32 @@ impl ReportIndex {
                     single = Some(s);
                 }
             };
-            if let Some(s) = self.by_vehicle_norm.get(vk) {
+            if let Some(s) = by_vehicle_norm.get(vk) {
                 push_slice(s.as_slice());
             }
-            if let Some(s) = self.by_canonical_plate.get(vk) {
+            if let Some(s) = by_canonical_plate.get(vk) {
                 push_slice(s.as_slice());
             }
-            let vk_lower = normalize_ascii_digits(vk).to_ascii_lowercase();
+            let vk_ascii = ascii_digits_cow(vk);
+            let vk_lower = vk_ascii.to_ascii_lowercase();
             if vk_lower != vk {
-                if let Some(s) = self.by_vehicle_norm.get(vk_lower.as_str()) {
+                if let Some(s) = by_vehicle_norm.get(vk_lower.as_str()) {
                     push_slice(s.as_slice());
                 }
             }
-            if let Some(s) = self.by_vehicle_id.get(vk_lower.as_str()) {
+            if let Some(s) = by_vehicle_id.get(vk_lower.as_str()) {
                 push_slice(s.as_slice());
             }
-            if let Some(norm) = normalize_vehicle_number(vk) {
-                if norm != vk && norm != vk_lower {
-                    if let Some(s) = self.by_vehicle_norm.get(norm.as_str()) {
+            if let Some(norm) = normalize_vehicle_number_cow(vk) {
+                if norm.as_ref() != vk && norm.as_ref() != vk_lower {
+                    if let Some(s) = by_vehicle_norm.get(norm.as_ref()) {
                         push_slice(s.as_slice());
                     }
                 }
             }
-            if let Some(canon) = canonical_normalized_key(vk) {
-                if let Some(s) = self.by_canonical_plate.get(canon.as_str()) {
+            let mut stack_buf = [0u8; 32];
+            if let Some(canon) = canonical_normalized_key_stack(vk, &mut stack_buf) {
+                if let Some(s) = by_canonical_plate.get(canon) {
                     push_slice(s.as_slice());
                 }
             }
@@ -1264,7 +1791,7 @@ impl ReportIndex {
             } else if let Some(s) = single {
                 sets.push(Cow::Borrowed(s));
             } else {
-                sets.push(Cow::Borrowed(EMPTY_SLICE));
+                sets.push(Cow::Borrowed(empty_slice));
             }
         }
 
@@ -1274,6 +1801,54 @@ impl ReportIndex {
             sets.sort_by_key(|s| s.len());
             Some(sets)
         }
+    }
+
+    fn candidate_slices<'a>(
+        &'a self,
+        tenant_sangh_branch: Option<&str>,
+        fiscal_year_canonical: Option<&str>,
+        branch_lower: Option<&str>,
+        fee_head_id: Option<&str>,
+        vehicle_key: Option<&str>,
+    ) -> Option<Vec<Cow<'a, [i32]>>> {
+        Self::candidate_slices_generic(
+            tenant_sangh_branch,
+            fiscal_year_canonical,
+            branch_lower,
+            fee_head_id,
+            vehicle_key,
+            &self.by_sangh_branch_slug,
+            &self.by_branch_lower,
+            &self.by_fiscal_year,
+            &self.by_fee_head_id,
+            &self.by_vehicle_norm,
+            &self.by_canonical_plate,
+            &self.by_vehicle_id,
+        )
+    }
+
+    fn candidate_slot_slices<'a>(
+        &'a self,
+        tenant_sangh_branch: Option<&str>,
+        fiscal_year_canonical: Option<&str>,
+        branch_lower: Option<&str>,
+        fee_head_id: Option<&str>,
+        vehicle_key: Option<&str>,
+    ) -> Option<Vec<Cow<'a, [u32]>>> {
+        Self::candidate_slices_generic(
+            tenant_sangh_branch,
+            fiscal_year_canonical,
+            branch_lower,
+            fee_head_id,
+            vehicle_key,
+            &self.slots_by_sangh_branch_slug,
+            &self.slots_by_branch_lower,
+            &self.slots_by_fiscal_year,
+            &self.slots_by_fee_head_id,
+            &self.slots_by_vehicle_norm,
+            &self.slots_by_canonical_plate,
+            &self.slots_by_vehicle_id,
+        )
     }
 
     /// Computes a pruned candidate set by intersecting active secondary index slices
@@ -1323,9 +1898,94 @@ impl ReportIndex {
             if acc.is_empty() {
                 break;
             }
-            retain_sorted_intersection(&mut acc, &other);
+            retain_sorted_intersection_ord(&mut acc, &other);
         }
         Some(acc)
+    }
+
+    /// Computes dense sorted `u32` slot indices (`ReportIndex::compact_slots` / `slot_arcs`)
+    /// for L1/L2 cache-friendly scans with zero `HashMap` probes per receipt.
+    pub fn candidate_slots_vec(
+        &self,
+        tenant_sangh_branch: Option<&str>,
+        fiscal_year_canonical: Option<&str>,
+        branch_lower: Option<&str>,
+        fee_head_id: Option<&str>,
+        vehicle_key: Option<&str>,
+    ) -> Option<Vec<u32>> {
+        let sets = self.candidate_slot_slices(
+            tenant_sangh_branch,
+            fiscal_year_canonical,
+            branch_lower,
+            fee_head_id,
+            vehicle_key,
+        )?;
+        let mut iter = sets.into_iter();
+        let first = iter.next()?;
+        if first.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut acc = first.into_owned();
+        for other in iter {
+            if acc.is_empty() {
+                break;
+            }
+            retain_sorted_intersection_ord(&mut acc, &other);
+        }
+        Some(acc)
+    }
+
+    /// Fast O(1) lookup of dense receipt slots matching a vehicle ID or vehicle number/plate.
+    pub fn receipt_slots_for_vehicle_key(
+        &self,
+        vehicle_id: Option<&str>,
+        vehicle_number: Option<&str>,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Some(vid) = vehicle_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let vid_ascii = ascii_digits_cow(vid);
+            let vid_lower = vid_ascii.to_ascii_lowercase();
+            if let Some(s) = self.slots_by_vehicle_id.get(vid_lower.as_str()) {
+                out.extend_from_slice(s);
+            }
+            if let Some(s) = self.slots_by_vehicle_norm.get(vid_lower.as_str()) {
+                out.extend_from_slice(s);
+            }
+        }
+        if let Some(vnum) = vehicle_number.map(str::trim).filter(|s| !s.is_empty()) {
+            let ascii = ascii_digits_cow(vnum);
+            if let Some(norm) = normalize_vehicle_number_cow(ascii.as_ref()) {
+                if let Some(s) = self.slots_by_vehicle_norm.get(norm.as_ref()) {
+                    out.extend_from_slice(s);
+                }
+            }
+            let mut stack_buf = [0u8; 32];
+            if let Some(canon) = canonical_normalized_key_stack(ascii.as_ref(), &mut stack_buf) {
+                if let Some(s) = self.slots_by_canonical_plate.get(canon) {
+                    out.extend_from_slice(s);
+                }
+            }
+            let alnum = normalize_vehicle_alnum_upper_cow(ascii.as_ref());
+            if !alnum.is_empty() {
+                if let Some(s) = self.slots_by_vehicle_alnum.get(alnum.as_ref()) {
+                    out.extend_from_slice(s);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    pub fn receipts_for_vehicle_key(
+        &self,
+        vehicle_id: Option<&str>,
+        vehicle_number: Option<&str>,
+    ) -> Vec<&Arc<ProjectedReceipt>> {
+        self.receipt_slots_for_vehicle_key(vehicle_id, vehicle_number)
+            .into_iter()
+            .filter_map(|slot| self.get_slot(slot))
+            .collect()
     }
 
     pub fn resolve_category_for_tenant(
@@ -1505,9 +2165,9 @@ impl ReportIndex {
         }
 
         let billing_rules_vec: Vec<&DatabaseResource> = billing_rules.into_iter().collect();
-        let mut seen_fh_global: HashSet<(String, String, String)> = HashSet::new();
-        let mut pass1_fh_meta: HashMap<(String, String), (String, bool)> = HashMap::new();
-        let mut pass1_in_all: HashSet<(String, String)> = HashSet::new();
+        let mut seen_fh_global: FxHashSet<(String, String, String)> = FxHashSet::default();
+        let mut pass1_fh_meta: FxHashMap<(String, String), (String, bool)> = FxHashMap::default();
+        let mut pass1_in_all: FxHashSet<(String, String)> = FxHashSet::default();
 
         // Pass 1: process explicit FEE_HEAD records first so edited names always win
         // over stale feeHead strings embedded in legacy BILLING_RULE records.
@@ -1667,7 +2327,7 @@ impl ReportIndex {
 
         let categories_vec: Vec<&DatabaseResource> = categories.into_iter().collect();
         self.category_lookup = VehicleCategoryLookup::build(categories_vec.iter().copied());
-        let mut seen_cats = HashSet::new();
+        let mut seen_cats = FxHashSet::default();
         for cat in categories_vec {
             let Some(inner) = cat.inner_content.as_ref() else {
                 continue;
@@ -1989,5 +2649,75 @@ mod tests {
         let h117 = idx.all_fee_heads.iter().find(|h| h.id == "117").unwrap();
         assert!(!h117.is_active);
         assert_eq!(idx.all_fee_heads.iter().filter(|h| h.id == "116").count(), 1);
+    }
+
+    #[test]
+    fn test_compact_receipt_size_and_dense_slot_postings() {
+        let compact_sz = std::mem::size_of::<CompactProjectedReceipt>();
+        let full_sz = std::mem::size_of::<ProjectedReceipt>();
+        println!(
+            "[SIZE_OF] ProjectedReceipt={full_sz} CompactProjectedReceipt={compact_sz} ReceiptFlags={} ReceiptSlot={}",
+            std::mem::size_of::<ReceiptFlags>(),
+            std::mem::size_of::<ReceiptSlot>()
+        );
+        assert!(
+            compact_sz * 2 <= full_sz,
+            "CompactProjectedReceipt ({compact_sz}B) must be <= 50% of ProjectedReceipt ({full_sz}B)"
+        );
+
+        let mut idx = ReportIndex::new();
+        let mut fy = FiscalYearConfig::from_settings(&[]);
+        for i in 1..=20 {
+            let bill = DatabaseResource {
+                id: Some(i),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": format!("R-{i}"),
+                    "fiscalYear": "2083/84",
+                    "vehicle": { "id": format!("{}", i % 5 + 1), "vehicleNumber": format!("BA-1-PA-{}", 1000 + (i % 5)) },
+                    "total": 500,
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            };
+            idx.upsert_bill(&bill, &mut fy);
+        }
+
+        let ids = idx
+            .candidate_ids_vec(Some("Loadboard sthaniya"), Some("2083/84"), None, None, Some("ba1pa1001"))
+            .unwrap();
+        let slots = idx
+            .candidate_slots_vec(Some("Loadboard sthaniya"), Some("2083/84"), None, None, Some("ba1pa1001"))
+            .unwrap();
+        let resolved_ids: Vec<i32> = slots
+            .iter()
+            .filter_map(|&s| idx.get_compact_slot(s).map(|c| c.receipt_id))
+            .collect();
+        assert_eq!(resolved_ids, ids);
+
+        // String interning shares Arc<str> across slots
+        let s0 = idx.get_compact_slot(slots[0]).unwrap();
+        let s1 = idx.get_compact_slot(slots[1]).unwrap();
+        assert!(Arc::ptr_eq(&s0.fiscal_year_canonical, &s1.fiscal_year_canonical));
+        assert!(Arc::ptr_eq(&s0.sangh_branch, &s1.sangh_branch));
+
+        // Vehicle key slot lookup + removal
+        let v_slots = idx.receipt_slots_for_vehicle_key(None, Some("BA-1-PA-1001"));
+        assert_eq!(v_slots, slots);
+        idx.remove_bill(ids[0]);
+        let after_ids = idx
+            .candidate_ids_vec(Some("Loadboard sthaniya"), Some("2083/84"), None, None, Some("ba1pa1001"))
+            .unwrap();
+        let after_slots = idx
+            .candidate_slots_vec(Some("Loadboard sthaniya"), Some("2083/84"), None, None, Some("ba1pa1001"))
+            .unwrap();
+        assert_eq!(
+            after_slots
+                .iter()
+                .filter_map(|&s| idx.get_slot(s).map(|r| r.receipt_id))
+                .collect::<Vec<_>>(),
+            after_ids
+        );
     }
 }

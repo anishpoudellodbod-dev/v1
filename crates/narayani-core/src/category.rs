@@ -1,6 +1,7 @@
 use crate::normalize_key;
 use crate::resource::DatabaseResource;
 use crate::tenant::{extract_sangh_branch_from_resource, normalize_tenant_slug};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -18,9 +19,9 @@ pub struct CanonicalCategory {
 /// ordered by `id ASC` so `HashMap` iteration order never alters category mapping.
 #[derive(Debug, Clone, Default)]
 pub struct VehicleCategoryLookup {
-    by_tenant: HashMap<String, HashMap<String, CanonicalCategory>>,
-    global: HashMap<String, CanonicalCategory>,
-    ordered_by_tenant: HashMap<String, Vec<String>>,
+    by_tenant: FxHashMap<String, FxHashMap<String, CanonicalCategory>>,
+    global: FxHashMap<String, CanonicalCategory>,
+    ordered_by_tenant: FxHashMap<String, Vec<String>>,
     ordered_global: Vec<String>,
 }
 

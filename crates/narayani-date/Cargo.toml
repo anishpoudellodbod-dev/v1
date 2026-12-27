@@ -8,3 +8,5 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 narayani-core.workspace = true
+itoa.workspace = true
+rustc-hash.workspace = true

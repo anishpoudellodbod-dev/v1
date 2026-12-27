@@ -1,11 +1,12 @@
 use crate::resource::{DatabaseResource, ResourceName};
 use crate::ServerData;
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
+use bytes::Bytes;
 use narayani_core::normalize_vehicle_number;
 pub use narayani_vehicle_history::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub fn expand_vehicle_search_from_cache(cache: &crate::cache::Cache, query: &str) -> VehicleSearchExpansion {
     match cache.read_all(ResourceName::VehicleHistoryResource) {
@@ -540,6 +541,139 @@ fn history_matches_metadata_or_chain(
         })
 }
 
+type HistoryBytesCacheKey = (u64, &'static str, u64);
+static VEHICLE_HISTORY_BYTES_CACHE: OnceLock<
+    crate::http_cache::ShardedBytesCache<HistoryBytesCacheKey>,
+> = OnceLock::new();
+static VEHICLE_HISTORY_SINGLEFLIGHT: OnceLock<
+    crate::http_cache::SingleFlight<
+        HistoryBytesCacheKey,
+        Option<(crate::http_cache::CachedHttpBytes, Option<Bytes>)>,
+    >,
+> = OnceLock::new();
+
+#[inline]
+fn vehicle_history_bytes_cache(
+) -> &'static crate::http_cache::ShardedBytesCache<HistoryBytesCacheKey> {
+    VEHICLE_HISTORY_BYTES_CACHE
+        .get_or_init(|| crate::http_cache::ShardedBytesCache::new(512, 64 * 1024 * 1024))
+}
+
+#[inline]
+fn vehicle_history_singleflight(
+) -> &'static crate::http_cache::SingleFlight<
+    HistoryBytesCacheKey,
+    Option<(crate::http_cache::CachedHttpBytes, Option<Bytes>)>,
+> {
+    VEHICLE_HISTORY_SINGLEFLIGHT.get_or_init(crate::http_cache::SingleFlight::new)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VehicleHistoryPaginationDto {
+    page: usize,
+    page_size: usize,
+    total_items: usize,
+    total_pages: usize,
+}
+
+#[derive(Serialize)]
+struct VehicleHistoryPageResponseDto {
+    items: Vec<DatabaseResource>,
+    pagination: VehicleHistoryPaginationDto,
+}
+
+async fn ensure_history_indexes_fresh(s_data: &ServerData) {
+    if s_data.cache.read().await.is_history_dirty() {
+        s_data.cache.write().await.ensure_history_fresh();
+    }
+}
+
+fn find_vehicle_history_o1(
+    cache: &crate::cache::Cache,
+    tenant_ctx: &narayani_core::TenantContext,
+    parsed_db_id: Option<i32>,
+    trimmed: &str,
+    norm_num: Option<&str>,
+) -> Option<DatabaseResource> {
+    let branch_hint = if tenant_ctx.is_unrestricted_all_branches() {
+        None
+    } else {
+        tenant_ctx.sangh_branch().filter(|s| !s.contains(','))
+    };
+    let check_candidate = |res: &DatabaseResource| -> bool {
+        tenant_ctx.allows_resource(res)
+            && res.inner_content.as_ref().is_some_and(|inner| {
+                history_matches_metadata_or_chain(inner, parsed_db_id, trimmed, norm_num)
+            })
+    };
+
+    if let Some(res) = cache.find_vehicle_history_indexed(branch_hint, parsed_db_id, Some(trimmed), None)
+    {
+        if check_candidate(res) {
+            return Some(res.clone());
+        }
+    }
+    if let Some(res) = cache.find_vehicle_history_indexed(
+        branch_hint,
+        None,
+        None,
+        norm_num.or(Some(trimmed)),
+    ) {
+        if check_candidate(res) {
+            return Some(res.clone());
+        }
+    }
+
+    let derived = cache.derived_snapshot();
+    let exp = derived
+        .history_search_for_tenant(tenant_ctx)
+        .expand_query(trimmed);
+    for &did in &exp.matched_db_ids {
+        if let Some(res) = cache.find_vehicle_history_indexed(None, Some(did), None, None) {
+            if check_candidate(res) {
+                return Some(res.clone());
+            }
+        }
+    }
+    for vid in &exp.matched_vehicle_ids {
+        if let Some(res) = cache.find_vehicle_history_indexed(None, None, Some(vid.as_str()), None)
+        {
+            if check_candidate(res) {
+                return Some(res.clone());
+            }
+        }
+    }
+    for norm in &exp.matched_norm_numbers {
+        if let Some(res) = cache.find_vehicle_history_indexed(None, None, None, Some(norm.as_str()))
+        {
+            if check_candidate(res) {
+                return Some(res.clone());
+            }
+        }
+    }
+    for canon in &exp.matched_canonical_norms {
+        if let Some(res) =
+            cache.find_vehicle_history_indexed(None, None, None, Some(canon.as_str()))
+        {
+            if check_candidate(res) {
+                return Some(res.clone());
+            }
+        }
+    }
+
+    cache
+        .read_all_scoped(ResourceName::VehicleHistoryResource, tenant_ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|res| {
+            res.inner_content.as_ref().is_some_and(|inner| {
+                history_matches_metadata_or_chain(inner, parsed_db_id, trimmed, norm_num)
+            })
+        })
+        .cloned()
+}
+
 pub async fn list_vehicle_histories(
     req: HttpRequest,
     query: web::Query<VehicleHistoryListQuery>,
@@ -559,77 +693,168 @@ pub async fn list_vehicle_histories(
     }
 
     ensure_vehicle_histories_loaded(&s_data).await;
+    ensure_history_indexes_fresh(&s_data).await;
 
     let include_snapshots = query.include_snapshots.unwrap_or(true);
     let paginated_mode = query.page.is_some() || query.page_size.is_some();
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(50).clamp(1, 500);
 
-    let cache = s_data.cache.read().await;
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let hist_ver = cache.resource_version(ResourceName::VehicleHistoryResource);
-    let etag = crate::http_cache::make_etag(&[
-        "vehicle-history/list/v1",
-        &hist_ver.to_string(),
-        tenant_ctx.sangh_branch().unwrap_or(""),
-        &query.page.map(|p| p.to_string()).unwrap_or_default(),
-        &query.page_size.map(|s| s.to_string()).unwrap_or_default(),
-        if include_snapshots { "full" } else { "lite" },
-    ]);
-    if crate::http_cache::if_none_match_matches(&req, &etag) {
-        return crate::http_cache::json_response_with_etag(
+    let (instance_id, tenant_ctx, key_hash, etag, canonical_key) = {
+        let cache = s_data.cache.read().await;
+        let derived = cache.derived_snapshot();
+        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let ver_hash = derived.resources_version_hash(&[ResourceName::VehicleHistoryResource]);
+        let t_hash = crate::http_cache::tenant_ctx_hash(&tenant_ctx);
+        let ver_bytes = ver_hash.to_le_bytes();
+        let t_bytes = t_hash.to_le_bytes();
+        let page_bytes = query.page.unwrap_or(0).to_le_bytes();
+        let size_bytes = query.page_size.unwrap_or(0).to_le_bytes();
+        let mode_byte = [
+            (u8::from(paginated_mode) << 1) | u8::from(include_snapshots),
+        ];
+        let etag_hash = crate::http_cache::hash_etag_parts(&[
+            b"vehicle-history/list/v2",
+            &ver_bytes,
+            &t_bytes,
+            &page_bytes,
+            &size_bytes,
+            &mode_byte,
+        ]);
+        let mut stack = [0u8; 20];
+        let etag = crate::http_cache::format_etag_stack(etag_hash, &mut stack).to_owned();
+        let mut canon = Vec::with_capacity(96);
+        canon.extend_from_slice(b"vehicle-history/list/v2");
+        canon.push(0x1f);
+        canon.extend_from_slice(&ver_bytes);
+        canon.push(0x1f);
+        canon.extend_from_slice(&t_bytes);
+        canon.push(0x1f);
+        canon.extend_from_slice(&page_bytes);
+        canon.push(0x1f);
+        canon.extend_from_slice(&size_bytes);
+        canon.push(0x1f);
+        canon.push(mode_byte[0]);
+        if let Some(sb) = tenant_ctx.sangh_branch() {
+            canon.push(0x1f);
+            canon.extend_from_slice(sb.as_bytes());
+        }
+        let key_hash = crate::http_cache::hash_etag_parts(&[&canon]);
+        (
+            cache.instance_id(),
+            tenant_ctx,
+            key_hash,
+            etag,
+            Bytes::from(canon),
+        )
+    };
+
+    if crate::http_cache::extract_if_none_match_bytes(&req).is_some()
+        && crate::http_cache::if_none_match_matches(&req, &etag)
+    {
+        return crate::http_cache::bytes_response_with_cache_control_req(
             &req,
             &etag,
-            &serde_json::Value::Null,
+            "private, no-cache",
+            Bytes::new(),
+            None,
         );
     }
 
-    let mut refs: Vec<&DatabaseResource> = cache
-        .read_all_scoped(ResourceName::VehicleHistoryResource, &tenant_ctx)
-        .unwrap_or_default();
-    refs.sort_by_key(|h| h.id.unwrap_or(i32::MAX));
-
-    if !paginated_mode {
-        let mut histories: Vec<DatabaseResource> = refs.into_iter().cloned().collect();
-        if !include_snapshots {
-            for h in &mut histories {
-                strip_snapshots_from_history(h);
-            }
+    let cache_key = (instance_id, "vehicle-history/list", key_hash);
+    if let Some((hit, gz)) = vehicle_history_bytes_cache().get_verified(&cache_key, &canonical_key) {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_cache_control_req(
+                &req,
+                &hit.etag,
+                "private, no-cache",
+                bytes,
+                gz.as_ref(),
+            );
         }
-        return crate::http_cache::json_response_with_etag(&req, &etag, &histories);
     }
 
-    let total_items = refs.len();
-    let total_pages = if total_items == 0 {
-        0
-    } else {
-        total_items.div_ceil(page_size)
+    let s_data_ref = Arc::clone(s_data.get_ref());
+    let etag_c = etag.clone();
+    let canonical_c = canonical_key.clone();
+    let computed = vehicle_history_singleflight()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) =
+                vehicle_history_bytes_cache().get_verified(&cache_key, &canonical_c)
+            {
+                if hit.bytes.is_some() {
+                    return Some((hit, gz));
+                }
+            }
+
+            let (total_items, mut items) = {
+                let cache = s_data_ref.cache.read().await;
+                let mut refs: Vec<&DatabaseResource> = cache
+                    .read_all_scoped(ResourceName::VehicleHistoryResource, &tenant_ctx)
+                    .unwrap_or_default();
+                refs.sort_by_key(|h| h.id.unwrap_or(i32::MAX));
+                let total = refs.len();
+                let cloned: Vec<DatabaseResource> = if !paginated_mode {
+                    refs.into_iter().cloned().collect()
+                } else {
+                    let offset = page.saturating_sub(1).saturating_mul(page_size);
+                    refs.into_iter().skip(offset).take(page_size).cloned().collect()
+                };
+                (total, cloned)
+            };
+
+            if !include_snapshots {
+                for h in &mut items {
+                    strip_snapshots_from_history(h);
+                }
+            }
+
+            let item_count = items.len();
+            let bytes = if !paginated_mode {
+                crate::http_cache::with_scratch_buf(|buf| {
+                    let _ = serde_json::to_writer(&mut *buf, &items);
+                    Bytes::copy_from_slice(buf)
+                })
+            } else {
+                let total_pages = if total_items == 0 {
+                    0
+                } else {
+                    total_items.div_ceil(page_size)
+                };
+                let dto = VehicleHistoryPageResponseDto {
+                    items,
+                    pagination: VehicleHistoryPaginationDto {
+                        page,
+                        page_size,
+                        total_items,
+                        total_pages,
+                    },
+                };
+                crate::http_cache::with_scratch_buf(|buf| {
+                    let _ = serde_json::to_writer(&mut *buf, &dto);
+                    Bytes::copy_from_slice(buf)
+                })
+            };
+
+            Some(vehicle_history_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canonical_c,
+                etag_c,
+                bytes,
+                item_count,
+            ))
+        })
+        .await;
+
+    let Some((entry, gz)) = computed else {
+        return HttpResponse::InternalServerError().finish();
     };
-    let offset = page.saturating_sub(1).saturating_mul(page_size);
-    let mut items: Vec<DatabaseResource> = refs
-        .into_iter()
-        .skip(offset)
-        .take(page_size)
-        .cloned()
-        .collect();
-    if !include_snapshots {
-        for h in &mut items {
-            strip_snapshots_from_history(h);
-        }
-    }
-
-    crate::http_cache::json_response_with_etag(
+    crate::http_cache::bytes_response_with_cache_control_req(
         &req,
-        &etag,
-        &json!({
-            "items": items,
-            "pagination": {
-                "page": page,
-                "pageSize": page_size,
-                "totalItems": total_items,
-                "totalPages": total_pages,
-            }
-        }),
+        &entry.etag,
+        "private, no-cache",
+        entry.bytes.unwrap_or_default(),
+        gz.as_ref(),
     )
 }
 
@@ -662,39 +887,122 @@ pub async fn get_vehicle_history_by_identifier(
     }
 
     ensure_vehicle_histories_loaded(&s_data).await;
+    ensure_history_indexes_fresh(&s_data).await;
 
     let parsed_db_id = trimmed.parse::<i32>().ok();
     let norm_num = normalize_vehicle_number(trimmed);
-    let cache = s_data.cache.read().await;
-    let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
-    let hist_ver = cache.resource_version(ResourceName::VehicleHistoryResource);
-    let etag = crate::http_cache::make_etag(&[
-        "vehicle-history/by-id/v1",
-        &hist_ver.to_string(),
-        tenant_ctx.sangh_branch().unwrap_or(""),
-        trimmed,
-    ]);
-    if crate::http_cache::if_none_match_matches(&req, &etag) {
-        return crate::http_cache::json_response_with_etag(
+    let (instance_id, tenant_ctx, key_hash, etag, canonical_key) = {
+        let cache = s_data.cache.read().await;
+        let derived = cache.derived_snapshot();
+        let tenant_ctx = crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
+        let ver_hash = derived.resources_version_hash(&[ResourceName::VehicleHistoryResource]);
+        let t_hash = crate::http_cache::tenant_ctx_hash(&tenant_ctx);
+        let ver_bytes = ver_hash.to_le_bytes();
+        let t_bytes = t_hash.to_le_bytes();
+        let etag_hash = crate::http_cache::hash_etag_parts(&[
+            b"vehicle-history/by-id/v2",
+            &ver_bytes,
+            &t_bytes,
+            trimmed.as_bytes(),
+        ]);
+        let mut stack = [0u8; 20];
+        let etag = crate::http_cache::format_etag_stack(etag_hash, &mut stack).to_owned();
+        let mut canon = Vec::with_capacity(64 + trimmed.len());
+        canon.extend_from_slice(b"vehicle-history/by-id/v2");
+        canon.push(0x1f);
+        canon.extend_from_slice(&ver_bytes);
+        canon.push(0x1f);
+        canon.extend_from_slice(&t_bytes);
+        canon.push(0x1f);
+        canon.extend_from_slice(trimmed.as_bytes());
+        if let Some(sb) = tenant_ctx.sangh_branch() {
+            canon.push(0x1f);
+            canon.extend_from_slice(sb.as_bytes());
+        }
+        let key_hash = crate::http_cache::hash_etag_parts(&[&canon]);
+        (
+            cache.instance_id(),
+            tenant_ctx,
+            key_hash,
+            etag,
+            Bytes::from(canon),
+        )
+    };
+
+    if crate::http_cache::extract_if_none_match_bytes(&req).is_some()
+        && crate::http_cache::if_none_match_matches(&req, &etag)
+    {
+        return crate::http_cache::bytes_response_with_cache_control_req(
             &req,
             &etag,
-            &serde_json::Value::Null,
+            "private, no-cache",
+            Bytes::new(),
+            None,
         );
     }
 
-    let found = cache
-        .read_all_scoped(ResourceName::VehicleHistoryResource, &tenant_ctx)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|res| {
-            res.inner_content.as_ref().is_some_and(|inner| {
-                history_matches_metadata_or_chain(inner, parsed_db_id, trimmed, norm_num.as_deref())
-            })
-        })
-        .cloned();
+    let cache_key = (instance_id, "vehicle-history/by-id", key_hash);
+    if let Some((hit, gz)) = vehicle_history_bytes_cache().get_verified(&cache_key, &canonical_key) {
+        if let Some(bytes) = hit.bytes {
+            return crate::http_cache::bytes_response_with_cache_control_req(
+                &req,
+                &hit.etag,
+                "private, no-cache",
+                bytes,
+                gz.as_ref(),
+            );
+        }
+    }
 
-    match found {
-        Some(res) => crate::http_cache::json_response_with_etag(&req, &etag, &res),
+    let s_data_ref = Arc::clone(s_data.get_ref());
+    let etag_c = etag.clone();
+    let canonical_c = canonical_key.clone();
+    let trimmed_owned = trimmed.to_string();
+    let norm_owned = norm_num;
+    let computed = vehicle_history_singleflight()
+        .do_work(cache_key, || async move {
+            if let Some((hit, gz)) =
+                vehicle_history_bytes_cache().get_verified(&cache_key, &canonical_c)
+            {
+                if hit.bytes.is_some() {
+                    return Some((hit, gz));
+                }
+            }
+
+            let found = {
+                let cache = s_data_ref.cache.read().await;
+                find_vehicle_history_o1(
+                    &cache,
+                    &tenant_ctx,
+                    parsed_db_id,
+                    &trimmed_owned,
+                    norm_owned.as_deref(),
+                )
+            };
+
+            let res = found?;
+            let bytes = crate::http_cache::with_scratch_buf(|buf| {
+                let _ = serde_json::to_writer(&mut *buf, &res);
+                Bytes::copy_from_slice(buf)
+            });
+            Some(vehicle_history_bytes_cache().insert_bytes_verified(
+                cache_key,
+                canonical_c,
+                etag_c,
+                bytes,
+                1,
+            ))
+        })
+        .await;
+
+    match computed {
+        Some((entry, gz)) => crate::http_cache::bytes_response_with_cache_control_req(
+            &req,
+            &entry.etag,
+            "private, no-cache",
+            entry.bytes.unwrap_or_default(),
+            gz.as_ref(),
+        ),
         None => HttpResponse::NotFound().json(json!({
             "success": false,
             "message": format!("No VehicleHistoryResource found for identifier '{}'", trimmed)

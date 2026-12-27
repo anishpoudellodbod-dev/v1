@@ -1,16 +1,21 @@
-use super::common::{is_receipt_cancelled_status, paginate, round2, PaginationMeta};
+use super::common::{
+    is_receipt_cancelled_status, paginate, round2, scan_candidate_receipts, PaginationMeta,
+};
 use super::rbac::CallerBranchContext;
 use narayani_core::{
-    extract_sangh_branch_from_resource, extract_string_or_int, normalize_key,
-    normalize_tenant_slug, normalize_vehicle_number, normalize_vehicle_search, primary_sangh_branch,
+    extract_sangh_branch_from_resource, extract_string_or_int, normalize_key, normalize_key_cow,
+    normalize_tenant_slug, normalize_vehicle_number, normalize_vehicle_number_cow,
+    normalize_vehicle_search, normalize_vehicle_search_cow, primary_sangh_branch,
     sangh_branch_list_matches, DatabaseResource,
 };
+use narayani_plate::canonical_normalized_key_stack;
 use narayani_storage::{ProjectedReceipt, ReportIndex, VehicleReadIndex};
 use narayani_vehicle_history::{
     extract_all_identifiers_from_history, extract_current_vehicle_number_field,
     pick_preferred_display_vehicle_number, VehicleAliasMap, VehicleHistoryLatestNumberIndex,
     VehicleSearchExpansion,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -231,25 +236,28 @@ pub fn search_member_transactions(
 
 #[derive(Default)]
 struct TenantAssignBucket {
-    by_vid: HashMap<String, Arc<str>>,
-    by_plate_norm: HashMap<String, Arc<str>>,
-    by_plate_canon: HashMap<String, Arc<str>>,
-    by_db: HashMap<i32, Arc<str>>,
-    by_raw_lower: HashMap<String, Arc<str>>,
+    by_vid: FxHashMap<String, Arc<str>>,
+    by_plate_norm: FxHashMap<String, Arc<str>>,
+    by_plate_canon: FxHashMap<String, Arc<str>>,
+    by_db: FxHashMap<i32, Arc<str>>,
+    by_raw_lower: FxHashMap<String, Arc<str>>,
 }
 
 impl TenantAssignBucket {
     #[inline]
     fn insert_norm_plate(&mut self, norm_or_raw: &str, m_no: &Arc<str>) {
-        if let Some(n) = normalize_vehicle_number(norm_or_raw) {
-            self.by_plate_norm
-                .entry(n)
-                .or_insert_with(|| Arc::clone(m_no));
+        if let Some(n) = normalize_vehicle_number_cow(norm_or_raw) {
+            if !self.by_plate_norm.contains_key(n.as_ref()) {
+                self.by_plate_norm
+                    .insert(n.into_owned(), Arc::clone(m_no));
+            }
         }
-        if let Some(c) = narayani_plate::canonical_normalized_key(norm_or_raw) {
-            self.by_plate_canon
-                .entry(c)
-                .or_insert_with(|| Arc::clone(m_no));
+        let mut stack_buf = [0u8; 32];
+        if let Some(c) = canonical_normalized_key_stack(norm_or_raw, &mut stack_buf) {
+            if !self.by_plate_canon.contains_key(c) {
+                self.by_plate_canon
+                    .insert(c.to_string(), Arc::clone(m_no));
+            }
         }
     }
 
@@ -265,37 +273,50 @@ impl TenantAssignBucket {
             if vt.is_empty() {
                 continue;
             }
-            let key = vt.to_ascii_lowercase();
-            if let Some(m) = self.by_vid.get(&key).or_else(|| self.by_raw_lower.get(&key)) {
-                return Some(m.as_ref());
+            if vt.bytes().all(|b| !b.is_ascii_uppercase()) {
+                if let Some(m) = self.by_vid.get(vt).or_else(|| self.by_raw_lower.get(vt)) {
+                    return Some(m.as_ref());
+                }
+            } else {
+                let key = vt.to_ascii_lowercase();
+                if let Some(m) = self.by_vid.get(&key).or_else(|| self.by_raw_lower.get(&key)) {
+                    return Some(m.as_ref());
+                }
             }
         }
+        let mut stack_buf = [0u8; 32];
         for &plate in plates {
             let pt = plate.trim();
             if pt.is_empty() {
                 continue;
             }
-            if let Some(n) = normalize_vehicle_number(pt) {
+            if let Some(n) = normalize_vehicle_number_cow(pt) {
                 if let Some(m) = self
                     .by_plate_norm
-                    .get(&n)
-                    .or_else(|| self.by_plate_canon.get(&n))
+                    .get(n.as_ref())
+                    .or_else(|| self.by_plate_canon.get(n.as_ref()))
                 {
                     return Some(m.as_ref());
                 }
             }
-            if let Some(c) = narayani_plate::canonical_normalized_key(pt) {
+            if let Some(c) = canonical_normalized_key_stack(pt, &mut stack_buf) {
                 if let Some(m) = self
                     .by_plate_canon
-                    .get(&c)
-                    .or_else(|| self.by_plate_norm.get(&c))
+                    .get(c)
+                    .or_else(|| self.by_plate_norm.get(c))
                 {
                     return Some(m.as_ref());
                 }
             }
-            let lower = pt.to_ascii_lowercase();
-            if let Some(m) = self.by_raw_lower.get(&lower) {
-                return Some(m.as_ref());
+            if pt.bytes().all(|b| !b.is_ascii_uppercase()) {
+                if let Some(m) = self.by_raw_lower.get(pt) {
+                    return Some(m.as_ref());
+                }
+            } else {
+                let lower = pt.to_ascii_lowercase();
+                if let Some(m) = self.by_raw_lower.get(&lower) {
+                    return Some(m.as_ref());
+                }
             }
         }
         None
@@ -303,7 +324,7 @@ impl TenantAssignBucket {
 }
 
 pub struct AssignmentLookup {
-    by_tenant: HashMap<String, TenantAssignBucket>,
+    by_tenant: FxHashMap<String, TenantAssignBucket>,
     wildcard: TenantAssignBucket,
 }
 
@@ -313,9 +334,9 @@ impl AssignmentLookup {
         histories: &[&DatabaseResource],
     ) -> Option<Self> {
         let assigns = assigns_opt.filter(|a| !a.is_empty())?;
-        let mut by_tenant: HashMap<String, TenantAssignBucket> = HashMap::new();
+        let mut by_tenant: FxHashMap<String, TenantAssignBucket> = FxHashMap::default();
         let mut wildcard = TenantAssignBucket::default();
-        let mut vhist_assigns: HashMap<String, Vec<(String, Arc<str>)>> = HashMap::new();
+        let mut vhist_assigns: FxHashMap<String, Vec<(String, Arc<str>)>> = FxHashMap::default();
 
         for ((t_slug, v_key), m_no) in assigns {
             let m_trim = m_no.trim();
@@ -525,9 +546,9 @@ pub fn search_member_transactions_with_context(
         receipts: Vec<&'a ProjectedReceipt>,
     }
 
-    let mut current_plate_by_db_id: HashMap<i32, String> = HashMap::new();
-    let mut current_plate_by_vid: HashMap<String, String> = HashMap::new();
-    let mut current_plate_by_norm: HashMap<String, String> = HashMap::new();
+    let mut current_plate_by_db_id: FxHashMap<i32, String> = FxHashMap::default();
+    let mut current_plate_by_vid: FxHashMap<String, String> = FxHashMap::default();
+    let mut current_plate_by_norm: FxHashMap<String, String> = FxHashMap::default();
     for v in vehicles {
         let Some(inner) = v.inner_content.as_ref() else {
             continue;
@@ -558,8 +579,8 @@ pub fn search_member_transactions_with_context(
         }
     }
 
-    let mut member_by_norm: HashMap<String, String> = HashMap::new();
-    let mut member_by_vid: HashMap<String, String> = HashMap::new();
+    let mut member_by_norm: FxHashMap<String, String> = FxHashMap::default();
+    let mut member_by_vid: FxHashMap<String, String> = FxHashMap::default();
     for m in members {
         let (vid, vnorm, mno, _, _, _) = extract_member_number_and_dates(m);
         if mno.is_empty() {
@@ -573,25 +594,14 @@ pub fn search_member_transactions_with_context(
         }
     }
 
-    let candidate_receipt_ids = if !caller.is_super_admin && !caller.all_branches {
-        index.candidate_ids_vec(
-            caller.tenant_sangh_branch.as_deref(),
-            None,
-            None,
-            None,
-            None,
-        )
-    } else {
-        None
-    };
-    let receipt_iter: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>> + '_> =
-        match candidate_receipt_ids.as_ref() {
-            Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
-            None => Box::new(index.receipts.values()),
-        };
+    let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
+        .then_some(caller.tenant_sangh_branch.as_deref())
+        .flatten();
+    let scan = scan_candidate_receipts(index, candidate_tenant, None, None, None, None);
 
-    let mut groups: HashMap<String, GroupAcc<'_>> = HashMap::new();
-    for r in receipt_iter {
+    let mut groups: FxHashMap<String, GroupAcc<'_>> =
+        FxHashMap::with_capacity_and_hasher(scan.len_hint().min(2048), Default::default());
+    for r in scan.into_iter() {
         if r.billing_type.eq_ignore_ascii_case("GENERAL") {
             continue;
         }
@@ -691,7 +701,7 @@ pub fn search_member_transactions_with_context(
         };
 
         if let Some(entry) = groups.get_mut(gkey.as_str()) {
-            entry.receipts.push(r.as_ref());
+            entry.receipts.push(r);
             push_unique_plate(&mut entry.searchable_plates, &display_vnum);
             push_unique_plate(&mut entry.searchable_plates, &raw_vnum);
             push_unique_plate(&mut entry.searchable_plates, &r.vehicle_number);
@@ -772,7 +782,7 @@ pub fn search_member_transactions_with_context(
                 branch_lower: r.branch_name_lower.clone(),
                 branch_id: r.branch_id.clone(),
                 searchable_plates,
-                receipts: vec![r.as_ref()],
+                receipts: vec![r],
             },
         );
     }
@@ -924,34 +934,36 @@ pub fn search_member_transactions_with_context(
         );
     }
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(50);
     for g in groups.into_values() {
         let _ = (&g.branch_lower, &g.branch_id);
         let plate_hit = g.searchable_plates.iter().any(|plate| {
-            (!q_plate.is_empty() && normalize_vehicle_search(plate).contains(&q_plate))
-                || normalize_key(plate).contains(&q_key)
+            (!q_plate.is_empty() && normalize_vehicle_search_cow(plate).contains(&q_plate))
+                || normalize_key_cow(plate).contains(&q_key)
         }) || search_expansion.matches_identifiers(
             g.db_id,
             (!g.vehicle_id.is_empty()).then_some(g.vehicle_id.as_str()),
             (!g.vehicle_number.is_empty()).then_some(g.vehicle_number.as_str()),
         );
         let field_match = plate_hit
-            || (!g.member_number.is_empty() && normalize_key(&g.member_number).contains(&q_key))
-            || (!g.owner_name.is_empty() && normalize_key(&g.owner_name).contains(&q_key))
-            || (!g.phone.is_empty() && normalize_key(&g.phone).contains(&q_key))
-            || (!g.address.is_empty() && normalize_key(&g.address).contains(&q_key))
-            || (!g.vehicle_type.is_empty() && normalize_key(&g.vehicle_type).contains(&q_key))
-            || (!g.branch_name.is_empty() && normalize_key(&g.branch_name).contains(&q_key))
+            || (!g.member_number.is_empty() && normalize_key_cow(&g.member_number).contains(&q_key))
+            || (!g.owner_name.is_empty() && normalize_key_cow(&g.owner_name).contains(&q_key))
+            || (!g.phone.is_empty() && normalize_key_cow(&g.phone).contains(&q_key))
+            || (!g.address.is_empty() && normalize_key_cow(&g.address).contains(&q_key))
+            || (!g.vehicle_type.is_empty() && normalize_key_cow(&g.vehicle_type).contains(&q_key))
+            || (!g.branch_name.is_empty() && normalize_key_cow(&g.branch_name).contains(&q_key))
             || g.receipts.iter().any(|r| {
-                (!r.receipt_number.is_empty() && normalize_key(&r.receipt_number).contains(&q_key))
-                    || (!r.branch_name.is_empty() && normalize_key(&r.branch_name).contains(&q_key))
+                (!r.receipt_number.is_empty()
+                    && normalize_key_cow(&r.receipt_number).contains(&q_key))
+                    || (!r.branch_name.is_empty()
+                        && normalize_key_cow(&r.branch_name).contains(&q_key))
                     || (!r.payment_method.is_empty()
-                        && normalize_key(&r.payment_method).contains(&q_key))
+                        && normalize_key_cow(&r.payment_method).contains(&q_key))
                     || (!r.customer_name.is_empty()
-                        && normalize_key(&r.customer_name).contains(&q_key))
-                    || r.items
-                        .iter()
-                        .any(|i| !i.fee_title.is_empty() && normalize_key(&i.fee_title).contains(&q_key))
+                        && normalize_key_cow(&r.customer_name).contains(&q_key))
+                    || r.items.iter().any(|i| {
+                        !i.fee_title.is_empty() && normalize_key_cow(&i.fee_title).contains(&q_key)
+                    })
             });
         if field_match {
             out.push(MemberSearchCandidate {
@@ -1198,6 +1210,8 @@ pub fn compute_member_transactions_with_context(
     let mut latest_address = String::new();
 
     let mut all_rows: Vec<MemberTransactionRow> = Vec::with_capacity(matched_receipts.len());
+    let mut cat_cache: FxHashMap<&str, String> = FxHashMap::default();
+    let mut ibuf = itoa::Buffer::new();
     for r in &matched_receipts {
         let items_sum: f64 = r.items.iter().map(|i| i.amount).sum();
         let extra = (r.total_amount - items_sum).max(0.0);
@@ -1256,10 +1270,17 @@ pub fn compute_member_transactions_with_context(
             })
             .unwrap_or(r.vehicle_number.as_str())
             .to_string();
-        let row_billing_cat = index
-            .resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
+        let row_billing_cat = cat_cache
+            .entry(r.vehicle_type.as_str())
+            .or_insert_with(|| {
+                index.resolve_category_for_tenant(
+                    caller.tenant_sangh_branch.as_deref(),
+                    &r.vehicle_type,
+                )
+            })
+            .clone();
         all_rows.push(MemberTransactionRow {
-            receipt_id: r.receipt_id.to_string(),
+            receipt_id: ibuf.format(r.receipt_id).to_string(),
             receipt_number: r.receipt_number.clone(),
             vehicle_number: r.vehicle_number.clone(),
             current_vehicle_number: row_current_plate,
@@ -1461,9 +1482,9 @@ pub fn build_prebuilt_member_transactions(
         receipts: Vec<&'a ProjectedReceipt>,
     }
 
-    let mut current_plate_by_db_id: HashMap<i32, String> = HashMap::new();
-    let mut current_plate_by_vid: HashMap<String, String> = HashMap::new();
-    let mut current_plate_by_norm: HashMap<String, String> = HashMap::new();
+    let mut current_plate_by_db_id: FxHashMap<i32, String> = FxHashMap::default();
+    let mut current_plate_by_vid: FxHashMap<String, String> = FxHashMap::default();
+    let mut current_plate_by_norm: FxHashMap<String, String> = FxHashMap::default();
     for v in vehicles {
         let Some(inner) = v.inner_content.as_ref() else {
             continue;
@@ -1494,8 +1515,8 @@ pub fn build_prebuilt_member_transactions(
         }
     }
 
-    let mut member_by_norm: HashMap<String, String> = HashMap::new();
-    let mut member_by_vid: HashMap<String, String> = HashMap::new();
+    let mut member_by_norm: FxHashMap<String, String> = FxHashMap::default();
+    let mut member_by_vid: FxHashMap<String, String> = FxHashMap::default();
     let mut member_meta_by_vid: HashMap<String, (String, String, String, String)> = HashMap::new();
     let mut member_meta_by_norm: HashMap<String, (String, String, String, String)> =
         HashMap::new();
@@ -1521,25 +1542,14 @@ pub fn build_prebuilt_member_transactions(
         }
     }
 
-    let candidate_receipt_ids = if !caller.is_super_admin && !caller.all_branches {
-        index.candidate_ids_vec(
-            caller.tenant_sangh_branch.as_deref(),
-            None,
-            None,
-            None,
-            None,
-        )
-    } else {
-        None
-    };
-    let receipt_iter: Box<dyn Iterator<Item = &std::sync::Arc<ProjectedReceipt>> + '_> =
-        match candidate_receipt_ids.as_ref() {
-            Some(ids) => Box::new(ids.iter().filter_map(|id| index.receipts.get(id))),
-            None => Box::new(index.receipts.values()),
-        };
+    let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
+        .then_some(caller.tenant_sangh_branch.as_deref())
+        .flatten();
+    let scan = scan_candidate_receipts(index, candidate_tenant, None, None, None, None);
 
-    let mut groups: HashMap<String, GroupAcc<'_>> = HashMap::new();
-    for r in receipt_iter {
+    let mut groups: FxHashMap<String, GroupAcc<'_>> =
+        FxHashMap::with_capacity_and_hasher(scan.len_hint().min(2048), Default::default());
+    for r in scan.into_iter() {
         if r.billing_type.eq_ignore_ascii_case("GENERAL") || !caller.matches_receipt(r, None) {
             continue;
         }
@@ -1636,7 +1646,7 @@ pub fn build_prebuilt_member_transactions(
         };
 
         if let Some(entry) = groups.get_mut(gkey.as_str()) {
-            entry.receipts.push(r.as_ref());
+            entry.receipts.push(r);
             push_unique_plate(&mut entry.searchable_plates, &display_vnum);
             push_unique_plate(&mut entry.searchable_plates, &raw_vnum);
             push_unique_plate(&mut entry.searchable_plates, &r.vehicle_number);
@@ -1715,7 +1725,7 @@ pub fn build_prebuilt_member_transactions(
                 vehicle_type: vtype,
                 branch_name: r.branch_name.clone(),
                 searchable_plates,
-                receipts: vec![r.as_ref()],
+                receipts: vec![r],
             },
         );
     }
@@ -1872,7 +1882,7 @@ pub fn build_prebuilt_member_transactions(
             .map(|p| normalize_vehicle_search(p))
             .collect();
         let searchable_plates_norm = g.searchable_plates.iter().map(|p| normalize_key(p)).collect();
-        let mut receipt_norm_set: HashSet<String> = HashSet::new();
+        let mut receipt_norm_set: FxHashSet<String> = FxHashSet::default();
         for r in &g.receipts {
             if !r.receipt_number.is_empty() {
                 receipt_norm_set.insert(normalize_key(&r.receipt_number));
@@ -1944,7 +1954,7 @@ pub fn search_member_transactions_prebuilt(
     let q_plate = normalize_vehicle_search(q_raw);
     let search_expansion = VehicleSearchExpansion::from_histories(histories.iter().copied(), q_raw);
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(50);
     for g in &prebuilt.search_rows {
         let plate_hit = (!q_plate.is_empty()
             && g.searchable_plates_search.iter().any(|p| p.contains(&q_plate)))
@@ -2209,6 +2219,8 @@ pub fn compute_member_transactions_prebuilt(
     let mut latest_address = String::new();
 
     let mut all_rows: Vec<MemberTransactionRow> = Vec::with_capacity(matched_receipts.len());
+    let mut cat_cache: FxHashMap<&str, String> = FxHashMap::default();
+    let mut ibuf = itoa::Buffer::new();
     for r in &matched_receipts {
         let items_sum: f64 = r.items.iter().map(|i| i.amount).sum();
         let extra = (r.total_amount - items_sum).max(0.0);
@@ -2267,10 +2279,17 @@ pub fn compute_member_transactions_prebuilt(
             })
             .unwrap_or(r.vehicle_number.as_str())
             .to_string();
-        let row_billing_cat = index
-            .resolve_category_for_tenant(caller.tenant_sangh_branch.as_deref(), &r.vehicle_type);
+        let row_billing_cat = cat_cache
+            .entry(r.vehicle_type.as_str())
+            .or_insert_with(|| {
+                index.resolve_category_for_tenant(
+                    caller.tenant_sangh_branch.as_deref(),
+                    &r.vehicle_type,
+                )
+            })
+            .clone();
         all_rows.push(MemberTransactionRow {
-            receipt_id: r.receipt_id.to_string(),
+            receipt_id: ibuf.format(r.receipt_id).to_string(),
             receipt_number: r.receipt_number.clone(),
             vehicle_number: r.vehicle_number.clone(),
             current_vehicle_number: row_current_plate,

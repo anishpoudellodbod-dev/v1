@@ -616,13 +616,20 @@ pub fn render_content_with_variables(
 }
 
 fn format_amount(amount: f64) -> String {
-    if amount.fract() == 0.0 {
-        format!("{}", amount as i64)
+    if amount.fract() == 0.0 && amount.is_finite() && amount >= (i64::MIN as f64) && amount <= (i64::MAX as f64) {
+        let mut buf = itoa::Buffer::new();
+        buf.format(amount as i64).to_string()
     } else {
-        format!("{:.2}", amount)
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
+        let mut s = format!("{amount:.2}");
+        if s.contains('.') {
+            while s.ends_with('0') {
+                s.pop();
+            }
+            if s.ends_with('.') {
+                s.pop();
+            }
+        }
+        s
     }
 }
 
@@ -825,24 +832,39 @@ pub struct SmsClient {
     last_sent_at: Arc<Mutex<Option<Instant>>>,
 }
 
+fn build_sms_http_client() -> Client {
+    Client::builder()
+        .pool_max_idle_per_host(32)
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_default()
+}
+
+fn shared_sms_http_client() -> Client {
+    if env::var("SMS_CLIENT_POOL")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == Some("0")
+    {
+        return build_sms_http_client();
+    }
+    static SHARED_SMS_HTTP_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    SHARED_SMS_HTTP_CLIENT
+        .get_or_init(build_sms_http_client)
+        .clone()
+}
+
 impl SmsClient {
     pub fn from_env() -> Self {
         Self::new(SmsConfig::from_env())
     }
 
     pub fn new(config: SmsConfig) -> Self {
-        static SHARED_SMS_HTTP_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
-        let http = SHARED_SMS_HTTP_CLIENT
-            .get_or_init(|| {
-                Client::builder()
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                    .unwrap_or_default()
-            })
-            .clone();
-
         Self {
-            http,
+            http: shared_sms_http_client(),
             config,
             last_sent_at: Arc::new(Mutex::new(None)),
         }
@@ -860,41 +882,41 @@ impl SmsClient {
         *last = Some(Instant::now());
     }
 
-    fn build_form_params(
-        &self,
-        contacts: &str,
-        message: &str,
-        scheduled_time: Option<&str>,
-    ) -> Vec<(&'static str, String)> {
-        let sms_type = self.config.sms_api_type.clone().unwrap_or_else(|| {
+    fn build_form_params<'a>(
+        &'a self,
+        contacts: &'a str,
+        message: &'a str,
+        scheduled_time: Option<&'a str>,
+    ) -> Vec<(&'static str, &'a str)> {
+        let sms_type = self.config.sms_api_type.as_deref().unwrap_or_else(|| {
             if message.is_ascii() {
-                "text".to_string()
+                "text"
             } else {
-                "unicode".to_string()
+                "unicode"
             }
         });
 
-        let mut params: Vec<(&'static str, String)> = Vec::with_capacity(10);
-        params.push(("key", self.config.api_key.clone()));
+        let mut params: Vec<(&'static str, &'a str)> = Vec::with_capacity(10);
+        params.push(("key", self.config.api_key.as_str()));
         if !self.config.api_secret.trim().is_empty() {
-            params.push(("secret", self.config.api_secret.clone()));
+            params.push(("secret", self.config.api_secret.as_str()));
         }
         if let Some(ref campaign) = self.config.campaign_id {
-            params.push(("campaign", campaign.clone()));
+            params.push(("campaign", campaign.as_str()));
         }
         if let Some(ref route_id) = self.config.route_id {
-            params.push(("routeid", route_id.clone()));
+            params.push(("routeid", route_id.as_str()));
         }
         params.push(("type", sms_type));
         if let Some(ref response_type) = self.config.response_type {
-            params.push(("responsetype", response_type.clone()));
+            params.push(("responsetype", response_type.as_str()));
         }
-        params.push(("contacts", contacts.to_string()));
-        params.push(("senderid", self.config.sender_id.clone()));
-        params.push(("msg", message.to_string()));
+        params.push(("contacts", contacts));
+        params.push(("senderid", self.config.sender_id.as_str()));
+        params.push(("msg", message));
 
         if let Some(t) = scheduled_time.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("time", t.to_string()));
+            params.push(("time", t));
         }
 
         params

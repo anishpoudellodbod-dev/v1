@@ -11,6 +11,7 @@ pub struct RingBuffer<T> {
 }
 
 impl<T> RingBuffer<T> {
+    #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
         let cap = capacity.max(1);
         Self {
@@ -19,6 +20,7 @@ impl<T> RingBuffer<T> {
         }
     }
 
+    #[inline]
     pub fn push(&mut self, item: T) {
         if self.items.len() >= self.capacity {
             self.items.pop_front();
@@ -26,22 +28,27 @@ impl<T> RingBuffer<T> {
         self.items.push_back(item);
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
+    #[inline]
     pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, T> {
         self.items.iter()
     }
 
+    #[inline]
     pub fn iter_mut(&mut self) -> std::collections::vec_deque::IterMut<'_, T> {
         self.items.iter_mut()
     }
 
+    #[inline]
     pub fn clear(&mut self) {
         self.items.clear();
     }

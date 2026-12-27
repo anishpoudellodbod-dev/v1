@@ -2,14 +2,47 @@ use crate::resource::{DatabaseResource, ResourceName};
 use crate::ServerData;
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use chrono::Utc;
+use parking_lot::{Mutex as ParkingMutex, RwLock as ParkingRwLock};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::mpsc;
+
+const DEFAULT_LOG_CHANNEL_CAP: usize = 8192;
+
+#[repr(align(64))]
+struct CachePaddedAtomicU64(AtomicU64);
+
+static DROPPED_ACTION_LOGS: CachePaddedAtomicU64 = CachePaddedAtomicU64(AtomicU64::new(0));
+
+#[inline]
+pub fn dropped_action_log_count() -> u64 {
+    DROPPED_ACTION_LOGS.0.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn resolve_log_channel_cap() -> usize {
+    std::env::var("LOG_CHANNEL_CAP")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 64)
+        .unwrap_or(DEFAULT_LOG_CHANNEL_CAP)
+}
+
+#[inline]
+fn action_logging_disabled() -> bool {
+    std::env::var_os("DISABLE_ACTION_LOGS").is_some_and(|v| v == "1")
+}
+
+#[inline]
+fn read_action_logging_disabled() -> bool {
+    std::env::var_os("DISABLE_READ_ACTION_LOGS").is_some_and(|v| v == "1")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionType {
@@ -613,7 +646,7 @@ fn persist_batch_to_ndjson(
                 .open(path)
             {
                 Ok(file) => {
-                    *writer = Some(BufWriter::new(file));
+                    *writer = Some(BufWriter::with_capacity(64 * 1024, file));
                 }
                 Err(err) => {
                     eprintln!(
@@ -642,11 +675,11 @@ fn persist_batch_to_ndjson(
     }
 }
 
-type NdjsonWriterState = Arc<std::sync::Mutex<(Option<BufWriter<std::fs::File>>, bool)>>;
+type NdjsonWriterState = Arc<ParkingMutex<(Option<BufWriter<std::fs::File>>, bool)>>;
 
 async fn persist_batch_all(
     batch: &mut [ActionLogEntry],
-    worker_store: &RwLock<Vec<ActionLogEntry>>,
+    worker_store: &ParkingRwLock<Vec<ActionLogEntry>>,
     active_sink: Option<&ActionLogDbSink>,
     log_file_path: &Option<PathBuf>,
     writer_state: &NdjsonWriterState,
@@ -658,7 +691,7 @@ async fn persist_batch_all(
     }
 
     {
-        let mut guard = worker_store.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = worker_store.write();
         guard.extend(batch.iter().cloned());
         if guard.len() > MAX_IN_MEMORY_ACTION_LOGS {
             let excess = guard.len() - MAX_IN_MEMORY_ACTION_LOGS;
@@ -675,7 +708,7 @@ async fn persist_batch_all(
         let path_owned = log_file_path.clone();
         let state = writer_state.clone();
         if let Err(err) = tokio::task::spawn_blocking(move || {
-            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = state.lock();
             let (ref mut writer, ref mut file_init_failed) = *guard;
             persist_batch_to_ndjson(&batch_owned, &path_owned, writer, file_init_failed);
         })
@@ -687,14 +720,14 @@ async fn persist_batch_all(
 }
 
 pub struct AsyncActionLogger {
-    tx: mpsc::UnboundedSender<AsyncLogMsg>,
-    store: Arc<RwLock<Vec<ActionLogEntry>>>,
+    tx: mpsc::Sender<AsyncLogMsg>,
+    store: Arc<ParkingRwLock<Vec<ActionLogEntry>>>,
 }
 
 impl AsyncActionLogger {
     pub fn spawn(log_file_path: Option<PathBuf>) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<AsyncLogMsg>();
-        let store = Arc::new(RwLock::new(Vec::new()));
+        let (tx, mut rx) = mpsc::channel::<AsyncLogMsg>(resolve_log_channel_cap());
+        let store = Arc::new(ParkingRwLock::new(Vec::new()));
         let worker_store = store.clone();
 
         std::thread::Builder::new()
@@ -707,7 +740,7 @@ impl AsyncActionLogger {
 
                 rt.block_on(async move {
                     let writer_state: NdjsonWriterState =
-                        Arc::new(std::sync::Mutex::new((None, false)));
+                        Arc::new(ParkingMutex::new((None, false)));
                     let mut active_sink: Option<ActionLogDbSink> = None;
 
                     while let Some(first) = rx.recv().await {
@@ -797,9 +830,9 @@ impl AsyncActionLogger {
                 advance_action_log_counter_past(&persisted);
 
                 {
-                    let mut seen_ids: HashSet<String> =
+                    let mut seen_ids: FxHashSet<String> =
                         persisted.iter().map(|e| e.id.clone()).collect();
-                    let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = self.store.write();
                     let existing = std::mem::take(&mut *guard);
                     let mut merged = persisted;
                     for entry in existing {
@@ -835,20 +868,24 @@ impl AsyncActionLogger {
             }
         }
 
-        let _ = self.tx.send(AsyncLogMsg::SetDbSink(Some(ActionLogDbSink {
-            db,
-            cache,
-        })));
+        let _ = self
+            .tx
+            .send(AsyncLogMsg::SetDbSink(Some(ActionLogDbSink { db, cache })))
+            .await;
         self.flush().await;
     }
 
-    /// Non-blocking, lock-free enqueue onto the background logger channel.
+    /// Non-blocking, lock-free enqueue onto the background bounded logger channel.
     pub fn log(&self, entry: ActionLogEntry) {
-        let _ = self.tx.send(AsyncLogMsg::Entry(entry));
+        if let Err(err) = self.tx.try_send(AsyncLogMsg::Entry(entry)) {
+            if matches!(err, mpsc::error::TrySendError::Full(_)) {
+                DROPPED_ACTION_LOGS.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn all(&self) -> Vec<ActionLogEntry> {
-        let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.store.read();
         guard.clone()
     }
 
@@ -864,7 +901,7 @@ impl AsyncActionLogger {
         offset: usize,
         limit: Option<usize>,
     ) -> (Vec<ActionLogEntry>, usize) {
-        let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.store.read();
         let cap = limit.unwrap_or_else(|| guard.len().min(500));
         let mut out = Vec::with_capacity(cap.min(500));
         let mut total = 0usize;
@@ -914,7 +951,7 @@ impl AsyncActionLogger {
     }
 
     pub fn store_summary(&self) -> (usize, Option<String>) {
-        let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.store.read();
         let last = guard
             .iter()
             .filter_map(|e| {
@@ -928,20 +965,20 @@ impl AsyncActionLogger {
 
     pub fn flush_sync(&self) {
         let (waiter_tx, waiter_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        if self.tx.send(AsyncLogMsg::Flush(waiter_tx)).is_ok() {
+        if self.tx.blocking_send(AsyncLogMsg::Flush(waiter_tx)).is_ok() {
             let _ = waiter_rx.recv();
         }
     }
 
     pub async fn flush(&self) {
         let tx = self.tx.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let (waiter_tx, waiter_rx) = std::sync::mpsc::sync_channel::<()>(1);
-            if tx.send(AsyncLogMsg::Flush(waiter_tx)).is_ok() {
+        let (waiter_tx, waiter_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if tx.send(AsyncLogMsg::Flush(waiter_tx)).await.is_ok() {
+            let _ = tokio::task::spawn_blocking(move || {
                 let _ = waiter_rx.recv();
-            }
-        })
-        .await;
+            })
+            .await;
+        }
     }
 }
 
@@ -976,15 +1013,20 @@ fn resolve_default_log_file_path() -> Option<PathBuf> {
     }
 }
 
-static ACTION_LOG_24H: OnceLock<std::sync::Mutex<std::collections::VecDeque<i64>>> = OnceLock::new();
+static ACTION_LOG_24H: OnceLock<ParkingMutex<VecDeque<i64>>> = OnceLock::new();
+
+#[inline]
+fn action_log_24h_queue() -> &'static ParkingMutex<VecDeque<i64>> {
+    ACTION_LOG_24H.get_or_init(|| ParkingMutex::new(VecDeque::new()))
+}
 
 fn record_action_24h_ts(ts_sec: i64) {
-    let lock = ACTION_LOG_24H.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
-    if let Ok(mut q) = lock.lock() {
-        let cutoff = Utc::now().timestamp() - 86_400;
-        if ts_sec >= cutoff {
-            q.push_back(ts_sec);
-        }
+    let cutoff = Utc::now().timestamp() - 86_400;
+    let mut q = action_log_24h_queue().lock();
+    if ts_sec >= cutoff {
+        q.push_back(ts_sec);
+    }
+    if q.front().is_some_and(|&front| front < cutoff) {
         while let Some(&front) = q.front() {
             if front < cutoff {
                 q.pop_front();
@@ -997,8 +1039,8 @@ fn record_action_24h_ts(ts_sec: i64) {
 
 pub fn recent_action_logs_24h_count() -> usize {
     let cutoff = Utc::now().timestamp() - 86_400;
-    let lock = ACTION_LOG_24H.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
-    if let Ok(mut q) = lock.lock() {
+    let mut q = action_log_24h_queue().lock();
+    if q.front().is_some_and(|&front| front < cutoff) {
         while let Some(&front) = q.front() {
             if front < cutoff {
                 q.pop_front();
@@ -1006,22 +1048,19 @@ pub fn recent_action_logs_24h_count() -> usize {
                 break;
             }
         }
-        return q.len();
     }
-    0
+    q.len()
 }
 
 fn seed_action_24h_from_entries(entries: &[ActionLogEntry]) {
     let cutoff = Utc::now().timestamp() - 86_400;
-    let lock = ACTION_LOG_24H.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
-    if let Ok(mut q) = lock.lock() {
-        q.clear();
-        for e in entries {
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(e.performed_at.trim()) {
-                let ts = dt.timestamp();
-                if ts >= cutoff {
-                    q.push_back(ts);
-                }
+    let mut q = action_log_24h_queue().lock();
+    q.clear();
+    for e in entries {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(e.performed_at.trim()) {
+            let ts = dt.timestamp();
+            if ts >= cutoff {
+                q.push_back(ts);
             }
         }
     }
@@ -1033,6 +1072,9 @@ pub fn get_async_action_logger() -> &'static AsyncActionLogger {
 
 /// Lock-free, zero-await asynchronous enqueue onto the background action logger.
 pub fn log_action_async(entry: ActionLogEntry) {
+    if action_logging_disabled() {
+        return;
+    }
     if entry.action == ResourceActionKind::Login {
         crate::user_login_index::global_user_login_index().record_action_login(&entry);
     }
@@ -1057,13 +1099,20 @@ pub fn record_http_action_with_actor_async(
     actor_user_id_override: Option<i32>,
     actor_role_override: Option<String>,
 ) {
+    if action_logging_disabled()
+        || (matches!(action, ResourceActionKind::Read | ResourceActionKind::Search)
+            && read_action_logging_disabled())
+    {
+        return;
+    }
+
     let (claims_email, claims_uid, claims_role) = req
         .and_then(|r| {
             r.extensions().get::<crate::auth::Claims>().map(|c| {
                 (
                     Some(c.sub.clone()),
                     c.user_id,
-                    Some(String::from(c.role.clone())),
+                    Some(c.role.as_str().to_owned()),
                 )
             })
         })

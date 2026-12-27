@@ -74,6 +74,7 @@ impl Iterator for SlugByteIter<'_> {
 }
 
 /// Zero-allocation comparison equivalent to `normalize_tenant_slug(a) == normalize_tenant_slug(b)`.
+#[inline]
 pub fn normalized_slug_eq(left: &str, right: &str) -> bool {
     let mut a = SlugByteIter::new(left);
     let mut b = SlugByteIter::new(right);
@@ -93,6 +94,7 @@ pub fn normalized_slug_eq(left: &str, right: &str) -> bool {
 }
 
 /// Compare two single sanghBranch tokens using trimmed case-insensitive match or normalized slug match.
+#[inline]
 pub fn sangh_branch_token_matches(left: &str, right: &str) -> bool {
     let left_trimmed = left.trim();
     let right_trimmed = right.trim();
@@ -507,8 +509,33 @@ pub enum TenantContext {
     Tenant(String),
 }
 
+#[cold]
+#[inline(never)]
+fn forbidden_scoped_branch_err(requested: &str, scoped: &str) -> String {
+    format!(
+        "Forbidden: requested sanghBranch '{}' is outside your scoped branch '{}'. Contact an Admin or SuperAdmin for branch access support.",
+        requested, scoped
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn forbidden_unassigned_tenant_err() -> String {
+    "Forbidden: your account is not assigned to any sanghBranch tenant. Contact an Admin or SuperAdmin to assign your branch access.".to_string()
+}
+
+#[cold]
+#[inline(never)]
+fn forbidden_cross_tenant_write_err(requested: &str, allowed: &str) -> String {
+    format!(
+        "Forbidden: cannot write resource for sanghBranch '{}' from tenant '{}'. Switch branch or contact an Admin or SuperAdmin for multi-branch access support.",
+        requested, allowed
+    )
+}
+
 impl TenantContext {
     /// Construct a SuperAdmin context, optionally narrowed to a requested branch filter.
+    #[inline]
     pub fn super_admin(branch_filter: Option<&str>) -> Self {
         match branch_filter
             .map(str::trim)
@@ -520,6 +547,7 @@ impl TenantContext {
     }
 
     /// Construct a non-SuperAdmin all-branches context, optionally narrowed to a requested branch filter.
+    #[inline]
     pub fn all_branches(branch_filter: Option<&str>) -> Self {
         match branch_filter
             .map(str::trim)
@@ -531,21 +559,25 @@ impl TenantContext {
     }
 
     /// Construct a strict tenant-scoped context. An empty branch yields a deny-all tenant context.
+    #[inline]
     pub fn tenant(sangh_branch: impl Into<String>) -> Self {
         Self::Tenant(sangh_branch.into().trim().to_string())
     }
 
     /// Returns true if the caller is a SuperAdmin (scoped or unscoped).
+    #[inline]
     pub fn is_super_admin(&self) -> bool {
         matches!(self, Self::SuperAdmin | Self::SuperAdminScoped(_))
     }
 
     /// Returns true only when the caller has unrestricted platform SuperAdmin access.
+    #[inline]
     pub fn is_unrestricted_super_admin(&self) -> bool {
         matches!(self, Self::SuperAdmin)
     }
 
     /// Returns true if the caller can access all sanghBranches (SuperAdmin or granted allBranches).
+    #[inline]
     pub fn has_all_branches(&self) -> bool {
         matches!(
             self,
@@ -557,11 +589,13 @@ impl TenantContext {
     }
 
     /// Returns true when the caller is currently viewing all branches without an active branch filter.
+    #[inline]
     pub fn is_unrestricted_all_branches(&self) -> bool {
         matches!(self, Self::SuperAdmin | Self::AllBranches)
     }
 
     /// Returns the active sanghBranch filter/binding if one is set.
+    #[inline]
     pub fn sangh_branch(&self) -> Option<&str> {
         match self {
             Self::SuperAdmin | Self::AllBranches => None,
@@ -575,6 +609,7 @@ impl TenantContext {
     }
 
     /// Value for PostgreSQL `app.is_super_admin` session GUC.
+    #[inline]
     pub fn rls_is_super_admin_flag(&self) -> &'static str {
         if self.is_unrestricted_all_branches() {
             "true"
@@ -584,6 +619,7 @@ impl TenantContext {
     }
 
     /// Value for PostgreSQL `app.current_sangh_branch` session GUC.
+    #[inline]
     pub fn rls_sangh_branch_setting(&self) -> &str {
         match self {
             Self::SuperAdmin | Self::AllBranches => "",
@@ -610,6 +646,7 @@ impl TenantContext {
     }
 
     /// Determine whether a row tagged with `row_branch` is visible under this tenant context.
+    #[inline]
     pub fn allows_branch(&self, row_branch: Option<&str>) -> bool {
         match self {
             Self::SuperAdmin | Self::AllBranches => true,
@@ -623,6 +660,7 @@ impl TenantContext {
     }
 
     /// Determine whether a JSON value is visible under this tenant context.
+    #[inline]
     pub fn allows_value(&self, value: &Value) -> bool {
         if self.is_unrestricted_all_branches() {
             return true;
@@ -633,6 +671,7 @@ impl TenantContext {
     }
 
     /// Determine whether a `DatabaseResource` is visible under this tenant context.
+    #[inline]
     pub fn allows_resource(&self, resource: &DatabaseResource) -> bool {
         if self.is_unrestricted_all_branches() {
             return true;
@@ -671,24 +710,16 @@ impl TenantContext {
             Self::SuperAdmin | Self::AllBranches => Ok(req.map(|s| s.to_string())),
             Self::SuperAdminScoped(scoped) | Self::AllBranchesScoped(scoped) => match req {
                 Some(r) if sangh_branch_list_matches(scoped, r) => Ok(Some(r.to_string())),
-                Some(r) => Err(format!(
-                    "Forbidden: requested sanghBranch '{}' is outside your scoped branch '{}'. Contact an Admin or SuperAdmin for branch access support.",
-                    r, scoped
-                )),
+                Some(r) => Err(forbidden_scoped_branch_err(r, scoped)),
                 None => Ok(primary_sangh_branch(scoped)),
             },
             Self::Tenant(allowed) => {
                 if allowed.trim().is_empty() {
-                    return Err(
-                        "Forbidden: your account is not assigned to any sanghBranch tenant. Contact an Admin or SuperAdmin to assign your branch access.".to_string()
-                    );
+                    return Err(forbidden_unassigned_tenant_err());
                 }
                 match req {
                     Some(r) if sangh_branch_list_matches(allowed, r) => Ok(Some(r.to_string())),
-                    Some(r) => Err(format!(
-                        "Forbidden: cannot write resource for sanghBranch '{}' from tenant '{}'. Switch branch or contact an Admin or SuperAdmin for multi-branch access support.",
-                        r, allowed
-                    )),
+                    Some(r) => Err(forbidden_cross_tenant_write_err(r, allowed)),
                     None => Ok(primary_sangh_branch(allowed)),
                 }
             }

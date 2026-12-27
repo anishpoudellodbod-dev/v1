@@ -1,4 +1,7 @@
-use crate::{auth, permissions, roles::Roles};
+use crate::{
+    auth, permissions,
+    roles::{RoleMask, Roles},
+};
 
 use actix_web::{
     dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform},
@@ -7,7 +10,7 @@ use actix_web::{
 };
 use std::fmt;
 
-use futures_util::future::{ready, LocalBoxFuture, Ready};
+use futures_util::future::{ready, Either, Ready};
 
 #[derive(Debug)]
 struct MiddlewareAuthError {
@@ -32,30 +35,37 @@ impl ResponseError for MiddlewareAuthError {
 }
 
 /// Authentication and role-authorization middleware.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct AuthMiddleware {
-    required_roles: Option<Vec<Roles>>,
+    required_roles: Option<RoleMask>,
 }
 
 impl AuthMiddleware {
     /// Requires a valid JWT, but does not require a specific role.
-    pub fn new() -> Self {
+    #[inline]
+    pub const fn new() -> Self {
         Self {
             required_roles: None,
         }
     }
 
     /// Requires a valid JWT and one specific role.
-    pub fn with_role(role: Roles) -> Self {
+    #[inline]
+    pub const fn with_role(role: Roles) -> Self {
         Self {
-            required_roles: Some(vec![role]),
+            required_roles: Some(role.mask()),
         }
     }
 
     /// Requires a valid JWT and at least one of the supplied roles.
+    #[inline]
     pub fn with_roles(roles: &[Roles]) -> Self {
+        let mut mask = RoleMask::EMPTY;
+        for role in roles {
+            mask = mask.union(role.mask());
+        }
         Self {
-            required_roles: Some(roles.to_vec()),
+            required_roles: Some(mask),
         }
     }
 }
@@ -69,7 +79,7 @@ impl Default for AuthMiddleware {
 /// Service created by `AuthMiddleware`.
 pub struct AuthMiddlewareService<S> {
     service: S,
-    required_roles: Option<Vec<Roles>>,
+    required_roles: Option<RoleMask>,
 }
 
 impl<S, B> Transform<S, ServiceRequest> for AuthMiddleware
@@ -87,9 +97,120 @@ where
     fn new_transform(&self, service: S) -> Self::Future {
         ready(Ok(AuthMiddlewareService {
             service,
-            required_roles: self.required_roles.clone(),
+            required_roles: self.required_roles,
         }))
     }
+}
+
+#[inline]
+fn extract_bearer_token(req: &ServiceRequest) -> Option<&str> {
+    let raw = req.headers().get(AUTHORIZATION)?.as_bytes();
+    let after_prefix = raw.strip_prefix(b"Bearer ")?;
+    let trimmed = after_prefix.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    std::str::from_utf8(trimmed).ok()
+}
+
+#[cold]
+#[inline(never)]
+fn roles_from_mask(mask: RoleMask) -> Vec<Roles> {
+    let mut out = Vec::with_capacity(4);
+    for role in [Roles::User, Roles::Admin, Roles::Operator, Roles::SuperAdmin] {
+        if mask.contains(role.mask()) {
+            out.push(role);
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn err_missing_auth(req: &ServiceRequest) -> Error {
+    Error::from(MiddlewareAuthError {
+        status: StatusCode::UNAUTHORIZED,
+        body: permissions::build_unauthorized_body(
+            "MISSING_AUTH_HEADER",
+            "Missing or invalid 'Authorization: Bearer <token>' header.",
+            Some(format!("{} {}", req.method(), req.path())),
+            "authenticated Bearer token",
+        ),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn err_token_revoked(req: &ServiceRequest) -> Error {
+    Error::from(MiddlewareAuthError {
+        status: StatusCode::UNAUTHORIZED,
+        body: permissions::build_unauthorized_body(
+            "TOKEN_REVOKED",
+            "Session token has been logged out or revoked.",
+            Some(format!("{} {}", req.method(), req.path())),
+            "active authenticated session (please log in again)",
+        ),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_jwt(req: &ServiceRequest, error: &jsonwebtoken::errors::Error) -> Error {
+    eprintln!("JWT verification failed: {error:?}");
+    Error::from(MiddlewareAuthError {
+        status: StatusCode::UNAUTHORIZED,
+        body: permissions::build_unauthorized_body(
+            "INVALID_OR_EXPIRED_TOKEN",
+            "Authentication token is invalid or has expired.",
+            Some(format!("{} {}", req.method(), req.path())),
+            "valid non-expired Bearer token",
+        ),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn err_session_revoked(req: &ServiceRequest) -> Error {
+    Error::from(MiddlewareAuthError {
+        status: StatusCode::UNAUTHORIZED,
+        body: permissions::build_unauthorized_body(
+            "SESSION_REVOKED",
+            "Session has been revoked due to password reset or security action.",
+            Some(format!("{} {}", req.method(), req.path())),
+            "valid non-revoked Bearer token",
+        ),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn err_route_denied(req: &ServiceRequest, claims: &auth::Claims) -> Error {
+    let current_role = claims.effective_role_name();
+    let allowed = claims.allowed_routes.as_deref().unwrap_or(&[]);
+    let endpoint = format!("{} {}", req.method(), req.path());
+    Error::from(MiddlewareAuthError {
+        status: StatusCode::FORBIDDEN,
+        body: permissions::build_route_denied_body(Some(&current_role), &endpoint, allowed),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn err_role_denied(req: &ServiceRequest, claims: &auth::Claims, mask: RoleMask) -> Error {
+    let current_role = claims.effective_role_name();
+    let required_roles = roles_from_mask(mask);
+    let endpoint = format!("{} {}", req.method(), req.path());
+    Error::from(MiddlewareAuthError {
+        status: StatusCode::FORBIDDEN,
+        body: permissions::build_role_denied_body(
+            Some(&current_role),
+            &required_roles,
+            Some(endpoint),
+            None,
+            None,
+            None,
+        ),
+    })
 }
 
 impl<S, B> Service<ServiceRequest> for AuthMiddlewareService<S>
@@ -100,146 +221,47 @@ where
 {
     type Response = ServiceResponse<B>;
     type Error = Error;
-    type Future = LocalBoxFuture<'static, Result<Self::Response, Self::Error>>;
+    type Future = Either<Ready<Result<Self::Response, Self::Error>>, S::Future>;
 
     forward_ready!(service);
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
-        /*
-        * Extract the Authorization header.
-        *
-        * Expected format:
-        *
-        * Authorization: Bearer <token>
-        */
-        let endpoint_str = || format!("{} {}", req.method(), req.path());
-        let token = match req
-            .headers()
-            .get(AUTHORIZATION)
-            .and_then(|header| header.to_str().ok())
-            .and_then(|header| header.strip_prefix("Bearer "))
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-        {
-            Some(token) => token,
-
-            None => {
-                let err = MiddlewareAuthError {
-                    status: StatusCode::UNAUTHORIZED,
-                    body: permissions::build_unauthorized_body(
-                        "MISSING_AUTH_HEADER",
-                        "Missing or invalid 'Authorization: Bearer <token>' header.",
-                        Some(endpoint_str()),
-                        "authenticated Bearer token",
-                    ),
-                };
-                return Box::pin(async move { Err(Error::from(err)) });
-            }
+        let Some(token) = extract_bearer_token(&req) else {
+            return Either::Left(ready(Err(err_missing_auth(&req))));
         };
 
         if crate::access::is_token_revoked(token) {
-            let err = MiddlewareAuthError {
-                status: StatusCode::UNAUTHORIZED,
-                body: permissions::build_unauthorized_body(
-                    "TOKEN_REVOKED",
-                    "Session token has been logged out or revoked.",
-                    Some(endpoint_str()),
-                    "active authenticated session (please log in again)",
-                ),
-            };
-            return Box::pin(async move { Err(Error::from(err)) });
+            return Either::Left(ready(Err(err_token_revoked(&req))));
         }
 
-        /*
-        * Verify the JWT.
-        *
-        * This expects:
-        *
-        * auth::verify_jwt(token: &str) -> Result<Claims, JwtError>
-        */
-        let claims = match auth::verify_jwt(token) {
+        let claims_arc = match auth::verify_jwt_arc(token) {
             Ok(claims) => claims,
-
-            Err(error) => {
-                // Log detailed errors only on the server.
-                eprintln!("JWT verification failed: {error:?}");
-
-                let err = MiddlewareAuthError {
-                    status: StatusCode::UNAUTHORIZED,
-                    body: permissions::build_unauthorized_body(
-                        "INVALID_OR_EXPIRED_TOKEN",
-                        "Authentication token is invalid or has expired.",
-                        Some(endpoint_str()),
-                        "valid non-expired Bearer token",
-                    ),
-                };
-                return Box::pin(async move { Err(Error::from(err)) });
+            Err(ref error) => {
+                return Either::Left(ready(Err(err_invalid_jwt(&req, error))));
             }
         };
 
-        if crate::access::is_user_session_revoked(claims.user_id, claims.iat) {
-            let err = MiddlewareAuthError {
-                status: StatusCode::UNAUTHORIZED,
-                body: permissions::build_unauthorized_body(
-                    "SESSION_REVOKED",
-                    "Session has been revoked due to password reset or security action.",
-                    Some(endpoint_str()),
-                    "valid non-revoked Bearer token",
-                ),
-            };
-            return Box::pin(async move { Err(Error::from(err)) });
+        if crate::access::is_user_session_revoked(claims_arc.user_id, claims_arc.iat) {
+            return Either::Left(ready(Err(err_session_revoked(&req))));
         }
 
-        if !claims.allows_route(req.path()) {
-            let current_role = claims.effective_role_name();
-            let allowed = claims.allowed_routes.clone().unwrap_or_default();
-            let body = permissions::build_route_denied_body(
-                Some(&current_role),
-                &endpoint_str(),
-                &allowed,
-            );
-            let err = MiddlewareAuthError {
-                status: StatusCode::FORBIDDEN,
-                body,
-            };
-            return Box::pin(async move { Err(Error::from(err)) });
+        if !claims_arc.allows_route(req.path()) {
+            return Either::Left(ready(Err(err_route_denied(&req, &claims_arc))));
         }
 
-        /*
-        * Check role authorization.
-        *
-        * If required_roles is None, any authenticated user is allowed.
-        * If required_roles is Some(...), the user's role must match.
-        */
-        if let Some(required_roles) = &self.required_roles {
-            if !claims.is_super_admin() && !required_roles.contains(&claims.role) {
-                let current_role = claims.effective_role_name();
-                let body = permissions::build_role_denied_body(
-                    Some(&current_role),
-                    required_roles,
-                    Some(endpoint_str()),
-                    None,
-                    None,
-                    None,
-                );
-                let err = MiddlewareAuthError {
-                    status: StatusCode::FORBIDDEN,
-                    body,
-                };
-                return Box::pin(async move { Err(Error::from(err)) });
+        if let Some(required_mask) = self.required_roles {
+            if !claims_arc.is_super_admin() && !required_mask.intersects(claims_arc.role.mask()) {
+                return Either::Left(ready(Err(err_role_denied(
+                    &req,
+                    &claims_arc,
+                    required_mask,
+                ))));
             }
         }
 
-        // Make verified claims available to downstream handlers.
-        req.extensions_mut().insert(claims);
+        req.extensions_mut().insert((*claims_arc).clone());
 
-        // Forward the authenticated request to the wrapped service.
-        let future = self.service.call(req);
-
-        Box::pin(async move {
-            let response = future.await?;
-            Ok(response)
-        })
+        Either::Right(self.service.call(req))
     }
 }
 

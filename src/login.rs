@@ -48,6 +48,33 @@ pub async fn login(
     response
 }
 
+#[inline]
+fn login_block_pool_disabled() -> bool {
+    std::env::var_os("DISABLE_LOGIN_BLOCK_POOL").is_some_and(|v| v == "1")
+}
+
+async fn verify_password_async(supplied: &str, stored: &str) -> bool {
+    if stored.is_empty() || !stored.starts_with("$pbkdf2-") || login_block_pool_disabled() {
+        return narayani_auth::verify_password(supplied, stored);
+    }
+    let sup = supplied.to_owned();
+    let sto = stored.to_owned();
+    actix_web::web::block(move || narayani_auth::verify_password(&sup, &sto))
+        .await
+        .unwrap_or(false)
+}
+
+async fn hash_password_async(new_password: &str) -> Result<String, String> {
+    if login_block_pool_disabled() {
+        return narayani_auth::hash_password_pbkdf2(new_password).map_err(|e| e.to_string());
+    }
+    let pw = new_password.to_owned();
+    match actix_web::web::block(move || narayani_auth::hash_password_pbkdf2(&pw)).await {
+        Ok(res) => res.map_err(|e| e.to_string()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 async fn login_inner(
     credentials: LoginCredentials,
     s_data: web::Data<Arc<ServerData>>,
@@ -59,24 +86,105 @@ async fn login_inner(
     let email_lower = credentials.email.trim().to_ascii_lowercase();
     let supplied_pw_opt = credentials.password.as_deref().filter(|p| !p.is_empty());
     let cached_user = if !email_lower.is_empty() {
-        s_data.cache.read().await.get_login_user_by_email(&email_lower)
+        let cache = match s_data.cache.try_read() {
+            Ok(g) => g,
+            Err(_) => s_data.cache.read().await,
+        };
+        cache.get_login_user_by_email(&email_lower)
     } else {
         None
     };
-    let use_cached_user = cached_user.as_ref().is_some_and(|u| match supplied_pw_opt {
-        Some(pw) => u
-            .inner_content
-            .as_ref()
-            .and_then(|ic| ic.get("password"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|stored| narayani_auth::verify_password(pw, stored)),
-        None => true,
-    });
 
-    let user = if use_cached_user {
-        cached_user.expect("use_cached_user implies Some")
-    } else {
-        match s_data.db.find_user_by_email(&credentials.email).await {
+    let mut already_verified = false;
+    let mut known_mismatch = false;
+
+    let user = match (cached_user, supplied_pw_opt) {
+        (Some(cu), Some(pw)) => {
+            let cached_stored = cu
+                .inner_content
+                .as_ref()
+                .and_then(|ic| ic.get("password"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Some(ref stored) = cached_stored {
+                if verify_password_async(pw, stored).await {
+                    already_verified = true;
+                    cu
+                } else {
+                    match s_data.db.find_user_by_email(&credentials.email).await {
+                        Ok(Some(db_user)) => {
+                            let db_stored = db_user
+                                .inner_content
+                                .as_ref()
+                                .and_then(|ic| ic.get("password"))
+                                .and_then(serde_json::Value::as_str);
+                            if db_stored == Some(stored.as_str()) {
+                                known_mismatch = true;
+                            }
+                            s_data.cache.write().await.cache_login_user(db_user.clone());
+                            db_user
+                        }
+                        Ok(None) => {
+                            return (
+                                HttpResponse::NotFound().json(serde_json::json!({
+                                    "success": false,
+                                    "message": "User not found in all users"
+                                })),
+                                None,
+                                None,
+                                Some("User not found".to_string()),
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("Error looking up user by email: {:?}", error);
+
+                            return (
+                                HttpResponse::InternalServerError().json(serde_json::json!({
+                                    "success": false,
+                                    "message": "Database error"
+                                })),
+                                None,
+                                None,
+                                Some("Database error reading users".to_string()),
+                            );
+                        }
+                    }
+                }
+            } else {
+                match s_data.db.find_user_by_email(&credentials.email).await {
+                    Ok(Some(db_user)) => {
+                        s_data.cache.write().await.cache_login_user(db_user.clone());
+                        db_user
+                    }
+                    Ok(None) => {
+                        return (
+                            HttpResponse::NotFound().json(serde_json::json!({
+                                "success": false,
+                                "message": "User not found in all users"
+                            })),
+                            None,
+                            None,
+                            Some("User not found".to_string()),
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("Error looking up user by email: {:?}", error);
+
+                        return (
+                            HttpResponse::InternalServerError().json(serde_json::json!({
+                                "success": false,
+                                "message": "Database error"
+                            })),
+                            None,
+                            None,
+                            Some("Database error reading users".to_string()),
+                        );
+                    }
+                }
+            }
+        }
+        (Some(cu), None) => cu,
+        (None, _) => match s_data.db.find_user_by_email(&credentials.email).await {
             Ok(Some(user)) => {
                 s_data.cache.write().await.cache_login_user(user.clone());
                 user
@@ -105,7 +213,7 @@ async fn login_inner(
                     Some("Database error reading users".to_string()),
                 );
             }
-        }
+        },
     };
 
     let found_user_id = user.id;
@@ -162,7 +270,7 @@ async fn login_inner(
         }
     };
 
-    if !narayani_auth::verify_password(supplied_password, stored_password) {
+    if known_mismatch || (!already_verified && !verify_password_async(supplied_password, stored_password).await) {
         let reason = "Email or password is incorrect.";
         let body = crate::permissions::build_unauthorized_body(
             "INVALID_CREDENTIALS",
@@ -843,7 +951,7 @@ pub async fn reset_password(
         },
     };
 
-    let hashed_pw = match narayani_auth::hash_password_pbkdf2(&payload.new_password) {
+    let hashed_pw = match hash_password_async(&payload.new_password).await {
         Ok(h) => h,
         Err(err) => {
             return HttpResponse::InternalServerError().json(serde_json::json!({

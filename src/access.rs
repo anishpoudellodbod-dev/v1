@@ -2093,8 +2093,11 @@ pub(crate) mod test_helpers {
         SelectById(String),
         SelectUserByEmail,
         SelectUserConflictCandidates,
+        SelectUserConflictCandidatesBatch,
         SelectBranchConflictCandidates,
+        SelectBranchConflictCandidatesBatch,
         SelectSettingConflictCandidates,
+        SelectSettingConflictCandidatesBatch,
         SelectPermissionByUserId,
         SelectPermissionByTenantRole,
         SelectUserPermissionOverride,
@@ -2104,6 +2107,7 @@ pub(crate) mod test_helpers {
             tags: Vec<AuditParamTag>,
         },
         AuditSummary(Vec<AuditParamTag>),
+        AuditTodayAndActors(Vec<AuditParamTag>),
         AuditCountAndLatest,
         Insert(String),
         UnnestInsert(String),
@@ -2161,6 +2165,9 @@ pub(crate) mod test_helpers {
             QueryKind::UpdateVehicleOptimistic
         } else if lower.contains("from audittrailresource") && lower.contains("max(inner_content->>'timestamp')") && !lower.contains("group by") {
             QueryKind::AuditCountAndLatest
+        } else if lower.contains("from audittrailresource") && lower.contains("count(distinct") {
+            let where_part = lower.split(" where ").nth(1).unwrap_or("");
+            QueryKind::AuditTodayAndActors(parse_audit_param_tags(where_part))
         } else if lower.contains("from audittrailresource") && lower.contains("group by 1, 2, 3, 4") {
             QueryKind::AuditSummary(parse_audit_param_tags(&lower))
         } else if lower.starts_with("select count(*)::bigint") && lower.contains("from audittrailresource") {
@@ -2182,10 +2189,16 @@ pub(crate) mod test_helpers {
                 QueryKind::SelectById(table)
             } else if table == "userresource" && lower.contains("inner_content->>'email'") && lower.contains("limit 1") {
                 QueryKind::SelectUserByEmail
+            } else if table == "userresource" && lower.contains("inner_content->>'email'") && lower.contains("= any($1") {
+                QueryKind::SelectUserConflictCandidatesBatch
             } else if table == "userresource" && lower.contains("inner_content->>'email'") {
                 QueryKind::SelectUserConflictCandidates
+            } else if table == "branchresource" && lower.contains("inner_content->>'code'") && lower.contains("= any($1") {
+                QueryKind::SelectBranchConflictCandidatesBatch
             } else if table == "branchresource" && lower.contains("inner_content->>'code'") {
                 QueryKind::SelectBranchConflictCandidates
+            } else if table == "settingresource" && lower.contains("inner_content->>'sanghcode'") && lower.contains("= any($1") {
+                QueryKind::SelectSettingConflictCandidatesBatch
             } else if table == "settingresource" && lower.contains("inner_content->>'sanghcode'") {
                 QueryKind::SelectSettingConflictCandidates
             } else if table == "permissionresource" && lower.contains("= 'user_override'") && lower.contains("inner_content->>'userid'") {
@@ -2508,6 +2521,33 @@ pub(crate) mod test_helpers {
                                             ]),
                                         );
                                     }
+                                    QueryKind::SelectUserConflictCandidatesBatch
+                                    | QueryKind::SelectSettingConflictCandidatesBatch => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[1009]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("id", 23, 4),
+                                                ("inner_content", 3802, -1),
+                                                ("external_content", 3802, -1),
+                                                ("sangh_branch", 25, -1),
+                                            ]),
+                                        );
+                                    }
+                                    QueryKind::SelectBranchConflictCandidatesBatch => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[1009, 1009]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("id", 23, 4),
+                                                ("inner_content", 3802, -1),
+                                                ("external_content", 3802, -1),
+                                                ("sangh_branch", 25, -1),
+                                            ]),
+                                        );
+                                    }
                                     QueryKind::SelectBranchConflictCandidates
                                     | QueryKind::SelectPermissionByTenantRole
                                     | QueryKind::SelectUserPermissionOverride => {
@@ -2760,6 +2800,19 @@ pub(crate) mod test_helpers {
                                             &build_row_desc(&[("cnt", 20, 8), ("max_ts", 25, -1)]),
                                         );
                                     }
+                                    QueryKind::AuditTodayAndActors(tags) => {
+                                        let mut oids: Vec<u32> = tags.iter().map(|_| 25).collect();
+                                        oids.push(25);
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&oids));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("today_events", 20, 8),
+                                                ("unique_actors", 20, 8),
+                                            ]),
+                                        );
+                                    }
                                     QueryKind::AuditPage { tags, .. } => {
                                         let oids: Vec<u32> = tags
                                             .iter()
@@ -2935,6 +2988,146 @@ pub(crate) mod test_helpers {
                                                 && r.inner_content.as_ref().is_some_and(|c| {
                                                     narayani_core::extract_user_email(c)
                                                         .is_some_and(|e| e.eq_ignore_ascii_case(&target_email))
+                                                })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let count = rows.len();
+                                    for r in rows {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::SelectUserConflictCandidatesBatch => {
+                                    let emails: Vec<String> = decode_pg_array_elems(params.first().unwrap_or(&None))
+                                        .into_iter()
+                                        .flatten()
+                                        .map(|b| String::from_utf8_lossy(&b).trim().to_ascii_lowercase())
+                                        .collect();
+                                    let rows: Vec<DatabaseResource> = st
+                                        .tables
+                                        .get("userresource")
+                                        .into_iter()
+                                        .flat_map(|v| v.iter())
+                                        .filter(|r| {
+                                            st.row_visible_under_mock_rls(r)
+                                                && r.inner_content.as_ref().is_some_and(|c| {
+                                                    narayani_core::extract_user_email(c)
+                                                        .is_some_and(|e| emails.iter().any(|te| e.eq_ignore_ascii_case(te)))
+                                                })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let count = rows.len();
+                                    for r in rows {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::SelectBranchConflictCandidatesBatch => {
+                                    let codes: Vec<String> = decode_pg_array_elems(params.first().unwrap_or(&None))
+                                        .into_iter()
+                                        .flatten()
+                                        .map(|b| String::from_utf8_lossy(&b).trim().to_ascii_lowercase())
+                                        .collect();
+                                    let names: Vec<String> = decode_pg_array_elems(params.get(1).unwrap_or(&None))
+                                        .into_iter()
+                                        .flatten()
+                                        .map(|b| String::from_utf8_lossy(&b).trim().to_ascii_lowercase())
+                                        .collect();
+                                    let rows: Vec<DatabaseResource> = st
+                                        .tables
+                                        .get("branchresource")
+                                        .into_iter()
+                                        .flat_map(|v| v.iter())
+                                        .filter(|r| {
+                                            st.row_visible_under_mock_rls(r)
+                                                && r.inner_content.as_ref().is_some_and(|c| {
+                                                    let code_match = narayani_core::extract_branch_code(c)
+                                                        .is_some_and(|bc| {
+                                                            let t = bc.trim();
+                                                            codes.iter().any(|tc| t.eq_ignore_ascii_case(tc))
+                                                        });
+                                                    let name_match = narayani_core::extract_branch_name(c)
+                                                        .is_some_and(|bn| {
+                                                            let t = bn.trim();
+                                                            names.iter().any(|tn| t.eq_ignore_ascii_case(tn))
+                                                        });
+                                                    code_match || name_match
+                                                })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let count = rows.len();
+                                    for r in rows {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::SelectSettingConflictCandidatesBatch => {
+                                    let codes: Vec<String> = decode_pg_array_elems(params.first().unwrap_or(&None))
+                                        .into_iter()
+                                        .flatten()
+                                        .map(|b| String::from_utf8_lossy(&b).trim().to_ascii_lowercase())
+                                        .collect();
+                                    let rows: Vec<DatabaseResource> = st
+                                        .tables
+                                        .get("settingresource")
+                                        .into_iter()
+                                        .flat_map(|v| v.iter())
+                                        .filter(|r| {
+                                            st.row_visible_under_mock_rls(r)
+                                                && r.inner_content.as_ref().is_some_and(|c| {
+                                                    narayani_core::extract_setting_sangh_code(c)
+                                                        .is_some_and(|sc| {
+                                                            let t = sc.trim();
+                                                            codes.iter().any(|tc| t.eq_ignore_ascii_case(tc))
+                                                        })
                                                 })
                                         })
                                         .cloned()
@@ -3883,6 +4076,95 @@ pub(crate) mod test_helpers {
                                         &build_data_row(&[
                                             Some(cnt.to_be_bytes().to_vec()),
                                             max_ts.map(|s| s.into_bytes()),
+                                        ]),
+                                    );
+                                    push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");
+                                }
+                                QueryKind::AuditTodayAndActors(ref tags) => {
+                                    let mut branch_q: Option<String> = None;
+                                    let mut from_q: Option<String> = None;
+                                    let mut to_q: Option<String> = None;
+                                    for (idx, tag) in tags.iter().enumerate() {
+                                        let Some(Some(raw)) = params.get(idx) else {
+                                            continue;
+                                        };
+                                        let s = String::from_utf8_lossy(raw).to_string();
+                                        match tag {
+                                            AuditParamTag::Branch => branch_q = Some(s.to_ascii_lowercase()),
+                                            AuditParamTag::From => from_q = Some(s),
+                                            AuditParamTag::To => to_q = Some(s),
+                                            _ => {}
+                                        }
+                                    }
+                                    let since_iso = params
+                                        .get(tags.len())
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let rows = st
+                                        .tables
+                                        .get("audittrailresource")
+                                        .map(|v| v.as_slice())
+                                        .unwrap_or(&[]);
+                                    let mut today_events: i64 = 0;
+                                    let mut actors: std::collections::HashSet<String> =
+                                        std::collections::HashSet::new();
+                                    for r in rows {
+                                        let Some(inner) = r.inner_content.as_ref().filter(|v| !v.is_null()) else {
+                                            continue;
+                                        };
+                                        if let Some(ref br) = branch_q {
+                                            if !inner
+                                                .get("actor")
+                                                .and_then(|a| a.get("branch"))
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|s| s.eq_ignore_ascii_case(br))
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                        let ts = inner.get("timestamp").and_then(Value::as_str).unwrap_or("");
+                                        if let Some(ref fq) = from_q {
+                                            if ts < fq.as_str() {
+                                                continue;
+                                            }
+                                        }
+                                        if let Some(ref tq) = to_q {
+                                            if ts > tq.as_str() {
+                                                continue;
+                                            }
+                                        }
+                                        if ts >= since_iso.as_str() {
+                                            today_events += 1;
+                                        }
+                                        if let Some(actor_obj) = inner.get("actor") {
+                                            let email = actor_obj
+                                                .get("email")
+                                                .and_then(Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty());
+                                            if let Some(em) = email {
+                                                actors.insert(em.to_ascii_lowercase());
+                                            } else if let Some(uid) = actor_obj
+                                                .get("userId")
+                                                .and_then(|v| narayani_core::extract_string_or_int(Some(v)))
+                                            {
+                                                if !uid.is_empty() {
+                                                    actors.insert(format!(
+                                                        "user:{}",
+                                                        uid.to_ascii_lowercase()
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let unique_actors = actors.len() as i64;
+                                    push_pg_msg(
+                                        &mut resp_buf,
+                                        b'D',
+                                        &build_data_row(&[
+                                            Some(today_events.to_be_bytes().to_vec()),
+                                            Some(unique_actors.to_be_bytes().to_vec()),
                                         ]),
                                     );
                                     push_pg_msg(&mut resp_buf, b'C', b"SELECT 1\0");

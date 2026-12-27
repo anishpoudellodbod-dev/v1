@@ -1,47 +1,154 @@
 use crate::derived::{
-    json_matches_path, str_contains_case_insensitive, DerivedReadIndexes,
-    KnownBranchesSet, PrecomputedActiveFiscalYear, TenantCodeRegistry, UserDirectory,
-    ValidBillCachePlateIndex, VehicleReadIndex,
+    json_matches_path, resource_name_index, str_contains_case_insensitive, BillingRuleIndex,
+    DerivedReadIndexes, EffectivePermissionIndex, KnownBranchesSet, PrecomputedActiveFiscalYear,
+    ResourceVersionEpoch, TenantCodeRegistry, UserDirectory, ValidBillCachePlateIndex,
+    VehicleReadIndex, TRACKED_RESOURCE_COUNT,
 };
 use crate::report_index::ReportIndex;
 use arc_swap::{ArcSwap, Guard};
 use futures_util::future::join_all;
 use narayani_core::resource::{DatabaseResource, ResourceName};
 use narayani_core::{
-    extract_sangh_branch_from_resource, normalize_tenant_slug, split_sangh_branches,
-    TenantContext,
+    extract_sangh_branch_from_resource, normalize_tenant_slug, normalize_vehicle_number_cow,
+    split_sangh_branches, TenantContext,
 };
 use narayani_date::FiscalYearConfig;
 use narayani_settings::{
-    build_tenant_settings_map, extract_active_fiscal_year_from_resources,
-    load_settings_from_resources, AppSettings,
+    extract_active_fiscal_year_from_resources, load_settings_from_resources, AppSettings,
 };
 use narayani_vehicle_history::VehicleAliasMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 static CACHE_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub const MAX_MISSING_AUTHZ_ENTRIES: usize = 4096;
+pub const DEFAULT_CACHE_LOAD_CONCURRENCY: usize = 6;
+
+/// Cache-line-aligned atomic counter wrapper (`#[repr(align(64))]`) to eliminate false sharing
+/// across cores on high-write resource version counters.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+pub struct CachePaddedAtomicU64(pub AtomicU64);
+
+impl CachePaddedAtomicU64 {
+    #[inline]
+    pub const fn new(val: u64) -> Self {
+        Self(AtomicU64::new(val))
+    }
+
+    #[inline]
+    pub fn load(&self, order: Ordering) -> u64 {
+        self.0.load(order)
+    }
+
+    #[inline]
+    pub fn store(&self, val: u64, order: Ordering) {
+        self.0.store(val, order);
+    }
+}
+
+/// Bounded FIFO negative-cache set for missing role policies / user overrides.
+#[derive(Debug, Clone)]
+pub struct BoundedMissingSet<K: Eq + std::hash::Hash + Clone> {
+    set: FxHashSet<K>,
+    order: VecDeque<K>,
+    max_entries: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> Default for BoundedMissingSet<K> {
+    fn default() -> Self {
+        Self::with_capacity(MAX_MISSING_AUTHZ_ENTRIES)
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> BoundedMissingSet<K> {
+    pub fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            set: FxHashSet::default(),
+            order: VecDeque::new(),
+            max_entries: cap,
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, key: &K) -> bool {
+        self.set.contains(key)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    pub fn insert(&mut self, key: K) -> bool {
+        if self.set.contains(&key) {
+            return false;
+        }
+        while self.set.len() >= self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                self.set.clear();
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.set.insert(key)
+    }
+
+    pub fn remove(&mut self, key: &K) -> bool {
+        if self.set.remove(key) {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&K) -> bool,
+    {
+        self.set.retain(|k| keep(k));
+        self.order.retain(|k| self.set.contains(k));
+    }
+
+    pub fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
+
 pub struct Cache {
     instance_id: u64,
-    pub cache: HashMap<ResourceName, HashMap<i32, DatabaseResource>>,
-    fully_loaded: HashSet<ResourceName>,
+    pub cache: FxHashMap<ResourceName, HashMap<i32, DatabaseResource>>,
+    fully_loaded: FxHashSet<ResourceName>,
     /// v1.0 role-per-tenant permission policies keyed by `(normalized_tenant_id, role_lower)`,
     /// kept isolated from `self.cache` so legacy `PermissionResource` session cache stays clean.
-    pub role_policies: HashMap<(String, String), narayani_auth::RolePermissionResource>,
+    pub role_policies: FxHashMap<(String, String), narayani_auth::RolePermissionResource>,
     /// v1.0 per-user permission overrides keyed by `(normalized_tenant_id, user_id)`.
     pub user_permission_overrides:
-        HashMap<(String, i32), narayani_auth::UserPermissionOverrideResource>,
+        FxHashMap<(String, i32), narayani_auth::UserPermissionOverrideResource>,
     permissions_hydrated: bool,
     permission_rows_hydrated: bool,
     /// Full PermissionResource rows cache (policies + overrides + legacy), kept separate
     /// from `self.cache[PermissionResource]` which acts as the active logged-in session cache.
-    permission_rows_cache: HashMap<i32, DatabaseResource>,
-    missing_role_policies: HashSet<(String, String)>,
-    missing_user_overrides: HashSet<(String, i32)>,
-    legacy_permissions_by_user: HashMap<i32, Option<DatabaseResource>>,
+    permission_rows_cache: FxHashMap<i32, DatabaseResource>,
+    missing_role_policies: BoundedMissingSet<(String, String)>,
+    missing_user_overrides: BoundedMissingSet<(String, i32)>,
+    legacy_permissions_by_user: FxHashMap<i32, Option<DatabaseResource>>,
     /// Derived secondary indexes kept in sync on mutations/startup
     pub fy_config: FiscalYearConfig,
     pub report_index: ReportIndex,
@@ -49,14 +156,15 @@ pub struct Cache {
     /// Permanent memberNumber assignments keyed by `(tenant_slug_lower, canonical_vehicle_key)`.
     pub member_number_assignments: HashMap<(String, String), String>,
     /// Independent serial sequence counters keyed by `(sangh_code_upper, branch_code_upper)`.
-    pub member_number_sequences: HashMap<(String, String), i32>,
+    pub member_number_sequences: FxHashMap<(String, String), i32>,
     /// Independent bill receipt sequence counters keyed by `(tenant_slug_lower, branch_code_upper, billing_entity_id_upper, fiscal_year_short)`.
-    pub bill_receipt_sequences: HashMap<(String, String, String, String), i32>,
+    pub bill_receipt_sequences: FxHashMap<(String, String, String, String), i32>,
     /// Monotonically incremented whenever `member_number_assignments` is mutated (for O(1) ETag).
     pub member_number_assignments_version: u64,
     /// Persisted distinct-vehicle links keyed by `(tenant_slug_lower, pair_hash)`.
-    pub vehicle_distinct_links: HashMap<(String, String), (String, Option<String>, Option<String>)>,
+    pub vehicle_distinct_links: FxHashMap<(String, String), (String, Option<String>, Option<String>)>,
     /// 24-hour idempotency response mirror keyed by `(tenant_slug_lower, endpoint, idempotency_key)`.
+    /// Kept on SipHash `HashMap` because `idempotency_key` comes from untrusted HTTP headers.
     pub idempotency_cache:
         HashMap<(String, String, String), (String, u16, Value, chrono::DateTime<chrono::Utc>)>,
     /// Fingerprint of inputs when global member-number backfill last ran.
@@ -65,19 +173,19 @@ pub struct Cache {
     pub member_number_backfill_epoch: Option<(u64, u64, u64, u64, u64, u64, usize, usize)>,
     settings_cache: Option<Arc<AppSettings>>,
     derived: ArcSwap<DerivedReadIndexes>,
-    vehicle_id_index: HashMap<(String, String), i32>,
-    vehicle_plate_index: HashMap<(String, String), i32>,
-    history_by_db_id_index: HashMap<(String, i32), i32>,
-    history_by_vid_index: HashMap<(String, String), i32>,
-    history_by_plate_index: HashMap<(String, String), i32>,
-    history_by_db_id_any: HashMap<i32, i32>,
-    history_by_vid_any: HashMap<String, i32>,
-    history_by_plate_any: HashMap<String, i32>,
+    vehicle_id_index: FxHashMap<(String, String), i32>,
+    vehicle_plate_index: FxHashMap<(String, String), i32>,
+    history_by_db_id_index: FxHashMap<(String, i32), i32>,
+    history_by_vid_index: FxHashMap<(String, String), i32>,
+    history_by_plate_index: FxHashMap<(String, String), i32>,
+    history_by_db_id_any: FxHashMap<i32, i32>,
+    history_by_vid_any: FxHashMap<String, i32>,
+    history_by_plate_any: FxHashMap<String, i32>,
     user_directory_raw: Vec<DatabaseResource>,
     user_version: u64,
     /// Per-user login lookup cache populated before full `UserResource` directory hydration,
     /// kept isolated from `user_version` so `/read/UserResource/all` and `/users/list` never
-    /// treat single-user logins as a full directory sync.
+    /// treat single-user logins as a full directory sync. Kept on SipHash for untrusted emails.
     login_users_by_email: HashMap<String, DatabaseResource>,
     bills_fy_dirty: bool,
     dimensions_dirty: bool,
@@ -91,45 +199,48 @@ pub struct Cache {
     bill_plate_index_dirty: bool,
     users_dirty: bool,
     vehicles_dirty: bool,
+    rules_dirty: bool,
     version: u64,
-    resource_versions: HashMap<ResourceName, u64>,
+    resource_versions: FxHashMap<ResourceName, u64>,
+    cache_versions: Box<[CachePaddedAtomicU64; TRACKED_RESOURCE_COUNT]>,
+    global_version_atomic: CachePaddedAtomicU64,
 }
 
 impl Default for Cache {
     fn default() -> Self {
         Self {
             instance_id: CACHE_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed),
-            cache: HashMap::new(),
-            fully_loaded: HashSet::new(),
-            role_policies: HashMap::new(),
-            user_permission_overrides: HashMap::new(),
+            cache: FxHashMap::default(),
+            fully_loaded: FxHashSet::default(),
+            role_policies: FxHashMap::default(),
+            user_permission_overrides: FxHashMap::default(),
             permissions_hydrated: false,
             permission_rows_hydrated: false,
-            permission_rows_cache: HashMap::new(),
-            missing_role_policies: HashSet::new(),
-            missing_user_overrides: HashSet::new(),
-            legacy_permissions_by_user: HashMap::new(),
+            permission_rows_cache: FxHashMap::default(),
+            missing_role_policies: BoundedMissingSet::default(),
+            missing_user_overrides: BoundedMissingSet::default(),
+            legacy_permissions_by_user: FxHashMap::default(),
             fy_config: FiscalYearConfig::default(),
             report_index: ReportIndex::default(),
             vehicle_aliases: VehicleAliasMap::default(),
             member_number_assignments: HashMap::new(),
-            member_number_sequences: HashMap::new(),
-            bill_receipt_sequences: HashMap::new(),
+            member_number_sequences: FxHashMap::default(),
+            bill_receipt_sequences: FxHashMap::default(),
             member_number_assignments_version: 0,
-            vehicle_distinct_links: HashMap::new(),
+            vehicle_distinct_links: FxHashMap::default(),
             idempotency_cache: HashMap::new(),
             member_number_backfill_fp: String::new(),
             member_number_backfill_epoch: None,
             settings_cache: None,
             derived: ArcSwap::from_pointee(DerivedReadIndexes::default()),
-            vehicle_id_index: HashMap::new(),
-            vehicle_plate_index: HashMap::new(),
-            history_by_db_id_index: HashMap::new(),
-            history_by_vid_index: HashMap::new(),
-            history_by_plate_index: HashMap::new(),
-            history_by_db_id_any: HashMap::new(),
-            history_by_vid_any: HashMap::new(),
-            history_by_plate_any: HashMap::new(),
+            vehicle_id_index: FxHashMap::default(),
+            vehicle_plate_index: FxHashMap::default(),
+            history_by_db_id_index: FxHashMap::default(),
+            history_by_vid_index: FxHashMap::default(),
+            history_by_plate_index: FxHashMap::default(),
+            history_by_db_id_any: FxHashMap::default(),
+            history_by_vid_any: FxHashMap::default(),
+            history_by_plate_any: FxHashMap::default(),
             user_directory_raw: Vec::new(),
             user_version: 0,
             login_users_by_email: HashMap::new(),
@@ -145,8 +256,11 @@ impl Default for Cache {
             bill_plate_index_dirty: false,
             users_dirty: false,
             vehicles_dirty: false,
+            rules_dirty: false,
             version: 0,
-            resource_versions: HashMap::new(),
+            resource_versions: FxHashMap::default(),
+            cache_versions: Box::new(std::array::from_fn(|_| CachePaddedAtomicU64::new(0))),
+            global_version_atomic: CachePaddedAtomicU64::new(0),
         }
     }
 }
@@ -180,11 +294,27 @@ impl Cache {
             Some(ResourceName::AuditTrailResource | ResourceName::ActionLogsResource)
         ) {
             self.version = self.version.wrapping_add(1);
+            self.global_version_atomic.store(self.version, Ordering::Release);
         }
         if let Some(res) = resource_name {
             let entry = self.resource_versions.entry(res).or_insert(0);
             *entry = entry.wrapping_add(1);
+            self.cache_versions[resource_name_index(res)].store(*entry, Ordering::Release);
         }
+    }
+
+    #[inline]
+    fn current_version_epoch(&self) -> ResourceVersionEpoch {
+        let mut epoch = ResourceVersionEpoch {
+            global_version: self.version,
+            user_version: self.user_version,
+            member_number_assignments_version: self.member_number_assignments_version,
+            versions: [0u64; TRACKED_RESOURCE_COUNT],
+        };
+        for (&res, &ver) in &self.resource_versions {
+            epoch.versions[resource_name_index(res)] = ver;
+        }
+        epoch
     }
 
     #[inline]
@@ -212,20 +342,49 @@ impl Cache {
         self.derived.load_full()
     }
 
+    /// Lock-free snapshot load via `ArcSwap::load_full`. Contains a unified `version_epoch`
+    /// guaranteed consistent with all indexes inside the returned `DerivedReadIndexes`.
+    #[inline]
+    pub fn derived_snapshot(&self) -> Arc<DerivedReadIndexes> {
+        self.derived.load_full()
+    }
+
     #[inline]
     pub fn is_history_dirty(&self) -> bool {
         self.history_dirty
     }
 
-    /// Unwraps `self.derived` for in-place mutation without forcing inner `Arc::make_mut`
-    /// deep clones when no external snapshot (`derived_arc()`) is currently held.
+    /// Clones the current `DerivedReadIndexes` for copy-on-write mutation without ever storing
+    /// an empty placeholder into `self.derived` (preserving lock-free reader consistency).
     #[inline]
-    fn take_derived_for_mutation(&self) -> DerivedReadIndexes {
-        let old = self.derived.swap(Arc::new(DerivedReadIndexes::default()));
-        match Arc::try_unwrap(old) {
-            Ok(owned) => owned,
-            Err(shared) => (*shared).clone(),
-        }
+    fn clone_derived_for_mutation(&self) -> DerivedReadIndexes {
+        (*self.derived.load_full()).clone()
+    }
+
+    fn build_effective_permissions_snapshot(
+        &self,
+        user_directory: &UserDirectory,
+    ) -> Arc<EffectivePermissionIndex> {
+        Arc::new(EffectivePermissionIndex::build(
+            self.permissions_hydrated,
+            self.resource_version(ResourceName::PermissionResource),
+            &self.role_policies,
+            &self.user_permission_overrides,
+            user_directory,
+        ))
+    }
+
+    fn sync_effective_permissions_snapshot(&mut self) {
+        let mut next = self.clone_derived_for_mutation();
+        next.effective_permissions = self.build_effective_permissions_snapshot(&next.user_directory);
+        next.version_epoch = self.current_version_epoch();
+        self.derived.store(Arc::new(next));
+    }
+
+    fn sync_derived_version_epoch_only(&self) {
+        let mut next = self.clone_derived_for_mutation();
+        next.version_epoch = self.current_version_epoch();
+        self.derived.store(Arc::new(next));
     }
 
     fn refresh_user_directory_from_raw(&mut self) {
@@ -233,11 +392,14 @@ impl Cache {
         self.users_dirty = true;
         self.dimensions_dirty = true;
         self.branches_dirty = true;
-        let mut next = self.take_derived_for_mutation();
-        next.user_directory = Arc::new(UserDirectory::from_resources(
+        let mut next = self.clone_derived_for_mutation();
+        let new_dir = Arc::new(UserDirectory::from_resources(
             self.user_directory_raw.clone(),
             self.user_version,
         ));
+        next.effective_permissions = self.build_effective_permissions_snapshot(&new_dir);
+        next.user_directory = new_dir;
+        next.version_epoch = self.current_version_epoch();
         self.derived.store(Arc::new(next));
     }
 
@@ -296,6 +458,7 @@ impl Cache {
                 .retain(|_, existing| existing.id != Some(uid));
         }
         if let Some(uid) = user.id {
+            self.missing_user_overrides.retain(|(_, u)| *u != uid);
             if let Some(pos) = self.user_directory_raw.iter().position(|u| u.id == Some(uid)) {
                 self.user_directory_raw[pos] = user;
             } else {
@@ -309,6 +472,7 @@ impl Cache {
     }
 
     pub fn remove_user_from_directory(&mut self, id: i32) {
+        self.missing_user_overrides.retain(|(_, u)| *u != id);
         self.login_users_by_email.retain(|_, u| u.id != Some(id));
         let before = self.user_directory_raw.len();
         self.user_directory_raw.retain(|u| u.id != Some(id));
@@ -329,11 +493,15 @@ impl Cache {
     }
 
     pub fn resources_version_fingerprint(&self, resources: &[ResourceName]) -> String {
-        resources
-            .iter()
-            .map(|r| self.resource_version(*r).to_string())
-            .collect::<Vec<_>>()
-            .join(",")
+        let mut out = String::with_capacity(resources.len().saturating_mul(4));
+        let mut buf = itoa::Buffer::new();
+        for (i, &r) in resources.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(buf.format(self.resource_version(r)));
+        }
+        out
     }
 
     #[inline]
@@ -344,6 +512,23 @@ impl Cache {
             h ^= tag;
             h = h.wrapping_mul(0x0100_0000_01b3);
             let ver = self.resource_version(r);
+            for b in ver.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    /// Reads resource versions directly from cache-line-padded `AtomicU64` slots.
+    #[inline]
+    pub fn live_resources_version_hash(&self, resources: &[ResourceName]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &r in resources {
+            let tag = r as u64;
+            h ^= tag;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            let ver = self.cache_versions[resource_name_index(r)].load(Ordering::Acquire);
             for b in ver.to_le_bytes() {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x0100_0000_01b3);
@@ -367,11 +552,13 @@ impl Cache {
     pub fn sync_permission_row_upsert(&mut self, id: i32, res: DatabaseResource) {
         self.permission_rows_cache.insert(id, res);
         self.bump_version(Some(ResourceName::PermissionResource));
+        self.sync_derived_version_epoch_only();
     }
 
     pub fn sync_permission_row_remove(&mut self, id: i32) {
         self.permission_rows_cache.remove(&id);
         self.bump_version(Some(ResourceName::PermissionResource));
+        self.sync_derived_version_epoch_only();
     }
 
     pub fn read_all_permission_rows_scoped(&self, ctx: &TenantContext) -> Vec<&DatabaseResource> {
@@ -409,6 +596,7 @@ impl Cache {
         self.role_policies.insert((tenant_key, role_key), policy);
         self.sync_perm_row_insert(pid, db_res);
         self.bump_version(Some(ResourceName::PermissionResource));
+        self.sync_effective_permissions_snapshot();
     }
 
     pub fn remove_role_policy_by_id(
@@ -429,6 +617,7 @@ impl Cache {
             }
             self.sync_perm_row_remove(Some(id));
             self.bump_version(Some(ResourceName::PermissionResource));
+            self.sync_effective_permissions_snapshot();
         }
         removed
     }
@@ -536,6 +725,7 @@ impl Cache {
         }
         self.permissions_hydrated = true;
         self.bump_version(Some(ResourceName::PermissionResource));
+        self.sync_effective_permissions_snapshot();
     }
 
     pub fn replace_hydrated_permissions_with_raw(
@@ -580,6 +770,7 @@ impl Cache {
             .insert((tenant_key, uid), ov);
         self.sync_perm_row_insert(oid, db_res);
         self.bump_version(Some(ResourceName::PermissionResource));
+        self.sync_effective_permissions_snapshot();
     }
 
     pub fn remove_user_permission_override(
@@ -599,6 +790,7 @@ impl Cache {
         if let Some(ref rem) = removed {
             self.sync_perm_row_remove(rem.id);
             self.bump_version(Some(ResourceName::PermissionResource));
+            self.sync_effective_permissions_snapshot();
         }
         removed
     }
@@ -621,6 +813,7 @@ impl Cache {
             }
             self.sync_perm_row_remove(Some(id));
             self.bump_version(Some(ResourceName::PermissionResource));
+            self.sync_effective_permissions_snapshot();
         }
         removed
     }
@@ -1774,6 +1967,7 @@ impl Cache {
                 }
                 self.report_index.upsert_bill(&resource, &mut self.fy_config);
                 self.cache.entry(resource_name).or_default().insert(id, resource);
+                self.sync_derived_version_epoch_only();
                 return;
             }
             ResourceName::SettingResource => {
@@ -1788,6 +1982,7 @@ impl Cache {
             ResourceName::BillingRuleResource => {
                 self.bills_fy_dirty = true;
                 self.dimensions_dirty = true;
+                self.rules_dirty = true;
                 self.cache.entry(resource_name).or_default().insert(id, resource);
                 return;
             }
@@ -1810,7 +2005,20 @@ impl Cache {
             }
             ResourceName::VehicleHistoryResource => {
                 self.history_dirty = true;
-                if !self.history_needs_full_rebuild {
+                let prev_opt = self
+                    .cache
+                    .get(&ResourceName::VehicleHistoryResource)
+                    .and_then(|m| m.get(&id))
+                    .cloned();
+                let branch_changed = prev_opt.as_ref().is_some_and(|prev| {
+                    extract_sangh_branch_from_resource(prev)
+                        != extract_sangh_branch_from_resource(&resource)
+                });
+                if branch_changed {
+                    self.history_needs_full_rebuild = true;
+                    self.history_dirty_ids.clear();
+                    self.aliases_dirty = true;
+                } else if !self.history_needs_full_rebuild {
                     if self.history_dirty_ids.len() < 8 {
                         if !self.history_dirty_ids.contains(&id) {
                             self.history_dirty_ids.push(id);
@@ -1823,11 +2031,6 @@ impl Cache {
                 } else {
                     self.aliases_dirty = true;
                 }
-                let prev_opt = self
-                    .cache
-                    .get(&ResourceName::VehicleHistoryResource)
-                    .and_then(|m| m.get(&id))
-                    .cloned();
                 if let Some(ref prev) = prev_opt {
                     self.unindex_vehicle_history(id, prev);
                 }
@@ -1901,10 +2104,14 @@ impl Cache {
                     .entry(resource_name)
                     .or_default()
                     .insert(id, resource);
+                self.sync_effective_permissions_snapshot();
                 return;
             }
             _ => {
                 self.cache.entry(resource_name).or_default().insert(id, resource);
+                if resource_name == ResourceName::MemberResource {
+                    self.sync_derived_version_epoch_only();
+                }
                 return;
             }
         }
@@ -2042,17 +2249,9 @@ impl Cache {
         None
     }
 
+    #[inline]
     fn normalize_vehicle_number(raw: &str) -> Option<String> {
-        let normalized: String = raw
-            .chars()
-            .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
-            .flat_map(char::to_uppercase)
-            .collect();
-        if normalized.is_empty() {
-            None
-        } else {
-            Some(normalized)
-        }
+        normalize_vehicle_number_cow(raw).map(std::borrow::Cow::into_owned)
     }
 
     fn extract_normalized_vehicle_number(inner: &Value) -> Option<String> {
@@ -2098,8 +2297,10 @@ impl Cache {
         ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
         let cap = ranked.len();
-        let mut id_to_idx: HashMap<(String, String), usize> = HashMap::with_capacity(cap);
-        let mut number_to_idx: HashMap<(String, String), usize> = HashMap::with_capacity(cap);
+        let mut id_to_idx: FxHashMap<(String, String), usize> =
+            FxHashMap::with_capacity_and_hasher(cap, Default::default());
+        let mut number_to_idx: FxHashMap<(String, String), usize> =
+            FxHashMap::with_capacity_and_hasher(cap, Default::default());
         let mut unique_resources: Vec<DatabaseResource> = Vec::with_capacity(cap);
 
         for (_, resource) in ranked {
@@ -2259,13 +2460,27 @@ impl Cache {
             .collect();
 
         let total = resource_names.len();
-        println!("Loading cache {total} (parallel)...");
+        let concurrency = std::env::var("CACHE_LOAD_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_CACHE_LOAD_CONCURRENCY)
+            .clamp(1, 64);
+        println!("Loading cache {total} (parallel, concurrency={concurrency})...");
 
-        let fetches = resource_names.iter().map(|&resource_name| async move {
-            let res = db.read_all_resource(resource_name).await;
-            (resource_name, res)
+        let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let fetches = resource_names.iter().map(|&resource_name| {
+            let sem = Arc::clone(&sem);
+            async move {
+                let _permit = sem.acquire().await.expect("cache load semaphore open");
+                let res = db.read_all_resource(resource_name).await;
+                (resource_name, res)
+            }
         });
-        let users_fut = db.read_all_resource(ResourceName::UserResource);
+        let users_fut = async {
+            let _permit = sem.acquire().await.expect("cache load semaphore open");
+            db.read_all_resource(ResourceName::UserResource).await
+        };
         let assignments_fut = db.load_all_member_number_assignments();
         let distinct_links_fut = db.load_all_vehicle_distinct_links();
 
@@ -2343,6 +2558,7 @@ impl Cache {
             match resource_name {
                 ResourceName::BillResource => {
                     self.report_index.remove_bill(id);
+                    self.sync_derived_version_epoch_only();
                 }
                 ResourceName::SettingResource => {
                     self.settings_cache = None;
@@ -2354,6 +2570,7 @@ impl Cache {
                 ResourceName::BillingRuleResource => {
                     self.bills_fy_dirty = true;
                     self.dimensions_dirty = true;
+                    self.rules_dirty = true;
                 }
                 ResourceName::BranchResource => {
                     self.branches_dirty = true;
@@ -2382,6 +2599,7 @@ impl Cache {
                             self.legacy_permissions_by_user.remove(&uid);
                         }
                     }
+                    self.sync_effective_permissions_snapshot();
                 }
                 ResourceName::VehicleResource => {
                     let branch_key = Self::vehicle_branch_dedup_key(rem);
@@ -2459,7 +2677,7 @@ impl Cache {
             unscoped_fy_config,
         ) = DerivedReadIndexes::build_tenant_fiscal_year_indexes(&settings_vec, &rules_vec);
         let (settings_by_tenant, default_settings) =
-            build_tenant_settings_map(settings_vec.iter().copied());
+            DerivedReadIndexes::build_settings_only(settings_vec.iter().copied());
         self.settings_cache = Some(Arc::clone(&default_settings));
 
         let mut idx = ReportIndex::new();
@@ -2509,7 +2727,15 @@ impl Cache {
             history_search_by_tenant,
         ) = DerivedReadIndexes::build_history_indexes(histories_vec);
 
-        let next_derived = DerivedReadIndexes {
+        let user_directory = Arc::new(UserDirectory::from_resources(
+            dir_users.clone(),
+            self.user_version,
+        ));
+        let effective_permissions = self.build_effective_permissions_snapshot(&user_directory);
+        let billing_rule_index = Arc::new(BillingRuleIndex::build(rules_vec.iter().copied()));
+
+        let mut next_derived = DerivedReadIndexes {
+            version_epoch: ResourceVersionEpoch::default(),
             fy_config: fy,
             active_fy_by_tenant,
             unscoped_active_fy,
@@ -2519,10 +2745,7 @@ impl Cache {
             settings_by_tenant,
             default_settings,
             category_lookup: Arc::new(self.report_index.category_lookup.clone()),
-            user_directory: Arc::new(UserDirectory::from_resources(
-                dir_users.clone(),
-                self.user_version,
-            )),
+            user_directory,
             known_branches: Arc::new(KnownBranchesSet::build(
                 branches_vec.iter().copied(),
                 settings_vec.iter().copied(),
@@ -2551,8 +2774,9 @@ impl Cache {
                     .into_iter()
                     .flat_map(|m| m.values()),
             )),
+            effective_permissions,
+            billing_rule_index,
         };
-        self.derived.store(Arc::new(next_derived));
 
         self.bills_fy_dirty = false;
         self.dimensions_dirty = false;
@@ -2566,7 +2790,10 @@ impl Cache {
         self.bill_plate_index_dirty = false;
         self.users_dirty = false;
         self.vehicles_dirty = false;
+        self.rules_dirty = false;
         self.bump_version(None);
+        next_derived.version_epoch = self.current_version_epoch();
+        self.derived.store(Arc::new(next_derived));
     }
 
     #[inline]
@@ -2929,6 +3156,7 @@ impl Cache {
             || self.branches_dirty
             || self.users_dirty
             || self.vehicles_dirty
+            || self.rules_dirty
             || (self.report_index.receipts.is_empty()
                 && self
                     .cache
@@ -2953,13 +3181,18 @@ impl Cache {
                 for &hid in &self.history_dirty_ids {
                     if let Some(res) = hist_map.get(&hid) {
                         if let Some(sb) = extract_sangh_branch_from_resource(res) {
-                            for tok in split_sangh_branches(&sb) {
-                                let slug = normalize_tenant_slug(&tok);
-                                if !slug.is_empty()
-                                    && !next.history_search_by_tenant.contains_key(&slug)
-                                {
-                                    ok = false;
-                                    break;
+                            let tokens = split_sangh_branches(&sb);
+                            if tokens.is_empty() {
+                                ok = false;
+                            } else {
+                                for tok in tokens {
+                                    let slug = normalize_tenant_slug(&tok);
+                                    if slug.is_empty()
+                                        || !next.history_search_by_tenant.contains_key(&slug)
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -3086,7 +3319,7 @@ impl Cache {
             .and_then(|m| m.get(&winner_id))
             .cloned();
 
-        let mut next = self.take_derived_for_mutation();
+        let mut next = self.clone_derived_for_mutation();
         {
             let vri = Arc::make_mut(&mut next.vehicle_read_index);
             for &did in displaced_ids {
@@ -3147,6 +3380,7 @@ impl Cache {
                 }
             }
         }
+        next.version_epoch = self.current_version_epoch();
         self.derived.store(Arc::new(next));
     }
 
@@ -3156,9 +3390,10 @@ impl Cache {
             self.aliases_dirty = true;
             return;
         }
-        let mut next = self.take_derived_for_mutation();
+        let mut next = self.clone_derived_for_mutation();
         Arc::make_mut(&mut next.vehicle_read_index).remove_by_db_id(id);
         self.aliases_dirty = true;
+        next.version_epoch = self.current_version_epoch();
         self.derived.store(Arc::new(next));
     }
 
@@ -3166,8 +3401,9 @@ impl Cache {
         if !self.history_dirty {
             return;
         }
-        let mut next = self.take_derived_for_mutation();
+        let mut next = self.clone_derived_for_mutation();
         self.apply_history_updates(&mut next);
+        next.version_epoch = self.current_version_epoch();
         self.derived.store(Arc::new(next));
     }
 
@@ -3181,7 +3417,7 @@ impl Cache {
         if !self.is_branches_or_settings_dirty() {
             return;
         }
-        let mut next = self.take_derived_for_mutation();
+        let mut next = self.clone_derived_for_mutation();
 
         let settings_vec: Vec<&DatabaseResource> = self
             .cache
@@ -3204,7 +3440,8 @@ impl Cache {
                 .into_iter()
                 .flat_map(|m| m.values())
                 .collect();
-            let (s_map, d_set) = build_tenant_settings_map(settings_vec.iter().copied());
+            let (s_map, d_set) =
+                DerivedReadIndexes::build_settings_only(settings_vec.iter().copied());
             self.settings_cache = Some(Arc::clone(&d_set));
             next.settings_by_tenant = s_map;
             next.default_settings = d_set;
@@ -3222,10 +3459,12 @@ impl Cache {
             next.unscoped_fy_config = unscoped_fy_config;
         }
         if self.users_dirty {
-            next.user_directory = Arc::new(UserDirectory::from_resources(
+            let new_dir = Arc::new(UserDirectory::from_resources(
                 dir_users.clone(),
                 self.user_version,
             ));
+            next.effective_permissions = self.build_effective_permissions_snapshot(&new_dir);
+            next.user_directory = new_dir;
         }
         next.known_branches = Arc::new(KnownBranchesSet::build(
             branches_vec.iter().copied(),
@@ -3236,10 +3475,11 @@ impl Cache {
             settings_vec.iter().copied(),
             branches_vec.iter().copied(),
         ));
-        self.derived.store(Arc::new(next));
         self.settings_dirty = false;
         self.branches_dirty = false;
         self.users_dirty = false;
+        next.version_epoch = self.current_version_epoch();
+        self.derived.store(Arc::new(next));
     }
 
     /// Incrementally rebuilds only the dirty derived indexes, avoiding full `O(B)` bill
@@ -3270,13 +3510,14 @@ impl Cache {
             || self.branches_dirty
             || self.users_dirty
             || self.vehicles_dirty
+            || self.rules_dirty
             || missing_vehicles;
 
         if !any_other_dirty {
             return;
         }
 
-        let mut next = self.take_derived_for_mutation();
+        let mut next = self.clone_derived_for_mutation();
 
         let settings_vec: Vec<&DatabaseResource> = self
             .cache
@@ -3314,8 +3555,13 @@ impl Cache {
             );
         }
 
+        if self.rules_dirty || self.dimensions_dirty {
+            next.billing_rule_index = Arc::new(BillingRuleIndex::build(rules_vec.iter().copied()));
+        }
+
         if self.settings_dirty {
-            let (s_map, d_set) = build_tenant_settings_map(settings_vec.iter().copied());
+            let (s_map, d_set) =
+                DerivedReadIndexes::build_settings_only(settings_vec.iter().copied());
             self.settings_cache = Some(Arc::clone(&d_set));
             next.settings_by_tenant = s_map;
             next.default_settings = d_set;
@@ -3338,10 +3584,12 @@ impl Cache {
         }
 
         if self.users_dirty {
-            next.user_directory = Arc::new(UserDirectory::from_resources(
+            let new_dir = Arc::new(UserDirectory::from_resources(
                 dir_users.clone(),
                 self.user_version,
             ));
+            next.effective_permissions = self.build_effective_permissions_snapshot(&new_dir);
+            next.user_directory = new_dir;
         }
 
         if self.branches_dirty || self.settings_dirty || self.users_dirty {
@@ -3383,8 +3631,6 @@ impl Cache {
             ));
         }
 
-        self.derived.store(Arc::new(next));
-
         self.dimensions_dirty = false;
         self.aliases_dirty = false;
         self.categories_dirty = false;
@@ -3393,6 +3639,10 @@ impl Cache {
         self.bill_plate_index_dirty = false;
         self.users_dirty = false;
         self.vehicles_dirty = false;
+        self.rules_dirty = false;
+
+        next.version_epoch = self.current_version_epoch();
+        self.derived.store(Arc::new(next));
     }
 
     /// Returns tenant-scoped `AppSettings` without cross-tenant contamination.
@@ -4841,5 +5091,270 @@ mod tests {
             &tenant_a,
         );
         assert_eq!(ids_clean, vec![101]);
+    }
+
+    #[test]
+    fn test_bounded_missing_authz_cache_eviction_and_strict_invalidation() {
+        let mut cache = Cache::new();
+        for i in 0..(MAX_MISSING_AUTHZ_ENTRIES + 64) {
+            cache.mark_role_policy_missing("tenant-a", &format!("role-{i}"));
+            cache.mark_user_override_missing("tenant-a", i as i32);
+        }
+        assert_eq!(cache.missing_role_policies.len(), MAX_MISSING_AUTHZ_ENTRIES);
+        assert_eq!(cache.missing_user_overrides.len(), MAX_MISSING_AUTHZ_ENTRIES);
+        // Oldest entries were evicted, newest entries are retained
+        assert!(!cache.is_role_policy_known_missing("tenant-a", "role-0"));
+        assert!(cache.is_role_policy_known_missing(
+            "tenant-a",
+            &format!("role-{}", MAX_MISSING_AUTHZ_ENTRIES + 63)
+        ));
+        assert!(!cache.is_user_override_known_missing("tenant-a", 0));
+        assert!(cache.is_user_override_known_missing(
+            "tenant-a",
+            (MAX_MISSING_AUTHZ_ENTRIES + 63) as i32
+        ));
+
+        // UserResource write invalidates that user_id's missing overrides cleanly
+        let uid = (MAX_MISSING_AUTHZ_ENTRIES + 63) as i32;
+        cache.write(
+            ResourceName::UserResource,
+            uid,
+            DatabaseResource {
+                id: Some(uid),
+                resource_name: Some(ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({ "email": "u@t.com", "role": "Cashier" })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        );
+        assert!(!cache.is_user_override_known_missing("tenant-a", uid));
+
+        // PermissionResource write clears all negative caches
+        cache.write(
+            ResourceName::PermissionResource,
+            1,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::PermissionResource),
+                inner_content: Some(serde_json::json!({ "tenantId": "tenant-a", "role": "Cashier", "allow": {} })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        assert!(cache.missing_role_policies.is_empty());
+        assert!(cache.missing_user_overrides.is_empty());
+    }
+
+    #[test]
+    fn test_unified_version_epoch_lock_free_snapshot_and_cache_line_alignment() {
+        assert_eq!(std::mem::align_of::<CachePaddedAtomicU64>(), 64);
+        assert!(std::mem::size_of::<CachePaddedAtomicU64>() >= 64);
+
+        let mut cache = Cache::new();
+        cache.write(
+            ResourceName::VehicleResource,
+            1,
+            make_sample_vehicle(1, "BA-01-PA-1234", "Hari", 1001),
+        );
+        cache.ensure_reports_fresh();
+
+        let snap = cache.derived_snapshot();
+        let res_slice = [ResourceName::VehicleResource, ResourceName::BillResource];
+        assert_eq!(
+            snap.resources_version_hash(&res_slice),
+            cache.resources_version_hash(&res_slice)
+        );
+        assert_eq!(
+            snap.resources_version_hash(&res_slice),
+            cache.live_resources_version_hash(&res_slice)
+        );
+
+        // BillResource write updates version_epoch atomically inside derived_snapshot
+        cache.write(
+            ResourceName::BillResource,
+            10,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "receiptNumber": "R-10",
+                    "fiscalYear": "2083/84",
+                    "vehicle": { "id": "1001", "vehicleNumber": "BA-01-PA-1234" },
+                    "total": 500
+                })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        let snap2 = cache.derived_snapshot();
+        assert_ne!(
+            snap.resources_version_hash(&res_slice),
+            snap2.resources_version_hash(&res_slice)
+        );
+        assert_eq!(
+            snap2.resources_version_hash(&res_slice),
+            cache.resources_version_hash(&res_slice)
+        );
+    }
+
+    #[test]
+    fn test_billing_rule_index_parity_with_read_all_scoped() {
+        let mut cache = Cache::new();
+        cache.write(
+            ResourceName::BillingRuleResource,
+            10,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(serde_json::json!({ "feeHeadId": "100" })),
+                external_content: None,
+                sangh_branch: None,
+            },
+        );
+        cache.write(
+            ResourceName::BillingRuleResource,
+            11,
+            DatabaseResource {
+                id: Some(11),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(serde_json::json!({
+                    "feeHeadId": "101",
+                    "sanghBranch": "चितवन"
+                })),
+                external_content: None,
+                sangh_branch: Some("चितवन".to_string()),
+            },
+        );
+        cache.write(
+            ResourceName::BillingRuleResource,
+            12,
+            DatabaseResource {
+                id: Some(12),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(serde_json::json!({
+                    "feeHeadId": "102",
+                    "sanghBranch": "Loadboard Sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard Sthaniya".to_string()),
+            },
+        );
+        cache.ensure_reports_fresh();
+        let snap = cache.derived_snapshot();
+
+        let scopes = [
+            TenantContext::SuperAdmin,
+            TenantContext::AllBranches,
+            TenantContext::tenant("loadboard"),
+            TenantContext::tenant("चितवन"),
+            TenantContext::tenant("Loadboard Sthaniya"),
+            TenantContext::tenant("loadboard, चितवन"),
+            TenantContext::AllBranchesScoped("loadboard".to_string()),
+            TenantContext::SuperAdminScoped("चितवन".to_string()),
+            TenantContext::tenant("   "),
+        ];
+
+        for ctx in scopes {
+            let mut expected_ids: Vec<i32> = cache
+                .read_all_scoped(ResourceName::BillingRuleResource, &ctx)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| r.id)
+                .collect();
+            expected_ids.sort_unstable();
+
+            let mut actual_ids: Vec<i32> = snap
+                .billing_rule_index
+                .rules_for_tenant(&ctx)
+                .iter()
+                .filter_map(|r| r.id)
+                .collect();
+            actual_ids.sort_unstable();
+
+            assert_eq!(
+                actual_ids, expected_ids,
+                "BillingRuleIndex parity mismatch for ctx={ctx:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_history_updates_fall_back_on_branch_change_and_non_ascii() {
+        let mut cache = Cache::new();
+        let make_hist = |id: i32, num: &str, branch: Option<&str>| DatabaseResource {
+            id: Some(id),
+            resource_name: Some(ResourceName::VehicleHistoryResource),
+            inner_content: Some(serde_json::json!({
+                "currentDbId": 100 + id,
+                "currentVehicleId": (1000 + id).to_string(),
+                "currentVehicleNumber": num,
+                "sanghBranch": branch
+            })),
+            external_content: None,
+            sangh_branch: branch.map(str::to_string),
+        };
+
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            1,
+            make_hist(1, "BA-01-PA-1111", Some("Tenant A")),
+        );
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            2,
+            make_hist(2, "BA-02-PA-2222", Some("Tenant B")),
+        );
+        cache.ensure_reports_fresh();
+
+        let snap1 = cache.derived_snapshot();
+        assert!(snap1.history_search_by_tenant.contains_key("tenant-a"));
+        assert!(snap1.history_search_by_tenant.contains_key("tenant-b"));
+
+        // Move record 1 from Tenant A -> Tenant B: incremental path must NOT leave stale tenant-a key.
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            1,
+            make_hist(1, "BA-01-PA-1111", Some("Tenant B")),
+        );
+        assert!(cache.history_needs_full_rebuild);
+        cache.ensure_reports_fresh();
+
+        let snap2 = cache.derived_snapshot();
+        assert!(!snap2.history_search_by_tenant.contains_key("tenant-a"));
+        assert!(snap2.history_search_by_tenant.contains_key("tenant-b"));
+
+        // Move record 2 from Tenant B -> pure non-ASCII sanghBranch: full rebuild leaves Tenant B
+        // with only record 1, and if record 1 then moves to None (unscoped), Tenant B is gone completely.
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            2,
+            make_hist(2, "BA-02-PA-2222", Some("चितवन")),
+        );
+        assert!(cache.history_needs_full_rebuild);
+        cache.ensure_reports_fresh();
+        let snap3 = cache.derived_snapshot();
+        assert!(snap3.history_search_by_tenant.contains_key("tenant-b"));
+        assert!(!cache.history_dirty);
+
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            1,
+            make_hist(1, "BA-01-PA-1111", None),
+        );
+        assert!(cache.history_needs_full_rebuild);
+        cache.ensure_reports_fresh();
+        let snap4 = cache.derived_snapshot();
+        assert!(!snap4.history_search_by_tenant.contains_key("tenant-b"));
+        assert!(!cache.history_dirty);
+
+        // Fresh pure non-ASCII insert triggers full rebuild inside apply_history_updates (ok = false) cleanly.
+        cache.write(
+            ResourceName::VehicleHistoryResource,
+            3,
+            make_hist(3, "BA-03-PA-3333", Some("चितवन")),
+        );
+        cache.ensure_reports_fresh();
+        assert!(!cache.history_dirty);
+        assert!(!cache.history_needs_full_rebuild);
     }
 }
