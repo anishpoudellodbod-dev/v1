@@ -2098,6 +2098,8 @@ pub(crate) mod test_helpers {
         SelectBranchConflictCandidatesBatch,
         SelectSettingConflictCandidates,
         SelectSettingConflictCandidatesBatch,
+        SelectVehicleCategoryConflictCandidates,
+        SelectVehicleCategoryConflictCandidatesBatch,
         SelectPermissionByUserId,
         SelectPermissionByTenantRole,
         SelectUserPermissionOverride,
@@ -2201,6 +2203,10 @@ pub(crate) mod test_helpers {
                 QueryKind::SelectSettingConflictCandidatesBatch
             } else if table == "settingresource" && lower.contains("inner_content->>'sanghcode'") {
                 QueryKind::SelectSettingConflictCandidates
+            } else if table == "vehiclecategoryresource" && lower.contains("categoryname") && lower.contains("= any($1") {
+                QueryKind::SelectVehicleCategoryConflictCandidatesBatch
+            } else if table == "vehiclecategoryresource" && lower.contains("categoryname") {
+                QueryKind::SelectVehicleCategoryConflictCandidates
             } else if table == "permissionresource" && lower.contains("= 'user_override'") && lower.contains("inner_content->>'userid'") {
                 QueryKind::SelectUserPermissionOverride
             } else if table == "permissionresource" && lower.contains("inner_content->>'tenantid'") {
@@ -2508,6 +2514,7 @@ pub(crate) mod test_helpers {
                                     QueryKind::SelectUserByEmail
                                     | QueryKind::SelectUserConflictCandidates
                                     | QueryKind::SelectSettingConflictCandidates
+                                    | QueryKind::SelectVehicleCategoryConflictCandidates
                                     | QueryKind::SelectPermissionByUserId => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25]));
                                         push_pg_msg(
@@ -2522,7 +2529,8 @@ pub(crate) mod test_helpers {
                                         );
                                     }
                                     QueryKind::SelectUserConflictCandidatesBatch
-                                    | QueryKind::SelectSettingConflictCandidatesBatch => {
+                                    | QueryKind::SelectSettingConflictCandidatesBatch
+                                    | QueryKind::SelectVehicleCategoryConflictCandidatesBatch => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[1009]));
                                         push_pg_msg(
                                             &mut resp_buf,
@@ -3084,6 +3092,93 @@ pub(crate) mod test_helpers {
                                                             names.iter().any(|tn| t.eq_ignore_ascii_case(tn))
                                                         });
                                                     code_match || name_match
+                                                })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let count = rows.len();
+                                    for r in rows {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::SelectVehicleCategoryConflictCandidatesBatch => {
+                                    let names: Vec<String> = decode_pg_array_elems(params.first().unwrap_or(&None))
+                                        .into_iter()
+                                        .flatten()
+                                        .map(|b| String::from_utf8_lossy(&b).trim().to_lowercase())
+                                        .collect();
+                                    let rows: Vec<DatabaseResource> = st
+                                        .tables
+                                        .get("vehiclecategoryresource")
+                                        .into_iter()
+                                        .flat_map(|v| v.iter())
+                                        .filter(|r| {
+                                            st.row_visible_under_mock_rls(r)
+                                                && r.inner_content.as_ref().is_some_and(|c| {
+                                                    narayani_core::extract_vehicle_category_name(c)
+                                                        .is_some_and(|nm| {
+                                                            let low = nm.trim().to_lowercase();
+                                                            names.iter().any(|tn| tn == &low)
+                                                        })
+                                                })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let count = rows.len();
+                                    for r in rows {
+                                        let id_bytes = r.id.unwrap_or(0).to_be_bytes().to_vec();
+                                        let inner_bytes = encode_jsonb_opt(&r.inner_content);
+                                        let ext_bytes = encode_jsonb_opt(&r.external_content);
+                                        let branch_bytes =
+                                            r.sangh_branch.as_ref().map(|s| s.as_bytes().to_vec());
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(id_bytes),
+                                                inner_bytes,
+                                                ext_bytes,
+                                                branch_bytes,
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::SelectVehicleCategoryConflictCandidates => {
+                                    let target_name = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).trim().to_lowercase())
+                                        .unwrap_or_default();
+                                    let rows: Vec<DatabaseResource> = st
+                                        .tables
+                                        .get("vehiclecategoryresource")
+                                        .into_iter()
+                                        .flat_map(|v| v.iter())
+                                        .filter(|r| {
+                                            st.row_visible_under_mock_rls(r)
+                                                && r.inner_content.as_ref().is_some_and(|c| {
+                                                    narayani_core::extract_vehicle_category_name(c)
+                                                        .is_some_and(|nm| {
+                                                            nm.trim().to_lowercase() == target_name
+                                                        })
                                                 })
                                         })
                                         .cloned()

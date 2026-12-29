@@ -1604,6 +1604,15 @@ impl Cache {
         narayani_core::find_setting_sangh_code_conflict(candidate, exclude_id, settings.values())
     }
 
+    pub fn find_vehicle_category_name_conflict(
+        &self,
+        candidate: &DatabaseResource,
+        exclude_id: Option<i32>,
+    ) -> Option<narayani_core::VehicleCategoryConflict> {
+        let cats = self.cache.get(&ResourceName::VehicleCategoryResource)?;
+        narayani_core::find_vehicle_category_name_conflict(candidate, exclude_id, cats.values())
+    }
+
     pub fn get_member_number(&self, tenant_slug: &str, vehicle_key: &str) -> Option<&str> {
         let t_key = tenant_slug.trim().to_ascii_lowercase();
         let v_key = vehicle_key.trim();

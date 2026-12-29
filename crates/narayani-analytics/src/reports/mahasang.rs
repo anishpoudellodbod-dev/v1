@@ -6,7 +6,7 @@ use super::common::{
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use narayani_core::{
     normalize_key, normalize_key_cow, normalize_vehicle_number_cow, normalize_vehicle_search,
     normalize_vehicle_search_cow, TenantContext,
@@ -264,12 +264,40 @@ pub fn build_mahasang_rows_with_context(
     let eff_branch = caller.effective_branch_lower(req.branch.as_deref());
     let multi_branches_norm: Option<Vec<String>> = {
         let mut raw_list: Vec<String> = Vec::new();
+        let mut push_expanded = |tok: &str| {
+            let norm = normalize_key(tok);
+            if !norm.is_empty() && !raw_list.contains(&norm) {
+                raw_list.push(norm.clone());
+            }
+            if let Some(def) = index.branches_by_name_lower.get(norm.as_str()) {
+                if !def.id.is_empty() {
+                    let id_l = def.id.to_ascii_lowercase();
+                    if !raw_list.contains(&id_l) {
+                        raw_list.push(id_l);
+                    }
+                }
+                if !def.name_lower.is_empty() && !raw_list.contains(&def.name_lower) {
+                    raw_list.push(def.name_lower.clone());
+                }
+            }
+            if let Some(def) = index.branches_by_id.get(tok) {
+                if !def.name_lower.is_empty() && !raw_list.contains(&def.name_lower) {
+                    raw_list.push(def.name_lower.clone());
+                }
+                if !def.id.is_empty() {
+                    let id_l = def.id.to_ascii_lowercase();
+                    if !raw_list.contains(&id_l) {
+                        raw_list.push(id_l);
+                    }
+                }
+            }
+        };
         if let Some(ref bs) = req.branches {
             for b in bs {
                 for tok in b.split(',') {
                     let t = tok.trim();
                     if !t.is_empty() && !t.eq_ignore_ascii_case("all") {
-                        raw_list.push(normalize_key(t));
+                        push_expanded(t);
                     }
                 }
             }
@@ -278,7 +306,7 @@ pub fn build_mahasang_rows_with_context(
                 for tok in b.split(',') {
                     let t = tok.trim();
                     if !t.is_empty() && !t.eq_ignore_ascii_case("all") {
-                        raw_list.push(normalize_key(t));
+                        push_expanded(t);
                     }
                 }
             }
@@ -784,6 +812,7 @@ pub fn build_mahasang_rows_with_context(
 
         let mut earliest_start: Option<NaiveDate> = None;
         let mut earliest_start_str = String::new();
+        let mut latest_end: Option<NaiveDate> = None;
         let mut latest_cand_idx = comp_indices[0];
         let mut first_bill_cand_idx: Option<usize> = None;
         let mut latest_history_plate: Option<(&FilteredMahasangReceipt<'_>, &str)> = None;
@@ -799,20 +828,27 @@ pub fn build_mahasang_rows_with_context(
             other_income = round2(other_income + cand.other_income);
             let is_one_day_span = matches!(
                 (r.period_start, r.period_end),
-                (Some(ps), Some(pe)) if pe <= ps
+                (Some(ps), Some(pe)) if pe <= ps || (pe - ps).num_days() <= 1
             );
-            let is_one_time = r.billing_type.eq_ignore_ascii_case("ONE_TIME")
-                || r.billing_type.eq_ignore_ascii_case("ONETIME");
-            let effective_months = if is_one_time || (is_one_day_span && r.billing_months > 1) {
-                if r.billing_months > 0 && !is_one_time {
-                    1
-                } else {
-                    0
-                }
+            let bt_trim = r.billing_type.trim();
+            let is_non_periodic = bt_trim.eq_ignore_ascii_case("ONE_TIME")
+                || bt_trim.eq_ignore_ascii_case("ONETIME")
+                || bt_trim.eq_ignore_ascii_case("GENERAL");
+            let effective_months = if is_non_periodic || is_one_day_span {
+                0
             } else {
-                r.billing_months
+                r.billing_months.max(0)
             };
             period_months += effective_months;
+            if !is_non_periodic {
+                if let (Some(ps), Some(pe)) = (r.period_start, r.period_end) {
+                    if pe > ps && (pe - ps).num_days() > 1 {
+                        if latest_end.is_none_or(|prev| pe > prev) {
+                            latest_end = Some(pe);
+                        }
+                    }
+                }
+            }
 
             if !r.receipt_number.trim().is_empty() && !all_receipt_numbers.contains(&r.receipt_number)
             {
@@ -876,6 +912,18 @@ pub fn build_mahasang_rows_with_context(
                 if latest_cust_owner.is_none_or(|(best_k, _)| cand.latest_rank > best_k) {
                     latest_cust_owner = Some((cand.latest_rank, cust));
                 }
+            }
+        }
+
+        if let (Some(es), Some(le)) = (earliest_start, latest_end) {
+            if le <= es {
+                period_months = 0;
+            } else if bill_count > 1 {
+                let span_months = ((le.year() - es.year()) * 12
+                    + (le.month() as i32 - es.month() as i32)
+                    + i32::from(le.day() >= es.day()))
+                .max(1);
+                period_months = period_months.min(span_months);
             }
         }
 
@@ -1095,9 +1143,10 @@ pub fn build_mahasang_rows_with_context(
             if sort_asc { ord } else { ord.reverse() }
         } else if sort_asc {
             a.earliest_rank
-                .1
-                .cmp(&b.earliest_rank.1)
-                .then_with(|| narayani_core::natural_cmp(&a.row.receipt_number, &b.row.receipt_number))
+                .0
+                .cmp(&b.earliest_rank.0)
+                .then_with(|| a.earliest_rank.1.cmp(&b.earliest_rank.1))
+                .then_with(|| a.row.created_at.as_str().cmp(b.row.created_at.as_str()))
                 .then_with(|| a.earliest_rank.2.cmp(&b.earliest_rank.2))
         } else {
             b.latest_rank

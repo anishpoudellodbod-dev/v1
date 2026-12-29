@@ -5,7 +5,7 @@ use super::common::{
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
-use narayani_core::{normalize_key, DatabaseResource};
+use narayani_core::{normalize_key, normalize_key_cow, DatabaseResource};
 use narayani_date::canonical_fiscal_year_short;
 use narayani_storage::{ProjectedReceipt, ReportIndex};
 use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
@@ -19,6 +19,10 @@ pub struct IncomeReportQuery {
     pub branch: Option<String>,
     pub user: Option<String>,
     pub fee_head: Option<String>,
+    #[serde(default, alias = "billType")]
+    pub bill_type: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
     #[serde(default)]
     pub payment_method: Option<String>,
     #[serde(default)]
@@ -64,6 +68,10 @@ pub struct IncomeReportRow {
     pub user_name: String,
     pub fiscal_year: String,
     pub payment_method: String,
+    #[serde(default)]
+    pub billing_type: String,
+    #[serde(default)]
+    pub customer_phone: String,
     pub note: String,
     pub fee_head_id: String,
     pub fee_title: String,
@@ -90,10 +98,12 @@ pub struct AmdaniExportRow {
     pub receipt_number: String,
     pub vehicle_number: String,
     pub current_vehicle_number: String,
+    pub final_digits: String,
     pub vehicle_type: String,
     pub billing_category: String,
     pub tqms_vehicle_type: String,
     pub owner_operator_display: String,
+    pub customer_phone: String,
     pub membership_amount: f64,
     pub other_amount: f64,
     pub receipt_total: f64,
@@ -149,6 +159,20 @@ pub(crate) fn filter_and_sort_income<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     let fh_norm = fh_filter.map(normalize_key);
+    let bill_type_filter = query
+        .bill_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let search_raw = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let search_norm = search_raw.map(normalize_key).filter(|s| !s.is_empty());
+    let search_plate = search_raw
+        .map(narayani_core::normalize_vehicle_search)
+        .filter(|s| !s.is_empty());
 
     let candidate_tenant = (!caller.is_super_admin && !caller.all_branches)
         .then_some(caller.tenant_sangh_branch.as_deref())
@@ -171,6 +195,11 @@ pub(crate) fn filter_and_sort_income<'a>(
         if !matches_payment_method_filter(r, query.payment_method.as_deref()) {
             continue;
         }
+        if let Some(bt) = bill_type_filter {
+            if !r.billing_type.trim().eq_ignore_ascii_case(bt) {
+                continue;
+            }
+        }
         if let Some(ref fy) = fy_canon {
             if r.fiscal_year_canonical != *fy {
                 continue;
@@ -186,6 +215,31 @@ pub(crate) fn filter_and_sort_income<'a>(
         }
         if let (Some(fh), Some(ref fhn)) = (fh_filter, &fh_norm) {
             if !receipt_matches_fee_head_pre(r, fh, fhn) {
+                continue;
+            }
+        }
+        if let Some(raw_q) = search_raw {
+            let mut hit = r.receipt_id.to_string() == raw_q
+                || r.receipt_number.to_ascii_lowercase().contains(&raw_q.to_ascii_lowercase());
+            if !hit {
+                if let Some(ref sn) = search_norm {
+                    hit = (!r.customer_name.is_empty() && normalize_key_cow(&r.customer_name).contains(sn.as_str()))
+                        || (!r.operator_name.is_empty() && normalize_key_cow(&r.operator_name).contains(sn.as_str()))
+                        || (!r.customer_phone.is_empty() && r.customer_phone.contains(raw_q))
+                        || (!r.branch_name_lower.is_empty() && r.branch_name_lower.contains(sn.as_str()))
+                        || (!r.note.is_empty() && normalize_key_cow(&r.note).contains(sn.as_str()))
+                        || r.items.iter().any(|i| i.fee_title_norm.contains(sn.as_str()));
+                }
+            }
+            if !hit {
+                if let Some(ref sp) = search_plate {
+                    hit = (!r.vehicle_number_norm.is_empty() && r.vehicle_number_norm.contains(sp.as_str()))
+                        || (!r.vehicle_number.is_empty()
+                            && narayani_core::normalize_vehicle_search_cow(&r.vehicle_number)
+                                .contains(sp.as_str()));
+                }
+            }
+            if !hit {
                 continue;
             }
         }
@@ -317,6 +371,8 @@ fn to_income_row<'a>(
         user_name,
         fiscal_year: r.fiscal_year_canonical.clone(),
         payment_method: r.payment_method.clone(),
+        billing_type: r.billing_type.clone(),
+        customer_phone: r.customer_phone.clone(),
         note: r.note.clone(),
         fee_head_id: first.map(|i| i.fee_head_id.clone()).unwrap_or_default(),
         fee_title: join_non_empty_fee_titles(r),
@@ -324,7 +380,7 @@ fn to_income_row<'a>(
         amount: round2(paid_val),
         membership_income,
         other_income,
-        receipt_total: round2(r.total_amount),
+        receipt_total: round2(paid_val),
         status: r.status.clone(),
     }
 }
@@ -411,6 +467,30 @@ pub fn build_amdani_export_rows_with_latest_plates(
         return (Vec::new(), 0.0, 0.0, 0.0);
     }
     let basis = DateBasis::from_opt(query.date_basis.as_deref());
+    let is_masik_durghatana_filter = {
+        let target_norm = normalize_key("मासिक दुर्घटना शुल्क");
+        query
+            .fee_head
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .is_some_and(|raw| {
+                if normalize_key_cow(raw).as_ref() == target_norm.as_str() {
+                    return true;
+                }
+                if index
+                    .all_fee_heads
+                    .iter()
+                    .any(|fh| fh.id == raw && normalize_key_cow(&fh.name).as_ref() == target_norm.as_str())
+                {
+                    return true;
+                }
+                index.fee_heads_by_fy.values().any(|list| {
+                    list.iter()
+                        .any(|fh| fh.id == raw && normalize_key_cow(&fh.name).as_ref() == target_norm.as_str())
+                })
+            })
+    };
     let mut total_mem = 0.0;
     let mut total_other = 0.0;
     let mut total_grand = 0.0;
@@ -435,6 +515,24 @@ pub fn build_amdani_export_rows_with_latest_plates(
             r.created_by_username.clone()
         };
         let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
+        let final_digits = super::export::extract_final_digits_en(if !current_vehicle_number.is_empty() {
+            &current_vehicle_number
+        } else {
+            &r.vehicle_number
+        });
+        let remarks = if is_masik_durghatana_filter {
+            let b = r.branch_name.trim();
+            let n = r.note.trim();
+            if !b.is_empty() && !n.is_empty() && !n.contains(b) {
+                format!("{b} - {n}")
+            } else if !b.is_empty() && n.is_empty() {
+                b.to_string()
+            } else {
+                r.note.clone()
+            }
+        } else {
+            r.note.clone()
+        };
         let billing_category = cat_cache
             .entry(r.vehicle_type.as_str())
             .or_insert_with(|| {
@@ -447,6 +545,7 @@ pub fn build_amdani_export_rows_with_latest_plates(
             receipt_number: r.receipt_number.clone(),
             vehicle_number: r.vehicle_number.clone(),
             current_vehicle_number,
+            final_digits,
             vehicle_type: r.vehicle_type.clone(),
             billing_category,
             tqms_vehicle_type: r.vehicle_type.clone(),
@@ -454,6 +553,7 @@ pub fn build_amdani_export_rows_with_latest_plates(
                 &r.customer_name,
                 &r.operator_name,
             ),
+            customer_phone: r.customer_phone.clone(),
             membership_amount: mem,
             other_amount: oth,
             receipt_total: tot,
@@ -461,7 +561,7 @@ pub fn build_amdani_export_rows_with_latest_plates(
             branch_name: r.branch_name.clone(),
             user_name,
             fiscal_year: r.fiscal_year_canonical.clone(),
-            note: r.note.clone(),
+            note: remarks,
         });
     }
     (out, round2(total_mem), round2(total_other), round2(total_grand))

@@ -107,31 +107,31 @@ pub fn sangh_branch_token_matches(left: &str, right: &str) -> bool {
     normalized_slug_eq(left_trimmed, right_trimmed)
 }
 
-/// Check whether `candidate_branch` matches any comma/semicolon-separated entry in `allowed_branches`.
+/// Check whether `candidate_branch` matches any comma/semicolon/slash-separated entry in `allowed_branches`.
 pub fn sangh_branch_list_matches(allowed_branches: &str, candidate_branch: &str) -> bool {
     let candidate = candidate_branch.trim();
     if candidate.is_empty() {
         return false;
     }
     allowed_branches
-        .split([',', ';'])
+        .split([',', ';', '/'])
         .map(str::trim)
         .filter(|token| !token.is_empty())
         .any(|token| sangh_branch_token_matches(token, candidate))
 }
 
-/// Parse a primary (first) sanghBranch from a potentially comma-separated list.
+/// Parse a primary (first) sanghBranch from a potentially comma/semicolon/slash-separated list.
 pub fn primary_sangh_branch(raw: &str) -> Option<String> {
-    raw.split([',', ';'])
+    raw.split([',', ';', '/'])
         .map(str::trim)
         .find(|s| !s.is_empty())
         .map(|s| s.to_string())
 }
 
-/// Split a comma/semicolon-separated sanghBranch string into trimmed, deduplicated branch names.
+/// Split a comma/semicolon/slash-separated sanghBranch string into trimmed, deduplicated branch names.
 pub fn split_sangh_branches(raw: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
-    for part in raw.split([',', ';']) {
+    for part in raw.split([',', ';', '/']) {
         let trimmed = part.trim();
         if !trimmed.is_empty()
             && !tokens
@@ -695,7 +695,7 @@ impl TenantContext {
             Self::SuperAdminScoped(allowed)
             | Self::AllBranchesScoped(allowed)
             | Self::Tenant(allowed) => row_branches
-                .split([',', ';'])
+                .split([',', ';', '/'])
                 .map(str::trim)
                 .filter(|b| !b.is_empty())
                 .any(|b| sangh_branch_list_matches(allowed, b)),

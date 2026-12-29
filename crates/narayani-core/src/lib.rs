@@ -12,17 +12,20 @@ pub use bill::{
 };
 pub use category::{CanonicalCategory, VehicleCategoryLookup};
 pub use normalize::{
-    ascii_digits_cow, extract_string_or_int, natural_cmp, normalize_ascii_digits, normalize_key,
-    normalize_key_cow, normalize_key_into, normalize_vehicle_alnum_upper,
-    normalize_vehicle_alnum_upper_cow, normalize_vehicle_alnum_upper_into,
-    normalize_vehicle_number, normalize_vehicle_number_cow, normalize_vehicle_number_into,
-    normalize_vehicle_search, normalize_vehicle_search_cow, normalize_vehicle_search_into,
+    ascii_digits_cow, extract_string_or_int, is_valid_nepal_mobile_phone, natural_cmp,
+    normalize_ascii_digits, normalize_key, normalize_key_cow, normalize_key_into,
+    normalize_vehicle_alnum_upper, normalize_vehicle_alnum_upper_cow,
+    normalize_vehicle_alnum_upper_into, normalize_vehicle_number, normalize_vehicle_number_cow,
+    normalize_vehicle_number_into, normalize_vehicle_search, normalize_vehicle_search_cow,
+    normalize_vehicle_search_into,
 };
 pub use resource::{
     extract_branch_code, extract_branch_name, extract_setting_sangh_code, extract_user_email,
-    find_branch_resource_conflict, find_setting_sangh_code_conflict, find_user_email_conflict,
+    extract_vehicle_category_name, find_branch_resource_conflict, find_setting_sangh_code_conflict,
+    find_user_email_conflict, find_vehicle_category_name_conflict,
     setting_has_explicit_empty_sangh_code, validate_branch_resource_payload, BranchConflict,
     DatabaseResource, ResourceName, SettingSanghCodeConflict, UserEmailConflict,
+    VehicleCategoryConflict,
 };
 pub use roles::{RoleMask, Roles};
 pub use sms_types::{extract_template_placeholders, SettingSmsTemplate, SmsType};

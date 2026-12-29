@@ -771,9 +771,39 @@ pub async fn forgot_password(
         "message": "If an account exists for this email, password reset instructions have been sent.",
         "tokenRequired": true
     }));
+    let delivery_not_configured = |msg: &str| {
+        HttpResponse::NotImplemented().json(serde_json::json!({
+            "success": false,
+            "code": "DELIVERY_NOT_CONFIGURED",
+            "message": msg,
+        }))
+    };
+
+    // BE-28: Check whether SMS is explicitly configured (do NOT treat SmsConfig's hardcoded
+    // fallback API key as a live configured delivery channel).
+    let env_sms_configured = std::env::var("SMS_API_KEY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_explicit_sms_setting =
+        |s: Option<&crate::settings::SmsNotificationSettings>| -> bool {
+            s.is_some_and(|cfg| {
+                cfg.enabled
+                    && (!cfg.api_key.trim().is_empty() || env_sms_configured)
+            })
+        };
 
     let email_trimmed = payload.email.trim().to_string();
     if email_trimmed.is_empty() {
+        let global_sms = crate::sms::find_sms_notification_settings_in_server_data_for_tenant(
+            &s_data,
+            &narayani_core::TenantContext::super_admin(None),
+        )
+        .await;
+        if !env_sms_configured && !has_explicit_sms_setting(global_sms.as_ref()) {
+            return delivery_not_configured(
+                "Password reset delivery (SMS/email) is not configured. Please contact your administrator.",
+            );
+        }
         return generic_resp;
     }
     let email_lower = email_trimmed.to_ascii_lowercase();
@@ -793,22 +823,71 @@ pub async fn forgot_password(
     };
 
     let Some(user) = user_opt else {
+        let global_sms = crate::sms::find_sms_notification_settings_in_server_data_for_tenant(
+            &s_data,
+            &narayani_core::TenantContext::super_admin(None),
+        )
+        .await;
+        if !env_sms_configured && !has_explicit_sms_setting(global_sms.as_ref()) {
+            return delivery_not_configured(
+                "Password reset delivery (SMS/email) is not configured. Please contact your administrator.",
+            );
+        }
         return generic_resp;
     };
     let Some(user_id) = user.id else {
         return generic_resp;
     };
 
+    let tenant_ctx = narayani_core::extract_sangh_branch_from_resource(&user)
+        .map(|b| narayani_core::TenantContext::tenant(b))
+        .unwrap_or_else(|| narayani_core::TenantContext::super_admin(None));
+    let setting_sms =
+        crate::sms::find_sms_notification_settings_in_server_data_for_tenant(&s_data, &tenant_ctx)
+            .await;
+    let sms_configured = match setting_sms.as_ref() {
+        Some(s) => s.enabled && (!s.api_key.trim().is_empty() || env_sms_configured),
+        None => env_sms_configured,
+    };
+    if !sms_configured {
+        return delivery_not_configured(
+            "Password reset delivery (SMS/email) is not configured. Please contact your administrator.",
+        );
+    }
+
+    let phone_opt = user.inner_content.as_ref().and_then(|ic| {
+        ic.get("phone")
+            .or_else(|| ic.get("mobile"))
+            .or_else(|| ic.get("contactNumber"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && narayani_core::is_valid_nepal_mobile_phone(s))
+            .map(String::from)
+    });
+    let Some(phone) = phone_opt else {
+        return delivery_not_configured(
+            "No valid mobile phone number is configured for this account. Please contact your administrator.",
+        );
+    };
+
     let plain_token = match narayani_auth::generate_reset_token() {
         Ok(t) => t,
-        Err(_) => return generic_resp,
+        Err(_) => {
+            return delivery_not_configured(
+                "Failed to generate password reset code. Please contact your administrator.",
+            );
+        }
     };
     let token_hash = narayani_auth::hash_reset_token(&plain_token);
 
-    let allowed = {
+    let rate_allowed = {
         let mut guard = match password_reset_store().lock() {
             Ok(g) => g,
-            Err(_) => return generic_resp,
+            Err(_) => {
+                return delivery_not_configured(
+                    "Password reset service is temporarily unavailable.",
+                );
+            }
         };
         let hits = guard.rate_limit.entry(email_lower.clone()).or_default();
         hits.retain(|&ts| now - ts <= RESET_RATE_LIMIT_WINDOW_SECS);
@@ -816,52 +895,43 @@ pub async fn forgot_password(
             false
         } else {
             hits.push(now);
-            guard.by_email.insert(
-                email_lower.clone(),
-                ResetTokenRecord {
-                    token_hash,
-                    user_id,
-                    expires_at: now + RESET_TOKEN_TTL_SECS,
-                    used: false,
-                },
-            );
-            #[cfg(test)]
-            guard
-                .last_plain_token
-                .insert(email_lower.clone(), plain_token.clone());
             true
         }
     };
 
-    if !allowed {
+    if !rate_allowed {
         return generic_resp;
     }
 
-    if let Some(phone) = user.inner_content.as_ref().and_then(|ic| {
-        ic.get("phone")
-            .or_else(|| ic.get("mobile"))
-            .or_else(|| ic.get("contactNumber"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-    }) {
-        let tenant_ctx = narayani_core::extract_sangh_branch_from_resource(&user)
-            .map(|b| narayani_core::TenantContext::tenant(b))
-            .unwrap_or_else(|| narayani_core::TenantContext::super_admin(None));
-        let setting_sms =
-            crate::sms::find_sms_notification_settings_in_server_data_for_tenant(&s_data, &tenant_ctx)
-                .await;
-        let cfg = crate::sms::SmsConfig::from_setting_or_env(setting_sms.as_ref());
-        if cfg.enabled && !cfg.api_key.trim().is_empty() {
-            let msg = format!(
-                "Your password reset code is: {}. It expires in 15 minutes.",
-                plain_token
-            );
-            let _ = crate::sms::SmsClient::new(cfg)
-                .send_raw(&phone, &msg, None)
-                .await;
-        }
+    let cfg = crate::sms::SmsConfig::from_setting_or_env(setting_sms.as_ref());
+    let msg = format!(
+        "Your password reset code is: {}. It expires in 15 minutes.",
+        plain_token
+    );
+    if let Err(err) = crate::sms::SmsClient::new(cfg)
+        .send_raw(&phone, &msg, None)
+        .await
+    {
+        return delivery_not_configured(&format!(
+            "Password reset SMS could not be delivered ({}). Please contact your administrator.",
+            err
+        ));
+    }
+
+    if let Ok(mut guard) = password_reset_store().lock() {
+        guard.by_email.insert(
+            email_lower.clone(),
+            ResetTokenRecord {
+                token_hash,
+                user_id,
+                expires_at: now + RESET_TOKEN_TTL_SECS,
+                used: false,
+            },
+        );
+        #[cfg(test)]
+        guard
+            .last_plain_token
+            .insert(email_lower.clone(), plain_token.clone());
     }
 
     crate::audit::record_http_audit_async(crate::audit::HttpAuditEvent {
@@ -1319,7 +1389,45 @@ mod tests {
 
     #[actix_web::test]
     async fn test_forgot_and_reset_password_pbkdf2_single_use_and_session_revocation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sms_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = "SMS-SHOOT-ID/RESET-OK-1";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
         let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            narayani_core::ResourceName::SettingResource,
+            narayani_core::DatabaseResource {
+                id: Some(1),
+                resource_name: Some(narayani_core::ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "sanghBranch": "Branch A",
+                    "notifications": {
+                        "sms": {
+                            "enabled": true,
+                            "provider": "samayasms",
+                            "baseUrl": format!("http://{}", addr),
+                            "apiKey": "test-explicit-sms-key",
+                            "senderId": "TEST"
+                        }
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch A".to_string()),
+            },
+        );
         state.seed(
             narayani_core::ResourceName::UserResource,
             narayani_core::DatabaseResource {
@@ -1328,6 +1436,7 @@ mod tests {
                 inner_content: Some(serde_json::json!({
                     "email": "resetuser@example.com",
                     "name": "Reset User",
+                    "phone": "9841234567",
                     "password": "oldpassword123",
                     "role": "USER",
                     "sanghBranch": "Branch A",
@@ -1355,16 +1464,8 @@ mod tests {
         .unwrap();
         let old_claims = auth::verify_jwt(old_body["token"].as_str().unwrap()).unwrap();
 
-        // 2. Unknown & known emails both return non-enumerating 200 OK
-        let fp_unknown = forgot_password(
-            web::Json(ForgotPasswordRequest {
-                email: "nonexistent@example.com".to_string(),
-            }),
-            s_data.clone(),
-        )
-        .await;
-        assert_eq!(fp_unknown.status(), actix_web::http::StatusCode::OK);
-
+        // 2. When SMS is explicitly configured, unknown email returns 501 if global setting missing
+        //    or 200 generic if global setting exists; known email sends SMS & stores token.
         let fp_known = forgot_password(
             web::Json(ForgotPasswordRequest {
                 email: "resetuser@example.com".to_string(),
@@ -1373,6 +1474,7 @@ mod tests {
         )
         .await;
         assert_eq!(fp_known.status(), actix_web::http::StatusCode::OK);
+        let _ = sms_srv.await;
         let token = peek_last_test_reset_token("resetuser@example.com").expect("token generated");
 
         // 3. Reset password succeeds, stores PBKDF2 hash, revokes prior JWT
@@ -1433,6 +1535,110 @@ mod tests {
         )
         .await;
         assert_eq!(login_ok.status(), actix_web::http::StatusCode::OK);
+    }
+
+    #[actix_web::test]
+    async fn test_forgot_password_returns_501_without_storing_token_when_delivery_unavailable() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            narayani_core::ResourceName::UserResource,
+            narayani_core::DatabaseResource {
+                id: Some(88),
+                resource_name: Some(narayani_core::ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "nophone@example.com",
+                    "name": "No Phone User",
+                    "password": "pw",
+                    "role": "USER",
+                    "sanghBranch": "Branch Z",
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Z".to_string()),
+            },
+        );
+        let (s_data, _) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+
+        let resp_unconfigured = forgot_password(
+            web::Json(ForgotPasswordRequest {
+                email: "nophone@example.com".to_string(),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(
+            resp_unconfigured.status(),
+            actix_web::http::StatusCode::NOT_IMPLEMENTED
+        );
+        assert!(peek_last_test_reset_token("nophone@example.com").is_none());
+
+        // Seed explicit SMS setting, still no phone on user -> 501, no token stored
+        s_data.cache.write().await.write(
+            narayani_core::ResourceName::SettingResource,
+            10,
+            narayani_core::DatabaseResource {
+                id: Some(10),
+                resource_name: Some(narayani_core::ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "sanghBranch": "Branch Z",
+                    "notifications": {
+                        "sms": {
+                            "enabled": true,
+                            "provider": "samayasms",
+                            "baseUrl": "http://127.0.0.1:9",
+                            "apiKey": "explicit-key",
+                            "senderId": "TEST"
+                        }
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Z".to_string()),
+            },
+        );
+        let resp_no_phone = forgot_password(
+            web::Json(ForgotPasswordRequest {
+                email: "nophone@example.com".to_string(),
+            }),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(
+            resp_no_phone.status(),
+            actix_web::http::StatusCode::NOT_IMPLEMENTED
+        );
+        assert!(peek_last_test_reset_token("nophone@example.com").is_none());
+
+        // Add valid phone pointing at unreachable port -> send fails -> 501, no token stored
+        s_data.cache.write().await.write(
+            narayani_core::ResourceName::UserResource,
+            88,
+            narayani_core::DatabaseResource {
+                id: Some(88),
+                resource_name: Some(narayani_core::ResourceName::UserResource),
+                inner_content: Some(serde_json::json!({
+                    "email": "nophone@example.com",
+                    "name": "No Phone User",
+                    "phone": "9841234568",
+                    "password": "pw",
+                    "role": "USER",
+                    "sanghBranch": "Branch Z",
+                })),
+                external_content: None,
+                sangh_branch: Some("Branch Z".to_string()),
+            },
+        );
+        let resp_fail = forgot_password(
+            web::Json(ForgotPasswordRequest {
+                email: "nophone@example.com".to_string(),
+            }),
+            s_data,
+        )
+        .await;
+        assert_eq!(
+            resp_fail.status(),
+            actix_web::http::StatusCode::NOT_IMPLEMENTED
+        );
+        assert!(peek_last_test_reset_token("nophone@example.com").is_none());
     }
 }
 

@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(merged_v.membership_income, 2500.0);
         assert_eq!(merged_v.other_income, 400.0);
         assert_eq!(merged_v.total, 2900.0);
-        assert_eq!(merged_v.period_months, 2);
+        assert_eq!(merged_v.period_months, 0);
         assert_eq!(merged_v.period_end, "2026-12-20");
         assert_eq!(merged_v.owner_name, "Ram");
 

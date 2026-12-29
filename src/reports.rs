@@ -36,7 +36,7 @@ use narayani_analytics::reports::{
     },
     resolve_caller_branch_context,
     vehicle_category::{
-        build_vehicle_category_rows_with_users, compute_vehicle_category_report_with_users,
+        build_vehicle_category_rows_with_vehicles, compute_vehicle_category_report_with_vehicles,
         VehicleCategoryQuery,
     },
     CallerBranchContext,
@@ -764,7 +764,7 @@ pub async fn get_filter_options_handler(
         assign_ver,
         &caller,
         &tenant_ctx,
-        b"reports/filter-options/v5",
+        b"reports/filter-options/v6",
         b"",
         &req,
     );
@@ -869,7 +869,7 @@ pub async fn get_income_report_handler(
         assign_ver,
         &caller,
         &tenant_ctx,
-        b"reports/income/v5",
+        b"reports/income/v6",
         b"",
         &req,
     );
@@ -1013,7 +1013,7 @@ pub async fn get_fee_head_wise_handler(
         assign_ver,
         &caller,
         &tenant_ctx,
-        b"reports/fee-head-wise/v6",
+        b"reports/fee-head-wise/v7",
         b"",
         &req,
     );
@@ -1129,8 +1129,14 @@ pub async fn get_vehicle_category_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let claims = req.extensions().get::<Claims>().cloned();
-    crate::views::ensure_cache_buckets_loaded(&s_data, &[ResourceName::VehicleHistoryResource])
-        .await;
+    crate::views::ensure_cache_buckets_loaded(
+        &s_data,
+        &[
+            ResourceName::VehicleHistoryResource,
+            ResourceName::VehicleResource,
+        ],
+    )
+    .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let q = query.into_inner();
@@ -1152,13 +1158,16 @@ pub async fn get_vehicle_category_handler(
             caller,
         )
     };
+    let veh_ver = s_data.cache.read().await.resource_version(ResourceName::VehicleResource);
+    let mut veh_ver_buf = itoa::Buffer::new();
+    let extra_veh_fp = veh_ver_buf.format(veh_ver);
     let (etag_hash, etag_stack, canon) = report_etag_and_canon(
         &derived,
         assign_ver,
         &caller,
         &tenant_ctx,
-        b"reports/vehicle-category/v5",
-        b"",
+        b"reports/vehicle-category/v6",
+        extra_veh_fp.as_bytes(),
         &req,
     );
     let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
@@ -1195,13 +1204,15 @@ pub async fn get_vehicle_category_handler(
                 derived_c.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
             let resp = {
                 let cache = s_data_c.cache.read().await;
-                compute_vehicle_category_report_with_users(
+                compute_vehicle_category_report_with_vehicles(
                     &q,
                     &caller,
                     &cache.report_index,
                     &derived_c.vehicle_aliases,
                     Some(latest_plate_index),
                     &users,
+                    Some(&derived_c.vehicle_read_index),
+                    cache.cache.get(&ResourceName::VehicleResource),
                 )
             };
             let bytes = with_scratch_buf(|buf| {
@@ -1237,8 +1248,14 @@ pub async fn export_vehicle_category_handler(
         Err(e) => return export_result_to_response(Err(e)),
     };
     let claims = req.extensions().get::<Claims>().cloned();
-    crate::views::ensure_cache_buckets_loaded(&s_data, &[ResourceName::VehicleHistoryResource])
-        .await;
+    crate::views::ensure_cache_buckets_loaded(
+        &s_data,
+        &[
+            ResourceName::VehicleHistoryResource,
+            ResourceName::VehicleResource,
+        ],
+    )
+    .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let (rows, totals, _) = {
@@ -1254,13 +1271,15 @@ pub async fn export_vehicle_category_handler(
         let derived = cache.derived();
         let latest_plate_index =
             derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-        build_vehicle_category_rows_with_users(
+        build_vehicle_category_rows_with_vehicles(
             &query.into_inner(),
             &caller,
             &cache.report_index,
             &cache.vehicle_aliases,
             Some(latest_plate_index),
             &users,
+            Some(&derived.vehicle_read_index),
+            cache.cache.get(&ResourceName::VehicleResource),
         )
     };
     let res = web::block(move || export_vehicle_category(fmt, &rows, &totals))
@@ -1413,7 +1432,7 @@ pub async fn post_mahasang_handler(
         assign_ver,
         &caller,
         &tenant_ctx,
-        b"reports/mahasang/post/v6",
+        b"reports/mahasang/post/v7",
         &extra_bytes,
         &req,
     );
@@ -1632,7 +1651,7 @@ pub async fn get_mahasang_handler(
         assign_ver,
         &caller,
         &tenant_ctx,
-        b"reports/mahasang/v10",
+        b"reports/mahasang/v11",
         &ymd_buf,
         &req,
     );
@@ -1906,7 +1925,7 @@ pub async fn search_member_transactions_handler(
         assign_ver,
         &caller,
         &tenant_ctx,
-        b"reports/member-transactions/search/v2",
+        b"reports/member-transactions/search/v3",
         b"",
         &req,
     );
@@ -1995,7 +2014,7 @@ pub async fn get_member_transactions_handler(
         assign_ver,
         &caller,
         &tenant_ctx,
-        b"reports/member-transactions/v5",
+        b"reports/member-transactions/v6",
         vehicle_key.as_bytes(),
         &req,
     );
@@ -2908,7 +2927,7 @@ mod tests {
         assert_eq!(rows[0]["membershipIncome"], 3000.0);
         assert_eq!(rows[0]["otherIncome"], 500.0);
         assert_eq!(rows[0]["total"], 3500.0);
-        assert_eq!(rows[0]["periodMonths"], 4);
+        assert_eq!(rows[0]["periodMonths"], 3);
         assert_eq!(rows[0]["periodStart"], "2026-11-01");
         assert_eq!(rows[0]["periodEnd"], "2027-01-31");
         assert_eq!(rows[0]["receiptNumber"], "MAIN.701");
@@ -2973,12 +2992,18 @@ mod tests {
             .await,
         )
         .await;
-        assert!(fhw_body["rows"]
-            .as_array()
-            .unwrap()
+        let fhw_rows = fhw_body["rows"].as_array().unwrap();
+        assert!(fhw_rows
             .iter()
+            .filter(|r| r["status"] != "CANCELLED")
             .all(|r| r["vehicleNumber"] == "OLD-7001"
                 && r["currentVehicleNumber"] == "LATEST-HIST-7001"));
+        let cancelled_row = fhw_rows
+            .iter()
+            .find(|r| r["vehicleNumber"] == "CANCELLED-7003")
+            .expect("BE-19 should retain CANCELLED receipt in fee-head-wise report");
+        assert_eq!(cancelled_row["status"], "CANCELLED");
+        assert_eq!(cancelled_row["totalAmount"], 0.0);
 
         let vc_body: serde_json::Value = actix_test::read_body_json(
             actix_test::call_service(
@@ -3267,7 +3292,7 @@ mod tests {
         assert_eq!(row["membershipIncome"], 2500.0);
         assert_eq!(row["otherIncome"], 400.0);
         assert_eq!(row["total"], 2900.0);
-        assert_eq!(row["periodMonths"], 3);
+        assert_eq!(row["periodMonths"], 2);
         assert_eq!(row["periodStart"], "2026-11-01");
         assert_eq!(row["periodEnd"], "2027-01-31");
 

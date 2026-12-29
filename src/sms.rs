@@ -1952,10 +1952,15 @@ mod tests {
         assert!(urg.render_with_cache(&cache).unwrap().contains("अत्यावश्यक सूचना"));
 
         assert_eq!(
-            normalize_contacts_with_country_code("9861282176, 09841000000, +9779801112233", Some("+977"))
+            normalize_contacts_with_country_code("9861282176, 9841000000, 9801112233", Some("+977"))
                 .unwrap(),
             "9779861282176,9779841000000,9779801112233"
         );
+        // BE-27: Strict raw 10-digit Nepal mobile validation before country-code prefixing.
+        assert!(normalize_contacts_with_country_code("+9779801112233", Some("+977")).is_err());
+        assert!(normalize_contacts_with_country_code("9779827786640", Some("+977")).is_err());
+        assert!(normalize_contacts_with_country_code("9999999999", Some("+977")).is_err());
+        assert!(normalize_contacts_with_country_code("014412345", Some("+977")).is_err());
     }
 
     #[actix_web::test]

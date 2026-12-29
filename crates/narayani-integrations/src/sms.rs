@@ -649,27 +649,21 @@ pub fn normalize_contacts_with_country_code(
         })
         .filter(|d| !d.is_empty());
 
-    let cleaned: Vec<String> = raw
-        .split(',')
-        .filter_map(|part| {
-            let digits: String = part
-                .trim()
-                .trim_start_matches('+')
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .collect();
-            if digits.is_empty() {
-                return None;
-            }
-            if let Some(ref prefix) = prefix_digits {
-                if !digits.starts_with(prefix) {
-                    let stripped = digits.strip_prefix('0').unwrap_or(&digits);
-                    return Some(format!("{prefix}{stripped}"));
-                }
-            }
-            Some(digits)
-        })
-        .collect();
+    let mut cleaned: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !narayani_core::is_valid_nepal_mobile_phone(trimmed) {
+            bail!("invalid Nepal mobile number '{trimmed}': expected 10 digits starting with 9");
+        }
+        if let Some(ref prefix) = prefix_digits {
+            cleaned.push(format!("{prefix}{trimmed}"));
+        } else {
+            cleaned.push(trimmed.to_string());
+        }
+    }
 
     if cleaned.is_empty() {
         bail!("at least one valid receiver contact number is required");

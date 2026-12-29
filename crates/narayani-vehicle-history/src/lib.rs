@@ -1294,6 +1294,9 @@ impl VehicleSearchExpansion {
             {
                 return true;
             }
+            if !self.matched_vehicle_ids.is_empty() {
+                return false;
+            }
         }
 
         if let Some(raw) = vehicle_number.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1386,10 +1389,27 @@ impl VehicleSearchExpansion {
             return true;
         }
 
-        if let Some(extra_vid) = extract_string_or_int(inner.get("tqmsVehicleId")) {
-            if self.matches_identifiers(None, Some(&extra_vid), None) {
+        let extra_vid = extract_string_or_int(inner.get("tqmsVehicleId"));
+        if let Some(ref ev) = extra_vid {
+            if self.matches_identifiers(None, Some(ev), None) {
                 return true;
             }
+        }
+
+        let has_conflicting_vid = !self.matched_vehicle_ids.is_empty()
+            && vid
+                .as_deref()
+                .or(extra_vid.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|cand_vid| {
+                    !self
+                        .matched_vehicle_ids
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(cand_vid))
+                });
+        if has_conflicting_vid {
+            return false;
         }
 
         for k in ["currentVehicleNumber", "CurrentVehicleNumber"] {
@@ -5239,5 +5259,45 @@ mod tests {
                 (None, None, Some("BA-1-PA-0005")),
             ],
         );
+    }
+
+    #[test]
+    fn test_be02_vid_conflict_guard_blocks_cross_vehicle_merge() {
+        let mut chain = VehicleHistoryChain::new("UID-BE02".to_string());
+        let old_snap = json!({ "VehicleId": "VID-REAL-1", "VehicleNumber": "NA-1-KHA-5555" });
+        let new_snap = json!({ "VehicleId": "VID-REAL-1", "VehicleNumber": "NA-2-KHA-5555" });
+        chain.prepend_node(
+            VehicleChangeType::VehicleNumberChange,
+            Some(900),
+            Some(&old_snap),
+            Some(&new_snap),
+            None,
+            None,
+        );
+        let hist = DatabaseResource {
+            id: Some(90),
+            resource_name: Some(ResourceName::VehicleHistoryResource),
+            inner_content: Some(chain.to_json_value()),
+            external_content: None,
+            sangh_branch: Some("Tenant A".to_string()),
+        };
+        let exp = VehicleSearchExpansion::from_histories([&hist].into_iter(), "NA-1-KHA-5555");
+
+        assert!(exp.matches_identifiers(None, Some("VID-REAL-1"), Some("NA-1-KHA-5555")));
+        assert!(!exp.matches_identifiers(None, Some("VID-OTHER-2"), Some("NA-1-KHA-5555")));
+        assert!(!exp.matches_identifiers(None, Some("VID-OTHER-2"), Some("NA-2-KHA-5555")));
+
+        let same_vid_inner = json!({
+            "VehicleId": "VID-REAL-1",
+            "VehicleNumber": "NA-2-KHA-5555",
+            "currentVehicleNumber": "NA-2-KHA-5555",
+        });
+        let other_vid_inner = json!({
+            "VehicleId": "VID-OTHER-2",
+            "VehicleNumber": "NA-1-KHA-5555",
+            "currentVehicleNumber": "NA-2-KHA-5555",
+        });
+        assert!(exp.matches_vehicle_inner(None, &same_vid_inner));
+        assert!(!exp.matches_vehicle_inner(None, &other_vid_inner));
     }
 }

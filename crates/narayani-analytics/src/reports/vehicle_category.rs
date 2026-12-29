@@ -115,7 +115,7 @@ pub fn build_vehicle_category_rows_with_users(
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
     extra_users: &[narayani_core::DatabaseResource],
 ) -> (Vec<VehicleCategoryRow>, VehicleCategoryTotals, bool) {
-    let (rows, totals, _, invalid) = build_vehicle_category_page_with_users(
+    build_vehicle_category_rows_with_vehicles(
         query,
         caller,
         index,
@@ -123,8 +123,78 @@ pub fn build_vehicle_category_rows_with_users(
         latest_plates,
         extra_users,
         None,
+        None,
+    )
+}
+
+pub fn build_vehicle_category_rows_with_vehicles(
+    query: &VehicleCategoryQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    extra_users: &[narayani_core::DatabaseResource],
+    vri: Option<&narayani_storage::VehicleReadIndex>,
+    vehicles_by_id: Option<&std::collections::HashMap<i32, narayani_core::DatabaseResource>>,
+) -> (Vec<VehicleCategoryRow>, VehicleCategoryTotals, bool) {
+    let (rows, totals, _, invalid) = build_vehicle_category_page_with_users(
+        query,
+        caller,
+        index,
+        aliases,
+        latest_plates,
+        extra_users,
+        vri,
+        vehicles_by_id,
+        None,
     );
     (rows, totals, invalid)
+}
+
+fn extract_route_permit_from_vehicle_inner(inner: &serde_json::Value) -> (String, String) {
+    let rp = inner
+        .get("Compliance")
+        .or_else(|| inner.get("compliance"))
+        .and_then(|c| {
+            c.get("RoutePermit")
+                .or_else(|| c.get("routePermit"))
+                .or_else(|| c.get("route_permit"))
+        });
+    let route = rp
+        .and_then(|o| o.get("route").or_else(|| o.get("Route")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            inner
+                .get("route")
+                .or_else(|| inner.get("Route"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+    let expiry = rp
+        .and_then(|o| {
+            ["ExpiryBs", "expiryBs", "ExpiryAd", "expiryAd", "expiryDate", "routePermitExpiry"]
+                .iter()
+                .find_map(|k| o.get(*k).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+                .or_else(|| {
+                    o.get("Expires")
+                        .or_else(|| o.get("expires"))
+                        .or_else(|| o.get("Expiry"))
+                        .or_else(|| o.get("expiry"))
+                        .and_then(|ex| {
+                            ["Bs", "bs", "DateBs", "dateBs", "Ad", "ad", "DateAd", "dateAd", "Date", "date"]
+                                .iter()
+                                .find_map(|k| ex.get(*k).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+                        })
+                })
+        })
+        .unwrap_or("")
+        .to_string();
+    (route, expiry)
 }
 
 fn build_vehicle_category_page_with_users(
@@ -134,6 +204,8 @@ fn build_vehicle_category_page_with_users(
     aliases: &VehicleAliasMap,
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
     extra_users: &[narayani_core::DatabaseResource],
+    vri: Option<&narayani_storage::VehicleReadIndex>,
+    vehicles_by_id: Option<&std::collections::HashMap<i32, narayani_core::DatabaseResource>>,
     page_req: Option<(usize, usize)>,
 ) -> (Vec<VehicleCategoryRow>, VehicleCategoryTotals, PaginationMeta, bool) {
     let empty_meta = PaginationMeta {
@@ -300,6 +372,49 @@ fn build_vehicle_category_page_with_users(
         let mem_inc = if !is_general { paid } else { 0.0 };
         let oth_inc = if is_general { paid } else { 0.0 };
         let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
+        let (mut route, mut route_permit_expiry) = (r.route.clone(), r.route_permit_expiry.clone());
+        if (route.is_empty() || route_permit_expiry.is_empty())
+            && vri.is_some()
+            && vehicles_by_id.is_some()
+        {
+            let vri_ref = vri.unwrap();
+            let vmap = vehicles_by_id.unwrap();
+            let candidate_db_id = (!r.vehicle_uid.is_empty())
+                .then(|| vri_ref.by_uid.get(r.vehicle_uid.as_str()).map(|v| v.first().copied()).flatten())
+                .flatten()
+                .or_else(|| {
+                    (!r.vehicle_id.is_empty())
+                        .then(|| {
+                            vri_ref
+                                .by_vehicle_id
+                                .get(&r.vehicle_id.to_ascii_lowercase())
+                                .and_then(|v| v.first().copied())
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!r.vehicle_number_norm.is_empty())
+                        .then(|| {
+                            vri_ref
+                                .by_plate_norm
+                                .get(r.vehicle_number_norm.as_str())
+                                .and_then(|v| v.first().copied())
+                        })
+                        .flatten()
+                })
+                .and_then(|slot| vri_ref.vehicles.get(slot).map(|pv| pv.db_id));
+            if let Some(db_id) = candidate_db_id {
+                if let Some(inner) = vmap.get(&db_id).and_then(|v| v.inner_content.as_ref()) {
+                    let (vr, ve) = extract_route_permit_from_vehicle_inner(inner);
+                    if route.is_empty() && !vr.is_empty() {
+                        route = vr;
+                    }
+                    if route_permit_expiry.is_empty() && !ve.is_empty() {
+                        route_permit_expiry = ve;
+                    }
+                }
+            }
+        }
         let billing_category = category.clone();
         rows.push(VehicleCategoryRow {
             receipt_id: ibuf.format(r.receipt_id).to_string(),
@@ -310,8 +425,8 @@ fn build_vehicle_category_page_with_users(
             vehicle_type: effective_vt.as_ref().to_string(),
             billing_category,
             tqms_vehicle_type: effective_vt.as_ref().to_string(),
-            route: r.route.clone(),
-            route_permit_expiry: r.route_permit_expiry.clone(),
+            route,
+            route_permit_expiry,
             owner_name: r.customer_name.clone(),
             operator_name: r.operator_name.clone(),
             note: r.note.clone(),
@@ -361,6 +476,28 @@ pub fn compute_vehicle_category_report_with_users(
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
     extra_users: &[narayani_core::DatabaseResource],
 ) -> VehicleCategoryResponse {
+    compute_vehicle_category_report_with_vehicles(
+        query,
+        caller,
+        index,
+        aliases,
+        latest_plates,
+        extra_users,
+        None,
+        None,
+    )
+}
+
+pub fn compute_vehicle_category_report_with_vehicles(
+    query: &VehicleCategoryQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    aliases: &VehicleAliasMap,
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    extra_users: &[narayani_core::DatabaseResource],
+    vri: Option<&narayani_storage::VehicleReadIndex>,
+    vehicles_by_id: Option<&std::collections::HashMap<i32, narayani_core::DatabaseResource>>,
+) -> VehicleCategoryResponse {
     let page = query.page.unwrap_or(1);
     let page_size = allowed_page_size(query.page_size);
     let (rows, filtered_totals, pagination, invalid) = build_vehicle_category_page_with_users(
@@ -370,6 +507,8 @@ pub fn compute_vehicle_category_report_with_users(
         aliases,
         latest_plates,
         extra_users,
+        vri,
+        vehicles_by_id,
         Some((page, page_size)),
     );
     if invalid {

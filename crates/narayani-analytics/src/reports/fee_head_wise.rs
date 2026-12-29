@@ -1,6 +1,6 @@
 use super::common::{
     build_resolved_fee_head_names, candidate_branch_lower, fee_head_matches_caller,
-    is_receipt_cancelled_status, item_matches_fee_head, matches_payment_method_filter,
+    item_matches_fee_head, matches_payment_method_filter,
     matches_status_filter, paginate_slice, resolve_receipt_display_vehicle_number, round2,
     scan_candidate_receipts, DateBasis, DateRangeFilter, PaginationMeta,
 };
@@ -69,6 +69,8 @@ pub struct FeeHeadWiseRow {
     pub branch_id: String,
     #[serde(default)]
     pub branch_name: String,
+    #[serde(default)]
+    pub status: String,
     pub total_amount: f64,
     pub amounts: BTreeMap<String, f64>,
 }
@@ -323,11 +325,18 @@ fn compute_fee_head_wise_core(
 
     let mut matched: Vec<&ProjectedReceipt> = Vec::with_capacity(scan.len_hint().min(4096));
     for r in scan.into_iter() {
-        // Unconditionally exclude cancelled and audit-ignored bills from rows and totals
-        if is_receipt_cancelled_status(&r.status) || r.is_ignored {
+        let status_t = r.status.trim();
+        let is_cancelled_only = status_t.eq_ignore_ascii_case("CANCELLED")
+            || status_t.eq_ignore_ascii_case("CANCELED");
+        let is_hard_excluded = status_t.eq_ignore_ascii_case("VOID")
+            || status_t.eq_ignore_ascii_case("DELETED")
+            || status_t.eq_ignore_ascii_case("AMENDED")
+            || status_t.eq_ignore_ascii_case("ROLLED_BACK");
+        // Exclude audit-ignored (non-cancelled) and hard-excluded bills; include CANCELLED with 0 amounts (BE-19)
+        if is_hard_excluded || (r.is_ignored && !is_cancelled_only) {
             continue;
         }
-        if !matches_status_filter(r, query.status.as_deref(), true) {
+        if !matches_status_filter(r, query.status.as_deref(), false) {
             continue;
         }
         if !matches_payment_method_filter(r, query.payment_method.as_deref()) {
@@ -416,6 +425,12 @@ fn compute_fee_head_wise_core(
     let mut all_total = 0.0f64;
 
     for r in &matched {
+        let st = r.status.trim();
+        let is_cancelled_only =
+            st.eq_ignore_ascii_case("CANCELLED") || st.eq_ignore_ascii_case("CANCELED");
+        if is_cancelled_only {
+            continue;
+        }
         for item in &r.items {
             let key = resolve_fee_head_item_key(item, &known_by_norm_name);
             if key.is_empty() {
@@ -497,24 +512,31 @@ fn compute_fee_head_wise_core(
     let mut cat_cache: FxHashMap<&str, String> = FxHashMap::default();
     let mut ibuf = itoa::Buffer::new();
     for &r in page_slice {
+        let st = r.status.trim();
+        let is_cancelled_only =
+            st.eq_ignore_ascii_case("CANCELLED") || st.eq_ignore_ascii_case("CANCELED");
         let mut row_amounts: BTreeMap<String, f64> = BTreeMap::new();
-        for item in &r.items {
-            let key = resolve_fee_head_item_key(item, &known_by_norm_name);
-            if key.is_empty() {
-                continue;
+        let r_total = if is_cancelled_only {
+            0.0
+        } else {
+            for item in &r.items {
+                let key = resolve_fee_head_item_key(item, &known_by_norm_name);
+                if key.is_empty() {
+                    continue;
+                }
+                let item_val = if r.is_paid { item.amount } else { 0.0 };
+                if let Some(v) = row_amounts.get_mut(key) {
+                    *v += item_val;
+                } else {
+                    row_amounts.insert(key.to_string(), item_val);
+                }
             }
-            let item_val = if r.is_paid { item.amount } else { 0.0 };
-            if let Some(v) = row_amounts.get_mut(key) {
-                *v += item_val;
-            } else {
-                row_amounts.insert(key.to_string(), item_val);
+            for v in row_amounts.values_mut() {
+                *v = round2(*v);
             }
-        }
-        for v in row_amounts.values_mut() {
-            *v = round2(*v);
-        }
-        let net_excl_vat = round2((r.total_amount - r.vat_amount).max(0.0));
-        let r_total = if r.is_paid { net_excl_vat } else { 0.0 };
+            let net_excl_vat = round2((r.total_amount - r.vat_amount).max(0.0));
+            if r.is_paid { net_excl_vat } else { 0.0 }
+        };
         let current_vehicle_number = resolve_receipt_display_vehicle_number(r, latest_plates);
         let billing_category = cat_cache
             .entry(r.vehicle_type.as_str())
@@ -541,6 +563,7 @@ fn compute_fee_head_wise_core(
             note: r.note.clone(),
             branch_id: r.branch_id.clone(),
             branch_name: r.branch_name.clone(),
+            status: r.status.clone(),
             total_amount: r_total,
             amounts: row_amounts,
         });
@@ -783,7 +806,7 @@ mod tests {
             ..Default::default()
         };
 
-        // status=all still excludes CANCELLED & isIgnored; Shrawan 1 dateFrom selects FY 2083/84 + null-FY active heads
+        // status=all includes CANCELLED with zeroed amounts while still excluding non-cancelled isIgnored
         let resp = compute_fee_head_wise_report(
             &FeeHeadWiseQuery {
                 date_from: Some("2083-04-01".into()),
@@ -794,9 +817,13 @@ mod tests {
             &idx,
             &[],
         );
-        assert_eq!(resp.rows.len(), 2);
+        assert_eq!(resp.rows.len(), 3);
         assert_eq!(resp.page_totals.total, 1200.0);
         assert_eq!(resp.all_totals.total, 1200.0);
+        let r3 = resp.rows.iter().find(|r| r.receipt_id == "3").unwrap();
+        assert_eq!(r3.status, "CANCELLED");
+        assert_eq!(r3.total_amount, 0.0);
+        assert!(r3.amounts.is_empty());
         assert_eq!(resp.configured_fee_heads.len(), 2);
         assert!(resp.configured_fee_heads.iter().any(|h| h.id == "10" && h.name == "सदस्यता नविकरण"));
         assert!(resp.configured_fee_heads.iter().any(|h| h.id == "11" && h.name == "बीमा शुल्क"));
@@ -814,7 +841,7 @@ mod tests {
         assert_eq!(r1_json["branchId"], "3");
         assert_eq!(r1_json["branchName"], "चितवन");
 
-        // status=CANCELLED returns empty
+        // status=CANCELLED returns the cancelled bill with zeroed amounts
         let cancelled_resp = compute_fee_head_wise_report(
             &FeeHeadWiseQuery {
                 status: Some("CANCELLED".into()),
@@ -824,7 +851,10 @@ mod tests {
             &idx,
             &[],
         );
-        assert!(cancelled_resp.rows.is_empty());
+        assert_eq!(cancelled_resp.rows.len(), 1);
+        assert_eq!(cancelled_resp.rows[0].status, "CANCELLED");
+        assert_eq!(cancelled_resp.rows[0].total_amount, 0.0);
+        assert!(cancelled_resp.rows[0].amounts.is_empty());
         assert_eq!(cancelled_resp.all_totals.total, 0.0);
 
         // billType deserialization & filtering

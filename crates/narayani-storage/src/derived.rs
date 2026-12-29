@@ -1279,35 +1279,7 @@ fn pv_normalize_date_display(raw: &str) -> String {
 }
 
 fn pv_is_blacklisted(inner: &Value) -> bool {
-    if let Some(op_meta) = inner.get("operationalMetadata") {
-        if op_meta.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
-            return true;
-        }
-    }
-    if let Some(meta) = inner.get("metadata") {
-        if meta.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
-            return true;
-        }
-        if meta
-            .get("tags")
-            .and_then(Value::as_array)
-            .is_some_and(|tags| {
-                tags.iter()
-                    .filter_map(Value::as_str)
-                    .any(|t| t.trim().eq_ignore_ascii_case("blacklisted"))
-            })
-        {
-            return true;
-        }
-    }
-    if inner.get("isBlacklisted").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    inner
-        .get("Registration")
-        .and_then(|r| r.get("Status"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("BLACKLISTED"))
+    narayani_core::is_vehicle_blacklisted(inner)
 }
 
 fn pv_is_displaced(inner: &Value) -> bool {
@@ -1693,17 +1665,42 @@ impl ProjectedVehicle {
             let mut main_owner_entry: Option<&Value> = None;
             let mut non_sanchalak_named_entry: Option<&Value> = None;
 
-            for o in owners {
+            let has_explicit_role_flag = owners.iter().any(|o| {
+                let otype = pv_s_field(o, &["Type", "type", "role", "Role"]).to_ascii_lowercase();
+                otype.contains("sanchalak")
+                    || otype.contains("operator")
+                    || otype.contains("main")
+                    || otype.contains("dhani")
+                    || pv_b_field(
+                        o,
+                        &[
+                            "isSanchalak",
+                            "IsSanchalak",
+                            "isOperator",
+                            "IsOperator",
+                            "isMainOwner",
+                            "IsMainOwner",
+                            "isSawariDhani",
+                            "IsSawariDhani",
+                        ],
+                    )
+            });
+            let use_positional_multi_owner = owners.len() >= 2 && !has_explicit_role_flag;
+            let owners_len = owners.len();
+
+            for (idx, o) in owners.iter().enumerate() {
                 let otype = pv_s_field(o, &["Type", "type", "role", "Role"]).to_ascii_lowercase();
                 let is_sanchalak_role = otype.contains("sanchalak")
                     || otype.contains("operator")
-                    || pv_b_field(o, &["isSanchalak", "IsSanchalak", "isOperator", "IsOperator"]);
+                    || pv_b_field(o, &["isSanchalak", "IsSanchalak", "isOperator", "IsOperator"])
+                    || (use_positional_multi_owner && idx == 0);
                 let oname = pv_s_field(o, &["Name", "name", "fullName", "FullName"]);
 
                 if is_sanchalak_role && operator_name.is_empty() && !oname.is_empty() {
                     operator_name = oname.clone();
                 }
-                if otype.contains("main")
+                if ((use_positional_multi_owner && idx == 1)
+                    || (!use_positional_multi_owner && otype.contains("main")))
                     && !is_sanchalak_role
                     && !oname.is_empty()
                     && main_owner_entry.is_none()
@@ -1716,7 +1713,22 @@ impl ProjectedVehicle {
 
                 // Collect ProjectedOwner matching vehicles_owners_handler rules
                 let po_name = pv_s_field(o, &["Name", "name"]);
-                let po_phone = pv_s_field(o, &["Phone", "phone"]);
+                let mut po_phone = pv_s_field(
+                    o,
+                    &[
+                        "Phone",
+                        "phone",
+                        "SmsPhone",
+                        "smsPhone",
+                        "Mobile",
+                        "mobile",
+                        "phoneNumber",
+                    ],
+                );
+                if po_phone.is_empty() && owners_len == 1 && !phone.is_empty() {
+                    po_phone = phone.clone();
+                }
+                let po_phone_norm = normalize_ascii_digits(&po_phone);
                 let po_owner_id = extract_string_or_int(o.get("OwnerId"))
                     .or_else(|| extract_string_or_int(o.get("ownerId")))
                     .filter(|id| id != "0" && !id.is_empty());
@@ -1742,8 +1754,8 @@ impl ProjectedVehicle {
                     .unwrap_or("")
                     .to_string();
                 if !(po_name.is_empty() && po_phone.is_empty() && po_owner_id.is_none()) {
-                    let owner_key = if !po_phone.is_empty() && !po_dummy {
-                        format!("phone:{po_phone}")
+                    let owner_key = if !po_phone_norm.is_empty() && !po_dummy {
+                        format!("phone:{po_phone_norm}")
                     } else if let Some(ref oid) = po_owner_id {
                         format!("ownerId:{oid}")
                     } else {
@@ -1758,7 +1770,7 @@ impl ProjectedVehicle {
                         } else {
                             po_type
                         },
-                        phone_lower: po_phone.to_ascii_lowercase(),
+                        phone_lower: po_phone_norm.to_ascii_lowercase(),
                         phone: po_phone,
                         owner_id: po_owner_id,
                         identity_lower: po_identity.to_ascii_lowercase(),
@@ -1811,8 +1823,9 @@ impl ProjectedVehicle {
         }
 
         if projected_owners.is_empty() && !(owner_name.is_empty() && phone.is_empty()) {
-            let owner_key = if !phone.is_empty() {
-                format!("phone:{phone}")
+            let phone_norm = normalize_ascii_digits(&phone);
+            let owner_key = if !phone_norm.is_empty() {
+                format!("phone:{phone_norm}")
             } else {
                 format!("name:{}", normalize_key(&owner_name))
             };
@@ -1821,7 +1834,7 @@ impl ProjectedVehicle {
                 name_norm: normalize_key(&owner_name),
                 name: owner_name.clone(),
                 owner_type: "INDIVIDUAL".to_string(),
-                phone_lower: phone.to_ascii_lowercase(),
+                phone_lower: phone_norm.to_ascii_lowercase(),
                 phone: phone.clone(),
                 owner_id: None,
                 identity_number: String::new(),
@@ -1842,7 +1855,7 @@ impl ProjectedVehicle {
         let is_displaced = pv_is_displaced(inner);
         let is_blacklisted = pv_is_blacklisted(inner);
         let has_valid_plate =
-            !vehicle_number.is_empty() && narayani_plate::parse_vehicle_number(&vehicle_number).is_some();
+            !vehicle_number.is_empty() && narayani_plate::is_valid_vehicle_plate(&vehicle_number);
         let owners_all_placeholder = projected_owners.is_empty()
             || projected_owners
                 .iter()
@@ -1875,7 +1888,7 @@ impl ProjectedVehicle {
             }
         }
         let branch_is_placeholder = if all_sangh_branches.is_empty() {
-            true
+            !has_real_tqms_vid
         } else {
             all_sangh_branches
                 .iter()
@@ -2016,6 +2029,18 @@ impl ProjectedVehicle {
         }
         if vid_match_candidates {
             return true;
+        }
+        if !exp.matched_vehicle_ids.is_empty() && self.has_real_tqms_vid {
+            let any_vid_matches = exp.matched_vehicle_ids.iter().any(|m| {
+                m.eq_ignore_ascii_case(&self.vehicle_id)
+                    || self
+                        .extra_vehicle_ids
+                        .iter()
+                        .any(|ev| m.eq_ignore_ascii_case(ev))
+            });
+            if !any_vid_matches {
+                return false;
+            }
         }
         if !self.vehicle_number_norm.is_empty()
             && (exp.matched_norm_numbers.contains(&self.vehicle_number_norm)
@@ -2504,7 +2529,8 @@ impl VehicleReadIndex {
                 && old.canonical_plate == pv.canonical_plate
                 && old.extra_plates_norm == pv.extra_plates_norm
                 && old.raw_plates_alnum == pv.raw_plates_alnum
-                && old.sangh_branch_opt == pv.sangh_branch_opt;
+                && old.sangh_branch_opt == pv.sangh_branch_opt
+                && old.all_sangh_branches == pv.all_sangh_branches;
             if keys_unchanged {
                 let type_id_changed = old.tqms_vehicle_type_lower != pv.tqms_vehicle_type_lower
                     || old.vehicle_type_id != pv.vehicle_type_id;
@@ -3300,7 +3326,22 @@ mod tests {
             }),
             None,
         );
-        assert!(ProjectedVehicle::from_resource(&missing_branch).unwrap().is_placeholder_other);
+        assert!(!ProjectedVehicle::from_resource(&missing_branch).unwrap().is_placeholder_other);
+
+        let synthetic_missing_branch = make_vehicle(
+            11,
+            json!({
+                "VehicleNumber": "BA-01-PA-3333",
+                "Registration": { "Status": "ACTIVE" },
+                "Owners": [{ "Name": "Real Owner" }]
+            }),
+            None,
+        );
+        assert!(
+            ProjectedVehicle::from_resource(&synthetic_missing_branch)
+                .unwrap()
+                .is_placeholder_other
+        );
 
         let placeholder_branch = make_vehicle(
             10,

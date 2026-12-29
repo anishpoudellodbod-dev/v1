@@ -168,9 +168,6 @@ pub fn compute_filter_options(
             .then_some(caller.tenant_sangh_branch.as_deref())
             .flatten();
         for b in index.all_branches.iter() {
-            if !b.is_active {
-                continue;
-            }
             if let Some(allowed_t) = allowed_tenant_opt {
                 if !b.sangh_branch.trim().is_empty()
                     && !narayani_core::sangh_branch_list_matches(allowed_t, &b.sangh_branch)

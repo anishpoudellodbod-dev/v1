@@ -1051,6 +1051,40 @@ pub fn resolve_effective_bill_branch_filter(
     })
 }
 
+/// C1 (`BE-15`): On tenant-scoped bill-read routes (excluding `/api/integrations/lodbod/*`),
+/// default `User`/`Operator` reads ALL branches within the user's tenant scope (`None`)
+/// unless an Admin explicitly restricts `branchScope` via an active per-user override to
+/// `OWN_BRANCH` or `SPECIFIC_BRANCHES`.
+pub fn resolve_effective_bill_read_branch_filter(
+    req: &HttpRequest,
+    cache: &Cache,
+) -> Option<EffectiveBillBranchFilter> {
+    let claims = req.extensions().get::<crate::auth::Claims>().cloned()?;
+    if claims.is_super_admin()
+        || narayani_auth::is_super_admin_role(&claims.effective_role_name())
+    {
+        return None;
+    }
+    let tenant_id = resolve_request_tenant_id_from_cache(Some(req), cache);
+    let user_override_opt = claims
+        .user_id
+        .and_then(|uid| cache.get_user_permission_override(&tenant_id, uid));
+    let explicit_branch_restriction = user_override_opt
+        .filter(|ov| !ov.inner_content.status.eq_ignore_ascii_case("INACTIVE"))
+        .and_then(|ov| narayani_auth::BranchScope::parse_str(&ov.inner_content.branch_scope))
+        .is_some_and(|s| {
+            matches!(
+                s,
+                narayani_auth::BranchScope::OwnBranch
+                    | narayani_auth::BranchScope::SpecificBranches
+            )
+        });
+    if !explicit_branch_restriction {
+        return None;
+    }
+    resolve_effective_bill_branch_filter(req, cache)
+}
+
 const MAX_AUTHZ_RESULT_CACHE_ENTRIES: usize = 4096;
 
 #[inline]
@@ -4929,8 +4963,7 @@ mod tests {
         .await;
         assert_eq!(chk_read.status(), StatusCode::OK);
         let chk_read_json: Value = actix_test::read_body_json(chk_read).await;
-        assert_eq!(chk_read_json["allowed"], false);
-        assert_eq!(chk_read_json["code"], "MISSING_BILL_READ_PERMISSION");
+        assert_eq!(chk_read_json["allowed"], true);
 
         let chk_branch4 = actix_test::call_service(
             &app,
@@ -4946,7 +4979,8 @@ mod tests {
         assert_eq!(chk_b4_json["allowed"], false);
         assert_eq!(chk_b4_json["code"], "BRANCH_SCOPE_DENIED");
 
-        let bills_denied = actix_test::call_service(
+        // C1 (BE-15): Default User reads ALL branches within the tenant scope on bills/list.
+        let bills_default_ok = actix_test::call_service(
             &app,
             actix_test::TestRequest::get()
                 .uri("/api/v1/bills/list")
@@ -4954,12 +4988,9 @@ mod tests {
                 .to_request(),
         )
         .await;
-        assert_eq!(bills_denied.status(), StatusCode::FORBIDDEN);
-        let bills_denied_json: Value = actix_test::read_body_json(bills_denied).await;
-        assert_eq!(
-            bills_denied_json["requiredPermission"],
-            "BillResource:READ"
-        );
+        assert_eq!(bills_default_ok.status(), StatusCode::OK);
+        let bills_default_json: Value = actix_test::read_body_json(bills_default_ok).await;
+        assert!(!bills_default_json["rows"].as_array().unwrap().is_empty());
 
         let by_veh_ok = actix_test::call_service(
             &app,
@@ -5306,7 +5337,20 @@ mod tests {
                 .to_request(),
         )
         .await;
-        assert_eq!(bills_after_reset.status(), StatusCode::FORBIDDEN);
+        assert_eq!(bills_after_reset.status(), StatusCode::OK);
+        let bills_after_json: Value = actix_test::read_body_json(bills_after_reset).await;
+        assert!(bills_after_json["rows"].as_array().is_some_and(|rows| rows.len() >= 2));
+
+        let repair_after_reset = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::put()
+                .uri("/api/v1/bills/repair/501")
+                .insert_header(("Authorization", format!("Bearer {user2_tok}")))
+                .set_json(json!({ "paymentMethod": "eSewa", "reason": "After reset" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(repair_after_reset.status(), StatusCode::FORBIDDEN);
     }
 
     #[actix_web::test]

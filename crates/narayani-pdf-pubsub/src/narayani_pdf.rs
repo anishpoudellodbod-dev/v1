@@ -17,8 +17,8 @@ const RIGHT_EDGE: f64 = PAGE_WIDTH - MARGIN; // 578.361714
 const CENTER_X: f64 = PAGE_WIDTH / 2.0; // 297.638
 
 const INK_DARK: (f64, f64, f64) = (0.05, 0.05, 0.05);
-const INK_BODY: (f64, f64, f64) = (0.14, 0.13, 0.13);
-const INK_MUTED: (f64, f64, f64) = (0.34, 0.33, 0.33);
+const INK_BODY: (f64, f64, f64) = (0.08, 0.08, 0.08);
+const INK_MUTED: (f64, f64, f64) = (0.20, 0.20, 0.20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextAlign {
@@ -492,8 +492,8 @@ fn render_narayani_receipt_pdf_inner(
     let party_lines_count: usize;
     if data.is_general_bill {
         let party_text = match &data.phone {
-            Some(ph) => format!("ग्राहकको नाम: {} ({ph})", data.customer_name),
-            None => format!("ग्राहकको नाम: {}", data.customer_name),
+            Some(ph) => format!("सदस्यको नाम: {} ({ph})", data.customer_name),
+            None => format!("सदस्यको नाम: {}", data.customer_name),
         };
         let lines = wrap_mixed_text(&party_text, detail_left_max, 8.649, false);
         party_lines_count = lines.len();
@@ -985,7 +985,7 @@ fn render_narayani_receipt_pdf_inner(
         0.9,
     );
     for &vx in &col_x[1..=4] {
-        draw_line(&mut body_stream, vx, table_bottom, vx, table_top, 0.7);
+        draw_line(&mut body_stream, vx, table_bottom, vx, table_top, 0.95);
     }
 
     // ================= REMARKS BOXES =================
@@ -1047,7 +1047,7 @@ fn render_narayani_receipt_pdf_inner(
         rem_box_bottom,
         CONTENT_WIDTH,
         rem_top - rem_box_bottom,
-        0.7,
+        0.95,
     );
     draw_line(
         &mut body_stream,
@@ -1055,7 +1055,7 @@ fn render_narayani_receipt_pdf_inner(
         words_bottom,
         RIGHT_EDGE,
         words_bottom,
-        0.7,
+        0.95,
     );
 
     // ================= DYNAMIC PAGE HEIGHT & FOOTER =================
@@ -1126,7 +1126,7 @@ fn render_narayani_receipt_pdf_inner(
 
     draw_mixed_text(
         &mut stream,
-        &data.printed_date_en,
+        &data.printed_date_np,
         25.371,
         sig_line_y - 21.848,
         7.068,

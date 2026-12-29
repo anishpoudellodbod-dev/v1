@@ -422,6 +422,21 @@ pub fn format_kathmandu_date_en(dt: DateTime<Utc>) -> String {
         .to_string()
 }
 
+/// Format UTC timestamp as Nepali BS date in `Asia/Kathmandu` using Devanagari digits (`२०८३/०८/१४`).
+pub fn format_kathmandu_date_bs_np(dt: DateTime<Utc>) -> String {
+    use chrono::Datelike as _;
+    let local_date = dt.with_timezone(&kathmandu_offset()).date_naive();
+    if let Some((by, bm, bd)) = narayani_date::CompactDateTable::shared().lookup_ad_to_bs(
+        local_date.year(),
+        local_date.month(),
+        local_date.day(),
+    ) {
+        format_ymd_slash_nepali(by, bm, bd)
+    } else {
+        to_nepali_digits(&local_date.format("%Y/%m/%d").to_string())
+    }
+}
+
 /// Format UTC timestamp as 12-hour `H:MM:SS AM/PM` in `Asia/Kathmandu` (e.g. `"11:34:44 AM"`).
 pub fn format_kathmandu_time_12h_dt(dt: DateTime<Utc>) -> String {
     dt.with_timezone(&kathmandu_offset())

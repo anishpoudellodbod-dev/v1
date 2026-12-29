@@ -3715,6 +3715,29 @@ async fn test_bills_list_etag_304_fast_path_under_50ms() {
                 sangh_branch: Some("Loadboard sthaniya".to_string()),
             },
         );
+        // C1 (BE-15): Default Role::User reads all tenant branches on bills/list unless
+        // explicitly narrowed via UserPermissionOverride. Seed OWN_BRANCH override for user 99
+        // so this test continues verifying 403 BRANCH_SCOPE_DENIED even with matching ETag.
+        let ov99 = DatabaseResource {
+            id: Some(9901),
+            resource_name: Some(ResourceName::PermissionResource),
+            inner_content: Some(json!({
+                "schemaVersion": "1.0",
+                "scopeType": "USER_OVERRIDE",
+                "tenantId": "loadboard-sthaniya",
+                "userId": "99",
+                "status": "ACTIVE",
+                "branchScope": "OWN_BRANCH",
+                "branchIds": ["1"],
+                "allow": { "BillResource": ["READ"] },
+                "deny": {},
+                "requireAudit": []
+            })),
+            external_content: None,
+            sangh_branch: Some("Loadboard sthaniya".to_string()),
+        };
+        cache.write(ResourceName::PermissionResource, 9901, ov99.clone());
+        cache.sync_permission_row_upsert(9901, ov99);
     }
 
     let admin_tok = auth::create_jwt_with_tenant_context(

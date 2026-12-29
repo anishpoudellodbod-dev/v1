@@ -376,25 +376,36 @@ fn parse_flexible_ad_date(raw: &str) -> Option<chrono::NaiveDate> {
 }
 
 fn item_is_periodic_validity_extending(item: &Value) -> bool {
-    let period_str = item
-        .get("period")
-        .or_else(|| item.get("frequency"))
+    let freq_str = item
+        .get("frequency")
         .or_else(|| item.get("billingPeriodType"))
         .or_else(|| item.get("periodType"))
+        .or_else(|| item.get("period"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_uppercase())
         .unwrap_or_default();
     if matches!(
-        period_str.as_str(),
+        freq_str.as_str(),
         "ONE_TIME" | "ONETIME" | "ONCE" | "SINGLE" | "NON_PERIODIC"
     ) {
         return false;
     }
+    let validity_str = item
+        .get("validity")
+        .or_else(|| item.get("validityType"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if matches!(validity_str.as_str(), "END_OF_FISCAL_YEAR" | "FISCAL_YEAR_END")
+        && !matches!(freq_str.as_str(), "PERIODIC" | "MONTH" | "MONTHLY")
+    {
+        return false;
+    }
     if matches!(
-        period_str.as_str(),
+        freq_str.as_str(),
         "MONTH" | "MONTHLY" | "FISCAL_YEAR" | "FISCALYEAR" | "YEAR" | "YEARLY" | "ANNUAL"
-    ) || period_str.contains("MONTH")
-        || period_str.contains("YEAR")
+    ) || freq_str.contains("MONTH")
+        || freq_str.contains("YEAR")
     {
         return true;
     }
@@ -17508,8 +17519,8 @@ mod tests {
                     "tenantId": "loadboard-sthaniya",
                     "userId": "202",
                     "status": "ACTIVE",
-                    "branchScope": "ALL_BRANCHES",
-                    "branchIds": [],
+                    "branchScope": "OWN_BRANCH",
+                    "branchIds": ["3"],
                     "allow": { "BillResource": ["READ", "CREATE", "UPDATE", "REPAIR_INVOICE", "CORRECT"] },
                     "deny": {},
                     "requireAudit": []

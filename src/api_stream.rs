@@ -50,7 +50,11 @@ pub async fn search(
         &s_data,
         crate::permissions::canonical_resource_name(resource_name),
         crate::permissions::action::READ,
-        crate::permissions::extract_branch_id_from_req(&req),
+        if resource_name == ResourceName::BillResource {
+            None
+        } else {
+            crate::permissions::extract_branch_id_from_req(&req)
+        },
     )
     .await;
 
@@ -179,6 +183,17 @@ pub async fn search(
                     .and_then(|u| u.inner_content.as_ref())
                     .is_none_or(|inner| !crate::actions::user_payload_targets_super_admin(inner))
             });
+        }
+        if resource_name == ResourceName::BillResource {
+            if let Some(bfilter) =
+                crate::permissions::resolve_effective_bill_read_branch_filter(&req, &cache)
+            {
+                matched_ids.retain(|id| {
+                    cache
+                        .read_ref(ResourceName::BillResource, *id)
+                        .is_some_and(|r| bfilter.allows_bill_resource(r))
+                });
+            }
         }
         matched_ids.into_iter().skip(starting_offset).collect()
     };
@@ -653,7 +668,11 @@ async fn read_all_sse_inner(
         &s_data,
         crate::permissions::canonical_resource_name(resource_name),
         crate::permissions::action::READ,
-        crate::permissions::extract_branch_id_from_req(req),
+        if resource_name == ResourceName::BillResource {
+            None
+        } else {
+            crate::permissions::extract_branch_id_from_req(req)
+        },
     )
     .await;
 
@@ -884,10 +903,20 @@ async fn read_all_sse_inner(
             }
 
             let cache = s_data.cache.read().await;
+            let bill_branch_filter = if resource_name == ResourceName::BillResource {
+                crate::permissions::resolve_effective_bill_read_branch_filter(req, &cache)
+            } else {
+                None
+            };
             let mut entries: Vec<(i32, i32, String)> = cache
                 .read_all_scoped_entries(resource_name, &tenant_ctx)
                 .into_iter()
-                .filter(|(_, res)| crate::http_cache::is_non_null_tombstone(res))
+                .filter(|(_, res)| {
+                    crate::http_cache::is_non_null_tombstone(res)
+                        && bill_branch_filter
+                            .as_ref()
+                            .is_none_or(|f| f.allows_bill_resource(res))
+                })
                 .map(|(key, res)| {
                     (
                         key,

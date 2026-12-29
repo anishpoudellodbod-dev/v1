@@ -1520,6 +1520,52 @@ fn compute_member_key_buckets<'a>(
             })
             .collect();
         scoped_displaced_vehicles.sort_by_key(|v| v.id.unwrap_or(0));
+        // Deduplicate displaced vehicles by (VehicleId, canonical/normalized plate) keeping the latest row (BE-24)
+        let mut seen_disp_vids: FxHashSet<String> = FxHashSet::default();
+        let mut seen_disp_plates: FxHashSet<String> = FxHashSet::default();
+        let mut deduped_displaced: Vec<&'a DatabaseResource> =
+            Vec::with_capacity(scoped_displaced_vehicles.len());
+        for v in scoped_displaced_vehicles.into_iter().rev() {
+            let vid = v.inner_content.as_ref().and_then(|i| {
+                narayani_core::extract_string_or_int(i.get("VehicleId").or_else(|| i.get("vehicleId")))
+            });
+            let plate_key = v
+                .inner_content
+                .as_ref()
+                .and_then(|i| {
+                    i.get("VehicleNumber")
+                        .or_else(|| i.get("vehicleNumber"))
+                        .and_then(Value::as_str)
+                })
+                .and_then(|raw| {
+                    let mut sbuf = [0u8; 32];
+                    narayani_plate::canonical_normalized_key_stack(raw, &mut sbuf)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            narayani_core::normalize_vehicle_number_cow(raw)
+                                .filter(|norm| !norm.is_empty())
+                                .map(|norm| norm.into_owned())
+                        })
+                });
+            let vid_dup = vid
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && seen_disp_vids.contains(id));
+            let plate_dup = plate_key
+                .as_deref()
+                .is_some_and(|pk| !pk.is_empty() && seen_disp_plates.contains(pk));
+            if vid_dup || plate_dup {
+                continue;
+            }
+            if let Some(id) = vid.filter(|s| !s.is_empty()) {
+                seen_disp_vids.insert(id);
+            }
+            if let Some(pk) = plate_key.filter(|s| !s.is_empty()) {
+                seen_disp_plates.insert(pk);
+            }
+            deduped_displaced.push(v);
+        }
+        deduped_displaced.reverse();
+        let scoped_displaced_vehicles = deduped_displaced;
         let (disp_ids, disp_vids, disp_plates) =
             collect_displaced_identity_sets(&scoped_displaced_vehicles);
 

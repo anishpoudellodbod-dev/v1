@@ -264,6 +264,20 @@ pub fn validate_branch_resource_payload(inner: &serde_json::Value) -> Result<(),
             "BranchResource 'billingEntityIds' must contain valid non-empty billing entity IDs",
         );
     }
+    for key in ["phone", "Phone", "contactPhone", "contact_phone"] {
+        if let Some(val) = inner.get(key).filter(|v| !v.is_null()) {
+            let phone_opt = crate::normalize::extract_string_or_int(Some(val))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(phone) = phone_opt {
+                if !crate::normalize::is_valid_nepal_mobile_phone(&phone) {
+                    return branch_payload_err(
+                        "BranchResource 'phone' must be a valid 10-digit Nepal mobile number starting with 9",
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -518,6 +532,80 @@ where
         }
     }
 
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VehicleCategoryConflict {
+    pub existing_id: Option<i32>,
+    pub name: String,
+    pub sangh_branch: Option<String>,
+}
+
+impl std::fmt::Display for VehicleCategoryConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "VehicleCategoryResource with name '{}' already exists", self.name)?;
+        if let Some(id) = self.existing_id {
+            write!(f, " (id: {id})")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn extract_vehicle_category_name(inner: &serde_json::Value) -> Option<String> {
+    for key in ["name", "Name", "categoryName", "category_name", "category"] {
+        if let Some(s) = inner
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+pub fn find_vehicle_category_name_conflict<'a, I>(
+    candidate: &DatabaseResource,
+    exclude_id: Option<i32>,
+    existing: I,
+) -> Option<VehicleCategoryConflict>
+where
+    I: IntoIterator<Item = &'a DatabaseResource>,
+{
+    let cand_inner = candidate
+        .inner_content
+        .as_ref()
+        .filter(|v| !v.is_null())?;
+    let cand_name = extract_vehicle_category_name(cand_inner)?;
+    let cand_name_l = cand_name.to_lowercase();
+    let cand_branch = crate::tenant::extract_sangh_branch_from_resource(candidate);
+
+    for other in existing {
+        if exclude_id.is_some() && other.id == exclude_id {
+            continue;
+        }
+        let Some(other_inner) = other.inner_content.as_ref().filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(other_name_l) =
+            extract_vehicle_category_name(other_inner).map(|s| s.to_lowercase())
+        else {
+            continue;
+        };
+        if other_name_l != cand_name_l {
+            continue;
+        }
+        let other_branch = crate::tenant::extract_sangh_branch_from_resource(other);
+        if branches_share_tenant_scope(cand_branch.as_deref(), other_branch.as_deref()) {
+            return Some(VehicleCategoryConflict {
+                existing_id: other.id,
+                name: cand_name,
+                sangh_branch: other_branch.or(cand_branch),
+            });
+        }
+    }
     None
 }
 

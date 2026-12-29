@@ -316,6 +316,24 @@ pub fn export_report_bytes(
     }
 }
 
+/// Extracts trailing digits from a vehicle plate normalized to ASCII `'0'..='9'`.
+pub fn extract_final_digits_en(plate: &str) -> String {
+    let mut rev: Vec<char> = Vec::with_capacity(6);
+    for c in plate.trim().chars().rev() {
+        let d = match c {
+            '0'..='9' => Some(c),
+            '०'..='९' => Some(char::from(b'0' + (c as u32 - '०' as u32) as u8)),
+            _ => None,
+        };
+        match d {
+            Some(ch) => rev.push(ch),
+            None if !rev.is_empty() => break,
+            None => {}
+        }
+    }
+    rev.into_iter().rev().collect()
+}
+
 pub fn export_income(
     fmt: ExportFormat,
     rows: &[AmdaniExportRow],
@@ -331,8 +349,10 @@ pub fn export_income(
         "मिति",
         "रसिद नं.",
         "सवारी नं.",
+        "अन्तिम अंक",
         "प्रकार",
         "धनी / संचालकको नाम",
+        "फोन नं.",
         "सदस्यता शुल्क",
         "अन्य शुल्क",
         "जम्मा रकम",
@@ -349,8 +369,10 @@ pub fn export_income(
             ExportCell::Text(Cow::Borrowed(r.date.as_str())),
             ExportCell::Text(Cow::Borrowed(r.receipt_number.as_str())),
             ExportCell::Text(Cow::Borrowed(r.vehicle_number.as_str())),
+            ExportCell::Text(Cow::Borrowed(r.final_digits.as_str())),
             ExportCell::Text(Cow::Borrowed(r.vehicle_type.as_str())),
             ExportCell::Text(Cow::Borrowed(r.owner_operator_display.as_str())),
+            ExportCell::Text(Cow::Borrowed(r.customer_phone.as_str())),
             ExportCell::Num(r.membership_amount),
             ExportCell::Num(r.other_amount),
             ExportCell::Num(r.receipt_total),
@@ -368,7 +390,9 @@ pub fn export_income(
         ExportCell::Text(Cow::Owned(format!("कुल संख्या: {}", rows.len()))),
         ExportCell::Empty,
         ExportCell::Empty,
+        ExportCell::Empty,
         ExportCell::Text(Cow::Borrowed("जम्मा")),
+        ExportCell::Empty,
         ExportCell::Text(Cow::Owned(format!("सदस्यता: {:.2}", total_mem))),
         ExportCell::Text(Cow::Owned(format!("अन्य: {:.2}", total_other))),
         ExportCell::Text(Cow::Owned(format!("जम्मा रू. {:.2}", total_grand))),
@@ -388,11 +412,12 @@ pub fn export_fee_head_wise(
     if matches!(fmt, ExportFormat::Pdf) {
         return Err(ExportError::PdfNotImplemented);
     }
-    let mut headers: Vec<String> = Vec::with_capacity(7 + data.visible_fee_heads.len());
+    let mut headers: Vec<String> = Vec::with_capacity(8 + data.visible_fee_heads.len());
     headers.push("क्रम संख्या".to_string());
     headers.push("मिति".to_string());
     headers.push("रसिद नं.".to_string());
     headers.push("सवारी नं.".to_string());
+    headers.push("अन्तिम अंक".to_string());
     headers.push("धनीको नाम".to_string());
     for (idx, fh) in data.visible_fee_heads.iter().enumerate() {
         headers.push(format!("{}. {}", idx + 1, fh.name));
@@ -409,22 +434,37 @@ pub fn export_fee_head_wise(
         row.push(ExportCell::Text(Cow::Borrowed(r.billing_date.as_str())));
         row.push(ExportCell::Text(Cow::Borrowed(r.receipt_number.as_str())));
         row.push(ExportCell::Text(Cow::Borrowed(r.vehicle_number.as_str())));
+        let fd = extract_final_digits_en(if !r.current_vehicle_number.is_empty() {
+            &r.current_vehicle_number
+        } else {
+            &r.vehicle_number
+        });
+        row.push(ExportCell::Text(Cow::Owned(fd)));
         row.push(ExportCell::Text(Cow::Borrowed(r.customer_name.as_str())));
         for fh in &data.visible_fee_heads {
             let amt = r.amounts.get(&fh.id).copied().unwrap_or(0.0);
             row.push(ExportCell::Num(amt));
         }
         row.push(ExportCell::Num(r.total_amount));
-        let remarks = if !r.note.trim().is_empty() {
-            r.note.as_str()
+        let b_trim = r.branch_name.trim();
+        let n_trim = r.note.trim();
+        let remarks: Cow<'_, str> = if !b_trim.is_empty() && !n_trim.is_empty() {
+            if n_trim.contains(b_trim) {
+                Cow::Borrowed(n_trim)
+            } else {
+                Cow::Owned(format!("{b_trim} - {n_trim}"))
+            }
+        } else if !b_trim.is_empty() {
+            Cow::Borrowed(b_trim)
         } else {
-            r.branch_name.as_str()
+            Cow::Borrowed(n_trim)
         };
-        row.push(ExportCell::Text(Cow::Borrowed(remarks)));
+        row.push(ExportCell::Text(remarks));
         table_rows.push(row);
     }
 
     let mut footer = Vec::with_capacity(col_count);
+    footer.push(ExportCell::Empty);
     footer.push(ExportCell::Empty);
     footer.push(ExportCell::Empty);
     footer.push(ExportCell::Empty);
@@ -453,6 +493,7 @@ pub fn export_vehicle_category(
         "क्रम संख्या",
         "रसिद नं.",
         "सवारी नं.",
+        "अन्तिम अंक",
         "वर्ग",
         "सवारी प्रकार",
         "रुट",
@@ -465,10 +506,16 @@ pub fn export_vehicle_category(
     ];
     let mut table_rows: Vec<Vec<ExportCell<'_>>> = Vec::with_capacity(rows.len() + 1);
     for (i, r) in rows.iter().enumerate() {
+        let fd = extract_final_digits_en(if !r.current_vehicle_number.is_empty() {
+            &r.current_vehicle_number
+        } else {
+            &r.vehicle_number
+        });
         table_rows.push(vec![
             ExportCell::Int((i + 1) as i64),
             ExportCell::Text(Cow::Borrowed(r.receipt_number.as_str())),
             ExportCell::Text(Cow::Borrowed(r.vehicle_number.as_str())),
+            ExportCell::Text(Cow::Owned(fd)),
             ExportCell::Text(Cow::Borrowed(r.category.as_str())),
             ExportCell::Text(Cow::Borrowed(r.vehicle_type.as_str())),
             ExportCell::Text(Cow::Borrowed(r.route.as_str())),
@@ -481,6 +528,7 @@ pub fn export_vehicle_category(
         ]);
     }
     table_rows.push(vec![
+        ExportCell::Empty,
         ExportCell::Empty,
         ExportCell::Empty,
         ExportCell::Empty,
@@ -508,6 +556,7 @@ pub fn export_mahasang(
     }
     let all_cols: &[(&str, &str)] = &[
         ("vehicleNumber", "सवारी नं."),
+        ("finalDigits", "अन्तिम अंक"),
         ("previousVehicleNumber", "पुरानो सवारी नं."),
         ("vehicleType", "प्रकार"),
         ("ownerName", "धनीको नाम"),
@@ -524,11 +573,18 @@ pub fn export_mahasang(
     ];
 
     let active_cols: Vec<(&str, &str)> = match visible_columns {
-        Some(vis) if !vis.is_empty() => all_cols
-            .iter()
-            .copied()
-            .filter(|(key, _)| vis.iter().any(|v| v.eq_ignore_ascii_case(key)))
-            .collect(),
+        Some(vis) if !vis.is_empty() => {
+            let has_vnum = vis.iter().any(|v| v.eq_ignore_ascii_case("vehicleNumber"));
+            let has_fd = vis.iter().any(|v| v.eq_ignore_ascii_case("finalDigits"));
+            all_cols
+                .iter()
+                .copied()
+                .filter(|(key, _)| {
+                    vis.iter().any(|v| v.eq_ignore_ascii_case(key))
+                        || (*key == "finalDigits" && has_vnum && !has_fd)
+                })
+                .collect()
+        }
         _ => all_cols.to_vec(),
     };
     let active_cols = if active_cols.is_empty() {
@@ -544,6 +600,9 @@ pub fn export_mahasang(
         for (k, _) in &active_cols {
             row.push(match *k {
                 "vehicleNumber" => ExportCell::Text(Cow::Borrowed(r.vehicle_number.as_str())),
+                "finalDigits" => {
+                    ExportCell::Text(Cow::Owned(extract_final_digits_en(&r.vehicle_number)))
+                }
                 "previousVehicleNumber" => {
                     ExportCell::Text(Cow::Borrowed(r.previous_vehicle_number.as_str()))
                 }
@@ -590,6 +649,8 @@ pub fn export_member_transactions(
     let headers = [
         "क्रम संख्या",
         "रसिद नं.",
+        "सवारी नं.",
+        "अन्तिम अंक",
         "भुक्तानी मिति",
         "सुरु मिति",
         "अन्तिम मिति",
@@ -602,9 +663,19 @@ pub fn export_member_transactions(
     ];
     let mut table_rows: Vec<Vec<ExportCell<'_>>> = Vec::with_capacity(data.rows.len() + 1);
     for (i, r) in data.rows.iter().enumerate() {
+        let plate = if !r.current_vehicle_number.is_empty() {
+            r.current_vehicle_number.as_str()
+        } else if !r.vehicle_number.is_empty() {
+            r.vehicle_number.as_str()
+        } else {
+            data.profile.vehicle_number.as_str()
+        };
+        let fd = extract_final_digits_en(plate);
         table_rows.push(vec![
             ExportCell::Int((i + 1) as i64),
             ExportCell::Text(Cow::Borrowed(r.receipt_number.as_str())),
+            ExportCell::Text(Cow::Borrowed(plate)),
+            ExportCell::Text(Cow::Owned(fd)),
             ExportCell::Text(Cow::Borrowed(r.payment_date.as_str())),
             ExportCell::Text(Cow::Borrowed(r.period_start.as_str())),
             ExportCell::Text(Cow::Borrowed(r.period_end.as_str())),
@@ -617,6 +688,8 @@ pub fn export_member_transactions(
         ]);
     }
     table_rows.push(vec![
+        ExportCell::Empty,
+        ExportCell::Empty,
         ExportCell::Empty,
         ExportCell::Empty,
         ExportCell::Empty,
@@ -681,6 +754,7 @@ mod tests {
                     note: "छुट टिप्पणी".into(),
                     branch_id: "1".into(),
                     branch_name: "Main Branch".into(),
+                    status: "PAID".into(),
                     total_amount: 1200.0,
                     amounts: row1_amounts,
                 },
@@ -700,6 +774,7 @@ mod tests {
                     note: "   ".into(),
                     branch_id: "3".into(),
                     branch_name: "चितवन".into(),
+                    status: "PAID".into(),
                     total_amount: 500.0,
                     amounts: row2_amounts,
                 },
@@ -727,7 +802,7 @@ mod tests {
         assert!(lines[0].contains("1. सदस्यता नविकरण"));
         assert!(lines[0].contains("2. बीमा शुल्क"));
         assert!(lines[0].ends_with("जम्मा रकम,कैफियत"));
-        assert!(lines[1].ends_with("1200.00,छुट टिप्पणी"));
+        assert!(lines[1].ends_with("1200.00,Main Branch - छुट टिप्पणी"));
         assert!(lines[2].ends_with("500.00,चितवन"));
         assert!(lines[3].ends_with("1700.00,"));
 
@@ -743,10 +818,12 @@ mod tests {
             receipt_number: "CIT.201".into(),
             vehicle_number: "NA-1-KA-1111".into(),
             current_vehicle_number: "NA-1-KA-1111".into(),
+            final_digits: "1111".into(),
             vehicle_type: "Truck".into(),
             billing_category: "ट्रक".into(),
             tqms_vehicle_type: "Truck".into(),
             owner_operator_display: "=cmd|evil".into(),
+            customer_phone: "9841000000".into(),
             membership_amount: 1234.5,
             other_amount: -10.25,
             receipt_total: 1224.25,
@@ -758,8 +835,8 @@ mod tests {
         }];
         let csv_inc = export_income(ExportFormat::Csv, &income_rows, 1234.5, -10.25, 1224.25).unwrap();
         let csv_text = String::from_utf8(csv_inc.bytes).unwrap();
-        assert!(csv_text.contains("1,2026-11-10,CIT.201,NA-1-KA-1111,Truck,'=cmd|evil,1234.50,'-10.25,1224.25,CASH,चितवन,Staff,2082/83,"));
-        assert!(csv_text.contains("कुल संख्या: 1,,,जम्मा,सदस्यता: 1234.50,अन्य: -10.25,जम्मा रू. 1224.25"));
+        assert!(csv_text.contains("1,2026-11-10,CIT.201,NA-1-KA-1111,1111,Truck,'=cmd|evil,9841000000,1234.50,'-10.25,1224.25,CASH,चितवन,Staff,2082/83,"));
+        assert!(csv_text.contains("कुल संख्या: 1,,,,जम्मा,,सदस्यता: 1234.50,अन्य: -10.25,जम्मा रू. 1224.25"));
 
         let xlsx_inc = export_income(ExportFormat::Xlsx, &income_rows, 1234.5, -10.25, 1224.25).unwrap();
         assert!(xlsx_inc.bytes.starts_with(b"PK"));

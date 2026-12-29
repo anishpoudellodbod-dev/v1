@@ -1594,6 +1594,12 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
         return Vec::new();
     }
 
+    // BE-03: Cold-load BillResource and VehicleHistoryResource before evaluating sync protection.
+    crate::views::ensure_cache_buckets_loaded(
+        s_data,
+        &[ResourceName::BillResource, ResourceName::VehicleHistoryResource],
+    )
+    .await;
     let mut vehicle_number_updates: Vec<(DatabaseResource, Value, Value, bool, bool)> = Vec::new();
     let uncached_items: Vec<Value> = {
         crate::views::ensure_reports_fresh_if_needed(&s_data).await;
@@ -1835,10 +1841,10 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
                                 });
                                 if !already_exists {
                                     let mut clone_item = raw_snapshot_for_branches.clone();
-                                    if let Some(obj) = clone_item.as_object_mut() {
-                                        obj.insert("SanghBranch".to_string(), Value::String(br.clone()));
-                                        obj.insert("sanghBranch".to_string(), Value::String(br));
-                                    }
+                                    narayani_core::set_single_sangh_branch_on_vehicle_value(
+                                        &mut clone_item,
+                                        &br,
+                                    );
                                     missing_branch_copies.push(clone_item);
                                 }
                             }
@@ -1929,11 +1935,37 @@ pub async fn ensure_tqms_vehicles_in_cache_and_db(
         let norm_num = extract_vehicle_norm_num(&clean_item);
         let canonical_key = extract_canonical_norm_num(&clean_item);
 
+        let cand_branch_slug = narayani_core::extract_direct_sangh_branch_from_value(&clean_item)
+            .or_else(|| narayani_core::extract_sangh_branch_from_value(&clean_item))
+            .map(|b| narayani_core::normalize_tenant_slug(&b))
+            .filter(|s| !s.is_empty());
+
         if let Some(mut existing_db_res) = find_matching_vehicle_resource(
             known_db_vehicles.iter().filter(|r| {
-                r.inner_content
+                if r.inner_content
                     .as_ref()
-                    .is_none_or(|inner| !crate::vehicle_reconciliation::is_merged_vehicle(inner))
+                    .is_some_and(crate::vehicle_reconciliation::is_merged_vehicle)
+                {
+                    return false;
+                }
+                if let Some(ref want_slug) = cand_branch_slug {
+                    let row_branch = r
+                        .sangh_branch
+                        .as_deref()
+                        .or_else(|| {
+                            r.inner_content
+                                .as_ref()
+                                .and_then(|ic| ic.get("sanghBranch").or_else(|| ic.get("SanghBranch")))
+                                .and_then(Value::as_str)
+                        });
+                    if let Some(rb) = row_branch {
+                        return narayani_core::split_sangh_branches(rb)
+                            .iter()
+                            .any(|eb| narayani_core::normalize_tenant_slug(eb) == *want_slug);
+                    }
+                    return false;
+                }
+                true
             }),
             vid.as_deref(),
             &norm_num,
@@ -4774,7 +4806,7 @@ pub async fn read_all_vehicle_types(
         return crate::http_cache::bytes_response_with_cache_control_req(
             &req,
             &etag,
-            "private, max-age=300",
+            "private, no-cache",
             Bytes::new(),
             None,
         );
@@ -4786,7 +4818,7 @@ pub async fn read_all_vehicle_types(
             return crate::http_cache::bytes_response_with_cache_control_req(
                 &req,
                 &hit.etag,
-                "private, max-age=300",
+                "private, no-cache",
                 bytes,
                 gz.as_ref(),
             );
@@ -4852,7 +4884,7 @@ pub async fn read_all_vehicle_types(
     crate::http_cache::bytes_response_with_cache_control_req(
         &req,
         &entry.etag,
-        "private, max-age=300",
+        "private, no-cache",
         entry.bytes.unwrap_or_default(),
         gz.as_ref(),
     )
@@ -4889,6 +4921,18 @@ fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route
     };
     let val = Value::Object(obj.clone());
 
+    // BE-26: Extract nested Issued.{Bs,Ad} and Expires/Expiry.{Bs,Ad} alongside flat keys.
+    let nested_doc_date = |parents: &[&str], keys: &[&str]| -> Option<String> {
+        for p in parents {
+            if let Some(sub) = obj.get(*p).filter(|v| v.is_object()) {
+                if let Some(s) = non_empty_val_str(sub, keys) {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    };
+
     if let Some(v) = non_empty_val_str(
         &val,
         &[
@@ -4909,7 +4953,13 @@ fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route
             "ValidFromBs",
             "validFromBs",
         ],
-    ) {
+    )
+    .or_else(|| {
+        nested_doc_date(
+            &["Issued", "issued", "Issue", "issue", "Start", "start", "ValidFrom", "validFrom"],
+            &["Bs", "bs", "BS"],
+        )
+    }) {
         map.insert("StartBs".to_string(), Value::String(v));
     }
     if let Some(v) = non_empty_val_str(
@@ -4931,7 +4981,13 @@ fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route
             "ValidFrom",
             "validFrom",
         ],
-    ) {
+    )
+    .or_else(|| {
+        nested_doc_date(
+            &["Issued", "issued", "Issue", "issue", "Start", "start", "ValidFrom", "validFrom"],
+            &["Ad", "ad", "AD"],
+        )
+    }) {
         map.insert("StartAd".to_string(), Value::String(v));
     }
     if let Some(v) = non_empty_val_str(
@@ -4952,7 +5008,13 @@ fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route
             "DateToBs",
             "dateToBs",
         ],
-    ) {
+    )
+    .or_else(|| {
+        nested_doc_date(
+            &["Expires", "expires", "Expiry", "expiry", "ValidUntil", "validUntil", "End", "end"],
+            &["Bs", "bs", "BS"],
+        )
+    }) {
         map.insert("ExpiryBs".to_string(), Value::String(v));
     }
     if let Some(v) = non_empty_val_str(
@@ -4982,7 +5044,13 @@ fn normalize_doc_entry(raw: Option<&Value>, include_company: bool, include_route
             "DocumentExpiryDate",
             "documentExpiryDate",
         ],
-    ) {
+    )
+    .or_else(|| {
+        nested_doc_date(
+            &["Expires", "expires", "Expiry", "expiry", "ValidUntil", "validUntil", "End", "end"],
+            &["Ad", "ad", "AD"],
+        )
+    }) {
         map.insert("ExpiryAd".to_string(), Value::String(v));
     }
     // Cross-fill AD <-> BS pairs whenever either date is present.
@@ -9984,7 +10052,7 @@ mod tests {
         assert_eq!(vt_resp.status(), StatusCode::OK);
         assert_eq!(
             vt_resp.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
-            "private, max-age=300"
+            "private, no-cache"
         );
         let vt_etag = vt_resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
         let vt_304 = test::call_service(

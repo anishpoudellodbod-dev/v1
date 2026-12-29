@@ -1448,7 +1448,11 @@ fn default_branch_billing_policy(
     let mut allow = BTreeMap::new();
     allow.insert(
         "BillResource".to_string(),
-        svec(&[action::CREATE, action::PRINT, action::REPRINT]),
+        svec(&[action::CREATE, action::READ, action::PRINT, action::REPRINT]),
+    );
+    allow.insert(
+        "ReportResource".to_string(),
+        svec(&[action::READ, action::EXPORT]),
     );
     allow.insert("VehicleResource".to_string(), svec(&[action::READ]));
     allow.insert("VehicleCategoryResource".to_string(), svec(&[action::READ]));
@@ -1463,7 +1467,6 @@ fn default_branch_billing_policy(
     deny.insert(
         "BillResource".to_string(),
         svec(&[
-            action::READ,
             action::UPDATE,
             action::CORRECT,
             action::REPAIR_INVOICE,
@@ -1786,6 +1789,65 @@ pub fn resolve_effective_policy(
     let mut seen_b = HashSet::new();
     resolved_branch_ids.retain(|b| seen_b.insert(b.clone()));
 
+    // C1 (BE-15): Non-admin explicit ALL_BRANCHES overrides grant view-only access across branches.
+    // Strip BillResource mutating actions and SettingResource:MANAGE_SMS.
+    if !is_super_admin_role(&clean_role)
+        && !clean_role.eq_ignore_ascii_case("Admin")
+        && !clean_role.eq_ignore_ascii_case("Viewer")
+        && override_scope == Some(BranchScope::AllBranches)
+    {
+        const STRIP_BILL_ACTIONS: &[&str] = &[
+            action::UPDATE,
+            action::CORRECT,
+            action::REPAIR_INVOICE,
+            action::VOID,
+            action::CANCEL,
+            action::DELETE,
+        ];
+        if let Some(existing_allow) = eff_allow.get("BillResource").cloned() {
+            let expanded = if existing_allow.iter().any(|a| a.trim() == action::WILDCARD) {
+                expand_catalog_actions_for_resource("BillResource")
+            } else {
+                existing_allow
+            };
+            let kept: Vec<String> = expanded
+                .into_iter()
+                .filter(|a| !STRIP_BILL_ACTIONS.iter().any(|sa| action_token_eq(sa, a)))
+                .collect();
+            if kept.is_empty() {
+                eff_allow.remove("BillResource");
+            } else {
+                eff_allow.insert("BillResource".to_string(), kept);
+            }
+        }
+        let bill_deny = eff_deny.entry("BillResource".to_string()).or_default();
+        for sa in STRIP_BILL_ACTIONS {
+            push_unique_action(bill_deny, sa);
+        }
+
+        if let Some(existing_setting_allow) = eff_allow.get("SettingResource").cloned() {
+            let expanded = if existing_setting_allow
+                .iter()
+                .any(|a| a.trim() == action::WILDCARD)
+            {
+                expand_catalog_actions_for_resource("SettingResource")
+            } else {
+                existing_setting_allow
+            };
+            let kept: Vec<String> = expanded
+                .into_iter()
+                .filter(|a| !action_token_eq(action::MANAGE_SMS, a))
+                .collect();
+            if kept.is_empty() {
+                eff_allow.remove("SettingResource");
+            } else {
+                eff_allow.insert("SettingResource".to_string(), kept);
+            }
+        }
+        let setting_deny = eff_deny.entry("SettingResource".to_string()).or_default();
+        push_unique_action(setting_deny, action::MANAGE_SMS);
+    }
+
     EffectivePermissionPolicy {
         schema_version: PERMISSION_SCHEMA_VERSION.to_string(),
         scope_type: EFFECTIVE_SCOPE_TYPE.to_string(),
@@ -2076,12 +2138,36 @@ mod tests {
             .code,
             PolicyDenialCode::BranchNotAllowed
         );
+        assert!(evaluate_effective_policy_denial(
+            &eff_default,
+            "loadboard-sthaniya",
+            "BillResource",
+            "READ",
+            Some(3),
+        )
+        .is_none());
+        assert!(evaluate_effective_policy_denial(
+            &eff_default,
+            "loadboard-sthaniya",
+            "ReportResource",
+            "READ",
+            Some(3),
+        )
+        .is_none());
+        assert!(evaluate_effective_policy_denial(
+            &eff_default,
+            "loadboard-sthaniya",
+            "ReportResource",
+            "EXPORT",
+            Some(3),
+        )
+        .is_none());
         assert_eq!(
             evaluate_effective_policy_denial(
                 &eff_default,
                 "loadboard-sthaniya",
                 "BillResource",
-                "READ",
+                "UPDATE",
                 Some(3),
             )
             .unwrap()
@@ -2225,6 +2311,42 @@ mod tests {
             Some(99),
         )
         .is_none());
+        assert_eq!(
+            evaluate_effective_policy_denial(
+                &eff_all,
+                "loadboard-sthaniya",
+                "BillResource",
+                "REPAIR_INVOICE",
+                Some(99),
+            )
+            .unwrap()
+            .code,
+            PolicyDenialCode::ExplicitlyDenied
+        );
+        assert_eq!(
+            evaluate_effective_policy_denial(
+                &eff_all,
+                "loadboard-sthaniya",
+                "BillResource",
+                "UPDATE",
+                Some(99),
+            )
+            .unwrap()
+            .code,
+            PolicyDenialCode::ExplicitlyDenied
+        );
+        assert_eq!(
+            evaluate_effective_policy_denial(
+                &eff_all,
+                "loadboard-sthaniya",
+                "SettingResource",
+                "MANAGE_SMS",
+                None,
+            )
+            .unwrap()
+            .code,
+            PolicyDenialCode::ExplicitlyDenied
+        );
 
         // 5. SPECIFIC_BRANCHES with empty branchIds fails validation
         let mut bad_ov = ov.clone();

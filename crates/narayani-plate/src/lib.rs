@@ -898,6 +898,65 @@ pub fn parse_vehicle_number(raw: &str) -> Option<VehicleNumber> {
     parse_vehicle_number_fast(raw)
 }
 
+/// Validates traditional Nepal zonal/provincial plates AND embossed/modern TQMS provincial
+/// formats such as `State-1-H1-HH-3434`, `State-4-E-AA-5699`, `State-2-H1-OO-4545`,
+/// and `Bagmati-01-HN-9866`, while rejecting blank, junk, numeric-only, and placeholder values.
+pub fn is_valid_vehicle_plate(raw: &str) -> bool {
+    if parse_vehicle_number_fast(raw).is_some() {
+        return true;
+    }
+    let Some((tokens, len)) = tokenize_plate_stack(raw) else {
+        return false;
+    };
+    if len < 3 {
+        return false;
+    }
+    if parse_reg_number_opt(tokens[len - 1]).is_none() {
+        return false;
+    }
+    let series = tokens[len - 2];
+    if series.is_empty()
+        || series.len() > 3
+        || !series.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let prefix = &tokens[..len - 2];
+    if prefix.is_empty() || prefix.len() > 4 {
+        return false;
+    }
+    for split in 1..=prefix.len() {
+        let state_part = &prefix[..split];
+        let lot_part = &prefix[split..];
+        if lot_part.len() > 2 {
+            continue;
+        }
+        let lot_valid = lot_part.iter().all(|lot| {
+            if lot.is_empty() || lot.len() > 3 || !lot.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return false;
+            }
+            if lot.bytes().all(|b| b.is_ascii_digit()) {
+                parse_u16_1_to_999(lot).is_some()
+            } else {
+                true
+            }
+        });
+        if !lot_valid {
+            continue;
+        }
+        if VehicleState::parse_provincial_tokens_opt(state_part).is_some() {
+            return true;
+        }
+        if !lot_part.is_empty()
+            && state_part.len() == 1
+            && VehicleState::parse_zonal_opt(state_part[0]).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns the canonical plate representation (e.g. `"Province-4-15-23-KHA-5555"` or `"BA-23-KHA-5555"`).
 pub fn canonical_vehicle_number(raw: &str) -> Option<String> {
     parse_vehicle_number_fast(raw).map(|vn| vn.to_string())
@@ -1460,5 +1519,21 @@ mod tests {
         println!(
             "[PERF][narayani-plate] parse_and_canonical iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
         );
+    }
+
+    #[test]
+    fn test_be26_is_valid_vehicle_plate_accepts_embossed_and_rejects_junk() {
+        for valid in [
+            "State-1-H1-HH-3434",
+            "State-4-E-AA-5699",
+            "State-2-H1-OO-4545",
+            "RA-9-GA-9990",
+            "NA-6-KHA-5702",
+        ] {
+            assert!(is_valid_vehicle_plate(valid), "expected valid plate: {valid}");
+        }
+        for invalid in ["", "   ", "N/A", "12345", "UNKNOWN"] {
+            assert!(!is_valid_vehicle_plate(invalid), "expected invalid plate: {invalid}");
+        }
     }
 }

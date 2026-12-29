@@ -309,6 +309,8 @@ pub struct ProjectedReceipt {
     pub extra_vehicle_ids: Vec<String>,
     pub extra_plates_norm: Vec<String>,
     #[serde(default)]
+    pub secondary_owners: Vec<String>,
+    #[serde(default)]
     pub last_correction: Option<Value>,
     pub receipt_number: String,
     pub billing_type: String,
@@ -734,6 +736,33 @@ impl ProjectedReceipt {
                     .unwrap_or_default()
             });
 
+        let mut secondary_owners: Vec<String> = Vec::new();
+        let owner_arrays = [
+            vehicle_obj
+                .and_then(|v| v.get("Owners").or_else(|| v.get("owners")))
+                .and_then(Value::as_array),
+            inner.get("owners").and_then(Value::as_array),
+        ];
+        for arr in owner_arrays.into_iter().flatten() {
+            for o in arr {
+                let oname = s_opt(
+                    o.get("Name")
+                        .or_else(|| o.get("name"))
+                        .or_else(|| o.get("fullName")),
+                );
+                if oname.is_empty()
+                    || oname.eq_ignore_ascii_case(&customer_name)
+                    || oname.eq_ignore_ascii_case(&operator_name)
+                    || secondary_owners
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&oname))
+                {
+                    continue;
+                }
+                secondary_owners.push(oname);
+            }
+        }
+
         let customer_phone = inner
             .get("customer")
             .map(|c| s_opt(c.get("phone")))
@@ -772,6 +801,19 @@ impl ProjectedReceipt {
             .map(|ext| s_opt(ext.get("createdTime").or_else(|| ext.get("createdAt"))))
             .unwrap_or_default();
 
+        let parse_payment_date_kathmandu = |raw: &str| -> Option<NaiveDate> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+                if let Some(ktm) = chrono::FixedOffset::east_opt(5 * 3600 + 45 * 60) {
+                    return Some(dt.with_timezone(&ktm).date_naive());
+                }
+            }
+            parse_naive_date_converting_bs_to_ad(trimmed)
+        };
+
         let pdate_src = if !paid_at.is_empty() {
             paid_at.as_str()
         } else if !payment_date_raw.is_empty() {
@@ -779,7 +821,11 @@ impl ProjectedReceipt {
         } else {
             billing_date_raw.as_str()
         };
-        let payment_date = parse_naive_date_converting_bs_to_ad(pdate_src);
+        let payment_date = if !paid_at.is_empty() {
+            parse_payment_date_kathmandu(pdate_src)
+        } else {
+            parse_naive_date_converting_bs_to_ad(pdate_src)
+        };
         let payment_date_str = payment_date
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| date_part(pdate_src));
@@ -789,7 +835,11 @@ impl ProjectedReceipt {
         } else {
             pdate_src
         };
-        let billing_date = parse_naive_date_converting_bs_to_ad(bdate_src).or(payment_date);
+        let billing_date = if billing_date_raw.is_empty() {
+            payment_date
+        } else {
+            parse_naive_date_converting_bs_to_ad(&billing_date_raw).or(payment_date)
+        };
         let billing_date_str = billing_date
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| date_part(bdate_src));
@@ -806,16 +856,14 @@ impl ProjectedReceipt {
             billing_date_str.clone()
         };
 
-        let pend_src = if !period_end_raw.is_empty() {
-            period_end_raw.as_str()
+        let (period_end, period_end_str) = if !period_end_raw.is_empty() {
+            let parsed = parse_naive_date_converting_bs_to_ad(&period_end_raw);
+            let s = parsed
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| date_part(&period_end_raw));
+            (parsed, s)
         } else {
-            pstart_src
-        };
-        let period_end = parse_naive_date_converting_bs_to_ad(pend_src).or(period_start);
-        let period_end_str = if !period_end_raw.is_empty() {
-            date_part(&period_end_raw)
-        } else {
-            period_start_str.clone()
+            (None, String::new())
         };
 
         let compute_bs_ym = |raw: &str, parsed: Option<NaiveDate>| -> Option<(i32, u32)> {
@@ -1059,6 +1107,7 @@ impl ProjectedReceipt {
             canonical_plate,
             extra_vehicle_ids,
             extra_plates_norm,
+            secondary_owners,
             vehicle_type,
             vehicle_type_norm,
             customer_name,
@@ -1403,12 +1452,23 @@ impl ReportIndex {
     }
 
     pub fn upsert_bill(&mut self, res: &DatabaseResource, fy_config: &mut FiscalYearConfig) {
-        let Some(projected) = ProjectedReceipt::from_bill(res, fy_config) else {
+        let Some(mut projected) = ProjectedReceipt::from_bill(res, fy_config) else {
             if let Some(id) = res.id {
                 self.remove_bill(id);
             }
             return;
         };
+        if projected.branch_name.is_empty() && !projected.branch_id.is_empty() {
+            if let Some(bdef) = self.branches_by_id.get(projected.branch_id.as_str()) {
+                if !bdef.name.is_empty() {
+                    projected.branch_name = bdef.name.clone();
+                    projected.branch_name_lower = bdef.name_lower.clone();
+                }
+                if projected.branch_code.is_empty() && !bdef.code.is_empty() {
+                    projected.branch_code = bdef.code.clone();
+                }
+            }
+        }
         let id = projected.receipt_id;
         self.remove_bill(id);
 
@@ -2362,6 +2422,51 @@ impl ReportIndex {
                                 .insert(k.into_boxed_str(), cname.clone());
                         }
                     }
+                }
+            }
+        }
+
+        // Backfill empty branch_name / branch_code on already-indexed receipts from branches_by_id (BE-21)
+        let to_backfill: Vec<(i32, String, String, String)> = self
+            .receipts
+            .iter()
+            .filter_map(|(&rid, arc)| {
+                if !arc.branch_name.is_empty() || arc.branch_id.is_empty() {
+                    return None;
+                }
+                let bdef = self.branches_by_id.get(arc.branch_id.as_str())?;
+                if bdef.name.is_empty() {
+                    return None;
+                }
+                let code = if arc.branch_code.is_empty() {
+                    bdef.code.clone()
+                } else {
+                    arc.branch_code.clone()
+                };
+                Some((rid, bdef.name.clone(), bdef.name_lower.clone(), code))
+            })
+            .collect();
+        for (rid, bname, bname_lower, bcode) in to_backfill {
+            if let Some(old_arc) = self.receipts.get(&rid).cloned() {
+                let mut updated = (*old_arc).clone();
+                updated.branch_name = bname;
+                updated.branch_name_lower = bname_lower.clone();
+                updated.branch_code = bcode;
+                let new_arc = Arc::new(updated);
+                self.receipts.insert(rid, Arc::clone(&new_arc));
+                push_set_idx(&mut self.by_branch_lower, &bname_lower, rid);
+                if let Some(&slot) = self.slot_by_receipt_id.get(&rid) {
+                    let slot_idx = slot as usize;
+                    if slot_idx < self.slot_arcs.len() {
+                        self.slot_arcs[slot_idx] = Some(Arc::clone(&new_arc));
+                    }
+                    if slot_idx < self.compact_slots.len() {
+                        self.compact_slots[slot_idx].branch_name =
+                            self.interner.intern(&new_arc.branch_name);
+                        self.compact_slots[slot_idx].branch_name_lower =
+                            self.interner.intern(&new_arc.branch_name_lower);
+                    }
+                    push_slot_set_idx(&mut self.slots_by_branch_lower, &bname_lower, slot);
                 }
             }
         }

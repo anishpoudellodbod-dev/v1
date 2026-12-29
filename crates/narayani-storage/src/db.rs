@@ -1403,6 +1403,9 @@ impl Database {
             }
             ResourceName::UserResource => narayani_core::extract_user_email(inner).is_some(),
             ResourceName::SettingResource => narayani_core::extract_setting_sangh_code(inner).is_some(),
+            ResourceName::VehicleCategoryResource => {
+                narayani_core::extract_vehicle_category_name(inner).is_some()
+            }
             _ => false,
         }
     }
@@ -1467,6 +1470,18 @@ impl Database {
                     return Err(DbError::Conflict(conflict.to_string()));
                 }
             }
+            ResourceName::VehicleCategoryResource => {
+                if let Some(conflict) = narayani_core::find_vehicle_category_name_conflict(
+                    candidate,
+                    exclude_id,
+                    existing.iter(),
+                ) {
+                    return Err(DbError::Conflict(format!(
+                        "VehicleCategory '{}' already exists (existing id: {:?})",
+                        conflict.name, conflict.existing_id
+                    )));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1514,6 +1529,14 @@ impl Database {
                          WHERE inner_content IS NOT NULL \
                            AND lower(btrim(COALESCE(inner_content->>'sanghCode', inner_content->>'sangh_code', inner_content->>'SANGH_CODE', ''))) = lower(btrim($1));";
                 conn.client().query(q, &[&code]).await
+            }
+            ResourceName::VehicleCategoryResource => {
+                let name = narayani_core::extract_vehicle_category_name(inner).unwrap_or_default();
+                let q = "SELECT id, inner_content, external_content, sangh_branch \
+                         FROM vehiclecategoryresource \
+                         WHERE inner_content IS NOT NULL \
+                           AND lower(btrim(COALESCE(inner_content->>'name', inner_content->>'Name', inner_content->>'categoryName', inner_content->>'category_name', inner_content->>'category', ''))) = lower(btrim($1));";
+                conn.client().query(q, &[&name]).await
             }
             _ => {
                 conn.finish(Ok(())).await?;
@@ -1808,6 +1831,28 @@ impl Database {
                            AND lower(btrim(COALESCE(inner_content->>'sanghCode', inner_content->>'sangh_code', inner_content->>'SANGH_CODE', ''))) = ANY($1::text[]);";
                 conn.client().query(q, &[&codes]).await
             }
+            ResourceName::VehicleCategoryResource => {
+                let mut names: Vec<String> = Vec::with_capacity(batch.len());
+                for item in batch {
+                    if let Some(inner) = item.resource.inner_content.as_ref().filter(|v| !v.is_null()) {
+                        if let Some(name) = narayani_core::extract_vehicle_category_name(inner) {
+                            let low = name.trim().to_lowercase();
+                            if !low.is_empty() && !names.contains(&low) {
+                                names.push(low);
+                            }
+                        }
+                    }
+                }
+                if names.is_empty() {
+                    conn.finish(Ok(())).await?;
+                    return Ok(Vec::new());
+                }
+                let q = "SELECT id, inner_content, external_content, sangh_branch \
+                         FROM vehiclecategoryresource \
+                         WHERE inner_content IS NOT NULL \
+                           AND lower(btrim(COALESCE(inner_content->>'name', inner_content->>'Name', inner_content->>'categoryName', inner_content->>'category_name', inner_content->>'category', ''))) = ANY($1::text[]);";
+                conn.client().query(q, &[&names]).await
+            }
             _ => {
                 conn.finish(Ok(())).await?;
                 return Ok(Vec::new());
@@ -2063,7 +2108,10 @@ impl Database {
 
         if matches!(
             resource_name,
-            ResourceName::BranchResource | ResourceName::UserResource | ResourceName::SettingResource
+            ResourceName::BranchResource
+                | ResourceName::UserResource
+                | ResourceName::SettingResource
+                | ResourceName::VehicleCategoryResource
         ) {
             let mut seen = self.read_all_resource(resource_name).await?;
             for res in resources {

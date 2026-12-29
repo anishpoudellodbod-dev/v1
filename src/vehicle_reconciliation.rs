@@ -394,6 +394,17 @@ pub fn extract_operational_metadata(inner: &Value) -> Value {
             mgmt_tags.push(mt.clone());
         }
     }
+    // BE-24: Enforce single management tag on legacy/PUT payloads.
+    if mgmt_tags.len() > 1 {
+        mgmt_tags.truncate(1);
+    }
+    if mgmt_tag.is_none() {
+        mgmt_tag = mgmt_tags.first().cloned();
+    } else if let Some(ref mt) = mgmt_tag {
+        if mgmt_tags.first() != Some(mt) {
+            mgmt_tags = vec![mt.clone()];
+        }
+    }
 
     let mut custom_tags = collect_string_array(op_obj.and_then(|m| m.get("customTags")));
     if custom_tags.is_empty() {
@@ -602,6 +613,22 @@ pub fn sync_operational_metadata_mirrors(inner: &mut Value, op: &Value) {
         ] {
             map.remove(stale_k);
         }
+        if map
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"))
+        {
+            map.insert("status".to_string(), Value::String("ACTIVE".to_string()));
+        }
+        if let Some(Value::Object(reg_map)) = map.get_mut("Registration") {
+            if reg_map
+                .get("Status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"))
+            {
+                reg_map.insert("Status".to_string(), Value::String("ACTIVE".to_string()));
+            }
+        }
         if let Some(Value::Array(top_tags)) = map.get_mut("tags") {
             top_tags.retain(|v| {
                 !v.as_str().is_some_and(|s| {
@@ -661,6 +688,58 @@ pub fn apply_tqms_snapshot_only(existing_inner: &Value, tqms_clean: &Value) -> V
             .or_else(|| extract_tqms_vehicle_id(existing_inner))
         {
             map.insert("tqmsVehicleId".to_string(), Value::String(vid));
+        }
+    }
+
+    // BE-05: Append newly added SanghBranch values onto protected rows without overwriting
+    // confirmed owner/plate fields.
+    if let Some(new_sb_raw) = narayani_core::extract_sangh_branch_from_value(tqms_clean) {
+        let new_branches = narayani_core::split_sangh_branches(&new_sb_raw);
+        if !new_branches.is_empty() {
+            let existing_sb_raw = map
+                .get("sanghBranch")
+                .or_else(|| map.get("SanghBranch"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| narayani_core::extract_sangh_branch_from_value(existing_inner))
+                .unwrap_or_default();
+            let mut merged: Vec<String> = narayani_core::split_sangh_branches(&existing_sb_raw);
+            let mut added = false;
+            for nb in new_branches {
+                let nb_slug = narayani_core::normalize_tenant_slug(&nb);
+                if !merged
+                    .iter()
+                    .any(|eb| narayani_core::normalize_tenant_slug(eb) == nb_slug)
+                {
+                    merged.push(nb);
+                    added = true;
+                }
+            }
+            if added {
+                let joined = merged.join(", ");
+                map.insert("sanghBranch".to_string(), Value::String(joined.clone()));
+                let owners_key = if map.contains_key("Owners") {
+                    Some("Owners")
+                } else if map.contains_key("owners") {
+                    Some("owners")
+                } else {
+                    None
+                };
+                if let Some(ok) = owners_key {
+                    if let Some(owners) = map.get_mut(ok).and_then(Value::as_array_mut) {
+                        for o in owners {
+                            if let Some(om) = o.as_object_mut() {
+                                if om.contains_key("SanghBranch") {
+                                    om.insert("SanghBranch".to_string(), Value::String(joined.clone()));
+                                }
+                                if om.contains_key("sanghBranch") {
+                                    om.insert("sanghBranch".to_string(), Value::String(joined.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if map
@@ -815,12 +894,75 @@ fn classify_owner_role_group(owner_obj: &Value, index: usize, total: usize) -> S
         };
     }
 
-    // Positional fallback matching lodbod.rs:763-812 & frontend resolveTqmsVehicleOwners:
-    // single owner -> DHANI; multi-owner -> [0]=DHANI/Main/Sanchalak, [1+]=PAPER/SawariDhani.
-    if total >= 2 && index >= 1 {
-        "PAPER".to_string()
+    // BE-04: Positional fallback aligned with frontend resolveTqmsVehicleOwners:
+    // single owner -> DHANI; multi-owner without explicit role flag -> [0]=SANCHALAK, [1]=DHANI, [2+]=PAPER.
+    if total >= 2 {
+        match index {
+            0 => "SANCHALAK".to_string(),
+            1 => "DHANI".to_string(),
+            _ => "PAPER".to_string(),
+        }
     } else {
         "DHANI".to_string()
+    }
+}
+
+fn sync_top_level_owner_fields(map: &mut Map<String, Value>, owners_val: &Value) {
+    let Some(arr) = owners_val.as_array() else {
+        return;
+    };
+    let extracted = extract_canonical_owners(&json!({ "Owners": arr }));
+    let (dhani_name, dhani_phone, dhani_addr) = summarize_owners_by_role(&extracted, "DHANI");
+    let (sanch_name, sanch_phone, sanch_addr) = summarize_owners_by_role(&extracted, "SANCHALAK");
+    let primary_name = if !dhani_name.is_empty() {
+        dhani_name
+    } else {
+        sanch_name.clone()
+    };
+    let primary_phone = if !dhani_phone.is_empty() {
+        dhani_phone
+    } else {
+        sanch_phone
+    };
+    let primary_addr = if !dhani_addr.is_empty() {
+        dhani_addr
+    } else {
+        sanch_addr
+    };
+    let primary_email = extracted
+        .iter()
+        .find(|o| o.tuple.role_group == "DHANI")
+        .or_else(|| extracted.first())
+        .map(|o| o.email.as_str())
+        .unwrap_or("");
+    if !primary_name.is_empty() {
+        map.insert("ownerName".to_string(), Value::String(primary_name.clone()));
+        map.insert("OwnerName".to_string(), Value::String(primary_name));
+    } else {
+        map.remove("ownerName");
+        map.remove("OwnerName");
+    }
+    if !primary_phone.is_empty() {
+        map.insert("phone".to_string(), Value::String(primary_phone.clone()));
+        map.insert("ownerPhone".to_string(), Value::String(primary_phone));
+    } else {
+        map.remove("phone");
+        map.remove("ownerPhone");
+    }
+    if !primary_addr.is_empty() {
+        map.insert("address".to_string(), Value::String(primary_addr));
+    } else {
+        map.remove("address");
+    }
+    if !primary_email.is_empty() {
+        map.insert("email".to_string(), Value::String(primary_email.to_string()));
+    } else {
+        map.remove("email");
+    }
+    if !sanch_name.is_empty() {
+        map.insert("sanchalakName".to_string(), Value::String(sanch_name));
+    } else {
+        map.remove("sanchalakName");
     }
 }
 
@@ -1149,10 +1291,30 @@ pub fn compare_profiles(confirmed: &Value, tqms: &Value) -> ProfileDiffResult {
     t_owner_tuples.sort();
 
     if !t_owners.is_empty() && c_owner_tuples != t_owner_tuples {
+        // BE-06: Only raise owner-identity diffs (requires_owner_decision = true) when a normalized
+        // owner name changed OR both sides carry non-empty differing ownerIds.
+        let owner_ids_diverge = |c_list: &[ExtractedOwnerDisplay], t_list: &[ExtractedOwnerDisplay], role: &str| -> bool {
+            let c_ids: Vec<&str> = c_list
+                .iter()
+                .filter(|o| o.tuple.role_group == role)
+                .map(|o| o.tuple.owner_id.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let t_ids: Vec<&str> = t_list
+                .iter()
+                .filter(|o| o.tuple.role_group == role)
+                .map(|o| o.tuple.owner_id.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            !c_ids.is_empty() && !t_ids.is_empty() && c_ids != t_ids
+        };
+
         let (c_d_name, c_d_phone, c_d_addr) = summarize_owners_by_role(&c_owners, "DHANI");
         let (t_d_name, t_d_phone, t_d_addr) = summarize_owners_by_role(&t_owners, "DHANI");
 
-        if normalize_ws_lower(&c_d_name) != normalize_ws_lower(&t_d_name) {
+        if normalize_ws_lower(&c_d_name) != normalize_ws_lower(&t_d_name)
+            || owner_ids_diverge(&c_owners, &t_owners, "DHANI")
+        {
             requires_owner_decision = true;
             diffs.push(ReconciliationDiffItem {
                 key: "ownerName".to_string(),
@@ -1164,32 +1326,30 @@ pub fn compare_profiles(confirmed: &Value, tqms: &Value) -> ProfileDiffResult {
             });
         }
         if normalize_phone_10(&c_d_phone) != normalize_phone_10(&t_d_phone) {
-            requires_owner_decision = true;
             diffs.push(ReconciliationDiffItem {
                 key: "ownerPhone".to_string(),
                 label: "धनीको फोन".to_string(),
                 billing_value: Value::String(c_d_phone),
                 tqms_value: Value::String(t_d_phone),
                 is_changed: true,
-                category: "owner".to_string(),
+                category: "contact".to_string(),
             });
         }
         if !t_d_addr.is_empty() && normalize_ws_lower(&c_d_addr) != normalize_ws_lower(&t_d_addr) {
-            requires_owner_decision = true;
             diffs.push(ReconciliationDiffItem {
                 key: "ownerAddress".to_string(),
                 label: "धनीको ठेगाना".to_string(),
                 billing_value: Value::String(c_d_addr),
                 tqms_value: Value::String(t_d_addr),
                 is_changed: true,
-                category: "owner".to_string(),
+                category: "contact".to_string(),
             });
         }
 
         let (c_s_name, c_s_phone, _) = summarize_owners_by_role(&c_owners, "SANCHALAK");
         let (t_s_name, t_s_phone, _) = summarize_owners_by_role(&t_owners, "SANCHALAK");
         if normalize_ws_lower(&c_s_name) != normalize_ws_lower(&t_s_name)
-            || normalize_phone_10(&c_s_phone) != normalize_phone_10(&t_s_phone)
+            || owner_ids_diverge(&c_owners, &t_owners, "SANCHALAK")
         {
             requires_owner_decision = true;
             diffs.push(ReconciliationDiffItem {
@@ -1200,12 +1360,21 @@ pub fn compare_profiles(confirmed: &Value, tqms: &Value) -> ProfileDiffResult {
                 is_changed: true,
                 category: "owner".to_string(),
             });
+        } else if normalize_phone_10(&c_s_phone) != normalize_phone_10(&t_s_phone) {
+            diffs.push(ReconciliationDiffItem {
+                key: "sanchalakPhone".to_string(),
+                label: "संचालकको फोन".to_string(),
+                billing_value: Value::String(c_s_phone),
+                tqms_value: Value::String(t_s_phone),
+                is_changed: true,
+                category: "contact".to_string(),
+            });
         }
 
         let (c_p_name, c_p_phone, _) = summarize_owners_by_role(&c_owners, "PAPER");
         let (t_p_name, t_p_phone, _) = summarize_owners_by_role(&t_owners, "PAPER");
         if normalize_ws_lower(&c_p_name) != normalize_ws_lower(&t_p_name)
-            || normalize_phone_10(&c_p_phone) != normalize_phone_10(&t_p_phone)
+            || owner_ids_diverge(&c_owners, &t_owners, "PAPER")
         {
             requires_owner_decision = true;
             diffs.push(ReconciliationDiffItem {
@@ -1216,30 +1385,14 @@ pub fn compare_profiles(confirmed: &Value, tqms: &Value) -> ProfileDiffResult {
                 is_changed: true,
                 category: "owner".to_string(),
             });
-        }
-
-        // Catch ownerId / email / citizenship changes even if name/phone/address strings match
-        if !requires_owner_decision {
-            let summarize_meta = |owners: &[ExtractedOwnerDisplay]| {
-                owners
-                    .iter()
-                    .map(|o| {
-                        json!({
-                            "ownerId": o.tuple.owner_id,
-                            "email": o.email,
-                            "citizenshipNumber": o.citizenship,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            };
-            requires_owner_decision = true;
+        } else if normalize_phone_10(&c_p_phone) != normalize_phone_10(&t_p_phone) {
             diffs.push(ReconciliationDiffItem {
-                key: "ownerIdentity".to_string(),
-                label: "धनी पहिचान".to_string(),
-                billing_value: json!(summarize_meta(&c_owners)),
-                tqms_value: json!(summarize_meta(&t_owners)),
+                key: "paperOwnerPhone".to_string(),
+                label: "सवारी धनी (कागजात) फोन".to_string(),
+                billing_value: Value::String(c_p_phone),
+                tqms_value: Value::String(t_p_phone),
                 is_changed: true,
-                category: "owner".to_string(),
+                category: "contact".to_string(),
             });
         }
     }
@@ -2325,7 +2478,48 @@ fn find_similar_candidates(
     out
 }
 
-fn build_billing_vehicle_dto(res: &DatabaseResource, uid: &str) -> Value {
+fn resolve_vehicle_category_fields(
+    cache: &crate::cache::Cache,
+    tenant_branch: Option<&str>,
+    vehicle_type: &str,
+    existing_inner: Option<&Value>,
+) -> (Value, Value) {
+    let existing_id = existing_inner
+        .and_then(|i| i.get("vehicleCategoryId"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    let existing_name = existing_inner
+        .and_then(|i| i.get("vehicleCategoryName"))
+        .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+        .cloned();
+    if existing_id.is_some() && existing_name.is_some() {
+        return (existing_id.unwrap(), existing_name.unwrap());
+    }
+    let slug = tenant_branch
+        .map(narayani_core::normalize_tenant_slug)
+        .filter(|s| !s.is_empty());
+    let derived = cache.derived();
+    let resolved = derived
+        .category_lookup
+        .resolve_for_tenant(slug.as_deref(), vehicle_type);
+    let cat_id = existing_id.unwrap_or_else(|| {
+        resolved
+            .map(|c| json!(c.id))
+            .unwrap_or(Value::Null)
+    });
+    let cat_name = existing_name.unwrap_or_else(|| {
+        resolved
+            .map(|c| Value::String(c.name.clone()))
+            .unwrap_or(Value::Null)
+    });
+    (cat_id, cat_name)
+}
+
+fn build_billing_vehicle_dto(
+    res: &DatabaseResource,
+    uid: &str,
+    cache: &crate::cache::Cache,
+) -> Value {
     let inner = res.inner_content.as_ref().unwrap_or(&Value::Null);
     let confirmed = extract_confirmed_profile(inner);
     let op = extract_operational_metadata(inner);
@@ -2344,6 +2538,10 @@ fn build_billing_vehicle_dto(res: &DatabaseResource, uid: &str) -> Value {
         sanch_phone
     };
     let db_id_str = res.id.map(|i| i.to_string()).unwrap_or_default();
+    let vtype = extract_vehicle_type_str(&confirmed);
+    let branch_opt = narayani_core::extract_sangh_branch_from_resource(res);
+    let (cat_id, cat_name) =
+        resolve_vehicle_category_fields(cache, branch_opt.as_deref(), &vtype, Some(inner));
 
     json!({
         "id": db_id_str,
@@ -2352,15 +2550,17 @@ fn build_billing_vehicle_dto(res: &DatabaseResource, uid: &str) -> Value {
         "version": extract_vehicle_version(inner),
         "tqmsVehicleId": extract_tqms_vehicle_id(&confirmed).or_else(|| extract_tqms_vehicle_id(inner)),
         "vehicleNumber": extract_raw_plate(&confirmed).or_else(|| extract_raw_plate(inner)).unwrap_or_default(),
-        "vehicleType": extract_vehicle_type_str(&confirmed),
+        "vehicleType": vtype,
         "tqmsVehicleTypeId": confirmed.get("VehicleTypeId").or_else(|| inner.get("VehicleTypeId")).cloned().unwrap_or(Value::Null),
+        "vehicleCategoryId": cat_id,
+        "vehicleCategoryName": cat_name,
         "ownerName": display_owner,
         "operatorName": if sanch_name.is_empty() { Value::Null } else { Value::String(sanch_name) },
         "paperOwner": if paper_name.is_empty() { Value::Null } else { Value::String(paper_name) },
         "phone": display_phone,
         "smsPhone": op.get("smsPhone").cloned().unwrap_or(Value::Null),
         "ownerAddress": dhani_addr,
-        "branch": narayani_core::extract_sangh_branch_from_resource(res),
+        "branch": branch_opt,
         "managementTags": op.get("managementTags").cloned().unwrap_or_else(|| json!([])),
         "customTags": op.get("customTags").cloned().unwrap_or_else(|| json!([])),
         "isDisplaced": op.get("isDisplaced").cloned().unwrap_or(json!(false)),
@@ -2369,7 +2569,7 @@ fn build_billing_vehicle_dto(res: &DatabaseResource, uid: &str) -> Value {
     })
 }
 
-fn build_tqms_vehicle_dto(tqms: &Value) -> Value {
+fn build_tqms_vehicle_dto(tqms: &Value, cache: &crate::cache::Cache) -> Value {
     let owners = extract_canonical_owners(tqms);
     let (dhani_name, dhani_phone, dhani_addr) = summarize_owners_by_role(&owners, "DHANI");
     let (sanch_name, sanch_phone, _) = summarize_owners_by_role(&owners, "SANCHALAK");
@@ -2384,17 +2584,23 @@ fn build_tqms_vehicle_dto(tqms: &Value) -> Value {
     } else {
         sanch_phone
     };
+    let vtype = extract_vehicle_type_str(tqms);
+    let branch_opt = narayani_core::extract_sangh_branch_from_value(tqms);
+    let (cat_id, cat_name) =
+        resolve_vehicle_category_fields(cache, branch_opt.as_deref(), &vtype, Some(tqms));
     json!({
         "tqmsVehicleId": extract_tqms_vehicle_id(tqms),
         "vehicleNumber": extract_raw_plate(tqms).unwrap_or_default(),
-        "vehicleType": extract_vehicle_type_str(tqms),
+        "vehicleType": vtype,
         "tqmsVehicleTypeId": tqms.get("VehicleTypeId").or_else(|| tqms.get("vehicleTypeId")).cloned().unwrap_or(Value::Null),
+        "vehicleCategoryId": cat_id,
+        "vehicleCategoryName": cat_name,
         "ownerName": display_owner,
         "operatorName": if sanch_name.is_empty() { Value::Null } else { Value::String(sanch_name) },
         "paperOwner": if paper_name.is_empty() { Value::Null } else { Value::String(paper_name) },
         "phone": display_phone,
         "ownerAddress": dhani_addr,
-        "branch": narayani_core::extract_sangh_branch_from_value(tqms),
+        "branch": branch_opt,
         "resourceContent": tqms,
     })
 }
@@ -2795,8 +3001,8 @@ pub fn evaluate_reconciliation_from_cache(
             requires_vehicle_decision: diff_res.requires_vehicle_decision,
             requires_owner_decision: diff_res.requires_owner_decision,
             diffs: if is_deferred { Vec::new() } else { diff_res.diffs },
-            billing_vehicle: Some(build_billing_vehicle_dto(mv, &uid)),
-            tqms_vehicle: tqms_source.as_ref().map(build_tqms_vehicle_dto),
+            billing_vehicle: Some(build_billing_vehicle_dto(mv, &uid, cache)),
+            tqms_vehicle: tqms_source.as_ref().map(|t| build_tqms_vehicle_dto(t, cache)),
             similar_candidates: Vec::new(),
             receipts,
             route_permit,
@@ -2842,7 +3048,7 @@ pub fn evaluate_reconciliation_from_cache(
         requires_owner_decision: false,
         diffs: Vec::new(),
         billing_vehicle: None,
-        tqms_vehicle: tqms_source.as_ref().map(build_tqms_vehicle_dto),
+        tqms_vehicle: tqms_source.as_ref().map(|t| build_tqms_vehicle_dto(t, cache)),
         similar_candidates,
         receipts,
         route_permit,
@@ -3124,6 +3330,7 @@ pub async fn evaluate_vehicle_reconciliation(
         &s_data,
         &[
             ResourceName::VehicleResource,
+            ResourceName::VehicleCategoryResource,
             ResourceName::BillResource,
             ResourceName::VehicleHistoryResource,
         ],
@@ -3450,37 +3657,7 @@ pub async fn commit_vehicle_reconciliation(
                 }
                 if let Some(am) = after_inner.as_object_mut() {
                     am.insert("Owners".to_string(), owners.clone());
-                    if let Some(first_o) = owners.as_array().and_then(|a| a.first()) {
-                        let o_name = first_o.get("Name").or_else(|| first_o.get("name")).and_then(Value::as_str).map(str::trim).unwrap_or("");
-                        let o_phone = first_o.get("Phone").or_else(|| first_o.get("phone")).and_then(Value::as_str).map(str::trim).unwrap_or("");
-                        let o_addr = first_o.get("Address").or_else(|| first_o.get("address")).and_then(Value::as_str).map(str::trim).unwrap_or("");
-                        let o_email = first_o.get("Email").or_else(|| first_o.get("email")).and_then(Value::as_str).map(str::trim).unwrap_or("");
-                        if !o_name.is_empty() {
-                            am.insert("ownerName".to_string(), Value::String(o_name.to_string()));
-                            am.insert("OwnerName".to_string(), Value::String(o_name.to_string()));
-                        } else {
-                            am.remove("ownerName");
-                            am.remove("OwnerName");
-                        }
-                        if !o_phone.is_empty() {
-                            am.insert("phone".to_string(), Value::String(o_phone.to_string()));
-                            am.insert("ownerPhone".to_string(), Value::String(o_phone.to_string()));
-                        } else {
-                            am.remove("phone");
-                            am.remove("ownerPhone");
-                        }
-                        if !o_addr.is_empty() {
-                            am.insert("address".to_string(), Value::String(o_addr.to_string()));
-                        } else {
-                            am.remove("address");
-                        }
-                        if !o_email.is_empty() {
-                            am.insert("email".to_string(), Value::String(o_email.to_string()));
-                        } else {
-                            am.remove("email");
-                        }
-                        am.remove("sanchalakName");
-                    }
+                    sync_top_level_owner_fields(am, owners);
                 }
             }
         }
@@ -3551,37 +3728,7 @@ pub async fn commit_vehicle_reconciliation(
             if should_update_owners {
                 if let Some(owners) = tqms_snap.get("Owners").or_else(|| tqms_snap.get("owners")) {
                     map.insert("Owners".to_string(), owners.clone());
-                    if let Some(first_o) = owners.as_array().and_then(|a| a.first()) {
-                        let o_name = first_o.get("Name").or_else(|| first_o.get("name")).and_then(Value::as_str).map(str::trim).unwrap_or("");
-                        let o_phone = first_o.get("Phone").or_else(|| first_o.get("phone")).and_then(Value::as_str).map(str::trim).unwrap_or("");
-                        let o_addr = first_o.get("Address").or_else(|| first_o.get("address")).and_then(Value::as_str).map(str::trim).unwrap_or("");
-                        let o_email = first_o.get("Email").or_else(|| first_o.get("email")).and_then(Value::as_str).map(str::trim).unwrap_or("");
-                        if !o_name.is_empty() {
-                            map.insert("ownerName".to_string(), Value::String(o_name.to_string()));
-                            map.insert("OwnerName".to_string(), Value::String(o_name.to_string()));
-                        } else {
-                            map.remove("ownerName");
-                            map.remove("OwnerName");
-                        }
-                        if !o_phone.is_empty() {
-                            map.insert("phone".to_string(), Value::String(o_phone.to_string()));
-                            map.insert("ownerPhone".to_string(), Value::String(o_phone.to_string()));
-                        } else {
-                            map.remove("phone");
-                            map.remove("ownerPhone");
-                        }
-                        if !o_addr.is_empty() {
-                            map.insert("address".to_string(), Value::String(o_addr.to_string()));
-                        } else {
-                            map.remove("address");
-                        }
-                        if !o_email.is_empty() {
-                            map.insert("email".to_string(), Value::String(o_email.to_string()));
-                        } else {
-                            map.remove("email");
-                        }
-                        map.remove("sanchalakName");
-                    }
+                    sync_top_level_owner_fields(map, owners);
                 }
             }
         };
@@ -3725,12 +3872,18 @@ pub async fn commit_vehicle_reconciliation(
         ..Default::default()
     });
 
+    crate::views::ensure_cache_buckets_loaded(&s_data, &[ResourceName::VehicleCategoryResource])
+        .await;
+    let billing_vehicle_dto = {
+        let cache = s_data.cache.read().await;
+        build_billing_vehicle_dto(&updated_res, &uid, &cache)
+    };
     let response_json = json!({
         "success": true,
         "version": next_version,
         "vehicleUid": uid,
         "vehicleResourceId": vehicle_id.to_string(),
-        "billingVehicle": build_billing_vehicle_dto(&updated_res, &uid),
+        "billingVehicle": billing_vehicle_dto,
         "historyRecordId": hist_res.and_then(|h| h.id).map(|i| i.to_string()),
         "auditTrailId": audit_id,
     });
@@ -4168,13 +4321,19 @@ pub async fn patch_vehicle_sms_phone(
         input.expected_version,
         "sms-phone",
         |_, op_map| {
-            let clean = input
-                .phone
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| Value::String(s.to_string()))
-                .unwrap_or(Value::Null);
+            let clean = match input.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => {
+                    if !narayani_core::is_valid_nepal_mobile_phone(raw) {
+                        return Err((
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "INVALID_PHONE_NUMBER",
+                            "Phone number must be a valid 10-digit Nepal mobile number starting with 9.".to_string(),
+                        ));
+                    }
+                    Value::String(raw.to_string())
+                }
+                None => Value::Null,
+            };
             op_map.insert("smsPhone".to_string(), clean);
             Ok(())
         },
@@ -4415,10 +4574,7 @@ pub async fn patch_vehicle_displacement(
                 .filter_map(|m| {
                     let mid = m.id?;
                     let ic = m.inner_content.as_ref()?;
-                    let m_disp = ic
-                        .get("isDisplaced")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    let m_disp = narayani_analytics::dashboard::is_member_displaced(ic);
                     if !m_disp {
                         return None;
                     }
@@ -4439,6 +4595,13 @@ pub async fn patch_vehicle_displacement(
                     if let Some(map) = updated_m.inner_content.as_mut().and_then(Value::as_object_mut) {
                         map.insert("isDisplaced".to_string(), Value::Bool(false));
                         map.insert("displacedReason".to_string(), Value::Null);
+                        if map
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("DISPLACED"))
+                        {
+                            map.insert("status".to_string(), Value::String("ACTIVE".to_string()));
+                        }
                     }
                     Some((mid, updated_m))
                 })
@@ -4449,9 +4612,19 @@ pub async fn patch_vehicle_displacement(
                 .db
                 .update_resources_batch(ResourceName::MemberResource, &to_update)
                 .await;
-            let mut cache = s_data.cache.write().await;
-            for (mid, updated_m) in to_update {
-                cache.write(ResourceName::MemberResource, mid, updated_m);
+            {
+                let mut cache = s_data.cache.write().await;
+                for (mid, updated_m) in &to_update {
+                    cache.write(ResourceName::MemberResource, *mid, updated_m.clone());
+                }
+            }
+            for (mid, updated_m) in &to_update {
+                s_data.after_cache_mutated(
+                    ResourceName::MemberResource,
+                    *mid,
+                    Some(updated_m),
+                    false,
+                );
             }
         }
     }
@@ -4690,6 +4863,7 @@ where
     if let Some(am) = after_inner.as_object_mut() {
         am.insert("vehicleUid".to_string(), Value::String(uid.clone()));
         am.insert("version".to_string(), json!(next_ver));
+        am.insert("updatedAt".to_string(), Value::String(Utc::now().to_rfc3339()));
     }
     let updated_op = Value::Object(op_map);
     sync_operational_metadata_mirrors(&mut after_inner, &updated_op);
@@ -5576,15 +5750,58 @@ pub(crate) async fn ensure_confirmed_vehicle_and_stamp_bill(
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty())
                 || !ex_inner.get("version").and_then(Value::as_i64).is_some_and(|v| v >= 1);
-            // Item 8: If the bill carries an updated vehicleNumber for this same VehicleId, keep
-            // VehicleResource & VehicleHistoryResource aligned so Sadasya Suchi shows the new plate.
+            // Item 8 / BE-01: If the bill carries an updated vehicleNumber or owner details for this
+            // same VehicleId, keep VehicleResource & VehicleHistoryResource aligned so Sadasya Suchi
+            // and owner directory stay fresh.
             let ex_plate = extract_raw_plate(&ex_inner).unwrap_or_default();
             let bill_plate_update = plate_opt
                 .as_deref()
                 .map(str::trim)
                 .filter(|p| !p.is_empty() && *p != ex_plate.trim())
                 .map(String::from);
-            if needs_init || bill_plate_update.is_some() {
+            let bill_veh_obj = bill_inner.get("vehicle").and_then(Value::as_object);
+            let bill_owners_arr = bill_veh_obj
+                .and_then(|v| v.get("owners").or_else(|| v.get("Owners")))
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                .cloned();
+            let bill_owner_name_phone = bill_veh_obj
+                .and_then(|v| {
+                    v.get("ownerName")
+                        .or_else(|| v.get("OwnerName"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|name| {
+                            let phone = v
+                                .get("ownerPhone")
+                                .or_else(|| v.get("phone"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("")
+                                .to_string();
+                            (name.to_string(), phone)
+                        })
+                });
+            let owner_differs = if let Some(ref b_owners) = bill_owners_arr {
+                let ex_owners = extract_canonical_owners(&ex_inner);
+                let b_canon = extract_canonical_owners(&json!({ "Owners": b_owners }));
+                let mut ex_t: Vec<_> = ex_owners.iter().map(|o| &o.tuple).collect();
+                let mut b_t: Vec<_> = b_canon.iter().map(|o| &o.tuple).collect();
+                ex_t.sort();
+                b_t.sort();
+                !b_t.is_empty() && ex_t != b_t
+            } else if let Some((ref bname, ref bphone)) = bill_owner_name_phone {
+                let ex_owners = extract_canonical_owners(&ex_inner);
+                let (d_name, d_phone, _) = summarize_owners_by_role(&ex_owners, "DHANI");
+                let (s_name, s_phone, _) = summarize_owners_by_role(&ex_owners, "SANCHALAK");
+                let cur_name = if !d_name.is_empty() { d_name } else { s_name };
+                let cur_phone = if !d_phone.is_empty() { d_phone } else { s_phone };
+                normalize_ws_lower(&cur_name) != normalize_ws_lower(bname)
+                    || (!bphone.is_empty() && normalize_phone_10(&cur_phone) != normalize_phone_10(bphone))
+            } else {
+                false
+            };
+            if needs_init || bill_plate_update.is_some() || owner_differs {
                 if let Some(ex_id) = existing.id {
                     let mut updated_inner = if needs_init {
                         initialize_confirmed_vehicle_inner(
@@ -5612,6 +5829,33 @@ pub(crate) async fn ensure_confirmed_vehicle_and_stamp_bill(
                             }
                         }
                         hist_change = Some((ex_inner.clone(), updated_inner.clone()));
+                    }
+                    if owner_differs {
+                        let next_owners_val = if let Some(b_owners) = bill_owners_arr {
+                            b_owners
+                        } else if let Some((bname, bphone)) = bill_owner_name_phone {
+                            json!([{
+                                "Name": bname,
+                                "Phone": bphone,
+                                "Type": "Main Owner"
+                            }])
+                        } else {
+                            Value::Null
+                        };
+                        if next_owners_val.is_array() {
+                            if let Some(map) = updated_inner.as_object_mut() {
+                                map.insert("Owners".to_string(), next_owners_val.clone());
+                                sync_top_level_owner_fields(map, &next_owners_val);
+                                if let Some(cp) = map.get_mut("confirmedProfile").and_then(Value::as_object_mut) {
+                                    cp.insert("Owners".to_string(), next_owners_val);
+                                }
+                            }
+                            if hist_change.is_none() {
+                                hist_change = Some((ex_inner.clone(), updated_inner.clone()));
+                            } else if let Some((_, ref mut after)) = hist_change {
+                                *after = updated_inner.clone();
+                            }
+                        }
                     }
                     let final_uid = updated_inner
                         .get("vehicleUid")
@@ -5713,7 +5957,8 @@ pub(crate) async fn ensure_confirmed_vehicle_and_stamp_bill(
                     .cache
                     .write()
                     .await
-                    .write(ResourceName::VehicleResource, id, updated);
+                    .write(ResourceName::VehicleResource, id, updated.clone());
+                s_data.after_cache_mutated(ResourceName::VehicleResource, id, Some(&updated), false);
                 if let Some((before, after)) = hist_change {
                     let branch = tenant_ctx.sangh_branch();
                     let _ = crate::vehicle_history::record_vehicle_change_scoped(
@@ -5743,7 +5988,13 @@ pub(crate) async fn ensure_confirmed_vehicle_and_stamp_bill(
                     .cache
                     .write()
                     .await
-                    .write(ResourceName::VehicleResource, new_id, new_res);
+                    .write(ResourceName::VehicleResource, new_id, new_res.clone());
+                s_data.after_cache_mutated(
+                    ResourceName::VehicleResource,
+                    new_id,
+                    Some(&new_res),
+                    false,
+                );
             }
             uid
         }

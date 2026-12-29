@@ -757,7 +757,11 @@ async fn search_inner(
             &cache,
             crate::permissions::canonical_resource_name(resource_name),
             crate::permissions::action::READ,
-            crate::permissions::extract_branch_id_from_req(req),
+            if resource_name == ResourceName::BillResource {
+                None
+            } else {
+                crate::permissions::extract_branch_id_from_req(req)
+            },
         );
         let tc = try_resolve_request_tenant_context_from_cache(req, &cache, None);
         (po, tc)
@@ -887,7 +891,7 @@ async fn search_inner(
 
     let cache = s_data.cache.read().await;
     let bill_branch_filter = if resource_name == ResourceName::BillResource {
-        crate::permissions::resolve_effective_bill_branch_filter(req, &cache)
+        crate::permissions::resolve_effective_bill_read_branch_filter(req, &cache)
     } else {
         None
     };
@@ -1166,14 +1170,29 @@ pub async fn update_http_payload(
             return crate::permissions::forbidden_response(body);
         }
         let req_branch = crate::permissions::extract_branch_id_from_req(&req);
-        let outcome = crate::permissions::enforce_request_permission(
-            &req,
-            &s_data,
-            crate::permissions::canonical_resource_name(resource_name),
-            crate::permissions::action::UPDATE,
-            req_branch,
-        )
-        .await;
+        let outcome = if resource_name == ResourceName::BillResource {
+            crate::permissions::enforce_any_request_permission(
+                &req,
+                &s_data,
+                crate::permissions::canonical_resource_name(resource_name),
+                &[
+                    crate::permissions::action::UPDATE,
+                    crate::permissions::action::VOID,
+                    crate::permissions::action::CANCEL,
+                ],
+                req_branch,
+            )
+            .await
+        } else {
+            crate::permissions::enforce_request_permission(
+                &req,
+                &s_data,
+                crate::permissions::canonical_resource_name(resource_name),
+                crate::permissions::action::UPDATE,
+                req_branch,
+            )
+            .await
+        };
         if let Some(denied_body) = outcome.denied_body() {
             if denied_body.code != "BRANCH_NOT_ALLOWED" {
                 return crate::permissions::forbidden_response(denied_body);
@@ -1356,14 +1375,58 @@ async fn update_inner(
             .and_then(crate::permissions::extract_branch_id_from_value);
     }
 
-    let policy_outcome = crate::permissions::enforce_request_permission(
-        req,
-        &s_data,
-        crate::permissions::canonical_resource_name(resource_name),
-        crate::permissions::action::UPDATE,
-        branch_id,
-    )
-    .await;
+    let mut is_bill_cancel_transition = false;
+    if resource_name == ResourceName::BillResource {
+        let incoming_is_cancel = db_resource
+            .inner_content
+            .as_ref()
+            .and_then(|ic| ic.get("status").and_then(serde_json::Value::as_str))
+            .is_some_and(|s| {
+                matches!(
+                    s.trim().to_ascii_uppercase().as_str(),
+                    "CANCELLED" | "CANCELED" | "VOID" | "VOIDED" | "ROLLED_BACK" | "DELETED"
+                )
+            });
+        if incoming_is_cancel {
+            let existing_is_cancel = {
+                let cache = s_data.cache.read().await;
+                cache
+                    .read_ref(ResourceName::BillResource, id)
+                    .and_then(|existing| existing.inner_content.as_ref())
+                    .and_then(|ic| ic.get("status").and_then(serde_json::Value::as_str))
+                    .is_some_and(|s| {
+                        matches!(
+                            s.trim().to_ascii_uppercase().as_str(),
+                            "CANCELLED" | "CANCELED" | "VOID" | "VOIDED" | "ROLLED_BACK" | "DELETED"
+                        )
+                    })
+            };
+            is_bill_cancel_transition = !existing_is_cancel;
+        }
+    }
+
+    let policy_outcome = if is_bill_cancel_transition {
+        crate::permissions::enforce_any_request_permission(
+            req,
+            &s_data,
+            crate::permissions::canonical_resource_name(resource_name),
+            &[
+                crate::permissions::action::VOID,
+                crate::permissions::action::CANCEL,
+            ],
+            branch_id,
+        )
+        .await
+    } else {
+        crate::permissions::enforce_request_permission(
+            req,
+            &s_data,
+            crate::permissions::canonical_resource_name(resource_name),
+            crate::permissions::action::UPDATE,
+            branch_id,
+        )
+        .await
+    };
 
     if let Some(denied_body) = policy_outcome.denied_body() {
         let msg = denied_body.message.clone();
@@ -1788,6 +1851,11 @@ async fn update_inner(
                 before_state = existing_bill.inner_content.clone();
             }
 
+            let bill_mut_action = if is_bill_cancel_transition {
+                crate::permissions::action::CANCEL
+            } else {
+                crate::permissions::action::UPDATE
+            };
             let ownership_err = {
                 let cache = s_data.cache.read().await;
                 let branch_denied = if !is_super_admin(req) {
@@ -1806,7 +1874,7 @@ async fn update_inner(
                                         bfilter.allowed_ids.join(", ")
                                     ),
                                     Some("BillResource"),
-                                    Some(crate::permissions::action::UPDATE),
+                                    Some(bill_mut_action),
                                     target_b,
                                     bfilter.allowed_ids,
                                     false,
@@ -1833,7 +1901,7 @@ async fn update_inner(
                         req,
                         &cache,
                         &existing_bill,
-                        crate::permissions::action::UPDATE,
+                        bill_mut_action,
                         allowed_branches,
                     )
                     .err()
@@ -1853,6 +1921,33 @@ async fn update_inner(
                     false,
                     audit_required,
                 );
+            }
+
+            // BE-16: Preserve server-assigned receiptNumber when incoming update omits or blanks it.
+            if let (Some(existing_ic), Some(incoming_map)) = (
+                existing_bill.inner_content.as_ref(),
+                db_resource
+                    .inner_content
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut),
+            ) {
+                let incoming_has_rcp = incoming_map
+                    .get("receiptNumber")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !incoming_has_rcp {
+                    if let Some(existing_rcp) = existing_ic
+                        .get("receiptNumber")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        incoming_map.insert(
+                            "receiptNumber".to_string(),
+                            serde_json::Value::String(existing_rcp.to_string()),
+                        );
+                    }
+                }
             }
 
             crate::billing_actions::preserve_bill_creator_on_update(
@@ -2047,6 +2142,57 @@ async fn update_inner(
                     audit_required,
                 );
             }
+        }
+    }
+
+    // BE-29: Tenant-scoped uniqueness checks for UserResource email & VehicleCategoryResource name
+    if resource_name == ResourceName::UserResource {
+        let _ = crate::views::ensure_user_directory_loaded(&s_data).await;
+        if let Some(conflict) = s_data
+            .cache
+            .read()
+            .await
+            .find_user_email_conflict(&db_resource, Some(id))
+        {
+            let msg = conflict.to_string();
+            return (
+                HttpResponse::Conflict().json(serde_json::json!({
+                    "error": "CONFLICT",
+                    "message": msg,
+                    "existingId": conflict.existing_id,
+                    "email": conflict.email,
+                })),
+                Some(msg),
+                before_state,
+                None,
+                false,
+                audit_required,
+            );
+        }
+    }
+    if resource_name == ResourceName::VehicleCategoryResource {
+        crate::views::ensure_cache_buckets_loaded(&s_data, &[ResourceName::VehicleCategoryResource])
+            .await;
+        if let Some(conflict) = s_data
+            .cache
+            .read()
+            .await
+            .find_vehicle_category_name_conflict(&db_resource, Some(id))
+        {
+            let msg = conflict.to_string();
+            return (
+                HttpResponse::Conflict().json(serde_json::json!({
+                    "error": "CONFLICT",
+                    "message": msg,
+                    "existingId": conflict.existing_id,
+                    "matchedName": conflict.name,
+                })),
+                Some(msg),
+                before_state,
+                None,
+                false,
+                audit_required,
+            );
         }
     }
 
@@ -2918,6 +3064,29 @@ async fn write_inner(
                 );
             }
         }
+        // BE-29: Tenant-scoped duplicate email check on create.
+        let _ = crate::views::ensure_user_directory_loaded(&s_data).await;
+        if let Some(conflict) = s_data
+            .cache
+            .read()
+            .await
+            .find_user_email_conflict(&db_resource, None)
+        {
+            let msg = conflict.to_string();
+            return (
+                HttpResponse::Conflict().json(serde_json::json!({
+                    "error": "CONFLICT",
+                    "message": msg,
+                    "existingId": conflict.existing_id,
+                    "email": conflict.email,
+                })),
+                None,
+                Some(msg),
+                None,
+                false,
+                audit_required,
+            );
+        }
     }
 
     let skip_tenant_stamp = resource_name == ResourceName::UserResource
@@ -3438,13 +3607,185 @@ async fn write_inner(
                         audit_required,
                     );
                 }
+                // BE-10: Enforce linked fee rules on POST /api/v1/create/BillResource
+                if let Some(items) = inner.get("items").and_then(serde_json::Value::as_array) {
+                    let linked_check = {
+                        crate::views::ensure_cache_buckets_loaded(
+                            &s_data,
+                            &[
+                                ResourceName::SettingResource,
+                                ResourceName::BillingRuleResource,
+                                ResourceName::BillResource,
+                            ],
+                        )
+                        .await;
+                        let cache = s_data.cache.read().await;
+                        let app_settings =
+                            crate::settings::load_settings_for_tenant_from_cache(&cache, &tenant_ctx);
+                        if let Some(ref settings) = app_settings {
+                            if settings.billing.linked_fee_rules.enabled {
+                                let rules_vec = cache
+                                    .read_all_scoped(ResourceName::BillingRuleResource, &tenant_ctx)
+                                    .unwrap_or_default();
+                                let requested_fh =
+                                    crate::settings::extract_requested_fee_head_ids_from_items(
+                                        items,
+                                        &rules_vec,
+                                    );
+                                let cand_branch =
+                                    narayani_billing::lodbod::extract_bill_sangh_branch(inner);
+                                let cand_norm_global =
+                                    narayani_core::normalize_vehicle_number(&cand_vnum);
+                                let bills_vec =
+                                    cache.read_all(ResourceName::BillResource).unwrap_or_default();
+                                let vehicle_bills: Vec<&DatabaseResource> = bills_vec
+                                    .into_iter()
+                                    .filter(|b| {
+                                        b.inner_content.as_ref().is_some_and(|bi| {
+                                            if crate::dashboard_statistics::is_bill_ignored(bi) {
+                                                return false;
+                                            }
+                                            let bill_branch =
+                                                narayani_billing::lodbod::extract_bill_sangh_branch(bi);
+                                            let same_branch = match (
+                                                cand_branch.as_deref(),
+                                                bill_branch.as_deref(),
+                                            ) {
+                                                (Some(cb), Some(eb)) => {
+                                                    narayani_core::sangh_branch_list_matches(cb, eb)
+                                                }
+                                                (None, None) => true,
+                                                _ => false,
+                                            };
+                                            if !same_branch {
+                                                return false;
+                                            }
+                                            let (b_vid, b_vnum) =
+                                                narayani_billing::lodbod::extract_bill_vehicle_identity(bi);
+                                            (!cand_vid.is_empty() && b_vid == cand_vid)
+                                                || (cand_norm_global.is_some()
+                                                    && narayani_core::normalize_vehicle_number(&b_vnum)
+                                                        == cand_norm_global)
+                                        })
+                                    })
+                                    .collect();
+                                let bill_fy_str = inner
+                                    .get("fiscalYear")
+                                    .or_else(|| inner.get("fiscalYearId"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                Some(crate::settings::evaluate_linked_fee_rules(
+                                    &settings.billing.linked_fee_rules,
+                                    bill_fy_str,
+                                    &requested_fh,
+                                    &vehicle_bills,
+                                    &rules_vec,
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(linked_eval) = linked_check {
+                        if !linked_eval.duplicate_once_per_fy_fee_heads.is_empty() {
+                            let msg = "Linked fee is restricted to once per fiscal year and was already paid".to_string();
+                            return (
+                                HttpResponse::Conflict().json(serde_json::json!({
+                                    "success": false,
+                                    "code": "LINKED_FEE_ALREADY_PAID_IN_FISCAL_YEAR",
+                                    "message": msg,
+                                    "details": linked_eval.duplicate_once_per_fy_fee_heads,
+                                })),
+                                None,
+                                Some(msg),
+                                None,
+                                false,
+                                audit_required,
+                            );
+                        } else if !linked_eval.missing_linked_fee_heads.is_empty() {
+                            let details: Vec<String> = linked_eval
+                                .missing_linked_fee_heads
+                                .iter()
+                                .map(|m| {
+                                    format!(
+                                        "FeeHead {} requires linked FeeHead {}",
+                                        m.source_fee_head_id, m.linked_fee_head_id
+                                    )
+                                })
+                                .collect();
+                            let msg = "One or more linked fees are required for the selected fee heads".to_string();
+                            return (
+                                HttpResponse::BadRequest().json(serde_json::json!({
+                                    "success": false,
+                                    "code": "LINKED_FEE_REQUIRED",
+                                    "message": msg,
+                                    "details": details,
+                                })),
+                                None,
+                                Some(msg),
+                                None,
+                                false,
+                                audit_required,
+                            );
+                        }
+                    }
+                }
             }
             crate::billing_actions::normalize_bill_payment_method_on_resource(&mut db_resource);
             crate::billing_actions::stamp_bill_creator_from_request(req, &s_data, &mut db_resource)
                 .await;
+            // BE-01: Stamp vehicleUid, initialize confirmedProfile, and sync plate/owner updates on generic bill create.
+            let is_general_bill = db_resource
+                .inner_content
+                .as_ref()
+                .and_then(|ic| ic.get("billType").or_else(|| ic.get("billingType")))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("GENERAL"));
+            if !is_general_bill {
+                crate::vehicle_reconciliation::ensure_confirmed_vehicle_and_stamp_bill(
+                    &s_data,
+                    &tenant_ctx,
+                    &mut db_resource,
+                )
+                .await;
+            }
             let _ =
                 crate::billing_actions::assign_server_bill_receipt_number(&s_data, &mut db_resource)
                     .await;
+        }
+        // BE-29: Tenant-scoped duplicate VehicleCategoryResource name check on create.
+        if resource_name == ResourceName::VehicleCategoryResource {
+            crate::views::ensure_cache_buckets_loaded(
+                &s_data,
+                &[ResourceName::VehicleCategoryResource],
+            )
+            .await;
+            let mut candidate = db_resource.clone();
+            let _ = tenant_ctx.enforce_write_on_resource(&mut candidate);
+            if let Some(conflict) = s_data
+                .cache
+                .read()
+                .await
+                .find_vehicle_category_name_conflict(&candidate, None)
+            {
+                let msg = conflict.to_string();
+                return (
+                    HttpResponse::Conflict().json(serde_json::json!({
+                        "error": "CONFLICT",
+                        "message": msg,
+                        "existingId": conflict.existing_id,
+                        "matchedName": conflict.name,
+                    })),
+                    None,
+                    Some(msg),
+                    None,
+                    false,
+                    audit_required,
+                );
+            }
         }
         match s_data
             .db
@@ -3636,7 +3977,11 @@ async fn read_inner(
             &cache,
             crate::permissions::canonical_resource_name(resource_name),
             crate::permissions::action::READ,
-            crate::permissions::extract_branch_id_from_req(req),
+            if resource_name == ResourceName::BillResource {
+                None
+            } else {
+                crate::permissions::extract_branch_id_from_req(req)
+            },
         );
         let tc = try_resolve_request_tenant_context_from_cache(req, &cache, None);
         (po, tc)
@@ -4111,7 +4456,7 @@ async fn read_inner(
         {
             let cache = s_data.cache.read().await;
             let bill_branch_filter = if resource_name == ResourceName::BillResource {
-                crate::permissions::resolve_effective_bill_branch_filter(req, &cache)
+                crate::permissions::resolve_effective_bill_read_branch_filter(req, &cache)
             } else {
                 None
             };
@@ -4333,7 +4678,7 @@ async fn read_inner(
         let (mut scoped_rows, res_ver, branch_fp): (Vec<DatabaseResource>, u64, String) = {
             let cache = s_data.cache.read().await;
             let bill_branch_filter = if resource_name == ResourceName::BillResource {
-                crate::permissions::resolve_effective_bill_branch_filter(req, &cache)
+                crate::permissions::resolve_effective_bill_read_branch_filter(req, &cache)
             } else {
                 None
             };
@@ -4444,7 +4789,7 @@ async fn read_inner(
             }
             if resource_name == ResourceName::BillResource {
                 if let Some(bfilter) =
-                    crate::permissions::resolve_effective_bill_branch_filter(req, &cache)
+                    crate::permissions::resolve_effective_bill_read_branch_filter(req, &cache)
                 {
                     if !bfilter.allows_bill_resource(resource) {
                         let body = crate::permissions::build_tenant_denied_body(
@@ -4544,7 +4889,7 @@ async fn read_inner(
     if resource_name == ResourceName::BillResource {
         let denied_opt = {
             let cache = s_data.cache.read().await;
-            crate::permissions::resolve_effective_bill_branch_filter(req, &cache).and_then(
+            crate::permissions::resolve_effective_bill_read_branch_filter(req, &cache).and_then(
                 |bfilter| {
                     (!bfilter.allows_bill_resource(&db_resource)).then(|| {
                         crate::permissions::build_tenant_denied_body(
@@ -4718,7 +5063,7 @@ async fn delete_inner(
             );
         }
     }
-    let cached_before = cached_before_res.and_then(|r| r.inner_content);
+    let cached_before = cached_before_res.as_ref().and_then(|r| r.inner_content.clone());
 
     let actor_email = req
         .extensions()
@@ -4780,6 +5125,84 @@ async fn delete_inner(
             false
         }
     };
+
+    // BE-15: Enforce strict branch scope and creator ownership on BillResource DELETE.
+    if resource_name == ResourceName::BillResource {
+        let existing_bill_opt = match cached_before_res.clone() {
+            Some(r) => Some(r),
+            None => s_data
+                .db
+                .read_resource(ResourceName::BillResource, id)
+                .await
+                .ok()
+                .filter(|r| r.id.is_some()),
+        };
+        if let Some(existing_bill) = existing_bill_opt {
+            let ownership_err = {
+                let cache = s_data.cache.read().await;
+                let branch_denied = if !is_super_admin(req) {
+                    crate::permissions::resolve_effective_bill_branch_filter(req, &cache).and_then(
+                        |bfilter| {
+                            if !bfilter.allows_bill_resource(&existing_bill) {
+                                let target_b = existing_bill
+                                    .inner_content
+                                    .as_ref()
+                                    .and_then(crate::permissions::extract_branch_id_from_value)
+                                    .map(|b| b.to_string());
+                                let body = crate::permissions::build_tenant_denied_body(
+                                    &format!(
+                                        "Forbidden: bill {} belongs to a branch outside your allowed branches [{}].",
+                                        id,
+                                        bfilter.allowed_ids.join(", ")
+                                    ),
+                                    Some("BillResource"),
+                                    Some(crate::permissions::action::DELETE),
+                                    target_b,
+                                    bfilter.allowed_ids,
+                                    false,
+                                );
+                                Some((
+                                    body,
+                                    format!("Branch-scoped bill delete denied for id {}", id),
+                                ))
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                } else {
+                    None
+                };
+                branch_denied.or_else(|| {
+                    let allowed_branches =
+                        crate::permissions::resolve_effective_policy_from_cache(req, &cache, None)
+                            .map(|e| e.branch_ids)
+                            .unwrap_or_default();
+                    crate::billing_actions::check_bill_creator_ownership(
+                        req,
+                        &cache,
+                        &existing_bill,
+                        crate::permissions::action::DELETE,
+                        allowed_branches,
+                    )
+                    .err()
+                    .map(|body| {
+                        let msg = body.message.clone();
+                        (body, msg)
+                    })
+                })
+            };
+            if let Some((denied_body, msg)) = ownership_err {
+                return (
+                    crate::permissions::forbidden_response(denied_body),
+                    Some(msg),
+                    cached_before,
+                    false,
+                    audit_required,
+                );
+            }
+        }
+    }
 
     let before_state = if !is_uncached_resource(resource_name) {
         cached_before
@@ -5716,6 +6139,81 @@ pub async fn write_batch(
                             "success": false,
                             "error": "VALIDATION_ERROR",
                             "message": msg,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // BE-29: Batch tenant-scoped uniqueness checks for UserResource email & VehicleCategoryResource name
+        if resource_name == ResourceName::UserResource {
+            let _ = crate::views::ensure_user_directory_loaded(&s_data).await;
+            let mut seen = std::collections::HashSet::<(String, String)>::new();
+            let cache = s_data.cache.read().await;
+            for item in &items {
+                if let Some(conflict) = cache.find_user_email_conflict(item, None) {
+                    return HttpResponse::Conflict().json(serde_json::json!({
+                        "success": false,
+                        "error": "CONFLICT",
+                        "message": conflict.to_string(),
+                        "existingId": conflict.existing_id,
+                        "email": conflict.email,
+                    }));
+                }
+                if let Some(email) = item
+                    .inner_content
+                    .as_ref()
+                    .and_then(|ic| ic.get("email").and_then(serde_json::Value::as_str))
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                {
+                    let tenant = narayani_core::extract_sangh_branch_from_resource(item)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !seen.insert((tenant, email.clone())) {
+                        return HttpResponse::Conflict().json(serde_json::json!({
+                            "success": false,
+                            "error": "CONFLICT",
+                            "message": format!("Duplicate email '{}' within batch for tenant", email),
+                            "email": email,
+                        }));
+                    }
+                }
+            }
+        }
+        if resource_name == ResourceName::VehicleCategoryResource {
+            crate::views::ensure_cache_buckets_loaded(
+                &s_data,
+                &[ResourceName::VehicleCategoryResource],
+            )
+            .await;
+            let mut seen = std::collections::HashSet::<(String, String)>::new();
+            let cache = s_data.cache.read().await;
+            for item in &items {
+                if let Some(conflict) = cache.find_vehicle_category_name_conflict(item, None) {
+                    return HttpResponse::Conflict().json(serde_json::json!({
+                        "success": false,
+                        "error": "CONFLICT",
+                        "message": conflict.to_string(),
+                        "existingId": conflict.existing_id,
+                        "matchedName": conflict.name,
+                    }));
+                }
+                if let Some(name) = item
+                    .inner_content
+                    .as_ref()
+                    .and_then(narayani_core::extract_vehicle_category_name)
+                {
+                    let tenant = narayani_core::extract_sangh_branch_from_resource(item)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let name_lower = name.trim().to_ascii_lowercase();
+                    if !seen.insert((tenant, name_lower)) {
+                        return HttpResponse::Conflict().json(serde_json::json!({
+                            "success": false,
+                            "error": "CONFLICT",
+                            "message": format!("Duplicate vehicle category name '{}' within batch for tenant", name),
+                            "matchedName": name,
                         }));
                     }
                 }
@@ -9179,8 +9677,8 @@ mod tests {
                     "tenantId": "loadboard-sthaniya",
                     "userId": "302",
                     "status": "ACTIVE",
-                    "branchScope": "ALL_BRANCHES",
-                    "branchIds": [],
+                    "branchScope": "OWN_BRANCH",
+                    "branchIds": ["3"],
                     "allow": {
                         "BillResource": ["CREATE", "READ", "UPDATE"],
                         "VehicleResource": ["READ", "UPDATE"]
@@ -10846,5 +11344,287 @@ mod tests {
                 "RLS-enabled creates for distinct tenants must flush in separate batches"
             );
         }
+    }
+
+    #[actix_web::test]
+    async fn test_be10_be16_be29_linked_fee_receipt_number_preservation_and_category_uniqueness() {
+        let mut db_state = crate::access::test_helpers::MockDbState::default();
+        let current_fy = crate::settings::format_bs_fiscal_year_short(
+            crate::settings::current_bs_fiscal_year_start_year(),
+        );
+
+        db_state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "schemaVersion": 1,
+                    "sanghBranch": "Loadboard sthaniya",
+                    "billing": {
+                        "linkedFeeRules": {
+                            "enabled": true,
+                            "rules": [{
+                                "id": "rule-be10",
+                                "active": true,
+                                "fiscalYear": current_fy,
+                                "sourceFeeHeadId": "3",
+                                "linkedFeeHeadId": "21",
+                                "oncePerFiscalYear": true
+                            }]
+                        }
+                    }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::VehicleResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::VehicleResource),
+                inner_content: Some(serde_json::json!({
+                    "VehicleId": "8801",
+                    "VehicleNumber": "NA-1-KHA-8801",
+                    "SanghBranch": "Loadboard sthaniya",
+                    "Registration": { "Status": "ACTIVE" },
+                    "Owners": [{ "Name": "BE10 Owner", "Phone": "9841008801" }]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(50),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "receiptNumber": "MAIN.77",
+                    "fiscalYear": current_fy,
+                    "status": "PAID",
+                    "billingDate": "2026-12-01",
+                    "paymentMethod": "CASH",
+                    "total": 1000.0,
+                    "sanghBranch": "Loadboard sthaniya",
+                    "vehicle": { "id": "8801", "vehicleNumber": "NA-1-KHA-8801" },
+                    "items": [{ "feeHeadId": "9", "amount": 1000.0 }]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::VehicleCategoryResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::VehicleCategoryResource),
+                inner_content: Some(serde_json::json!({
+                    "name": "Heavy Truck",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::VehicleCategoryResource,
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::VehicleCategoryResource),
+                inner_content: Some(serde_json::json!({
+                    "name": "Light Van",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+
+        let (s_data, _db_guard) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(db_state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+        }
+
+        let admin_req = || make_req_with_role_and_branch(Some(crate::roles::Roles::Admin), Some("Loadboard sthaniya"));
+        let super_req = || make_req_with_role(Some(crate::roles::Roles::SuperAdmin));
+
+        // BE-10: Missing linked fee returns 400 LINKED_FEE_REQUIRED
+        let missing_resp = write(
+            web::Path::from(ResourceName::BillResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "billingDate": "2026-12-20",
+                    "fiscalYear": current_fy,
+                    "paymentMethod": "CASH",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "vehicle": { "id": "8801", "vehicleNumber": "NA-1-KHA-8801" },
+                    "items": [{ "feeHeadId": "3", "amount": 1000.0 }]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(missing_resp.status(), actix_web::http::StatusCode::BAD_REQUEST);
+        let missing_body: serde_json::Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(missing_resp.into_body()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(missing_body["code"], "LINKED_FEE_REQUIRED");
+
+        // BE-10: First valid bill with source + linked fee succeeds, repeat in same FY returns 409
+        let ok_bill_resp = write(
+            web::Path::from(ResourceName::BillResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "billingDate": "2026-12-20",
+                    "fiscalYear": current_fy,
+                    "paymentMethod": "CASH",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "vehicle": { "id": "8801", "vehicleNumber": "NA-1-KHA-8801" },
+                    "items": [
+                        { "feeHeadId": "3", "amount": 1000.0 },
+                        { "feeHeadId": "21", "amount": 200.0 }
+                    ]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(ok_bill_resp.status(), actix_web::http::StatusCode::OK);
+
+        let repeat_resp = write(
+            web::Path::from(ResourceName::BillResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(serde_json::json!({
+                    "billingDate": "2026-12-21",
+                    "fiscalYear": current_fy,
+                    "paymentMethod": "CASH",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "vehicle": { "id": "8801", "vehicleNumber": "NA-1-KHA-8801" },
+                    "items": [
+                        { "feeHeadId": "3", "amount": 500.0 },
+                        { "feeHeadId": "21", "amount": 200.0 }
+                    ]
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(repeat_resp.status(), actix_web::http::StatusCode::CONFLICT);
+
+        // BE-16: PUT /update/BillResource/{id} preserves receiptNumber when omitted or blank
+        for receipt_patch in [None, Some("")] {
+            let mut inner = serde_json::json!({
+                "fiscalYear": current_fy,
+                "status": "PAID",
+                "billingDate": "2026-12-01",
+                "paymentMethod": "CASH",
+                "total": 1000.0,
+                "sanghBranch": "Loadboard sthaniya",
+                "vehicle": { "id": "8801", "vehicleNumber": "NA-1-KHA-8801" },
+                "items": [{ "feeHeadId": "9", "amount": 1000.0 }]
+            });
+            if let Some(blank) = receipt_patch {
+                inner["receiptNumber"] = serde_json::Value::String(blank.to_string());
+            }
+            let upd_resp = update(
+                web::Path::from((ResourceName::BillResource, 50)),
+                web::Json(DatabaseResource {
+                    id: Some(50),
+                    resource_name: Some(ResourceName::BillResource),
+                    inner_content: Some(inner),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                }),
+                super_req(),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(upd_resp.status(), actix_web::http::StatusCode::OK);
+            let stored = s_data
+                .cache
+                .read()
+                .await
+                .read(ResourceName::BillResource, 50)
+                .expect("bill 50 in cache");
+            assert_eq!(
+                stored.inner_content.as_ref().and_then(|v| v.get("receiptNumber")).and_then(|v| v.as_str()),
+                Some("MAIN.77")
+            );
+        }
+
+        // BE-29: VehicleCategoryResource name uniqueness (case-insensitive, tenant-scoped)
+        let dup_create = write(
+            web::Path::from(ResourceName::VehicleCategoryResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::VehicleCategoryResource),
+                inner_content: Some(serde_json::json!({
+                    "name": "  heavy truck ",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            admin_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(dup_create.status(), actix_web::http::StatusCode::CONFLICT);
+
+        let other_tenant_create = write(
+            web::Path::from(ResourceName::VehicleCategoryResource),
+            web::Json(DatabaseResource {
+                id: None,
+                resource_name: Some(ResourceName::VehicleCategoryResource),
+                inner_content: Some(serde_json::json!({
+                    "name": "Heavy Truck",
+                    "sanghBranch": "One Truck Sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("One Truck Sthaniya".to_string()),
+            }),
+            super_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(other_tenant_create.status(), actix_web::http::StatusCode::OK);
+
+        let dup_update = update(
+            web::Path::from((ResourceName::VehicleCategoryResource, 2)),
+            web::Json(DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::VehicleCategoryResource),
+                inner_content: Some(serde_json::json!({
+                    "name": "HEAVY TRUCK",
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            }),
+            admin_req(),
+            s_data,
+        )
+        .await;
+        assert_eq!(dup_update.status(), actix_web::http::StatusCode::CONFLICT);
     }
 }

@@ -628,10 +628,10 @@ pub fn search_member_transactions_with_context(
                 } else {
                     t.vehicle_type.clone()
                 },
-                if !r.customer_name.is_empty() {
-                    r.customer_name.clone()
-                } else {
+                if !t.owner_name.is_empty() {
                     t.owner_name.clone()
+                } else {
+                    r.customer_name.clone()
                 },
             )
         } else {
@@ -1234,16 +1234,16 @@ pub fn compute_member_transactions_with_context(
                 last_period_end_ref = Some(r.period_end_str.as_str());
             }
         }
-        if resolved_owner.is_empty() && !r.customer_name.is_empty() {
+        if !r.customer_name.is_empty() {
             resolved_owner = r.customer_name.clone();
         }
-        if latest_operator.is_empty() && !r.operator_name.is_empty() {
+        if !r.operator_name.is_empty() {
             latest_operator = r.operator_name.clone();
         }
-        if latest_phone.is_empty() && !r.customer_phone.is_empty() {
+        if !r.customer_phone.is_empty() {
             latest_phone = r.customer_phone.clone();
         }
-        if latest_address.is_empty() && !r.address.is_empty() {
+        if !r.address.is_empty() {
             latest_address = r.address.clone();
         }
         if resolved_vtype.is_empty() && !r.vehicle_type.is_empty() {
@@ -1316,20 +1316,84 @@ pub fn compute_member_transactions_with_context(
         .unwrap_or(m_expiry_date);
 
     if let Some(vi) = matched_vehicle_inner {
-        if latest_address.is_empty() {
-            latest_address = s_opt(vi.get("Address").or_else(|| vi.get("address")));
+        let vi_addr = s_opt(vi.get("Address").or_else(|| vi.get("address")));
+        if !vi_addr.is_empty() {
+            latest_address = vi_addr;
         }
-        if let Some(owners) = vi.get("Owners").and_then(Value::as_array) {
-            if let Some(first) = owners.first() {
-                if resolved_owner.is_empty() {
-                    resolved_owner = s_opt(first.get("Name").or_else(|| first.get("name")));
+        let vi_owner = s_opt(vi.get("ownerName").or_else(|| vi.get("OwnerName")));
+        if !vi_owner.is_empty() {
+            resolved_owner = vi_owner;
+        }
+        let vi_op = s_opt(vi.get("sanchalakName").or_else(|| vi.get("operatorName")));
+        if !vi_op.is_empty() {
+            latest_operator = vi_op;
+        }
+        let vi_phone = s_opt(vi.get("phone").or_else(|| vi.get("smsPhone")));
+        if !vi_phone.is_empty() {
+            latest_phone = vi_phone;
+        }
+        if let Some(owners) = vi.get("Owners").or_else(|| vi.get("owners")).and_then(Value::as_array) {
+            let has_explicit_role = owners.iter().any(|o| {
+                let ot = s_opt(o.get("Type").or_else(|| o.get("type")).or_else(|| o.get("role"))).to_ascii_lowercase();
+                ot.contains("sanchalak")
+                    || ot.contains("operator")
+                    || ot.contains("main")
+                    || ot.contains("dhani")
+                    || o.get("isSanchalak").and_then(Value::as_bool) == Some(true)
+                    || o.get("IsSanchalak").and_then(Value::as_bool) == Some(true)
+                    || o.get("isOperator").and_then(Value::as_bool) == Some(true)
+                    || o.get("IsOperator").and_then(Value::as_bool) == Some(true)
+            });
+            let (dhani_opt, sanchalak_opt) = if owners.len() >= 2 && !has_explicit_role {
+                (owners.get(1), owners.first())
+            } else {
+                let s = owners.iter().find(|o| {
+                    let ot = s_opt(o.get("Type").or_else(|| o.get("type")).or_else(|| o.get("role"))).to_ascii_lowercase();
+                    ot.contains("sanchalak")
+                        || ot.contains("operator")
+                        || o.get("isSanchalak").and_then(Value::as_bool) == Some(true)
+                        || o.get("IsSanchalak").and_then(Value::as_bool) == Some(true)
+                });
+                let d = owners
+                    .iter()
+                    .find(|o| {
+                        let ot = s_opt(o.get("Type").or_else(|| o.get("type")).or_else(|| o.get("role"))).to_ascii_lowercase();
+                        ot.contains("main") || ot.contains("dhani")
+                    })
+                    .or_else(|| owners.first());
+                (d, s)
+            };
+            if let Some(d) = dhani_opt {
+                let dn = s_opt(d.get("Name").or_else(|| d.get("name")));
+                if !dn.is_empty() {
+                    resolved_owner = dn;
                 }
-                if latest_phone.is_empty() {
-                    latest_phone = s_opt(first.get("Phone").or_else(|| first.get("phone")));
+                let dp = s_opt(d.get("Phone").or_else(|| d.get("phone")).or_else(|| d.get("Mobile")).or_else(|| d.get("mobile")));
+                if !dp.is_empty() {
+                    latest_phone = dp;
+                }
+                let da = s_opt(d.get("Address").or_else(|| d.get("address")));
+                if !da.is_empty() {
+                    latest_address = da;
                 }
             }
-            if latest_operator.is_empty() && owners.len() > 1 {
-                latest_operator = s_opt(owners[1].get("Name").or_else(|| owners[1].get("name")));
+            if let Some(s) = sanchalak_opt {
+                let sn = s_opt(s.get("Name").or_else(|| s.get("name")));
+                if !sn.is_empty() {
+                    latest_operator = sn;
+                }
+                if latest_phone.is_empty() {
+                    let sp = s_opt(s.get("Phone").or_else(|| s.get("phone")));
+                    if !sp.is_empty() {
+                        latest_phone = sp;
+                    }
+                }
+                if latest_address.is_empty() {
+                    let sa = s_opt(s.get("Address").or_else(|| s.get("address")));
+                    if !sa.is_empty() {
+                        latest_address = sa;
+                    }
+                }
             }
         }
     }
@@ -1573,10 +1637,10 @@ pub fn build_prebuilt_member_transactions(
                 } else {
                     t.vehicle_type.clone()
                 },
-                if !r.customer_name.is_empty() {
-                    r.customer_name.clone()
-                } else {
+                if !t.owner_name.is_empty() {
                     t.owner_name.clone()
+                } else {
+                    r.customer_name.clone()
                 },
             )
         } else {
@@ -2243,16 +2307,16 @@ pub fn compute_member_transactions_prebuilt(
                 last_period_end_ref = Some(r.period_end_str.as_str());
             }
         }
-        if resolved_owner.is_empty() && !r.customer_name.is_empty() {
+        if !r.customer_name.is_empty() {
             resolved_owner = r.customer_name.clone();
         }
-        if latest_operator.is_empty() && !r.operator_name.is_empty() {
+        if !r.operator_name.is_empty() {
             latest_operator = r.operator_name.clone();
         }
-        if latest_phone.is_empty() && !r.customer_phone.is_empty() {
+        if !r.customer_phone.is_empty() {
             latest_phone = r.customer_phone.clone();
         }
-        if latest_address.is_empty() && !r.address.is_empty() {
+        if !r.address.is_empty() {
             latest_address = r.address.clone();
         }
         if resolved_vtype.is_empty() && !r.vehicle_type.is_empty() {
@@ -2325,20 +2389,84 @@ pub fn compute_member_transactions_prebuilt(
         .unwrap_or(m_expiry_date);
 
     if let Some(vi) = matched_vehicle_inner {
-        if latest_address.is_empty() {
-            latest_address = s_opt(vi.get("Address").or_else(|| vi.get("address")));
+        let vi_addr = s_opt(vi.get("Address").or_else(|| vi.get("address")));
+        if !vi_addr.is_empty() {
+            latest_address = vi_addr;
         }
-        if let Some(owners) = vi.get("Owners").and_then(Value::as_array) {
-            if let Some(first) = owners.first() {
-                if resolved_owner.is_empty() {
-                    resolved_owner = s_opt(first.get("Name").or_else(|| first.get("name")));
+        let vi_owner = s_opt(vi.get("ownerName").or_else(|| vi.get("OwnerName")));
+        if !vi_owner.is_empty() {
+            resolved_owner = vi_owner;
+        }
+        let vi_op = s_opt(vi.get("sanchalakName").or_else(|| vi.get("operatorName")));
+        if !vi_op.is_empty() {
+            latest_operator = vi_op;
+        }
+        let vi_phone = s_opt(vi.get("phone").or_else(|| vi.get("smsPhone")));
+        if !vi_phone.is_empty() {
+            latest_phone = vi_phone;
+        }
+        if let Some(owners) = vi.get("Owners").or_else(|| vi.get("owners")).and_then(Value::as_array) {
+            let has_explicit_role = owners.iter().any(|o| {
+                let ot = s_opt(o.get("Type").or_else(|| o.get("type")).or_else(|| o.get("role"))).to_ascii_lowercase();
+                ot.contains("sanchalak")
+                    || ot.contains("operator")
+                    || ot.contains("main")
+                    || ot.contains("dhani")
+                    || o.get("isSanchalak").and_then(Value::as_bool) == Some(true)
+                    || o.get("IsSanchalak").and_then(Value::as_bool) == Some(true)
+                    || o.get("isOperator").and_then(Value::as_bool) == Some(true)
+                    || o.get("IsOperator").and_then(Value::as_bool) == Some(true)
+            });
+            let (dhani_opt, sanchalak_opt) = if owners.len() >= 2 && !has_explicit_role {
+                (owners.get(1), owners.first())
+            } else {
+                let s = owners.iter().find(|o| {
+                    let ot = s_opt(o.get("Type").or_else(|| o.get("type")).or_else(|| o.get("role"))).to_ascii_lowercase();
+                    ot.contains("sanchalak")
+                        || ot.contains("operator")
+                        || o.get("isSanchalak").and_then(Value::as_bool) == Some(true)
+                        || o.get("IsSanchalak").and_then(Value::as_bool) == Some(true)
+                });
+                let d = owners
+                    .iter()
+                    .find(|o| {
+                        let ot = s_opt(o.get("Type").or_else(|| o.get("type")).or_else(|| o.get("role"))).to_ascii_lowercase();
+                        ot.contains("main") || ot.contains("dhani")
+                    })
+                    .or_else(|| owners.first());
+                (d, s)
+            };
+            if let Some(d) = dhani_opt {
+                let dn = s_opt(d.get("Name").or_else(|| d.get("name")));
+                if !dn.is_empty() {
+                    resolved_owner = dn;
                 }
-                if latest_phone.is_empty() {
-                    latest_phone = s_opt(first.get("Phone").or_else(|| first.get("phone")));
+                let dp = s_opt(d.get("Phone").or_else(|| d.get("phone")).or_else(|| d.get("Mobile")).or_else(|| d.get("mobile")));
+                if !dp.is_empty() {
+                    latest_phone = dp;
+                }
+                let da = s_opt(d.get("Address").or_else(|| d.get("address")));
+                if !da.is_empty() {
+                    latest_address = da;
                 }
             }
-            if latest_operator.is_empty() && owners.len() > 1 {
-                latest_operator = s_opt(owners[1].get("Name").or_else(|| owners[1].get("name")));
+            if let Some(s) = sanchalak_opt {
+                let sn = s_opt(s.get("Name").or_else(|| s.get("name")));
+                if !sn.is_empty() {
+                    latest_operator = sn;
+                }
+                if latest_phone.is_empty() {
+                    let sp = s_opt(s.get("Phone").or_else(|| s.get("phone")));
+                    if !sp.is_empty() {
+                        latest_phone = sp;
+                    }
+                }
+                if latest_address.is_empty() {
+                    let sa = s_opt(s.get("Address").or_else(|| s.get("address")));
+                    if !sa.is_empty() {
+                        latest_address = sa;
+                    }
+                }
             }
         }
     }

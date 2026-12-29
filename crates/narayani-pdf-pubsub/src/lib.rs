@@ -815,7 +815,6 @@ mod tests {
             ": Bagmati Province (P3), Nuwakot, Thali, Thali",
             ".  GA-56-GHA-56 (nabinaa)",
             ": test tippani",
-            "Monday, November 30, 2026",
             "System Administrator",
         ];
         for expected in winansi_checks {
@@ -826,8 +825,27 @@ mod tests {
             );
         }
 
-        // Verify exact Fontasy Identity-H GID sequences for signatures, Nepali numbers & labels
+        // Verify BE-09 Nepali BS printed date renders via Fontasy Identity-H instead of English WinAnsi
+        let en_hex = helvetica_metrics::encode_winansi_hex("Monday, November 30, 2026");
+        assert!(
+            !stream.contains(&format!("<{en_hex}>")),
+            "content stream should no longer emit English printed date"
+        );
+        let printed_dt = chrono::DateTime::parse_from_rfc3339("2026-11-30T11:34:44+05:45")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let expected_bs_np = nepali_format::format_kathmandu_date_bs_np(printed_dt);
         let ttf = ParsedTtfFont::shared();
+        for seg in expected_bs_np.split('/').filter(|s| !s.is_empty()) {
+            let bs_fontasy = fontasy_from_unicode(seg);
+            let bs_gid_hex = ttf.encode_identity_h_hex(&bs_fontasy);
+            assert!(
+                stream.contains(&format!("<{bs_gid_hex}>")),
+                "content stream missing Fontasy BS printed date segment '{seg}' from '{expected_bs_np}'"
+            );
+        }
+
+        // Verify exact Fontasy Identity-H GID sequences for signatures, Nepali numbers & labels
         for np in [
             "त्रियान्नब्बे",
             "बुझाउनेको",

@@ -1696,6 +1696,7 @@ async fn contract_tenant_isolation_and_negative_authz_cache_invalidation() {
 
     // Seed Branch A Operator policy WITHOUT BillResource:read so initial read hits 403 & populates neg authz cache.
     let mut op_pol = narayani_auth::default_cashier_policy("branch-a", Vec::new(), None);
+    op_pol.role = "Operator".to_string();
     op_pol.allow.remove("BillResource");
     state.seed(
         ResourceName::PermissionResource,

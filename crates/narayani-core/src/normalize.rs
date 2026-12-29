@@ -298,6 +298,20 @@ pub fn normalize_vehicle_alnum_upper(raw: &str) -> String {
     out
 }
 
+/// Strict 10-digit ASCII Nepal mobile validator (`^9\d{9}$`), rejecting all-identical
+/// dummy numbers (e.g. `9999999999`), landlines, and `977`-prefixed 13-digit inputs.
+#[inline]
+pub fn is_valid_nepal_mobile_phone(raw: &str) -> bool {
+    let b = raw.trim().as_bytes();
+    if b.len() != 10 || b[0] != b'9' {
+        return false;
+    }
+    if !b.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    !b.iter().all(|&c| c == b[0])
+}
+
 #[inline]
 fn strip_leading_ascii_zeros(bytes: &[u8]) -> &[u8] {
     let mut idx = 0;
@@ -614,5 +628,27 @@ mod tests {
         println!(
             "[PERF][narayani-core] normalize_and_branch iters={iters} total_ms={total_ms:.2} avg_us={avg_us:.3} ops_per_sec={ops_per_sec:.1}"
         );
+    }
+
+    #[test]
+    fn test_be27_is_valid_nepal_mobile_phone_strict() {
+        for valid in ["9841234567", "9701234567"] {
+            assert!(
+                is_valid_nepal_mobile_phone(valid),
+                "expected valid Nepal mobile phone: {valid}"
+            );
+        }
+        for invalid in [
+            "9779841234567",
+            "+9779841234567",
+            "014412345",
+            "9999999999",
+            "984123456",
+        ] {
+            assert!(
+                !is_valid_nepal_mobile_phone(invalid),
+                "expected invalid Nepal mobile phone: {invalid}"
+            );
+        }
     }
 }

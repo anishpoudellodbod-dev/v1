@@ -1,15 +1,16 @@
 use crate::branch_registry::{BranchBranding, ContactBranch};
 use crate::nepali_format::{
     amount_to_nepali_words, format_ad_or_bs_to_bs_nepali, format_bs_period_id_range,
-    format_kathmandu_date_en, format_kathmandu_time_24h_np, format_kathmandu_time_24h_np_dt,
-    format_nepali_currency_slash, is_fiscal_year_period_id, parse_timestamp_or_now,
-    to_nepali_digits,
+    format_kathmandu_date_bs_np, format_kathmandu_date_en, format_kathmandu_time_24h_np,
+    format_kathmandu_time_24h_np_dt, format_nepali_currency_slash, is_fiscal_year_period_id,
+    parse_timestamp_or_now, to_nepali_digits,
 };
 use crate::PdfRenderJob;
 use narayani_date::canonical_fiscal_year_short;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptItem {
@@ -71,8 +72,24 @@ pub struct ReceiptRenderData {
 
     // Footer metadata
     pub printed_date_en: String,
+    pub printed_date_np: String,
     pub printed_time: String,
     pub issued_by: String,
+}
+
+fn translate_payment_method_np(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "cash" => Cow::Borrowed("नगद"),
+        "esewa" | "e-sewa" => Cow::Borrowed("इसेवा"),
+        "bank transfer" | "bank_transfer" | "bank" => Cow::Borrowed("बैंक ट्रान्सफर"),
+        "cheque" | "check" => Cow::Borrowed("चेक"),
+        "online" => Cow::Borrowed("अनलाइन"),
+        "khalti" => Cow::Borrowed("खल्ती"),
+        "fonepay" => Cow::Borrowed("फोनपे"),
+        "connectips" | "connect ips" => Cow::Borrowed("कनेक्ट आइपिएस"),
+        _ => Cow::Borrowed(trimmed),
+    }
 }
 
 fn non_empty_str(v: Option<&Value>) -> Option<String> {
@@ -307,23 +324,49 @@ impl ReceiptRenderData {
         let total_formatted = format_nepali_currency_slash(total);
         let amount_in_words_np = amount_to_nepali_words(total);
 
-        let note_opt = non_empty_str(content.get("note"));
+        let note_opt = if is_general_bill {
+            None
+        } else {
+            non_empty_str(content.get("note"))
+        };
         let payment_method_opt = non_empty_str(content.get("paymentMethod"));
         let note_or_payment_method = match (payment_method_opt, note_opt) {
             (Some(pm), Some(note)) => {
+                let pm_np = translate_payment_method_np(&pm);
+                let pm_label = if pm_np.starts_with("भुक्तानी प्रकार") {
+                    pm_np.to_string()
+                } else {
+                    format!("भुक्तानी प्रकार ({pm_np})")
+                };
                 let pm_lower = pm.to_ascii_lowercase();
                 let note_lower = note.to_ascii_lowercase();
-                let already_prefixed = note_lower.starts_with(&format!("{pm_lower} |"))
+                let already_prefixed = note.starts_with("भुक्तानी प्रकार")
+                    || note_lower.starts_with(&format!("{pm_lower} |"))
                     || note_lower.starts_with(&format!("{pm_lower}|"))
                     || note.starts_with(&format!("{pm} |"))
-                    || note.starts_with(&format!("{pm}|"));
+                    || note.starts_with(&format!("{pm}|"))
+                    || note.starts_with(&format!("{pm_np} |"))
+                    || note.starts_with(&format!("{pm_np}|"));
                 if already_prefixed {
-                    note
+                    if note.starts_with("भुक्तानी प्रकार") {
+                        note
+                    } else if let Some((_, rest)) = note.split_once('|') {
+                        format!("{pm_label} | {}", rest.trim())
+                    } else {
+                        note
+                    }
                 } else {
-                    format!("{pm} | {note}")
+                    format!("{pm_label} | {note}")
                 }
             }
-            (Some(pm), None) => pm,
+            (Some(pm), None) => {
+                let pm_np = translate_payment_method_np(&pm);
+                if pm_np.starts_with("भुक्तानी प्रकार") {
+                    pm_np.to_string()
+                } else {
+                    format!("भुक्तानी प्रकार ({pm_np})")
+                }
+            }
             (None, Some(note)) => note,
             (None, None) => "—".to_string(),
         };
@@ -342,6 +385,7 @@ impl ReceiptRenderData {
         let printed_at_raw = non_empty_str(content.get("printedAt"));
         let printed_dt = parse_timestamp_or_now(printed_at_raw.as_deref());
         let printed_date_en = format_kathmandu_date_en(printed_dt);
+        let printed_date_np = format_kathmandu_date_bs_np(printed_dt);
         let printed_time = format_kathmandu_time_24h_np_dt(printed_dt);
 
         let issued_by = non_empty_str(content.get("createdBy").and_then(|cb| {
@@ -393,6 +437,7 @@ impl ReceiptRenderData {
             is_multi_copy,
             copy_number_np,
             printed_date_en,
+            printed_date_np,
             printed_time,
             issued_by,
         }
@@ -865,7 +910,7 @@ mod tests {
 
         assert_eq!(
             data.note_or_payment_method,
-            "नगद | बा.प्र०१।००६ख १९०२ बाट नं परिवर्तन भएको ।"
+            "भुक्तानी प्रकार (नगद) | बा.प्र०१।००६ख १९०२ बाट नं परिवर्तन भएको ।"
         );
         // Derived from items[*].periodId when both top-level bounds are missing
         assert_eq!(data.period_start_bs, "२०८३/१०/०१");
@@ -1015,7 +1060,10 @@ mod tests {
         assert_eq!(with_vat_and_both.vat_formatted, "१३०/००");
         assert_eq!(with_vat_and_both.vat_rate_pct, Some(13.0));
         assert_eq!(with_vat_and_both.total_formatted, "१,१३०/००");
-        assert_eq!(with_vat_and_both.note_or_payment_method, "नगद | वापसी नहुने");
+        assert_eq!(
+            with_vat_and_both.note_or_payment_method,
+            "भुक्तानी प्रकार (नगद) | वापसी नहुने"
+        );
 
         let already_prefixed = ReceiptRenderData::from_job(
             &base_job(serde_json::json!({
@@ -1028,14 +1076,33 @@ mod tests {
         assert!(!already_prefixed.has_vat);
         assert_eq!(
             already_prefixed.note_or_payment_method,
-            "नगद | पहिले नै लेखिएको"
+            "भुक्तानी प्रकार (नगद) | पहिले नै लेखिएको"
         );
 
         let only_pm = ReceiptRenderData::from_job(
             &base_job(serde_json::json!({ "paymentMethod": "Online", "items": [] })),
             &branding,
         );
-        assert_eq!(only_pm.note_or_payment_method, "Online");
+        assert_eq!(
+            only_pm.note_or_payment_method,
+            "भुक्तानी प्रकार (अनलाइन)"
+        );
+
+        let general_suppresses_note = ReceiptRenderData::from_job(
+            &base_job(serde_json::json!({
+                "isGeneralBill": true,
+                "billingType": "GENERAL",
+                "paymentMethod": "Cash",
+                "note": "आन्तरिक टिप्पणी नदेखाउने",
+                "items": []
+            })),
+            &branding,
+        );
+        assert_eq!(
+            general_suppresses_note.note_or_payment_method,
+            "भुक्तानी प्रकार (नगद)"
+        );
+        assert!(!general_suppresses_note.printed_date_np.is_empty());
 
         let only_note = ReceiptRenderData::from_job(
             &base_job(serde_json::json!({ "note": "टिप्पणी", "items": [] })),
