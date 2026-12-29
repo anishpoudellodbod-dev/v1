@@ -4656,6 +4656,133 @@ pub async fn get_payment_receipt_status(
     })
 }
 
+/// GET /api/integrations/lodbod/v1/sangh-branches
+/// Returns all tenant SanghBranches that have at least one valid active BILLING_RULE,
+/// along with their resolved public logo URLs.
+pub async fn get_valid_billing_sangh_branches(
+    req: HttpRequest,
+    s_data: web::Data<Arc<ServerData>>,
+) -> HttpResponse {
+    let started_at = std::time::Instant::now();
+    if let Err(err) = authenticate_lodbod_request(&req) {
+        let actor = resolve_lodbod_actor(&req, false);
+        record_lodbod_audit_and_log(LodbodAuditRecord {
+            req: Some(&req),
+            actor: &actor,
+            audit_action: crate::audit::AuditAction::AccessDenied,
+            log_action: crate::log::ResourceActionKind::Read,
+            outcome_override: None,
+            status_code: StatusCode::UNAUTHORIZED.as_u16(),
+            started_at,
+            resource_name: "BillingRuleResource",
+            resource_id: None,
+            summary: format!(
+                "Unauthorized Lodbod sangh-branches request: {}",
+                err.error.message
+            ),
+            before_state: None,
+            after_state: None,
+            branch_override: None,
+            request_id_override: Some(err.request_id.clone()),
+            method_override: None,
+            path_override: None,
+            metadata: Some(serde_json::json!({
+                "integration": "lodbod",
+                "code": err.error.code,
+            })),
+        });
+        return HttpResponse::build(StatusCode::UNAUTHORIZED).json(err);
+    }
+    let actor = resolve_lodbod_actor(&req, true);
+    let req_id = extract_request_id(&req);
+
+    crate::views::ensure_cache_buckets_loaded(
+        &s_data,
+        &[
+            ResourceName::BillingRuleResource,
+            ResourceName::SettingResource,
+            ResourceName::BranchResource,
+        ],
+    )
+    .await;
+
+    let mut items: Vec<LodbodSanghBranchItem> = {
+        let cache = s_data.cache.read().await;
+        let default_sangh = crate::settings::resolve_tqms_sangh_branch_from_cache(&cache)
+            .unwrap_or_else(|| REQUIRED_STHANIYA_BRANCH.to_string());
+        let billing_rules = cache
+            .read_all(ResourceName::BillingRuleResource)
+            .unwrap_or_default();
+        let all_settings = cache
+            .read_all(ResourceName::SettingResource)
+            .unwrap_or_default();
+        let derived = cache.derived_snapshot();
+
+        collect_valid_billing_rule_sangh_branches(&billing_rules, &default_sangh)
+            .into_iter()
+            .map(|(slug, fallback_display, active_billing_rules_count)| {
+                let sangh_branch = derived
+                    .known_branches
+                    .tenant_display_by_slug
+                    .get(&slug)
+                    .cloned()
+                    .unwrap_or(fallback_display);
+                let logo_url = resolve_sangh_logo_url_from_settings(
+                    &all_settings,
+                    &[sangh_branch.as_str(), slug.as_str()],
+                );
+                LodbodSanghBranchItem {
+                    sangh_branch,
+                    slug,
+                    logo_url,
+                    active_billing_rules_count,
+                }
+            })
+            .collect()
+    };
+
+    items.sort_by(|a, b| {
+        a.sangh_branch
+            .to_ascii_lowercase()
+            .cmp(&b.sangh_branch.to_ascii_lowercase())
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+
+    let branch_names: Vec<String> = items.iter().map(|i| i.sangh_branch.clone()).collect();
+    record_lodbod_audit_and_log(LodbodAuditRecord {
+        req: Some(&req),
+        actor: &actor,
+        audit_action: crate::audit::AuditAction::Read,
+        log_action: crate::log::ResourceActionKind::Read,
+        outcome_override: Some(crate::audit::AuditOutcome::Success),
+        status_code: StatusCode::OK.as_u16(),
+        started_at,
+        resource_name: "BillingRuleResource",
+        resource_id: None,
+        summary: format!(
+            "Lodbod valid billing sangh-branches lookup ({} branch(es))",
+            items.len()
+        ),
+        before_state: None,
+        after_state: None,
+        branch_override: None,
+        request_id_override: Some(req_id.clone()),
+        method_override: None,
+        path_override: None,
+        metadata: Some(serde_json::json!({
+            "integration": "lodbod",
+            "count": items.len(),
+            "sanghBranches": branch_names,
+        })),
+    });
+
+    HttpResponse::Ok().json(ApiResponse {
+        success: true,
+        data: items,
+        request_id: req_id,
+    })
+}
+
 // =========================================================================
 // 5. Standard Bill CRUD & Rollback Functionalities
 // =========================================================================
@@ -18716,5 +18843,273 @@ mod tests {
 
         srv_handle.stop(true).await;
         let _ = srv_task.await;
+    }
+
+    #[actix_web::test]
+    async fn test_get_valid_billing_sangh_branches_filters_rules_and_resolves_logos() {
+        let s_data = create_mock_server_data().await;
+
+        // 1. Unauthorized without Authorization header
+        let unauth_resp = get_valid_billing_sangh_branches(
+            actix_web::test::TestRequest::get().to_http_request(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+        let unauth_bytes = actix_web::body::to_bytes(unauth_resp.into_body())
+            .await
+            .expect("unauth body bytes");
+        let unauth_body: Value = serde_json::from_slice(&unauth_bytes).expect("unauth json");
+        assert_eq!(unauth_body["success"], false);
+        assert_eq!(unauth_body["error"]["code"], "UNAUTHORIZED");
+
+        // 2. Seed settings (logos) and billing rules across valid & invalid tenants
+        {
+            let mut cache = s_data.cache.write().await;
+
+            // Narayani: relative logoUrl + active BILLING_RULE with direct title
+            cache.write(
+                ResourceName::SettingResource,
+                1001,
+                DatabaseResource {
+                    id: Some(1001),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "sanghBranch": "Narayani",
+                        "logoUrl": "/files/narayani.png"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Narayani".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                2001,
+                DatabaseResource {
+                    id: Some(2001),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "amount": 500.0,
+                        "name": "Membership Renewal",
+                        "sanghBranch": "Narayani"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Narayani".to_string()),
+                },
+            );
+
+            // Lumbini: absolute logoUrl + active BILLING_RULE whose title resolves via FEE_HEAD
+            cache.write(
+                ResourceName::SettingResource,
+                1002,
+                DatabaseResource {
+                    id: Some(1002),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "sanghBranch": "Lumbini",
+                        "logoUrl": "https://cdn.example.com/lumbini.png"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Lumbini".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                2002,
+                DatabaseResource {
+                    id: Some(2002),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "FEE_HEAD",
+                        "status": "ACTIVE",
+                        "id": 77,
+                        "name": "Lumbini Annual Fee",
+                        "sanghBranch": "Lumbini"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Lumbini".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                2003,
+                DatabaseResource {
+                    id: Some(2003),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "amount": "1200",
+                        "feeHeadId": 77,
+                        "sanghBranch": "Lumbini"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Lumbini".to_string()),
+                },
+            );
+
+            // NoLogoSangh: active BILLING_RULE with NO logoUrl
+            cache.write(
+                ResourceName::BillingRuleResource,
+                2004,
+                DatabaseResource {
+                    id: Some(2004),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "amount": 100,
+                        "feeTitle": "Entry Fee",
+                        "sanghBranch": "NoLogoSangh"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("NoLogoSangh".to_string()),
+                },
+            );
+
+            // FeeHeadOnly: only FEE_HEAD, must be excluded
+            cache.write(
+                ResourceName::BillingRuleResource,
+                2005,
+                DatabaseResource {
+                    id: Some(2005),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "FEE_HEAD",
+                        "status": "ACTIVE",
+                        "name": "Only Head",
+                        "sanghBranch": "FeeHeadOnly"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("FeeHeadOnly".to_string()),
+                },
+            );
+
+            // InactiveOnly: INACTIVE and DELETED BILLING_RULE, must be excluded
+            cache.write(
+                ResourceName::BillingRuleResource,
+                2006,
+                DatabaseResource {
+                    id: Some(2006),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "INACTIVE",
+                        "amount": 300,
+                        "name": "Old Fee",
+                        "sanghBranch": "InactiveOnly"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("InactiveOnly".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                2007,
+                DatabaseResource {
+                    id: Some(2007),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "DELETED",
+                        "amount": 300,
+                        "name": "Deleted Fee",
+                        "sanghBranch": "InactiveOnly"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("InactiveOnly".to_string()),
+                },
+            );
+
+            // InvalidRule: missing amount and unresolvable title, must be excluded
+            cache.write(
+                ResourceName::BillingRuleResource,
+                2008,
+                DatabaseResource {
+                    id: Some(2008),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "name": "No Amount",
+                        "sanghBranch": "InvalidRule"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("InvalidRule".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                2009,
+                DatabaseResource {
+                    id: Some(2009),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "amount": 250,
+                        "feeHeadId": 99999,
+                        "sanghBranch": "InvalidRule"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("InvalidRule".to_string()),
+                },
+            );
+
+            cache.mark_fully_loaded(ResourceName::BillingRuleResource);
+            cache.mark_fully_loaded(ResourceName::SettingResource);
+            cache.mark_fully_loaded(ResourceName::BranchResource);
+        }
+
+        // 3. Authorized HTTP request via Actix router
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(s_data.clone())
+                .service(
+                    web::scope("/api/integrations/lodbod/v1").route(
+                        "/sangh-branches",
+                        web::get().to(get_valid_billing_sangh_branches),
+                    ),
+                ),
+        )
+        .await;
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/api/integrations/lodbod/v1/sangh-branches")
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(body["success"], true);
+
+        let data = body["data"].as_array().expect("data must be an array");
+        assert_eq!(data.len(), 3, "unexpected branches returned: {data:?}");
+
+        let find = |slug: &str| {
+            data.iter()
+                .find(|item| item["slug"] == slug)
+                .unwrap_or_else(|| panic!("missing slug {slug} in {data:?}"))
+        };
+
+        let lumbini = find("lumbini");
+        assert_eq!(lumbini["sanghBranch"], "Lumbini");
+        assert_eq!(lumbini["logoUrl"], "https://cdn.example.com/lumbini.png");
+        assert_eq!(lumbini["activeBillingRulesCount"], 1);
+
+        let narayani = find("narayani");
+        assert_eq!(narayani["sanghBranch"], "Narayani");
+        assert_eq!(narayani["logoUrl"], "/files/narayani.png");
+        assert_eq!(narayani["activeBillingRulesCount"], 1);
+
+        let no_logo = find("nologosangh");
+        assert_eq!(no_logo["sanghBranch"], "NoLogoSangh");
+        assert!(no_logo["logoUrl"].is_null());
+        assert_eq!(no_logo["activeBillingRulesCount"], 1);
     }
 }

@@ -3413,6 +3413,10 @@ async fn main() -> std::io::Result<()> {
                     .route(
                         "/payments/{lodbodPaymentReferenceId}/vehicle-receipts",
                         web::get().to(billing_actions::get_payment_receipt_status),
+                    )
+                    .route(
+                        "/sangh-branches",
+                        web::get().to(billing_actions::get_valid_billing_sangh_branches),
                     ),
             )
             .service(

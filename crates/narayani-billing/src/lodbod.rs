@@ -247,6 +247,17 @@ pub struct VehicleBillingDetails {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LodbodSanghBranchItem {
+    #[serde(rename = "sanghBranch")]
+    pub sangh_branch: String,
+    pub slug: String,
+    #[serde(rename = "logoUrl", default)]
+    pub logo_url: Option<String>,
+    #[serde(rename = "activeBillingRulesCount")]
+    pub active_billing_rules_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SelectedFeePeriod {
     #[serde(rename = "periodId")]
     pub period_id: String,
@@ -3006,6 +3017,139 @@ pub fn has_billing_rule_for_sangh(
         let branches = extract_resource_branches(rule, inner);
         branches.iter().any(|b| branch_matches(b, sangh_branch))
     })
+}
+
+/// Collects every tenant `SanghBranch` that has at least one valid active `BILLING_RULE`,
+/// returning `(slug, fallback_display_name, active_billing_rules_count)` sorted by `slug`.
+/// Applies the same validity rules as `collect_applicable_billing_rules`:
+/// non-tombstone, `resourceType == "BILLING_RULE"`, not inactive/deleted/disabled/archived,
+/// finite non-negative `amount`, and a resolvable fee title (direct or via tenant `FEE_HEAD`).
+pub fn collect_valid_billing_rule_sangh_branches(
+    billing_rules: &[&DatabaseResource],
+    default_sangh: &str,
+) -> Vec<(String, String, usize)> {
+    let mut fee_head_lookup_by_slug: HashMap<String, HashMap<String, FeeHeadEntry>> =
+        HashMap::new();
+    let mut display_by_slug: HashMap<String, String> = HashMap::new();
+    let mut seen_rules_by_slug: HashMap<String, HashSet<(bool, i32)>> = HashMap::new();
+
+    for (slice_idx, rule) in billing_rules.iter().enumerate() {
+        let Some(inner) = rule.inner_content.as_ref() else {
+            continue;
+        };
+        if inner.is_null() {
+            continue;
+        }
+        let is_billing_rule = inner
+            .get("resourceType")
+            .and_then(Value::as_str)
+            .is_some_and(|rt| rt.trim().eq_ignore_ascii_case("BILLING_RULE"));
+        if !is_billing_rule || resource_is_inactive(inner) {
+            continue;
+        }
+
+        let has_valid_amount = inner
+            .get("amount")
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+            .is_some_and(|a| a.is_finite() && a >= 0.0);
+        if !has_valid_amount {
+            continue;
+        }
+
+        let direct_title_ok = inner
+            .get("feeHead")
+            .and_then(|fh| fh.get("name").or_else(|| fh.get("title")))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                ["feeTitle", "name", "title", "feeHeadName"]
+                    .iter()
+                    .find_map(|k| inner.get(*k).and_then(Value::as_str))
+            })
+            .is_some_and(|s| !s.trim().is_empty());
+
+        let mut fee_head_id_norms = HashSet::new();
+        if !direct_title_ok {
+            for key in ["feeHeadId", "fee_head_id"] {
+                push_norm_id_if_present(inner.get(key), &mut fee_head_id_norms);
+            }
+            push_norm_id_if_present(
+                inner.get("feeHead").and_then(|fh| fh.get("id")),
+                &mut fee_head_id_norms,
+            );
+            if fee_head_id_norms.is_empty() {
+                continue;
+            }
+        }
+
+        let mut candidate_branches: Vec<String> = extract_resource_branches(rule, inner)
+            .into_iter()
+            .filter(|b| {
+                let t = b.trim();
+                !t.is_empty() && !narayani_core::is_all_branches_token(t)
+            })
+            .collect();
+        if candidate_branches.is_empty() {
+            let ds = default_sangh.trim();
+            if !ds.is_empty() && !narayani_core::is_all_branches_token(ds) {
+                candidate_branches.push(ds.to_string());
+            }
+        }
+        if candidate_branches.is_empty() {
+            continue;
+        }
+
+        let dedup_key = match rule.id {
+            Some(id) => (true, id),
+            None => (false, slice_idx as i32),
+        };
+
+        for branch in candidate_branches {
+            let trimmed = branch.trim();
+            let slug = narayani_core::normalize_tenant_slug(trimmed);
+            if slug.is_empty() {
+                continue;
+            }
+
+            if !direct_title_ok {
+                let lookup = fee_head_lookup_by_slug
+                    .entry(slug.clone())
+                    .or_insert_with(|| build_fee_head_lookup(billing_rules, Some(trimmed)));
+                if !fee_head_id_norms
+                    .iter()
+                    .any(|fh_id| lookup.contains_key(fh_id))
+                {
+                    continue;
+                }
+            }
+
+            display_by_slug
+                .entry(slug.clone())
+                .or_insert_with(|| trimmed.to_string());
+            seen_rules_by_slug
+                .entry(slug)
+                .or_default()
+                .insert(dedup_key);
+        }
+    }
+
+    let mut result: Vec<(String, String, usize)> = seen_rules_by_slug
+        .into_iter()
+        .filter_map(|(slug, ids)| {
+            let count = ids.len();
+            if count == 0 {
+                return None;
+            }
+            let display = display_by_slug
+                .remove(&slug)
+                .unwrap_or_else(|| slug.clone());
+            Some((slug, display, count))
+        })
+        .collect();
+    result.sort_by(|a, b| a.0.cmp(&b.0));
+    result
 }
 
 

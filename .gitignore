@@ -18,3 +18,4 @@ backend.md
 ./docker-compose.yml
 /docker/
 /scripts/
+/migrations/
