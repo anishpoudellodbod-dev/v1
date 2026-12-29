@@ -1797,6 +1797,9 @@ fn resolve_sangh_logo_url_from_settings(
         let raw_logo = inner
             .get("logoUrl")
             .or_else(|| inner.get("logo_url"))
+            .or_else(|| inner.get("LogoUrl"))
+            .or_else(|| inner.pointer("/pdfTemplate/logoUrl"))
+            .or_else(|| inner.pointer("/manifest/branding/logoUrl"))
             .or_else(|| inner.pointer("/organization/logoUrl"))
             .or_else(|| inner.pointer("/branding/logoUrl"))
             .and_then(Value::as_str)
@@ -1877,6 +1880,16 @@ fn resolve_sangh_logo_url_from_billing_entities(
     preferred_branches: &[&str],
 ) -> Option<String> {
     let mut linked_entity_ids: HashSet<String> = HashSet::new();
+    let mut linked_org_names: HashSet<String> = HashSet::new();
+
+    let push_org_name = |val: Option<&Value>, out: &mut HashSet<String>| {
+        if let Some(s) = val.and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed.to_lowercase());
+            }
+        }
+    };
 
     for setting in settings {
         let Some(inner) = setting.inner_content.as_ref() else {
@@ -1889,6 +1902,15 @@ fn resolve_sangh_logo_url_from_billing_entities(
         }
         push_entity_id_array(inner.pointer("/billing/vat/billingEntityIds"), &mut linked_entity_ids);
         push_entity_id_array(inner.get("billingEntityIds"), &mut linked_entity_ids);
+        push_org_name(
+            inner.pointer("/manifest/branding/organizationName"),
+            &mut linked_org_names,
+        );
+        push_org_name(
+            inner.pointer("/pdfTemplate/manifest/branding/organizationName"),
+            &mut linked_org_names,
+        );
+        push_org_name(inner.get("organizationName"), &mut linked_org_names);
     }
 
     for branch in branches {
@@ -1933,6 +1955,7 @@ fn resolve_sangh_logo_url_from_billing_entities(
         let raw_logo = inner
             .get("logoUrl")
             .or_else(|| inner.get("logo_url"))
+            .or_else(|| inner.get("LogoUrl"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -1954,7 +1977,18 @@ fn resolve_sangh_logo_url_from_billing_entities(
                     .is_some_and(|i| linked_entity_ids.contains(&i.to_string()))
                     || narayani_core::extract_string_or_int(inner.get("id"))
                         .is_some_and(|i| linked_entity_ids.contains(i.trim()));
-                if !id_match {
+                let org_name_match = if !id_match && !linked_org_names.is_empty() {
+                    inner
+                        .get("Entity")
+                        .or_else(|| inner.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|n| linked_org_names.contains(&n.to_lowercase()))
+                } else {
+                    false
+                };
+                if !id_match && !org_name_match {
                     continue;
                 }
                 false
@@ -19542,5 +19576,213 @@ mod tests {
         assert_eq!(find("lumbini-sangh")["logoUrl"], expected_b);
         assert_eq!(find("pokhara-sangh")["logoUrl"], expected_c);
         assert!(find("nologosangh")["logoUrl"].is_null());
+    }
+
+    #[actix_web::test]
+    async fn test_sangh_branches_live_shape_narayani_and_lumbini_logos() {
+        let s_data = create_mock_server_data().await;
+        {
+            let mut cache = s_data.cache.write().await;
+
+            // Narayani (Loadboard sthaniya): exact live shape
+            cache.write(
+                ResourceName::SettingResource,
+                13,
+                DatabaseResource {
+                    id: Some(13),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "sanghBranch": "Loadboard sthaniya",
+                        "integrations": { "tqms": { "SanghBranch": "Loadboard sthaniya" } },
+                        "billing": { "vat": { "rate": 13, "enabled": true, "billingEntityIds": ["10"] } }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BranchResource,
+                13,
+                DatabaseResource {
+                    id: Some(13),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(serde_json::json!({
+                        "name": "Mukhya sakha",
+                        "billingEntityIds": [10],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingEntityResource,
+                10,
+                DatabaseResource {
+                    id: Some(10),
+                    resource_name: Some(ResourceName::BillingEntityResource),
+                    inner_content: Some(serde_json::json!({
+                        "Entity": "नारायणी यातायात व्यवसायी संघ",
+                        "Status": "ACTIVE",
+                        "Default": true,
+                        "logoUrl": "/files/1798534732058956718-4-narayani-logo.png"
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                208,
+                DatabaseResource {
+                    id: Some(208),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "amount": 1000,
+                        "feeHead": { "id": 175, "name": "DevTestRule" },
+                        "billingEntityId": 10,
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+
+            // Lumbini (Lumbini-sangh): exact live shape, with vat.billingEntityIds=[] to also verify org-name fallback
+            cache.write(
+                ResourceName::SettingResource,
+                14,
+                DatabaseResource {
+                    id: Some(14),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "sanghBranch": "Lumbini-sangh",
+                        "sanghCode": "LB",
+                        "integrations": { "tqms": { "SanghBranch": "Lumbini-sangh" } },
+                        "billing": { "vat": { "rate": 13, "enabled": false, "billingEntityIds": [] } }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Lumbini-sangh".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::SettingResource,
+                15,
+                DatabaseResource {
+                    id: Some(15),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "key": "pdf-template",
+                        "sanghBranch": "Lumbini-sangh",
+                        "manifest": {
+                            "branchName": "Lumbini-sangh",
+                            "branchSlug": "lumbini-sangh",
+                            "branding": {
+                                "organizationName": "लुम्बिनी ट्रक यातायात व्यवसायी संघ"
+                            }
+                        }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Lumbini-sangh".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingEntityResource,
+                14,
+                DatabaseResource {
+                    id: Some(14),
+                    resource_name: Some(ResourceName::BillingEntityResource),
+                    inner_content: Some(serde_json::json!({
+                        "Entity": "लुम्बिनी ट्रक यातायात व्यवसायी संघ",
+                        "Status": "ACTIVE",
+                        "Default": true,
+                        "logoUrl": "/files/1798534251007654459-3-lumbini-logo.png"
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                200,
+                DatabaseResource {
+                    id: Some(200),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "FEE_HEAD",
+                        "status": "ACTIVE",
+                        "id": 200,
+                        "name": "मसिक दुर्घटना शूल्क",
+                        "sanghBranch": "Lumbini-sangh",
+                        "sthaniyaBranch": "Lumbini-sangh"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Lumbini-sangh".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                201,
+                DatabaseResource {
+                    id: Some(201),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "amount": 500,
+                        "feeHeadId": 200,
+                        "sanghBranch": "Lumbini-sangh",
+                        "sthaniyaBranch": "Lumbini-sangh"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Lumbini-sangh".to_string()),
+                },
+            );
+
+            cache.mark_fully_loaded(ResourceName::BillingRuleResource);
+            cache.mark_fully_loaded(ResourceName::SettingResource);
+            cache.mark_fully_loaded(ResourceName::BranchResource);
+            cache.mark_fully_loaded(ResourceName::BillingEntityResource);
+        }
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(s_data)
+                .service(
+                    web::scope("/api/integrations/lodbod/v1").route(
+                        "/sangh-branches",
+                        web::get().to(get_valid_billing_sangh_branches),
+                    ),
+                ),
+        )
+        .await;
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/api/integrations/lodbod/v1/sangh-branches")
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = actix_web::test::read_body_json(resp).await;
+        let data = body["data"].as_array().expect("data must be an array");
+        let find = |slug: &str| {
+            data.iter()
+                .find(|item| item["slug"] == slug)
+                .unwrap_or_else(|| panic!("missing slug {slug} in {data:?}"))
+        };
+
+        assert_eq!(
+            find("loadboard-sthaniya")["logoUrl"],
+            resolve_public_asset_url("/files/1798534732058956718-4-narayani-logo.png")
+        );
+        assert_eq!(
+            find("lumbini-sangh")["logoUrl"],
+            resolve_public_asset_url("/files/1798534251007654459-3-lumbini-logo.png")
+        );
     }
 }
