@@ -500,6 +500,15 @@ pub async fn upload_sangh_logo_handler(
     if let Some(obj) = updated_inner.as_object_mut() {
         obj.insert("logoUrl".to_string(), Value::String(meta.url.clone()));
     }
+    if general_setting
+        .sangh_branch
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        general_setting.sangh_branch = Some(matched_branch.clone());
+    }
     general_setting.inner_content = Some(updated_inner);
 
     if let Err(err) = s_data

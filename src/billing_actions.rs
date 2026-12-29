@@ -1797,6 +1797,8 @@ fn resolve_sangh_logo_url_from_settings(
         let raw_logo = inner
             .get("logoUrl")
             .or_else(|| inner.get("logo_url"))
+            .or_else(|| inner.pointer("/organization/logoUrl"))
+            .or_else(|| inner.pointer("/branding/logoUrl"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -1807,35 +1809,17 @@ fn resolve_sangh_logo_url_from_settings(
             continue;
         };
 
-        let s_branch = setting
-            .sangh_branch
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                [
-                    "sanghBranch",
-                    "SanghBranch",
-                    "sthaniyaBranch",
-                    "SthaniyaBranch",
-                ]
-                .iter()
-                .find_map(|k| {
-                    inner
-                        .get(*k)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-            });
-        let Some(sb) = s_branch else {
+        let Some(sb) = narayani_core::extract_sangh_branch_from_resource(setting) else {
             continue;
         };
-        if !preferred_branches
+        let matches = preferred_branches
             .iter()
             .filter(|b| !b.trim().is_empty())
-            .any(|b| narayani_billing::lodbod::branch_matches(sb, b))
-        {
+            .any(|b| {
+                narayani_core::sangh_branch_list_matches(&sb, b)
+                    || narayani_billing::lodbod::branch_matches(&sb, b)
+            });
+        if !matches {
             continue;
         }
 
@@ -1845,6 +1829,171 @@ fn resolve_sangh_logo_url_from_settings(
         }
     }
     best.map(|(_, url)| url)
+}
+
+fn sangh_branch_matches_preferred(sb: &str, preferred_branches: &[&str]) -> bool {
+    preferred_branches
+        .iter()
+        .filter(|b| !b.trim().is_empty())
+        .any(|b| {
+            narayani_core::sangh_branch_list_matches(sb, b)
+                || narayani_billing::lodbod::branch_matches(sb, b)
+        })
+}
+
+fn push_entity_id_str(val: Option<&Value>, out: &mut HashSet<String>) {
+    if let Some(id) = narayani_core::extract_string_or_int(val) {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            out.insert(trimmed.to_string());
+        }
+    }
+}
+
+fn push_entity_id_array(val: Option<&Value>, out: &mut HashSet<String>) {
+    if let Some(arr) = val.and_then(Value::as_array) {
+        for item in arr {
+            push_entity_id_str(Some(item), out);
+        }
+    }
+}
+
+fn is_resource_status_inactive_or_deleted(inner: &Value) -> bool {
+    inner
+        .get("Status")
+        .or_else(|| inner.get("status"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("INACTIVE") || t.eq_ignore_ascii_case("DELETED")
+        })
+}
+
+fn resolve_sangh_logo_url_from_billing_entities(
+    billing_entities: &[&DatabaseResource],
+    settings: &[&DatabaseResource],
+    branches: &[&DatabaseResource],
+    billing_rules: &[&DatabaseResource],
+    preferred_branches: &[&str],
+) -> Option<String> {
+    let mut linked_entity_ids: HashSet<String> = HashSet::new();
+
+    for setting in settings {
+        let Some(inner) = setting.inner_content.as_ref() else {
+            continue;
+        };
+        if !narayani_core::extract_sangh_branch_from_resource(setting)
+            .is_some_and(|sb| sangh_branch_matches_preferred(&sb, preferred_branches))
+        {
+            continue;
+        }
+        push_entity_id_array(inner.pointer("/billing/vat/billingEntityIds"), &mut linked_entity_ids);
+        push_entity_id_array(inner.get("billingEntityIds"), &mut linked_entity_ids);
+    }
+
+    for branch in branches {
+        let Some(inner) = branch.inner_content.as_ref() else {
+            continue;
+        };
+        if !narayani_core::extract_sangh_branch_from_resource(branch)
+            .is_some_and(|sb| sangh_branch_matches_preferred(&sb, preferred_branches))
+        {
+            continue;
+        }
+        push_entity_id_array(inner.get("billingEntityIds"), &mut linked_entity_ids);
+        push_entity_id_array(inner.get("billing_entity_ids"), &mut linked_entity_ids);
+    }
+
+    for rule in billing_rules {
+        let Some(inner) = rule.inner_content.as_ref() else {
+            continue;
+        };
+        let is_billing_rule = inner
+            .get("resourceType")
+            .and_then(Value::as_str)
+            .is_some_and(|rt| rt.trim().eq_ignore_ascii_case("BILLING_RULE"));
+        if !is_billing_rule || is_resource_status_inactive_or_deleted(inner) {
+            continue;
+        }
+        if !narayani_core::extract_sangh_branch_from_resource(rule)
+            .is_some_and(|sb| sangh_branch_matches_preferred(&sb, preferred_branches))
+        {
+            continue;
+        }
+        push_entity_id_str(inner.get("billingEntityId"), &mut linked_entity_ids);
+        push_entity_id_str(inner.get("billing_entity_id"), &mut linked_entity_ids);
+        push_entity_id_str(inner.pointer("/billingEntity/id"), &mut linked_entity_ids);
+    }
+
+    let mut best: Option<((bool, bool, bool, i32), String)> = None;
+    for ent in billing_entities {
+        let Some(inner) = ent.inner_content.as_ref() else {
+            continue;
+        };
+        let raw_logo = inner
+            .get("logoUrl")
+            .or_else(|| inner.get("logo_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(logo) = raw_logo else {
+            continue;
+        };
+
+        let ent_branch = narayani_core::extract_sangh_branch_from_resource(ent);
+        let direct_match = match ent_branch.as_deref() {
+            Some(eb) => {
+                if !sangh_branch_matches_preferred(eb, preferred_branches) {
+                    continue;
+                }
+                true
+            }
+            None => {
+                let id_match = ent
+                    .id
+                    .is_some_and(|i| linked_entity_ids.contains(&i.to_string()))
+                    || narayani_core::extract_string_or_int(inner.get("id"))
+                        .is_some_and(|i| linked_entity_ids.contains(i.trim()));
+                if !id_match {
+                    continue;
+                }
+                false
+            }
+        };
+
+        let is_active = !is_resource_status_inactive_or_deleted(inner);
+        let is_default = inner
+            .get("Default")
+            .or_else(|| inner.get("default"))
+            .or_else(|| inner.get("isDefault"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let entity_id = ent.id.unwrap_or(i32::MIN);
+        let rank = (is_active, is_default, direct_match, entity_id);
+        if best.as_ref().is_none_or(|(prev_rank, _)| rank >= *prev_rank) {
+            best = Some((rank, logo.to_string()));
+        }
+    }
+
+    best.map(|(_, url)| resolve_public_asset_url(&url))
+}
+
+fn resolve_sangh_logo_url(
+    settings: &[&DatabaseResource],
+    billing_entities: &[&DatabaseResource],
+    branches: &[&DatabaseResource],
+    billing_rules: &[&DatabaseResource],
+    preferred_branches: &[&str],
+) -> Option<String> {
+    resolve_sangh_logo_url_from_settings(settings, preferred_branches).or_else(|| {
+        resolve_sangh_logo_url_from_billing_entities(
+            billing_entities,
+            settings,
+            branches,
+            billing_rules,
+            preferred_branches,
+        )
+    })
 }
 
 async fn resolve_single_vehicle_billing_details(
@@ -1877,8 +2026,22 @@ async fn resolve_single_vehicle_billing_details(
         let all_settings = cache
             .read_all(ResourceName::SettingResource)
             .unwrap_or_default();
-        let fallback_logo_url =
-            resolve_sangh_logo_url_from_settings(&all_settings, &[requested_branch]);
+        let all_billing_entities = cache
+            .read_all(ResourceName::BillingEntityResource)
+            .unwrap_or_default();
+        let all_branches = cache
+            .read_all(ResourceName::BranchResource)
+            .unwrap_or_default();
+        let all_billing_rules = cache
+            .read_all(ResourceName::BillingRuleResource)
+            .unwrap_or_default();
+        let fallback_logo_url = resolve_sangh_logo_url(
+            &all_settings,
+            &all_billing_entities,
+            &all_branches,
+            &all_billing_rules,
+            &[requested_branch],
+        );
 
         let vehicles_map = cache.cache.get(&ResourceName::VehicleResource);
 
@@ -2077,7 +2240,13 @@ async fn resolve_single_vehicle_billing_details(
 
             let matched_branch_for_logo = find_matching_vehicle_sangh_branch(&inner, requested_branch);
             let logo_url = match matched_branch_for_logo.as_deref() {
-                Some(mb) => resolve_sangh_logo_url_from_settings(&settings, &[requested_branch, mb]),
+                Some(mb) => resolve_sangh_logo_url(
+                    &settings,
+                    &all_billing_entities,
+                    &all_branches,
+                    &billing_rules,
+                    &[requested_branch, mb],
+                ),
                 None => fallback_logo_url.clone(),
             };
 
@@ -4713,6 +4882,7 @@ pub async fn get_valid_billing_sangh_branches(
             ResourceName::BillingRuleResource,
             ResourceName::SettingResource,
             ResourceName::BranchResource,
+            ResourceName::BillingEntityResource,
         ],
     )
     .await;
@@ -4727,6 +4897,12 @@ pub async fn get_valid_billing_sangh_branches(
         let all_settings = cache
             .read_all(ResourceName::SettingResource)
             .unwrap_or_default();
+        let all_billing_entities = cache
+            .read_all(ResourceName::BillingEntityResource)
+            .unwrap_or_default();
+        let all_branches = cache
+            .read_all(ResourceName::BranchResource)
+            .unwrap_or_default();
         let derived = cache.derived_snapshot();
 
         collect_valid_billing_rule_sangh_branches(&billing_rules, &default_sangh)
@@ -4738,8 +4914,11 @@ pub async fn get_valid_billing_sangh_branches(
                     .get(&slug)
                     .cloned()
                     .unwrap_or(fallback_display);
-                let logo_url = resolve_sangh_logo_url_from_settings(
+                let logo_url = resolve_sangh_logo_url(
                     &all_settings,
+                    &all_billing_entities,
+                    &all_branches,
+                    &billing_rules,
                     &[sangh_branch.as_str(), slug.as_str()],
                 );
                 LodbodSanghBranchItem {
@@ -19072,6 +19251,7 @@ mod tests {
             cache.mark_fully_loaded(ResourceName::BillingRuleResource);
             cache.mark_fully_loaded(ResourceName::SettingResource);
             cache.mark_fully_loaded(ResourceName::BranchResource);
+            cache.mark_fully_loaded(ResourceName::BillingEntityResource);
         }
 
         // 3. Authorized HTTP request via Actix router
@@ -19122,5 +19302,245 @@ mod tests {
         assert_eq!(no_logo["sanghBranch"], "NoLogoSangh");
         assert!(no_logo["logoUrl"].is_null());
         assert_eq!(no_logo["activeBillingRulesCount"], 1);
+    }
+
+    #[actix_web::test]
+    async fn test_get_valid_billing_sangh_branches_resolves_billing_entity_and_nested_setting_logos() {
+        let s_data = create_mock_server_data().await;
+        {
+            let mut cache = s_data.cache.write().await;
+
+            // Tenant A (Loadboard sthaniya): SettingResource has NO logoUrl (only billing.vat.billingEntityIds: ["10"]),
+            // BranchResource links [10], BillingEntityResource id 10 has sangh_branch=None, Default=true, Status=ACTIVE.
+            cache.write(
+                ResourceName::SettingResource,
+                3001,
+                DatabaseResource {
+                    id: Some(3001),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "sanghBranch": "Loadboard sthaniya",
+                        "billing": { "vat": { "enabled": true, "billingEntityIds": ["10"] } }
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BranchResource,
+                3101,
+                DatabaseResource {
+                    id: Some(3101),
+                    resource_name: Some(ResourceName::BranchResource),
+                    inner_content: Some(serde_json::json!({
+                        "name": "Main",
+                        "billingEntityIds": [10],
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingEntityResource,
+                10,
+                DatabaseResource {
+                    id: Some(10),
+                    resource_name: Some(ResourceName::BillingEntityResource),
+                    inner_content: Some(serde_json::json!({
+                        "Entity": "Narayani Sangh",
+                        "Status": "ACTIVE",
+                        "Default": true,
+                        "logoUrl": "/files/narayani-logo.png"
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                3201,
+                DatabaseResource {
+                    id: Some(3201),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "amount": 500,
+                        "name": "Monthly Fee",
+                        "billingEntityId": "10",
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".to_string()),
+                },
+            );
+
+            // Tenant B (Lumbini-sangh): SettingResource has sangh_branch=None and ONLY integrations.tqms.SanghBranch
+            // + logoUrl, which must win over BillingEntityResource logo.
+            cache.write(
+                ResourceName::SettingResource,
+                3002,
+                DatabaseResource {
+                    id: Some(3002),
+                    resource_name: Some(ResourceName::SettingResource),
+                    inner_content: Some(serde_json::json!({
+                        "integrations": { "tqms": { "SanghBranch": "Lumbini-sangh" } },
+                        "logoUrl": "/files/lumbini-setting.png"
+                    })),
+                    external_content: None,
+                    sangh_branch: None,
+                },
+            );
+            cache.write(
+                ResourceName::BillingEntityResource,
+                14,
+                DatabaseResource {
+                    id: Some(14),
+                    resource_name: Some(ResourceName::BillingEntityResource),
+                    inner_content: Some(serde_json::json!({
+                        "Entity": "Lumbini Sangh",
+                        "Status": "ACTIVE",
+                        "Default": true,
+                        "sanghBranch": "Lumbini-sangh",
+                        "logoUrl": "/files/lumbini-entity.png"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Lumbini-sangh".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                3202,
+                DatabaseResource {
+                    id: Some(3202),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "amount": 700,
+                        "name": "Lumbini Fee",
+                        "sanghBranch": "Lumbini-sangh"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Lumbini-sangh".to_string()),
+                },
+            );
+
+            // Tenant C (Pokhara Sangh): INACTIVE id 20 vs ACTIVE Default id 21
+            cache.write(
+                ResourceName::BillingEntityResource,
+                20,
+                DatabaseResource {
+                    id: Some(20),
+                    resource_name: Some(ResourceName::BillingEntityResource),
+                    inner_content: Some(serde_json::json!({
+                        "Entity": "Old Pokhara",
+                        "Status": "INACTIVE",
+                        "Default": true,
+                        "sanghBranch": "Pokhara Sangh",
+                        "logoUrl": "/files/old-inactive.png"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Pokhara Sangh".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingEntityResource,
+                21,
+                DatabaseResource {
+                    id: Some(21),
+                    resource_name: Some(ResourceName::BillingEntityResource),
+                    inner_content: Some(serde_json::json!({
+                        "Entity": "Active Pokhara",
+                        "Status": "ACTIVE",
+                        "Default": true,
+                        "sanghBranch": "Pokhara Sangh",
+                        "logoUrl": "/files/pokhara-active.png"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Pokhara Sangh".to_string()),
+                },
+            );
+            cache.write(
+                ResourceName::BillingRuleResource,
+                3203,
+                DatabaseResource {
+                    id: Some(3203),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "amount": 900,
+                        "name": "Pokhara Fee",
+                        "sanghBranch": "Pokhara Sangh"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Pokhara Sangh".to_string()),
+                },
+            );
+
+            // Tenant D (NoLogoSangh): no SettingResource logoUrl and no linked BillingEntityResource -> null
+            cache.write(
+                ResourceName::BillingRuleResource,
+                3204,
+                DatabaseResource {
+                    id: Some(3204),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(serde_json::json!({
+                        "resourceType": "BILLING_RULE",
+                        "status": "ACTIVE",
+                        "amount": 100,
+                        "name": "Entry Fee",
+                        "sanghBranch": "NoLogoSangh"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("NoLogoSangh".to_string()),
+                },
+            );
+
+            cache.mark_fully_loaded(ResourceName::BillingRuleResource);
+            cache.mark_fully_loaded(ResourceName::SettingResource);
+            cache.mark_fully_loaded(ResourceName::BranchResource);
+            cache.mark_fully_loaded(ResourceName::BillingEntityResource);
+        }
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(s_data)
+                .service(
+                    web::scope("/api/integrations/lodbod/v1").route(
+                        "/sangh-branches",
+                        web::get().to(get_valid_billing_sangh_branches),
+                    ),
+                ),
+        )
+        .await;
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/api/integrations/lodbod/v1/sangh-branches")
+                .insert_header(("Authorization", "Bearer lodbod-service-secret"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = actix_web::test::read_body_json(resp).await;
+        let data = body["data"].as_array().expect("data must be an array");
+        let find = |slug: &str| {
+            data.iter()
+                .find(|item| item["slug"] == slug)
+                .unwrap_or_else(|| panic!("missing slug {slug} in {data:?}"))
+        };
+
+        let expected_a = resolve_public_asset_url("/files/narayani-logo.png");
+        let expected_b = resolve_public_asset_url("/files/lumbini-setting.png");
+        let expected_c = resolve_public_asset_url("/files/pokhara-active.png");
+
+        assert_eq!(find("loadboard-sthaniya")["logoUrl"], expected_a);
+        assert_eq!(find("lumbini-sangh")["logoUrl"], expected_b);
+        assert_eq!(find("pokhara-sangh")["logoUrl"], expected_c);
+        assert!(find("nologosangh")["logoUrl"].is_null());
     }
 }

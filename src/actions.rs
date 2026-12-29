@@ -1764,6 +1764,7 @@ async fn update_inner(
         }
     }
 
+    let mut existing_sangh_branch_opt: Option<String> = None;
     let mut before_state: Option<serde_json::Value> = if !is_uncached_resource(resource_name) {
         let cached_opt = {
             let cache = s_data.cache.read().await;
@@ -1800,6 +1801,16 @@ async fn update_inner(
                     audit_required,
                 );
             }
+            existing_sangh_branch_opt = existing_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    existing_inner
+                        .as_ref()
+                        .and_then(narayani_core::extract_sangh_branch_from_value)
+                });
             existing_inner
         } else {
             None
@@ -2101,6 +2112,43 @@ async fn update_inner(
         );
     }
 
+    if tenant_ctx.is_super_admin()
+        && matches!(
+            resource_name,
+            ResourceName::SettingResource | ResourceName::BillingEntityResource
+        )
+        && narayani_core::extract_sangh_branch_from_resource(&db_resource).is_none()
+    {
+        if existing_sangh_branch_opt.is_none() {
+            if let Ok(existing_res) = s_data.db.read_resource(resource_name, id).await {
+                if existing_res.id.is_some() {
+                    existing_sangh_branch_opt =
+                        narayani_core::extract_sangh_branch_from_resource(&existing_res);
+                    if before_state.is_none() {
+                        before_state = existing_res.inner_content;
+                    }
+                }
+            }
+        }
+        if let Some(ref prev_branch) = existing_sangh_branch_opt {
+            db_resource.sangh_branch = Some(prev_branch.clone());
+            if let Some(serde_json::Value::Object(ref mut map)) = db_resource.inner_content {
+                let has_branch_key = map.keys().any(|k| {
+                    k.eq_ignore_ascii_case("sanghbranch")
+                        || k.eq_ignore_ascii_case("sangh_branch")
+                        || k.eq_ignore_ascii_case("sthaniyabranch")
+                        || k.eq_ignore_ascii_case("sthaniya_branch")
+                });
+                if !has_branch_key {
+                    map.insert(
+                        "sanghBranch".to_string(),
+                        serde_json::Value::String(prev_branch.clone()),
+                    );
+                }
+            }
+        }
+    }
+
     if resource_name == ResourceName::BranchResource {
         if let Some(ref inner) = db_resource
             .inner_content
@@ -2228,6 +2276,21 @@ async fn update_inner(
                     map.insert(
                         "sanghCode".to_string(),
                         serde_json::Value::String(prev_code),
+                    );
+                }
+            }
+            let incoming_has_logo = map.contains_key("logoUrl") || map.contains_key("logo_url");
+            if !incoming_has_logo {
+                if let Some(prev_logo) = prev
+                    .get("logoUrl")
+                    .or_else(|| prev.get("logo_url"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    map.insert(
+                        "logoUrl".to_string(),
+                        serde_json::Value::String(prev_logo.to_string()),
                     );
                 }
             }
@@ -11626,5 +11689,167 @@ mod tests {
         )
         .await;
         assert_eq!(dup_update.status(), actix_web::http::StatusCode::CONFLICT);
+    }
+
+    #[actix_web::test]
+    async fn test_setting_and_billing_entity_update_preserves_logo_url_and_sangh_branch() {
+        let mut db_state = crate::access::test_helpers::MockDbState::default();
+        db_state.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(13),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "sanghBranch": "Loadboard sthaniya",
+                    "logoUrl": "/files/existing-logo.png",
+                    "billing": { "arrears": { "monthlyPaid": { "feeHeadId": "148" } } }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        db_state.seed(
+            ResourceName::BillingEntityResource,
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BillingEntityResource),
+                inner_content: Some(serde_json::json!({
+                    "Entity": "Narayani Sangh",
+                    "Status": "ACTIVE",
+                    "sanghBranch": "Loadboard sthaniya",
+                    "logoUrl": "/files/entity-logo.png"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+
+        let (s_data, _db_guard) =
+            crate::access::test_helpers::create_offline_mock_server_data_with_state(db_state).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+        }
+        let super_req = || make_req_with_role(Some(crate::roles::Roles::SuperAdmin));
+
+        // 1. PUT SettingResource omitting logoUrl and sanghBranch preserves both
+        let upd_keep = update(
+            web::Path::from((ResourceName::SettingResource, 13)),
+            web::Json(DatabaseResource {
+                id: Some(13),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "billing": { "arrears": { "monthlyPaid": { "feeHeadId": "158" } } }
+                })),
+                external_content: None,
+                sangh_branch: None,
+            }),
+            super_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(upd_keep.status(), actix_web::http::StatusCode::OK);
+        let setting_after_keep = s_data
+            .cache
+            .read()
+            .await
+            .read(ResourceName::SettingResource, 13)
+            .expect("setting 13 in cache");
+        assert_eq!(
+            setting_after_keep.sangh_branch.as_deref(),
+            Some("Loadboard sthaniya")
+        );
+        assert_eq!(
+            setting_after_keep
+                .inner_content
+                .as_ref()
+                .and_then(|v| v.get("logoUrl"))
+                .and_then(serde_json::Value::as_str),
+            Some("/files/existing-logo.png")
+        );
+        assert_eq!(
+            setting_after_keep
+                .inner_content
+                .as_ref()
+                .and_then(|v| v.get("sanghBranch"))
+                .and_then(serde_json::Value::as_str),
+            Some("Loadboard sthaniya")
+        );
+
+        // 2. PUT SettingResource with explicit "" clears logoUrl
+        let upd_clear = update(
+            web::Path::from((ResourceName::SettingResource, 13)),
+            web::Json(DatabaseResource {
+                id: Some(13),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(serde_json::json!({
+                    "logoUrl": "",
+                    "billing": { "arrears": { "monthlyPaid": { "feeHeadId": "158" } } }
+                })),
+                external_content: None,
+                sangh_branch: None,
+            }),
+            super_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(upd_clear.status(), actix_web::http::StatusCode::OK);
+        let setting_after_clear = s_data
+            .cache
+            .read()
+            .await
+            .read(ResourceName::SettingResource, 13)
+            .expect("setting 13 in cache");
+        assert_eq!(
+            setting_after_clear
+                .inner_content
+                .as_ref()
+                .and_then(|v| v.get("logoUrl"))
+                .and_then(serde_json::Value::as_str),
+            Some("")
+        );
+
+        // 3. SuperAdmin PUT BillingEntityResource omitting sanghBranch preserves both column & inner_content.sanghBranch
+        let upd_ent = update(
+            web::Path::from((ResourceName::BillingEntityResource, 10)),
+            web::Json(DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BillingEntityResource),
+                inner_content: Some(serde_json::json!({
+                    "Entity": "Narayani Sangh",
+                    "Status": "ACTIVE",
+                    "logoUrl": "/files/entity-logo-v2.png"
+                })),
+                external_content: None,
+                sangh_branch: None,
+            }),
+            super_req(),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(upd_ent.status(), actix_web::http::StatusCode::OK);
+        let ent_after = s_data
+            .cache
+            .read()
+            .await
+            .read(ResourceName::BillingEntityResource, 10)
+            .expect("entity 10 in cache");
+        assert_eq!(ent_after.sangh_branch.as_deref(), Some("Loadboard sthaniya"));
+        assert_eq!(
+            ent_after
+                .inner_content
+                .as_ref()
+                .and_then(|v| v.get("sanghBranch"))
+                .and_then(serde_json::Value::as_str),
+            Some("Loadboard sthaniya")
+        );
+        assert_eq!(
+            ent_after
+                .inner_content
+                .as_ref()
+                .and_then(|v| v.get("logoUrl"))
+                .and_then(serde_json::Value::as_str),
+            Some("/files/entity-logo-v2.png")
+        );
     }
 }
