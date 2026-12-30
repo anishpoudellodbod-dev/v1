@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Narayani Billing Backend (v1 - Live No-Delete Full Suite)",
-    "description": "Complete live-data Postman collection for Narayani Billing Backend (v1), including SaaS Multi-Tenant Onboarding workflow, projection views, bootstrap, RBAC, reports, TQMS, vehicle history, and generic resource CRUD/streams. All DELETE requests have been removed intentionally.",
+    "description": "Complete live-data Postman collection for Narayani Billing Backend (v1), updated 2026-12-30 from live PostgreSQL snapshots (all secrets/passwords redacted). Covers SaaS Multi-Tenant Onboarding, Sangh Logo Upload (5 MiB), Password Reset (forgot/reset), Bootstrap, Dashboard, Members (including all_blacklisted tab), TQMS Integration, Lodbod Integration (including sangh-branches and mock payment-updates webhook), Bills (list/by-vehicle/create/modify/repair/rollback/logs), SMS, Access, Permissions v1.0 (including per-user overrides), Logs & Audit, Settings, Reports (income/fee-head-wise/vehicle-category/mahasang/member-transactions + exports), Vehicle History, Files, Generic Resource CRUD/Batch/Streams (including ArchivedBillResource), Migrations, Vehicles/Users/Billing-Rules Projected Views, and Vehicle Reconciliation & Operational Patches. All DELETE requests are intentionally omitted.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -67,22 +67,22 @@
     },
     {
       "key": "vehicleNumber",
-      "value": "NA-09-PHA-5656",
+      "value": "BA-58-TA-5412",
       "type": "string"
     },
     {
       "key": "vehicleId",
-      "value": "36182",
+      "value": "36267",
       "type": "string"
     },
     {
       "key": "vehicleResourceId",
-      "value": "13744",
+      "value": "13873",
       "type": "string"
     },
     {
       "key": "billId",
-      "value": "524",
+      "value": "623",
       "type": "string"
     },
     {
@@ -102,12 +102,12 @@
     },
     {
       "key": "billingRuleId",
-      "value": "187",
+      "value": "208",
       "type": "string"
     },
     {
       "key": "vehicleCategoryId",
-      "value": "22",
+      "value": "23",
       "type": "string"
     },
     {
@@ -137,37 +137,37 @@
     },
     {
       "key": "actionLogId",
-      "value": "38650",
+      "value": "50209",
       "type": "string"
     },
     {
       "key": "auditTrailId",
-      "value": "10164",
+      "value": "15842",
       "type": "string"
     },
     {
       "key": "vehicleHistoryId",
-      "value": "92",
+      "value": "171",
       "type": "string"
     },
     {
       "key": "fileId",
-      "value": "197",
+      "value": "270",
       "type": "string"
     },
     {
       "key": "fileName",
-      "value": "1797157599759023442-3-receipt-LB-01.524.pdf",
+      "value": "1798612572589125053-1-receipt-T02.1.pdf",
       "type": "string"
     },
     {
       "key": "historyVehicleNumber",
-      "value": "Province-5-22-33-PHA-32",
+      "value": "BA-05-JA-8089",
       "type": "string"
     },
     {
       "key": "paymentRef",
-      "value": "LB-PAY-SAMPLE-001",
+      "value": "LB-PAY-1005",
       "type": "string"
     },
     {
@@ -182,7 +182,7 @@
     },
     {
       "key": "resourceId",
-      "value": "524",
+      "value": "623",
       "type": "string"
     },
     {
@@ -278,6 +278,41 @@
     {
       "key": "newStaffUserId",
       "value": "",
+      "type": "string"
+    },
+    {
+      "key": "lumbiniBranch",
+      "value": "Lumbini-sangh",
+      "type": "string"
+    },
+    {
+      "key": "lumbiniBillingEntityId",
+      "value": "14",
+      "type": "string"
+    },
+    {
+      "key": "lumbiniSettingId",
+      "value": "14",
+      "type": "string"
+    },
+    {
+      "key": "vehicleUid",
+      "value": "VUID-36267",
+      "type": "string"
+    },
+    {
+      "key": "archivedBillId",
+      "value": "5",
+      "type": "string"
+    },
+    {
+      "key": "logoFileName",
+      "value": "1798534732058956718-4-narayani-logo.png",
+      "type": "string"
+    },
+    {
+      "key": "lodbodWebhookToken",
+      "value": "<LODBOD_WEBHOOK_SERVICE_TOKEN>",
       "type": "string"
     }
   ],
@@ -834,6 +869,53 @@
           }
         },
         {
+          "name": "Step 4g - Upload Tenant Sangh Logo (SuperAdmin, max 5 MiB)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/tenants/logo",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "tenants",
+                "logo"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{superAdminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "sanghBranch",
+                  "value": "{{newTenantName}}",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": []
+                }
+              ]
+            },
+            "description": "SuperAdmin-only logo upload (PNG/JPEG/GIF/WEBP, max 5 MiB). Persists file to disk + FileResource, updates general SettingResource.logoUrl (returned on Lodbod sangh-branches and billing-details), and best-effort syncs pdfTemplate.logoBase64."
+          },
+          "response": []
+        },
+        {
           "name": "Step 5a - Login as New Tenant Admin",
           "request": {
             "method": "POST",
@@ -1000,6 +1082,84 @@
               ]
             },
             "description": "Revokes active Bearer JWT token."
+          },
+          "response": []
+        },
+        {
+          "name": "Forgot Password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/forgot-password",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "forgot-password"
+              ]
+            },
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"admin@narayanisangh.com\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Initiates SMS OTP reset when SMS is explicitly configured and user has a valid 10-digit Nepal mobile (^9\\d{9}$). Returns HTTP 501 DELIVERY_NOT_CONFIGURED otherwise."
+          },
+          "response": []
+        },
+        {
+          "name": "Reset Password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/reset-password",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "reset-password"
+              ]
+            },
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"admin@narayanisangh.com\",\n  \"token\": \"<RESET_TOKEN>\",\n  \"newPassword\": \"<NEW_STRONG_PASSWORD>\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Verifies single-use reset token, updates password as PBKDF2-SHA256, and revokes prior JWT sessions."
           },
           "response": []
         },
@@ -1772,6 +1932,45 @@
                   ]
                 }
               }
+            },
+            {
+              "name": "Member List (All Blacklisted — Members + Non-Members)",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/api/v1/members/list?fiscalYear={{fiscalYear}}&tab=all_blacklisted&page=1&pageSize=20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "members",
+                    "list"
+                  ],
+                  "query": [
+                    {
+                      "key": "fiscalYear",
+                      "value": "{{fiscalYear}}"
+                    },
+                    {
+                      "key": "tab",
+                      "value": "all_blacklisted"
+                    },
+                    {
+                      "key": "page",
+                      "value": "1"
+                    },
+                    {
+                      "key": "pageSize",
+                      "value": "20"
+                    }
+                  ]
+                },
+                "description": "Returns both billing-member blacklisted and non-member blacklisted vehicles with walked history metadata and isBillingMember."
+              },
+              "response": []
             },
             {
               "name": "Members Summary",
@@ -2583,7 +2782,7 @@
               },
               {
                 "key": "Idempotency-Key",
-                "value": "idemp-lodbod-36018-2083-09",
+                "value": "idemp-lodbod-36267-2083-09",
                 "type": "text"
               },
               {
@@ -2606,16 +2805,6 @@
                 "vehicle-receipts"
               ]
             },
-            "body": {
-              "mode": "raw",
-              "raw": "{\r\n    \"currency\":  \"NPR\",\r\n    \"paidAmount\":  \"2000.00\",\r\n    \"esewaTransactionId\":  \"ESEWA-TXN-001\",\r\n    \"vehicleNumber\":  \"{{vehicleNumber}}\",\r\n    \"paymentVerifiedAt\":  \"2026-12-01T11:30:00+05:45\",\r\n    \"vehicleId\":  \"{{vehicleId}}\",\r\n    \"lodbodPaymentReferenceId\":  \"LB-PAY-SAMPLE-001\",\r\n    \"paymentVerifiedBy\":  \"LODBOD\",\r\n    \"selectedFees\":  [\r\n                         {\r\n                             \"feeId\":  \"FEE-01\",\r\n                             \"billingPeriodType\":  \"MONTH\",\r\n                             \"fiscalYear\":  \"2082/2083\",\r\n                             \"feeTitle\":  \"Sadahitkosh Sulka\",\r\n                             \"periods\":  [\r\n                                             {\r\n                                                 \"periodId\":  \"2082-04\",\r\n                                                 \"amount\":  \"2000.00\"\r\n                                             }\r\n                                         ]\r\n                         }\r\n                     ],\r\n    \"sthaniyaBranch\":  \"{{branch}}\"\r\n}",
-              "options": {
-                "raw": {
-                  "language": "json"
-                }
-              }
-            },
-            "description": "POST /api/integrations/lodbod/v1/payments/vehicle-receipts. Returns 201 Created Server-Sent Events (generating_receipt -> receipt_generated / receipt_failed). Records generated BillResource under the Esewa branch (BranchResource name='Esewa', id='5', code='8').",
             "auth": {
               "type": "bearer",
               "bearer": [
@@ -2625,7 +2814,17 @@
                   "type": "string"
                 }
               ]
-            }
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"lodbodPaymentReferenceId\": \"LB-PAY-SAMPLE-1006\",\n  \"transactionId\": \"ESEWA-TXN-1006\",\n  \"paymentMethod\": \"eSewa\",\n  \"paymentVerifiedAt\": \"2026-12-30T11:30:00+05:45\",\n  \"currency\": \"NPR\",\n  \"paidAmount\": \"2000.00\",\n  \"vehicleId\": \"{{vehicleId}}\",\n  \"vehicleNumber\": \"{{vehicleNumber}}\",\n  \"sthaniyaBranch\": \"{{branch}}\",\n  \"selectedFees\": [\n    {\n      \"feeId\": \"FEE-01\",\n      \"periods\": [\n        {\n          \"periodId\": \"2083-09\",\n          \"amount\": \"2000.00\"\n        }\n      ]\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Submits an online payment (eSewa, ConnectIPS, etc.), streams SSE progress, generates receipt PDF, and dispatches BILLING_PAYMENT_RECORDED webhook."
           },
           "response": []
         },
@@ -2696,6 +2895,109 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "Get Valid Billing Sangh Branches & Logos",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/integrations/lodbod/v1/sangh-branches",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "integrations",
+                "lodbod",
+                "v1",
+                "sangh-branches"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lodbodToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "description": "Returns all tenant SanghBranches that have at least one valid active BILLING_RULE, including resolved logoUrl (preferring SettingResource.logoUrl and falling back to active linked BillingEntityResource.logoUrl)."
+          },
+          "response": []
+        },
+        {
+          "name": "Mock Lodbod Payment Update Webhook",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/_webhooks/lodbod/billing/payment-updates",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "_webhooks",
+                "lodbod",
+                "billing",
+                "payment-updates"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lodbodWebhookToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"eventId\": \"EVT-LIVE-1005\",\n  \"eventType\": \"BILLING_PAYMENT_RECORDED\",\n  \"occurredAt\": \"2026-12-30T11:45:00+05:45\",\n  \"sthaniyaBranch\": \"{{branch}}\",\n  \"vehicleId\": \"{{vehicleId}}\",\n  \"vehicleNumber\": \"{{vehicleNumber}}\",\n  \"billingId\": \"BILL-622\",\n  \"feeId\": \"FEE-01\",\n  \"feeTitle\": \"Sadahitkosh Sulka\",\n  \"fiscalYear\": \"2083/2084\",\n  \"billingPeriod\": \"2083-08\",\n  \"amount\": \"2000.00\",\n  \"currency\": \"NPR\",\n  \"paymentStatus\": \"PAID\",\n  \"paymentMethod\": \"eSewa\",\n  \"paymentDate\": \"2026-12-30\",\n  \"receiptNumber\": \"ONL-000455\",\n  \"receiptUrl\": \"/files/1798455994020514746-1-receipt-ONL-000455.pdf\",\n  \"dueDate\": \"2026-12-31\",\n  \"lodbodPaymentReferenceId\": \"LB-PAY-1005\",\n  \"transactionId\": \"ESEWA-987658\",\n  \"items\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Built-in mock receiver for testing Lodbod payment-update webhooks (uses transactionId and receiptUrl)."
+          },
+          "response": []
+        },
+        {
+          "name": "List Captured Mock Webhook Events",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/_webhooks/lodbod/billing/payment-updates/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "_webhooks",
+                "lodbod",
+                "billing",
+                "payment-updates",
+                "events"
+              ]
+            },
+            "auth": {
+              "type": "noauth"
+            },
+            "description": "Inspects payment-update webhook payloads captured by the local mock receiver (DELETE clear route intentionally omitted)."
+          },
+          "response": []
         }
       ]
     },
@@ -2706,15 +3008,9 @@
           "name": "Bills List (Paginated Projection)",
           "request": {
             "method": "GET",
-            "header": [
-              {
-                "key": "Authorization",
-                "value": "Bearer {{token}}",
-                "type": "text"
-              }
-            ],
+            "header": [],
             "url": {
-              "raw": "{{baseUrl}}/api/v1/bills/list?fiscalYear={{fiscalYear}}&page=1&pageSize=20",
+              "raw": "{{baseUrl}}/api/v1/bills/list?fiscalYear={{fiscalYear}}&page=1&pageSize=20&sortBy=paymentDate&sortDir=desc",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -2736,10 +3032,35 @@
                 {
                   "key": "pageSize",
                   "value": "20"
+                },
+                {
+                  "key": "sortBy",
+                  "value": "paymentDate"
+                },
+                {
+                  "key": "sortDir",
+                  "value": "desc"
+                },
+                {
+                  "key": "search",
+                  "value": "",
+                  "disabled": true
+                },
+                {
+                  "key": "status",
+                  "value": "all",
+                  "disabled": true
+                },
+                {
+                  "key": "paymentMethod",
+                  "value": "CASH",
+                  "disabled": true
                 }
               ]
-            }
-          }
+            },
+            "description": "Server-projected receipts list with natural numeric sorting, branchId/branchCode, memberNumber, secondary-owner & receipt-ID search, and ETag 304 fast path."
+          },
+          "response": []
         },
         {
           "name": "Bills By Vehicle (All Valid & Cancelled Across History)",
@@ -2841,6 +3162,43 @@
                 }
               }
             }
+          },
+          "response": []
+        },
+        {
+          "name": "Repair Bill (Guardrailed — Archives Snapshot)",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/bills/repair/{{billId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "bills",
+                "repair",
+                "{{billId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"paymentMethod\": \"ONLINE\",\n  \"billingDate\": \"2026-12-30\",\n  \"periodEnd\": \"2027-01-30\",\n  \"reason\": \"Corrected payment method per cashier reconciliation\",\n  \"items\": [\n    {\n      \"title\": \"बिलम्ब बापत\",\n      \"amount\": 700,\n      \"period\": \"MONTH\",\n      \"ruleId\": \"136\",\n      \"validity\": \"END_OF_MONTH\",\n      \"feeHeadId\": \"135\",\n      \"frequency\": \"PERIODIC\",\n      \"billingEntity\": \"Test entity\",\n      \"billingMonths\": 1,\n      \"billingEntityId\": \"3\"\n    },\n    {\n      \"title\": \"विपद सहयोग कोष\",\n      \"amount\": 0,\n      \"period\": \"MONTH\",\n      \"ruleId\": \"149\",\n      \"validity\": \"SAME_DAY\",\n      \"feeHeadId\": \"148\",\n      \"frequency\": \"PERIODIC\",\n      \"billingEntity\": \"Test entity\",\n      \"billingMonths\": 1,\n      \"billingEntityId\": \"3\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Copies the pre-repair bill into ArchivedBillResource and updates only allowed fields (paymentMethod, billingDate, periodEnd, items) on the original BillResource. Requires non-empty reason."
           },
           "response": []
         },
@@ -3597,6 +3955,65 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "Get Per-User Permission Override",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/permissions/users/{{userId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "permissions",
+                "users",
+                "{{userId}}"
+              ]
+            },
+            "description": "Returns the target user's role baseline, active USER_OVERRIDE (if any), and effective merged permissions."
+          },
+          "response": []
+        },
+        {
+          "name": "Upsert Per-User Permission Override",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/permissions/users/{{userId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "permissions",
+                "users",
+                "{{userId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"branchScope\": \"OWN_BRANCH\",\n  \"branchIds\": [\n    \"13\"\n  ],\n  \"status\": \"ACTIVE\",\n  \"allow\": {\n    \"BillResource\": [\n      \"CREATE\",\n      \"READ\",\n      \"PRINT\",\n      \"REPRINT\"\n    ],\n    \"ReportResource\": [\n      \"READ\",\n      \"EXPORT\"\n    ],\n    \"VehicleResource\": [\n      \"READ\",\n      \"RECONCILE\"\n    ]\n  },\n  \"deny\": {\n    \"BillResource\": [\n      \"DELETE\"\n    ]\n  },\n  \"requireAudit\": [\n    \"BillResource:REPAIR_INVOICE\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Creates or updates a per-user USER_OVERRIDE policy. Non-admin ALL_BRANCHES overrides are clamped to view-only for BillResource writes and SettingResource:MANAGE_SMS."
+          },
+          "response": []
         }
       ]
     },
@@ -4016,6 +4433,16 @@
                 {
                   "key": "pageSize",
                   "value": "20"
+                },
+                {
+                  "key": "billType",
+                  "value": "MEMBERSHIP",
+                  "disabled": true
+                },
+                {
+                  "key": "search",
+                  "value": "{{vehicleNumber}}",
+                  "disabled": true
                 }
               ]
             }
@@ -4097,6 +4524,14 @@
                 {
                   "key": "pageSize",
                   "value": "20"
+                },
+                {
+                  "key": "sortBy",
+                  "value": "receiptNumber"
+                },
+                {
+                  "key": "sortDir",
+                  "value": "asc"
                 }
               ]
             }
@@ -4520,6 +4955,75 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "Upload Sangh Logo (SuperAdmin, max 5 MiB)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/tenants/logo",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "tenants",
+                "logo"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{superAdminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "sanghBranch",
+                  "value": "{{branch}}",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": []
+                }
+              ]
+            },
+            "description": "Uploads a PNG/JPEG/GIF/WEBP logo (up to 5 MiB) for the target sanghBranch."
+          },
+          "response": []
+        },
+        {
+          "name": "Display Uploaded Sangh Logo (/files/{logoFileName})",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/files/{{logoFileName}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "files",
+                "{{logoFileName}}"
+              ]
+            },
+            "auth": {
+              "type": "noauth"
+            },
+            "description": "Serves the live uploaded Narayani sangh logo directly from public storage."
+          },
+          "response": []
         }
       ]
     },
@@ -4554,7 +5058,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"name\": \"Operator Counter Pokhara\",\n  \"role\": \"Operator\",\n  \"email\": \"operator.sample@narayanisangh.com\",\n  \"password\": \"<USER_PASSWORD>\",\n  \"status\": \"Active\",\n  \"branchId\": 13,\n  \"sanghBranch\": \"{{branch}}\"\n}",
+                  "raw": "{\n  \"resource_name\": \"UserResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"name\": \"Admin User Branch Mukhya Sakha\",\n    \"role\": \"Admin\",\n    \"email\": \"sample.operator@narayanisangh.com\",\n    \"status\": \"Active\",\n    \"branchId\": 13,\n    \"password\": \"<USER_PASSWORD>\",\n    \"SanghBranch\": \"Loadboard sthaniya\",\n    \"sanghBranch\": \"Loadboard sthaniya\"\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -4570,7 +5074,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/UserResource/{{userId}}"
+                  "raw": "{{baseUrl}}/api/v1/read/UserResource/22",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "UserResource",
+                    "22"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -4593,8 +5107,7 @@
                     "UserResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all UserResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -4610,11 +5123,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/UserResource/{{userId}}"
+                  "raw": "{{baseUrl}}/api/v1/update/UserResource/22",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "UserResource",
+                    "22"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"name\": \"Operator Counter Pokhara\",\n  \"role\": \"Operator\",\n  \"email\": \"operator.sample@narayanisangh.com\",\n  \"password\": \"<USER_PASSWORD>\",\n  \"status\": \"Active\",\n  \"branchId\": 13,\n  \"sanghBranch\": \"{{branch}}\"\n}",
+                  "raw": "{\n  \"id\": 22,\n  \"resource_name\": \"UserResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"name\": \"Admin User Branch Mukhya Sakha\",\n    \"role\": \"Admin\",\n    \"email\": \"admin@narayanisangh.com\",\n    \"status\": \"Active\",\n    \"branchId\": 13,\n    \"password\": \"<REDACTED_PASSWORD>\",\n    \"SanghBranch\": \"Loadboard sthaniya\",\n    \"sanghBranch\": \"Loadboard sthaniya\"\n  },\n  \"external_content\": {\n    \"createdTime\": \"2026-12-10T03:50:54Z\"\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -4630,7 +5153,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/UserResource/email/admin%40narayanisangh.com/20"
+                  "raw": "{{baseUrl}}/api/v1/search/UserResource/email/admin@narayanisangh.com/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "UserResource",
+                    "email",
+                    "admin@narayanisangh.com",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -4641,7 +5176,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/UserResource/email/admin%40narayanisangh.com/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/UserResource/email/admin@narayanisangh.com/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "UserResource",
+                    "email",
+                    "admin@narayanisangh.com",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -4666,8 +5215,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all UserResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -4701,7 +5249,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"deny\": {},\n  \"role\": \"Narayani-User\",\n  \"allow\": {\n    \"BillResource\": [\n      \"CREATE\",\n      \"READ\",\n      \"PRINT\"\n    ],\n    \"FileResource\": [\n      \"READ\"\n    ],\n    \"BranchResource\": [\n      \"READ\"\n    ],\n    \"MemberResource\": [\n      \"READ\",\n      \"UPDATE\"\n    ],\n    \"ReportResource\": [\n      \"READ\"\n    ],\n    \"SettingResource\": [\n      \"READ\"\n    ],\n    \"VehicleResource\": [\n      \"READ\",\n      \"UPDATE\"\n    ],\n    \"BillingRuleResource\": [\n      \"READ\"\n    ],\n    \"BillingEntityResource\": [\n      \"READ\"\n    ],\n    \"VehicleHistoryResource\": [\n      \"READ\"\n    ],\n    \"VehicleCategoryResource\": [\n      \"READ\",\n      \"UPDATE\",\n      \"CREATE\"\n    ]\n  },\n  \"status\": \"ACTIVE\",\n  \"tenantId\": \"loadboard-sthaniya\",\n  \"branchIds\": [],\n  \"createdBy\": 11,\n  \"updatedBy\": 11,\n  \"schemaVersion\": \"1.0\"\n}",
+                  "raw": "{\n  \"resource_name\": \"PermissionResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"deny\": {},\n    \"role\": \"Narayani-User\",\n    \"allow\": {\n      \"BillResource\": [\n        \"CREATE\",\n        \"READ\",\n        \"PRINT\"\n      ],\n      \"FileResource\": [\n        \"READ\"\n      ],\n      \"BranchResource\": [\n        \"READ\"\n      ],\n      \"MemberResource\": [\n        \"READ\",\n        \"UPDATE\"\n      ],\n      \"ReportResource\": [\n        \"READ\"\n      ],\n      \"SettingResource\": [\n        \"READ\"\n      ],\n      \"VehicleResource\": [\n        \"READ\",\n        \"UPDATE\"\n      ],\n      \"BillingRuleResource\": [\n        \"READ\"\n      ],\n      \"BillingEntityResource\": [\n        \"READ\"\n      ],\n      \"VehicleHistoryResource\": [\n        \"READ\"\n      ],\n      \"VehicleCategoryResource\": [\n        \"READ\",\n        \"UPDATE\",\n        \"CREATE\"\n      ]\n    },\n    \"status\": \"ACTIVE\",\n    \"tenantId\": \"loadboard-sthaniya\",\n    \"branchIds\": [],\n    \"createdBy\": 11,\n    \"updatedBy\": 11,\n    \"schemaVersion\": \"1.0\"\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -4717,7 +5265,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/PermissionResource/{{legacyPermissionId}}"
+                  "raw": "{{baseUrl}}/api/v1/read/PermissionResource/32",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "PermissionResource",
+                    "32"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -4740,8 +5298,7 @@
                     "PermissionResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all PermissionResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -4757,11 +5314,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/PermissionResource/{{legacyPermissionId}}"
+                  "raw": "{{baseUrl}}/api/v1/update/PermissionResource/32",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "PermissionResource",
+                    "32"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"deny\": {},\n  \"role\": \"Narayani-User\",\n  \"allow\": {\n    \"BillResource\": [\n      \"CREATE\",\n      \"READ\",\n      \"PRINT\"\n    ],\n    \"FileResource\": [\n      \"READ\"\n    ],\n    \"BranchResource\": [\n      \"READ\"\n    ],\n    \"MemberResource\": [\n      \"READ\",\n      \"UPDATE\"\n    ],\n    \"ReportResource\": [\n      \"READ\"\n    ],\n    \"SettingResource\": [\n      \"READ\"\n    ],\n    \"VehicleResource\": [\n      \"READ\",\n      \"UPDATE\"\n    ],\n    \"BillingRuleResource\": [\n      \"READ\"\n    ],\n    \"BillingEntityResource\": [\n      \"READ\"\n    ],\n    \"VehicleHistoryResource\": [\n      \"READ\"\n    ],\n    \"VehicleCategoryResource\": [\n      \"READ\",\n      \"UPDATE\",\n      \"CREATE\"\n    ]\n  },\n  \"status\": \"ACTIVE\",\n  \"tenantId\": \"loadboard-sthaniya\",\n  \"branchIds\": [],\n  \"createdBy\": 11,\n  \"updatedBy\": 11,\n  \"schemaVersion\": \"1.0\"\n}",
+                  "raw": "{\n  \"id\": 32,\n  \"resource_name\": \"PermissionResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"deny\": {},\n    \"role\": \"Narayani-User\",\n    \"allow\": {\n      \"BillResource\": [\n        \"CREATE\",\n        \"READ\",\n        \"PRINT\"\n      ],\n      \"FileResource\": [\n        \"READ\"\n      ],\n      \"BranchResource\": [\n        \"READ\"\n      ],\n      \"MemberResource\": [\n        \"READ\",\n        \"UPDATE\"\n      ],\n      \"ReportResource\": [\n        \"READ\"\n      ],\n      \"SettingResource\": [\n        \"READ\"\n      ],\n      \"VehicleResource\": [\n        \"READ\",\n        \"UPDATE\"\n      ],\n      \"BillingRuleResource\": [\n        \"READ\"\n      ],\n      \"BillingEntityResource\": [\n        \"READ\"\n      ],\n      \"VehicleHistoryResource\": [\n        \"READ\"\n      ],\n      \"VehicleCategoryResource\": [\n        \"READ\",\n        \"UPDATE\",\n        \"CREATE\"\n      ]\n    },\n    \"status\": \"ACTIVE\",\n    \"tenantId\": \"loadboard-sthaniya\",\n    \"branchIds\": [],\n    \"createdBy\": 11,\n    \"updatedBy\": 11,\n    \"schemaVersion\": \"1.0\"\n  },\n  \"external_content\": {\n    \"createdTime\": \"2026-12-06T09:44:21Z\"\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -4777,7 +5344,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/PermissionResource/userRole/Operator/20"
+                  "raw": "{{baseUrl}}/api/v1/search/PermissionResource/tenantId/loadboard-sthaniya/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "PermissionResource",
+                    "tenantId",
+                    "loadboard-sthaniya",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -4788,7 +5367,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/PermissionResource/userRole/Operator/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/PermissionResource/tenantId/loadboard-sthaniya/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "PermissionResource",
+                    "tenantId",
+                    "loadboard-sthaniya",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -4813,8 +5406,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all PermissionResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -4848,7 +5440,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"Owners\": [\n    {\n      \"Name\": \"nabina  nabina\",\n      \"Type\": \"INDIVIDUAL\",\n      \"Phone\": \"9863444447\",\n      \"Address\": \"Bagmati Province (P3), Lalitpur, Mahalaxmi, Mahalaxmi\",\n      \"OwnerId\": 14373,\n      \"SanghBranch\": \"ababsthaniya, Loadboard sthaniya\",\n      \"IsIndividual\": false,\n      \"IsDummyPhoneUsed\": false,\n      \"CitizenshipNumber\": null,\n      \"VerificationStatus\": false,\n      \"LinkedVehicleOwnerId\": 0\n    }\n  ],\n  \"VehicleId\": 36182,\n  \"VehicleType\": \"One truck type\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"Registration\": {\n    \"Status\": \"ACTIVE\"\n  },\n  \"VehicleNumber\": \"NA-09-PHA-5656\",\n  \"NormalizedVehicleNumber\": \"NA-09-PHA-5656\"\n}",
+                  "raw": "{\n  \"resource_name\": \"VehicleResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"phone\": \"9878333025\",\n    \"Owners\": [\n      {\n        \"Name\": \"sushant  khadka\",\n        \"Type\": \"INDIVIDUAL\",\n        \"Phone\": \"9878333025\",\n        \"Address\": \"Bagmati Province (P3), Dolakha, ,\",\n        \"OwnerId\": 15698,\n        \"SanghBranch\": \"Loadboard sthaniya\",\n        \"IsIndividual\": false,\n        \"IsDummyPhoneUsed\": false,\n        \"CitizenshipNumber\": null,\n        \"VerificationStatus\": false,\n        \"LinkedVehicleOwnerId\": 0\n      }\n    ],\n    \"address\": \"Bagmati Province (P3), Dolakha, ,\",\n    \"version\": 3,\n    \"metadata\": {\n      \"tags\": [],\n      \"isDisplaced\": false,\n      \"isBlacklisted\": false\n    },\n    \"OwnerName\": \"sushant  khadka\",\n    \"VehicleId\": 36267,\n    \"ownerName\": \"sushant  khadka\",\n    \"ownerPhone\": \"9878333025\",\n    \"vehicleUid\": \"VUID-36267\",\n    \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n    \"attachments\": [],\n    \"isDisplaced\": false,\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"Registration\": {\n      \"Status\": \"ACTIVE\"\n    },\n    \"tqmsSnapshot\": {\n      \"Model\": null,\n      \"Owners\": [\n        {\n          \"Name\": \"sushant  khadka\",\n          \"Phone\": \"9878333025\",\n          \"Address\": \"Bagmati Province (P3), Dolakha, ,\",\n          \"OwnerId\": 15698,\n          \"IsSanchalak\": true,\n          \"SanghBranch\": \"Loadboard sthaniya\",\n          \"IsIndividual\": true,\n          \"IsSawariDhani\": true,\n          \"CitizenshipNumber\": null,\n          \"VerificationStatus\": false\n        }\n      ],\n      \"Metadata\": {\n        \"LastSyncedAt\": \"2026-12-25T11:08:28.1992488\",\n        \"SourceSystem\": \"TQMS\"\n      },\n      \"syncedAt\": \"2026-12-25T11:09:26.196864742+00:00\",\n      \"VehicleId\": 36267,\n      \"Compliance\": {\n        \"CheckPass\": {\n          \"ExpiryAd\": \"2026-12-25\",\n          \"ExpiryBs\": null\n        },\n        \"Insurance\": {\n          \"Company\": \"naya insurance\",\n          \"StartAd\": \"2026-12-16\",\n          \"StartBs\": null,\n          \"ExpiryAd\": \"2027-01-13\",\n          \"ExpiryBs\": null,\n          \"PolicyType\": \"tqms insurence\",\n          \"PolicyNumber\": \"5555\"\n        },\n        \"RoutePermit\": {\n          \"Route\": \"Fggg\",\n          \"ExpiryAd\": \"2026-12-26\",\n          \"ExpiryBs\": null\n        }\n      },\n      \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n      \"sanghBranch\": \"Loadboard sthaniya\",\n      \"EngineNumber\": null,\n      \"Registration\": {\n        \"Status\": \"ACTIVE\",\n        \"Registered\": {\n          \"Ad\": null,\n          \"Bs\": null\n        }\n      },\n      \"ChassisNumber\": null,\n      \"LinkedDrivers\": [],\n      \"VehicleNumber\": \"BA-58-TA-5412\",\n      \"NormalizedVehicleNumber\": \"BA-58-TA-5412\"\n    },\n    \"tqmsSyncedAt\": \"2026-12-25T11:09:26.196864742+00:00\",\n    \"VehicleNumber\": \"BA-58-TA-5412\",\n    \"VehicleTypeId\": 11,\n    \"isBlacklisted\": false,\n    \"tqmsVehicleId\": \"36267\",\n    \"confirmedProfile\": {\n      \"phone\": \"9878333025\",\n      \"Owners\": [\n        {\n          \"Name\": \"sushant  khadka\",\n          \"Type\": \"INDIVIDUAL\",\n          \"Phone\": \"9878333025\",\n          \"Address\": \"Bagmati Province (P3), Dolakha, ,\",\n          \"OwnerId\": 15698,\n          \"SanghBranch\": \"Loadboard sthaniya\",\n          \"IsIndividual\": false,\n          \"IsDummyPhoneUsed\": false,\n          \"CitizenshipNumber\": null,\n          \"VerificationStatus\": false,\n          \"LinkedVehicleOwnerId\": 0\n        }\n      ],\n      \"address\": \"Bagmati Province (P3), Dolakha, ,\",\n      \"OwnerName\": \"sushant  khadka\",\n      \"VehicleId\": 36267,\n      \"ownerName\": \"sushant  khadka\",\n      \"ownerPhone\": \"9878333025\",\n      \"SanghBranch\": \"Loadboard sthaniya\",\n      \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n      \"Registration\": {\n        \"Status\": \"ACTIVE\"\n      },\n      \"VehicleNumber\": \"BA-58-TA-5412\",\n      \"VehicleTypeId\": 11,\n      \"tqmsVehicleId\": \"36267\",\n      \"NormalizedVehicleNumber\": \"BA58TA5412\"\n    },\n    \"operationalMetadata\": {\n      \"smsPhone\": null,\n      \"customTags\": [],\n      \"attachments\": [],\n      \"displacedAt\": null,\n      \"displacedBy\": null,\n      \"isDisplaced\": false,\n      \"blacklistedAt\": null,\n      \"blacklistedBy\": null,\n      \"isBlacklisted\": false,\n      \"managementTag\": null,\n      \"managementTags\": [],\n      \"blacklistSource\": null,\n      \"displacedReason\": null,\n      \"unblacklistedAt\": null,\n      \"unblacklistedBy\": null,\n      \"blacklistedReason\": null,\n      \"insuranceAttachments\": [],\n      \"blacklistRemovalReason\": null\n    },\n    \"reconciliationState\": {\n      \"lastDecision\": \"UPDATE_TQMS\",\n      \"lastReconciledAt\": \"2026-12-25T11:09:25.774833348+00:00\",\n      \"lastOwnerChangeType\": \"OWNERSHIP_TRANSFER\",\n      \"lastReconciledTqmsFingerprint\": \"sha256:788c345638473dc32ea0d8e6b852290d79fef3c55181a0b39cdb1b2dd7b0ba39\"\n    },\n    \"insuranceAttachments\": [],\n    \"tqmsSnapshotSyncedAt\": \"2026-12-25T06:19:12Z\",\n    \"canonicalVehicleNumber\": \"ba58ta5412\",\n    \"NormalizedVehicleNumber\": \"BA58TA5412\"\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -4864,7 +5456,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/VehicleResource/{{vehicleResourceId}}"
+                  "raw": "{{baseUrl}}/api/v1/read/VehicleResource/13873",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "VehicleResource",
+                    "13873"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -4887,8 +5489,7 @@
                     "VehicleResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all VehicleResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -4904,11 +5505,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/VehicleResource/{{vehicleResourceId}}"
+                  "raw": "{{baseUrl}}/api/v1/update/VehicleResource/13873",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "VehicleResource",
+                    "13873"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"Owners\": [\n    {\n      \"Name\": \"nabina  nabina\",\n      \"Type\": \"INDIVIDUAL\",\n      \"Phone\": \"9863444447\",\n      \"Address\": \"Bagmati Province (P3), Lalitpur, Mahalaxmi, Mahalaxmi\",\n      \"OwnerId\": 14373,\n      \"SanghBranch\": \"ababsthaniya, Loadboard sthaniya\",\n      \"IsIndividual\": false,\n      \"IsDummyPhoneUsed\": false,\n      \"CitizenshipNumber\": null,\n      \"VerificationStatus\": false,\n      \"LinkedVehicleOwnerId\": 0\n    }\n  ],\n  \"VehicleId\": 36182,\n  \"VehicleType\": \"One truck type\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"Registration\": {\n    \"Status\": \"ACTIVE\"\n  },\n  \"VehicleNumber\": \"NA-09-PHA-5656\",\n  \"NormalizedVehicleNumber\": \"NA-09-PHA-5656\"\n}",
+                  "raw": "{\n  \"id\": 13873,\n  \"resource_name\": \"VehicleResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"phone\": \"9878333025\",\n    \"Owners\": [\n      {\n        \"Name\": \"sushant  khadka\",\n        \"Type\": \"INDIVIDUAL\",\n        \"Phone\": \"9878333025\",\n        \"Address\": \"Bagmati Province (P3), Dolakha, ,\",\n        \"OwnerId\": 15698,\n        \"SanghBranch\": \"Loadboard sthaniya\",\n        \"IsIndividual\": false,\n        \"IsDummyPhoneUsed\": false,\n        \"CitizenshipNumber\": null,\n        \"VerificationStatus\": false,\n        \"LinkedVehicleOwnerId\": 0\n      }\n    ],\n    \"address\": \"Bagmati Province (P3), Dolakha, ,\",\n    \"version\": 3,\n    \"metadata\": {\n      \"tags\": [],\n      \"isDisplaced\": false,\n      \"isBlacklisted\": false\n    },\n    \"OwnerName\": \"sushant  khadka\",\n    \"VehicleId\": 36267,\n    \"ownerName\": \"sushant  khadka\",\n    \"ownerPhone\": \"9878333025\",\n    \"vehicleUid\": \"VUID-36267\",\n    \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n    \"attachments\": [],\n    \"isDisplaced\": false,\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"Registration\": {\n      \"Status\": \"ACTIVE\"\n    },\n    \"tqmsSnapshot\": {\n      \"Model\": null,\n      \"Owners\": [\n        {\n          \"Name\": \"sushant  khadka\",\n          \"Phone\": \"9878333025\",\n          \"Address\": \"Bagmati Province (P3), Dolakha, ,\",\n          \"OwnerId\": 15698,\n          \"IsSanchalak\": true,\n          \"SanghBranch\": \"Loadboard sthaniya\",\n          \"IsIndividual\": true,\n          \"IsSawariDhani\": true,\n          \"CitizenshipNumber\": null,\n          \"VerificationStatus\": false\n        }\n      ],\n      \"Metadata\": {\n        \"LastSyncedAt\": \"2026-12-25T11:08:28.1992488\",\n        \"SourceSystem\": \"TQMS\"\n      },\n      \"syncedAt\": \"2026-12-25T11:09:26.196864742+00:00\",\n      \"VehicleId\": 36267,\n      \"Compliance\": {\n        \"CheckPass\": {\n          \"ExpiryAd\": \"2026-12-25\",\n          \"ExpiryBs\": null\n        },\n        \"Insurance\": {\n          \"Company\": \"naya insurance\",\n          \"StartAd\": \"2026-12-16\",\n          \"StartBs\": null,\n          \"ExpiryAd\": \"2027-01-13\",\n          \"ExpiryBs\": null,\n          \"PolicyType\": \"tqms insurence\",\n          \"PolicyNumber\": \"5555\"\n        },\n        \"RoutePermit\": {\n          \"Route\": \"Fggg\",\n          \"ExpiryAd\": \"2026-12-26\",\n          \"ExpiryBs\": null\n        }\n      },\n      \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n      \"sanghBranch\": \"Loadboard sthaniya\",\n      \"EngineNumber\": null,\n      \"Registration\": {\n        \"Status\": \"ACTIVE\",\n        \"Registered\": {\n          \"Ad\": null,\n          \"Bs\": null\n        }\n      },\n      \"ChassisNumber\": null,\n      \"LinkedDrivers\": [],\n      \"VehicleNumber\": \"BA-58-TA-5412\",\n      \"NormalizedVehicleNumber\": \"BA-58-TA-5412\"\n    },\n    \"tqmsSyncedAt\": \"2026-12-25T11:09:26.196864742+00:00\",\n    \"VehicleNumber\": \"BA-58-TA-5412\",\n    \"VehicleTypeId\": 11,\n    \"isBlacklisted\": false,\n    \"tqmsVehicleId\": \"36267\",\n    \"confirmedProfile\": {\n      \"phone\": \"9878333025\",\n      \"Owners\": [\n        {\n          \"Name\": \"sushant  khadka\",\n          \"Type\": \"INDIVIDUAL\",\n          \"Phone\": \"9878333025\",\n          \"Address\": \"Bagmati Province (P3), Dolakha, ,\",\n          \"OwnerId\": 15698,\n          \"SanghBranch\": \"Loadboard sthaniya\",\n          \"IsIndividual\": false,\n          \"IsDummyPhoneUsed\": false,\n          \"CitizenshipNumber\": null,\n          \"VerificationStatus\": false,\n          \"LinkedVehicleOwnerId\": 0\n        }\n      ],\n      \"address\": \"Bagmati Province (P3), Dolakha, ,\",\n      \"OwnerName\": \"sushant  khadka\",\n      \"VehicleId\": 36267,\n      \"ownerName\": \"sushant  khadka\",\n      \"ownerPhone\": \"9878333025\",\n      \"SanghBranch\": \"Loadboard sthaniya\",\n      \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n      \"Registration\": {\n        \"Status\": \"ACTIVE\"\n      },\n      \"VehicleNumber\": \"BA-58-TA-5412\",\n      \"VehicleTypeId\": 11,\n      \"tqmsVehicleId\": \"36267\",\n      \"NormalizedVehicleNumber\": \"BA58TA5412\"\n    },\n    \"operationalMetadata\": {\n      \"smsPhone\": null,\n      \"customTags\": [],\n      \"attachments\": [],\n      \"displacedAt\": null,\n      \"displacedBy\": null,\n      \"isDisplaced\": false,\n      \"blacklistedAt\": null,\n      \"blacklistedBy\": null,\n      \"isBlacklisted\": false,\n      \"managementTag\": null,\n      \"managementTags\": [],\n      \"blacklistSource\": null,\n      \"displacedReason\": null,\n      \"unblacklistedAt\": null,\n      \"unblacklistedBy\": null,\n      \"blacklistedReason\": null,\n      \"insuranceAttachments\": [],\n      \"blacklistRemovalReason\": null\n    },\n    \"reconciliationState\": {\n      \"lastDecision\": \"UPDATE_TQMS\",\n      \"lastReconciledAt\": \"2026-12-25T11:09:25.774833348+00:00\",\n      \"lastOwnerChangeType\": \"OWNERSHIP_TRANSFER\",\n      \"lastReconciledTqmsFingerprint\": \"sha256:788c345638473dc32ea0d8e6b852290d79fef3c55181a0b39cdb1b2dd7b0ba39\"\n    },\n    \"insuranceAttachments\": [],\n    \"tqmsSnapshotSyncedAt\": \"2026-12-25T06:19:12Z\",\n    \"canonicalVehicleNumber\": \"ba58ta5412\",\n    \"NormalizedVehicleNumber\": \"BA58TA5412\"\n  },\n  \"external_content\": {\n    \"createdTime\": \"2026-12-25T06:14:14Z\"\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -4924,7 +5535,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/VehicleResource/VehicleNumber/GA-5-KHA-3636/20"
+                  "raw": "{{baseUrl}}/api/v1/search/VehicleResource/VehicleNumber/BA-58-TA-5412/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "VehicleResource",
+                    "VehicleNumber",
+                    "BA-58-TA-5412",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -4935,7 +5558,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/VehicleResource/VehicleNumber/GA-5-KHA-3636/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/VehicleResource/VehicleNumber/BA-58-TA-5412/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "VehicleResource",
+                    "VehicleNumber",
+                    "BA-58-TA-5412",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -4960,8 +5597,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all VehicleResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -4995,7 +5631,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"note\": \"\",\n  \"items\": [\n    {\n      \"title\": \"नामसरी तथा नम्बर परीवर्तन वापत\",\n      \"amount\": 2000,\n      \"period\": \"MONTH\",\n      \"ruleId\": \"139\",\n      \"validity\": \"SAME_DAY\",\n      \"feeHeadId\": \"137\",\n      \"frequency\": \"PERIODIC\",\n      \"billingEntity\": \"नारायणी यातायात व्यवसायी संघ\",\n      \"billingMonths\": 2,\n      \"billingEntityId\": \"10\"\n    }\n  ],\n  \"total\": 2260,\n  \"branch\": {\n    \"id\": \"13\",\n    \"name\": \"Mukhya sakha\",\n    \"phone\": \"\",\n    \"address\": \"\",\n    \"BranchCode\": \"LB-01\",\n    \"contactPerson\": \"\"\n  },\n  \"paidAt\": \"2026-12-13T10:28:05.330Z\",\n  \"status\": \"CANCELLED\",\n  \"cacheId\": \"7542\",\n  \"vehicle\": {\n    \"id\": \"36071\",\n    \"phone\": \"9600228877\",\n    \"route\": \"ktm\",\n    \"address\": \"Koshi (P1), Dhankuta, ,\",\n    \"cacheId\": \"7542\",\n    \"smsPhone\": \"9600228877\",\n    \"ownerName\": \"Yuijan\",\n    \"vehicleType\": \"LODDDTest TqqmSSTqqmSSTqqmSS\",\n    \"operatorName\": \"मान  राज मोक्तान\",\n    \"vehicleNumber\": \"Ko Pra-90-99-PHA-78\",\n    \"vehicleResourceId\": \"7542\"\n  },\n  \"discount\": 0,\n  \"subtotal\": 2000,\n  \"createdBy\": {\n    \"id\": \"22\",\n    \"name\": \"Admin User Branch Mukhya Sakha\",\n    \"username\": \"admin@narayanisangh.com\"\n  },\n  \"periodEnd\": \"2027-02-10\",\n  \"vatAmount\": 260,\n  \"fiscalYear\": \"2083/84\",\n  \"vatRatePct\": 13,\n  \"billingDate\": \"2026-12-13\",\n  \"billingType\": \"MEMBERSHIP\",\n  \"periodStart\": \"2026-12-13\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"billingMonths\": 2,\n  \"paymentMethod\": \"नगद\",\n  \"vehicleResourceId\": \"7542\",\n  \"vatBillingEntityIds\": [\n    \"10\"\n  ]\n}",
+                  "raw": "{\n  \"resource_name\": \"BillResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"note\": \"\",\n    \"items\": [\n      {\n        \"title\": \"बिलम्ब बापत\",\n        \"amount\": 700,\n        \"period\": \"MONTH\",\n        \"ruleId\": \"136\",\n        \"validity\": \"END_OF_MONTH\",\n        \"feeHeadId\": \"135\",\n        \"frequency\": \"PERIODIC\",\n        \"billingEntity\": \"Test entity\",\n        \"billingMonths\": 1,\n        \"billingEntityId\": \"3\"\n      },\n      {\n        \"title\": \"विपद सहयोग कोष\",\n        \"amount\": 0,\n        \"period\": \"MONTH\",\n        \"ruleId\": \"149\",\n        \"validity\": \"SAME_DAY\",\n        \"feeHeadId\": \"148\",\n        \"frequency\": \"PERIODIC\",\n        \"billingEntity\": \"Test entity\",\n        \"billingMonths\": 1,\n        \"billingEntityId\": \"3\"\n      }\n    ],\n    \"total\": 700,\n    \"branch\": {\n      \"id\": \"13\",\n      \"name\": \"Mukhya sakha\",\n      \"phone\": \"\",\n      \"address\": \"\",\n      \"BranchCode\": \"T02\",\n      \"contactPerson\": \"\"\n    },\n    \"paidAt\": \"2026-12-30T06:36:10.461Z\",\n    \"cacheId\": \"7647\",\n    \"vehicle\": {\n      \"id\": \"27586\",\n      \"phone\": \"9842027191\",\n      \"route\": \"Mahendra high way\",\n      \"address\": \"Koshi (P1), Morang, bhakri , bhakri\",\n      \"cacheId\": \"7647\",\n      \"smsPhone\": \"9842027191\",\n      \"ownerName\": \"prabin hari sharma\",\n      \"vehicleType\": \"Black Mustang\",\n      \"vehicleNumber\": \"NA-124-KHA-123\",\n      \"vehicleResourceId\": \"7647\"\n    },\n    \"discount\": 0,\n    \"subtotal\": 700,\n    \"createdBy\": {\n      \"id\": \"admin@narayanisangh.com\",\n      \"name\": \"Admin User Branch Mukhya Sakha\",\n      \"username\": \"admin@narayanisangh.com\"\n    },\n    \"periodEnd\": \"2027-01-29\",\n    \"vatAmount\": 0,\n    \"fiscalYear\": \"2083/84\",\n    \"receiptPdf\": {\n      \"id\": 270,\n      \"url\": \"/files/1798612572589125053-1-receipt-T02.1.pdf\",\n      \"storedName\": \"1798612572589125053-1-receipt-T02.1.pdf\"\n    },\n    \"vatRatePct\": 13,\n    \"billingDate\": \"2026-12-30\",\n    \"billingType\": \"MEMBERSHIP\",\n    \"periodStart\": \"2026-12-30\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"billingMonths\": 1,\n    \"paymentMethod\": \"नगद\",\n    \"receiptNumber\": \"T02.1\",\n    \"vehicleResourceId\": \"7647\",\n    \"vatBillingEntityIds\": [\n      \"10\"\n    ]\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5011,7 +5647,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/BillResource/{{billId}}"
+                  "raw": "{{baseUrl}}/api/v1/read/BillResource/623",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "BillResource",
+                    "623"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -5034,8 +5680,7 @@
                     "BillResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all BillResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -5051,11 +5696,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/BillResource/{{billId}}"
+                  "raw": "{{baseUrl}}/api/v1/update/BillResource/623",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "BillResource",
+                    "623"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"note\": \"\",\n  \"items\": [\n    {\n      \"title\": \"नामसरी तथा नम्बर परीवर्तन वापत\",\n      \"amount\": 2000,\n      \"period\": \"MONTH\",\n      \"ruleId\": \"139\",\n      \"validity\": \"SAME_DAY\",\n      \"feeHeadId\": \"137\",\n      \"frequency\": \"PERIODIC\",\n      \"billingEntity\": \"नारायणी यातायात व्यवसायी संघ\",\n      \"billingMonths\": 2,\n      \"billingEntityId\": \"10\"\n    }\n  ],\n  \"total\": 2260,\n  \"branch\": {\n    \"id\": \"13\",\n    \"name\": \"Mukhya sakha\",\n    \"phone\": \"\",\n    \"address\": \"\",\n    \"BranchCode\": \"LB-01\",\n    \"contactPerson\": \"\"\n  },\n  \"paidAt\": \"2026-12-13T10:28:05.330Z\",\n  \"status\": \"CANCELLED\",\n  \"cacheId\": \"7542\",\n  \"vehicle\": {\n    \"id\": \"36071\",\n    \"phone\": \"9600228877\",\n    \"route\": \"ktm\",\n    \"address\": \"Koshi (P1), Dhankuta, ,\",\n    \"cacheId\": \"7542\",\n    \"smsPhone\": \"9600228877\",\n    \"ownerName\": \"Yuijan\",\n    \"vehicleType\": \"LODDDTest TqqmSSTqqmSSTqqmSS\",\n    \"operatorName\": \"मान  राज मोक्तान\",\n    \"vehicleNumber\": \"Ko Pra-90-99-PHA-78\",\n    \"vehicleResourceId\": \"7542\"\n  },\n  \"discount\": 0,\n  \"subtotal\": 2000,\n  \"createdBy\": {\n    \"id\": \"22\",\n    \"name\": \"Admin User Branch Mukhya Sakha\",\n    \"username\": \"admin@narayanisangh.com\"\n  },\n  \"periodEnd\": \"2027-02-10\",\n  \"vatAmount\": 260,\n  \"fiscalYear\": \"2083/84\",\n  \"vatRatePct\": 13,\n  \"billingDate\": \"2026-12-13\",\n  \"billingType\": \"MEMBERSHIP\",\n  \"periodStart\": \"2026-12-13\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"billingMonths\": 2,\n  \"paymentMethod\": \"नगद\",\n  \"vehicleResourceId\": \"7542\",\n  \"vatBillingEntityIds\": [\n    \"10\"\n  ]\n}",
+                  "raw": "{\n  \"id\": 623,\n  \"resource_name\": \"BillResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"note\": \"\",\n    \"items\": [\n      {\n        \"title\": \"बिलम्ब बापत\",\n        \"amount\": 700,\n        \"period\": \"MONTH\",\n        \"ruleId\": \"136\",\n        \"validity\": \"END_OF_MONTH\",\n        \"feeHeadId\": \"135\",\n        \"frequency\": \"PERIODIC\",\n        \"billingEntity\": \"Test entity\",\n        \"billingMonths\": 1,\n        \"billingEntityId\": \"3\"\n      },\n      {\n        \"title\": \"विपद सहयोग कोष\",\n        \"amount\": 0,\n        \"period\": \"MONTH\",\n        \"ruleId\": \"149\",\n        \"validity\": \"SAME_DAY\",\n        \"feeHeadId\": \"148\",\n        \"frequency\": \"PERIODIC\",\n        \"billingEntity\": \"Test entity\",\n        \"billingMonths\": 1,\n        \"billingEntityId\": \"3\"\n      }\n    ],\n    \"total\": 700,\n    \"branch\": {\n      \"id\": \"13\",\n      \"name\": \"Mukhya sakha\",\n      \"phone\": \"\",\n      \"address\": \"\",\n      \"BranchCode\": \"T02\",\n      \"contactPerson\": \"\"\n    },\n    \"paidAt\": \"2026-12-30T06:36:10.461Z\",\n    \"cacheId\": \"7647\",\n    \"vehicle\": {\n      \"id\": \"27586\",\n      \"phone\": \"9842027191\",\n      \"route\": \"Mahendra high way\",\n      \"address\": \"Koshi (P1), Morang, bhakri , bhakri\",\n      \"cacheId\": \"7647\",\n      \"smsPhone\": \"9842027191\",\n      \"ownerName\": \"prabin hari sharma\",\n      \"vehicleType\": \"Black Mustang\",\n      \"vehicleNumber\": \"NA-124-KHA-123\",\n      \"vehicleResourceId\": \"7647\"\n    },\n    \"discount\": 0,\n    \"subtotal\": 700,\n    \"createdBy\": {\n      \"id\": \"admin@narayanisangh.com\",\n      \"name\": \"Admin User Branch Mukhya Sakha\",\n      \"username\": \"admin@narayanisangh.com\"\n    },\n    \"periodEnd\": \"2027-01-29\",\n    \"vatAmount\": 0,\n    \"fiscalYear\": \"2083/84\",\n    \"receiptPdf\": {\n      \"id\": 270,\n      \"url\": \"/files/1798612572589125053-1-receipt-T02.1.pdf\",\n      \"storedName\": \"1798612572589125053-1-receipt-T02.1.pdf\"\n    },\n    \"vatRatePct\": 13,\n    \"billingDate\": \"2026-12-30\",\n    \"billingType\": \"MEMBERSHIP\",\n    \"periodStart\": \"2026-12-30\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"billingMonths\": 1,\n    \"paymentMethod\": \"नगद\",\n    \"receiptNumber\": \"T02.1\",\n    \"vehicleResourceId\": \"7647\",\n    \"vatBillingEntityIds\": [\n      \"10\"\n    ]\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5071,7 +5726,20 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/BillResource/fiscalYear/2082%2F2083/20"
+                  "raw": "{{baseUrl}}/api/v1/search/BillResource/fiscalYear/2083/84/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "BillResource",
+                    "fiscalYear",
+                    "2083",
+                    "84",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -5082,7 +5750,22 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/BillResource/fiscalYear/2082%2F2083/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/BillResource/fiscalYear/2083/84/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "BillResource",
+                    "fiscalYear",
+                    "2083",
+                    "84",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -5107,8 +5790,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all BillResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -5142,7 +5824,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"reason\": \"Bisthapit gariyeko\",\n  \"status\": \"DISPLACED\",\n  \"taggedAt\": \"2026-11-16T07:12:13.231Z\",\n  \"vehicleId\": \"36017\",\n  \"isDisplaced\": true,\n  \"performedBy\": \"admin@narayanisangh.com\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"vehicleNumber\": \"LU-548-GA-6236\",\n  \"displacementPrevious\": {},\n  \"statusBeforeDisplaced\": \"\",\n  \"createdForDisplacement\": true\n}",
+                  "raw": "{\n  \"resource_name\": \"MemberResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"reason\": \"Bisthapit gariyeko\",\n    \"status\": \"DISPLACED\",\n    \"taggedAt\": \"2026-11-16T07:12:13.231Z\",\n    \"vehicleId\": \"36017\",\n    \"isDisplaced\": true,\n    \"performedBy\": \"admin@narayanisangh.com\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"vehicleNumber\": \"LU-548-GA-6236\",\n    \"displacementPrevious\": {},\n    \"statusBeforeDisplaced\": \"\",\n    \"createdForDisplacement\": true\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5158,7 +5840,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/MemberResource/{{memberId}}"
+                  "raw": "{{baseUrl}}/api/v1/read/MemberResource/7",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "MemberResource",
+                    "7"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -5181,8 +5873,7 @@
                     "MemberResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all MemberResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -5198,11 +5889,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/MemberResource/{{memberId}}"
+                  "raw": "{{baseUrl}}/api/v1/update/MemberResource/7",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "MemberResource",
+                    "7"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"reason\": \"Bisthapit gariyeko\",\n  \"status\": \"DISPLACED\",\n  \"taggedAt\": \"2026-11-16T07:12:13.231Z\",\n  \"vehicleId\": \"36017\",\n  \"isDisplaced\": true,\n  \"performedBy\": \"admin@narayanisangh.com\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"vehicleNumber\": \"LU-548-GA-6236\",\n  \"displacementPrevious\": {},\n  \"statusBeforeDisplaced\": \"\",\n  \"createdForDisplacement\": true\n}",
+                  "raw": "{\n  \"id\": 7,\n  \"resource_name\": \"MemberResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"reason\": \"Bisthapit gariyeko\",\n    \"status\": \"DISPLACED\",\n    \"taggedAt\": \"2026-11-16T07:12:13.231Z\",\n    \"vehicleId\": \"36017\",\n    \"isDisplaced\": true,\n    \"performedBy\": \"admin@narayanisangh.com\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"vehicleNumber\": \"LU-548-GA-6236\",\n    \"displacementPrevious\": {},\n    \"statusBeforeDisplaced\": \"\",\n    \"createdForDisplacement\": true\n  },\n  \"external_content\": {\n    \"createdTime\": \"2026-12-01T09:11:01Z\"\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5218,7 +5919,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/MemberResource/sanghBranch/Loadboard%20sthaniya/20"
+                  "raw": "{{baseUrl}}/api/v1/search/MemberResource/status/DISPLACED/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "MemberResource",
+                    "status",
+                    "DISPLACED",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -5229,7 +5942,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/MemberResource/sanghBranch/Loadboard%20sthaniya/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/MemberResource/status/DISPLACED/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "MemberResource",
+                    "status",
+                    "DISPLACED",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -5254,8 +5981,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all MemberResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -5289,7 +6015,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"name\": \"Monthly Income Report\",\n  \"fiscalYear\": \"2083/2084\",\n  \"sanghBranch\": \"Loadboard sthaniya\"\n}",
+                  "raw": "{\n  \"resource_name\": \"ReportResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"name\": \"Monthly Income Report\",\n    \"fiscalYear\": \"2083/2084\",\n    \"sanghBranch\": \"Loadboard sthaniya\"\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5305,7 +6031,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/ReportResource/1"
+                  "raw": "{{baseUrl}}/api/v1/read/ReportResource/5",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "ReportResource",
+                    "5"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -5328,8 +6064,7 @@
                     "ReportResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all ReportResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -5345,11 +6080,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/ReportResource/1"
+                  "raw": "{{baseUrl}}/api/v1/update/ReportResource/5",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "ReportResource",
+                    "5"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"name\": \"Monthly Income Report\",\n  \"fiscalYear\": \"2083/2084\",\n  \"sanghBranch\": \"Loadboard sthaniya\"\n}",
+                  "raw": "{\n  \"id\": 5,\n  \"resource_name\": \"ReportResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"name\": \"Monthly Income Report\",\n    \"fiscalYear\": \"2083/2084\",\n    \"sanghBranch\": \"Loadboard sthaniya\"\n  },\n  \"external_content\": {\n    \"createdTime\": \"2026-12-01T09:11:07Z\"\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5365,7 +6110,20 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/ReportResource/fiscalYear/2083%2F84/20"
+                  "raw": "{{baseUrl}}/api/v1/search/ReportResource/fiscalYear/2083/2084/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "ReportResource",
+                    "fiscalYear",
+                    "2083",
+                    "2084",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -5376,7 +6134,22 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/ReportResource/fiscalYear/2083%2F84/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/ReportResource/fiscalYear/2083/2084/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "ReportResource",
+                    "fiscalYear",
+                    "2083",
+                    "2084",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -5401,8 +6174,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all ReportResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -5436,7 +6208,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"billing\": {\n    \"vat\": {\n      \"rate\": 13,\n      \"enabled\": true,\n      \"billingEntityIds\": [\n        \"10\"\n      ]\n    },\n    \"arrears\": {\n      \"monthlyPaid\": {\n        \"enabled\": true,\n        \"feeHeadId\": \"148\",\n        \"fiscalYear\": \"2083/84\"\n      },\n      \"paidExpired\": {\n        \"enabled\": true,\n        \"billingRuleId\": \"185\"\n      }\n    },\n    \"linkedFeeRules\": {\n      \"rules\": [\n        {\n          \"id\": \"33305d86-e3a2-4252-a0b4-39c986b8d5f1\",\n          \"active\": true,\n          \"fiscalYear\": \"2083/84\",\n          \"linkedFeeHeadId\": \"148\",\n          \"sourceFeeHeadId\": \"135\",\n          \"oncePerFiscalYear\": true\n        }\n      ],\n      \"enabled\": true\n    }\n  },\n  \"reports\": {\n    \"mahasang\": {\n      \"defaultGroupId\": \"group-mxel9z3e\",\n      \"vehicleTypeGroups\": [\n        {\n          \"id\": \"group-mxel9z3e\",\n          \"name\": \"fcscf\",\n          \"vehicleTypes\": [\n            \"Black Mustang\",\n            \"Bus 27 seater\",\n            \"mini truck 6 wheler 12 ton\",\n            \"Truck 12 wheeler 21 ton\",\n            \"Mini truck 6 wheel 8 ton\",\n            \"Container 10 Wheeler 17 Ton\",\n            \"Container 14 wheeler 25 ton\",\n            \"Container 6 wheeler 10 ton\",\n            \"Container 6 Wheeler 20 ft\",\n            \"Container 12 wheeler 21 ton\",\n            \"Bus 6 wheeler 40 seat\",\n            \"22 dimensional\"\n          ]\n        }\n      ],\n      \"defaultVehicleTypes\": []\n    }\n  },\n  \"receipts\": {\n    \"cancellation\": {\n      \"hours\": 24,\n      \"enabled\": false\n    }\n  },\n  \"insurance\": {\n    \"eligibility\": {\n      \"enabled\": false,\n      \"ruleIds\": [],\n      \"minPaidRules\": 1\n    }\n  },\n  \"fiscalYear\": {\n    \"selector\": {\n      \"yearsBack\": 4,\n      \"yearsForward\": 1,\n      \"archivedYears\": []\n    },\n    \"billingAccess\": {\n      \"nextYear\": {\n        \"status\": \"CLOSED\",\n        \"updatedAt\": \"2026-11-28T15:28:35.496Z\",\n        \"updatedBy\": \"System Administrator\",\n        \"fiscalYear\": \"2084/85\"\n      },\n      \"previousYear\": {\n        \"status\": \"OPEN\",\n        \"updatedAt\": \"2026-12-06T11:09:06.913Z\",\n        \"updatedBy\": \"System Administrator\",\n        \"fiscalYear\": \"2082/83\"\n      }\n    }\n  },\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"integrations\": {\n    \"tqms\": {\n      \"SanghBranch\": \"Loadboard sthaniya\"\n    }\n  },\n  \"notifications\": {\n    \"sms\": {\n      \"apiKey\": \"<REDACTED>\",\n      \"baseUrl\": \"https://samayasms.com.np/smsapi/index.php\",\n      \"enabled\": true,\n      \"provider\": \"samayasms\",\n      \"senderId\": \"SMSBit\",\n      \"apiSecret\": \"<REDACTED>\",\n      \"templates\": [\n        {\n          \"id\": \"PAID\",\n          \"name\": \"भुक्तानी प्राप्त\",\n          \"active\": true,\n          \"content\": \"Test gariyeko template तपाईंको सवारी नम्बर {vehicleNumber} को रकम रु {amount} प्राप्त भएको छ।\\nधन्यवाद। {organizationName}\\nम्याद सकिने मिति: {expiryDate}\"\n        },\n        {\n          \"id\": \"PAYMENT REMAINDER\",\n          \"name\": \"भुक्तानी रिमाइन्डर\",\n          \"active\": true,\n          \"content\": \"नमस्कार, सवारी नम्बर {vehicleNumber} को रु {amount} भुक्तानी बाँकी छ। कृपया {dueDate} भित्र भुक्तानी गर्नुहोस्।\\n{organizationName}\"\n        },\n        {\n          \"id\": \"URGENT\",\n          \"name\": \"अत्यावश्यक रिमाइन्डर\",\n          \"active\": false,\n          \"content\": \"अत्यावश्यक सूचना: सवारी नम्बर {vehicleNumber} को भुक्तानी म्याद {dueDate} मा सकिँदैछ। सेवा निरन्तरताका लागि समयमै भुक्तानी गर्नुहोस्।\\n{organizationName}\"\n        }\n      ],\n      \"webhookUrl\": \"\",\n      \"defaultCountryCode\": \"+977\"\n    }\n  },\n  \"schemaVersion\": 1,\n  \"vehicleManagement\": {\n    \"displacedTagging\": {\n      \"enabled\": true\n    }\n  }\n}",
+                  "raw": "{\n  \"resource_name\": \"SettingResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"billing\": {\n      \"vat\": {\n        \"rate\": 13,\n        \"enabled\": true,\n        \"billingEntityIds\": [\n          \"10\"\n        ]\n      },\n      \"arrears\": {\n        \"monthlyPaid\": {\n          \"enabled\": true,\n          \"feeHeadId\": \"158\",\n          \"fiscalYear\": \"2083/84\"\n        },\n        \"paidExpired\": {\n          \"enabled\": true,\n          \"feeHeadId\": \"\",\n          \"billingRuleId\": \"185\"\n        }\n      },\n      \"generalBilling\": {\n        \"enabled\": true\n      },\n      \"linkedFeeRules\": {\n        \"rules\": [\n          {\n            \"id\": \"33305d86-e3a2-4252-a0b4-39c986b8d5f1\",\n            \"active\": true,\n            \"fiscalYear\": \"2083/84\",\n            \"linkedFeeHeadId\": \"148\",\n            \"sourceFeeHeadId\": \"135\",\n            \"oncePerFiscalYear\": true\n          }\n        ],\n        \"enabled\": true\n      }\n    },\n    \"reports\": {\n      \"mahasang\": {\n        \"defaultGroupId\": \"group-mxel9z3e\",\n        \"vehicleTypeGroups\": [\n          {\n            \"id\": \"group-mxel9z3e\",\n            \"name\": \"fcscf\",\n            \"vehicleTypes\": [\n              \"Black Mustang\",\n              \"Bus 27 seater\",\n              \"mini truck 6 wheler 12 ton\",\n              \"Truck 12 wheeler 21 ton\",\n              \"Mini truck 6 wheel 8 ton\",\n              \"Container 10 Wheeler 17 Ton\",\n              \"Container 14 wheeler 25 ton\",\n              \"Container 6 wheeler 10 ton\",\n              \"Container 6 Wheeler 20 ft\",\n              \"Container 12 wheeler 21 ton\",\n              \"Bus 6 wheeler 40 seat\",\n              \"22 dimensional\"\n            ]\n          }\n        ],\n        \"defaultVehicleTypes\": []\n      }\n    },\n    \"receipts\": {\n      \"cancellation\": {\n        \"hours\": 24,\n        \"enabled\": false\n      }\n    },\n    \"insurance\": {\n      \"eligibility\": {\n        \"enabled\": false,\n        \"ruleIds\": [],\n        \"minPaidRules\": 1\n      }\n    },\n    \"fiscalYear\": {\n      \"selector\": {\n        \"yearsBack\": 4,\n        \"yearsForward\": 1,\n        \"archivedYears\": []\n      },\n      \"billingAccess\": {\n        \"nextYear\": {\n          \"status\": \"CLOSED\",\n          \"updatedAt\": \"2026-11-28T15:28:35.496Z\",\n          \"updatedBy\": \"System Administrator\",\n          \"fiscalYear\": \"2084/85\"\n        },\n        \"previousYear\": {\n          \"status\": \"OPEN\",\n          \"updatedAt\": \"2026-12-06T11:09:06.913Z\",\n          \"updatedBy\": \"System Administrator\",\n          \"fiscalYear\": \"2082/83\"\n        }\n      }\n    },\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"integrations\": {\n      \"tqms\": {\n        \"SanghBranch\": \"Loadboard sthaniya\"\n      }\n    },\n    \"notifications\": {\n      \"sms\": {\n        \"apiKey\": \"[REDACTED]\",\n        \"baseUrl\": \"https://samayasms.com.np/smsapi/index.php\",\n        \"enabled\": true,\n        \"provider\": \"samayasms\",\n        \"senderId\": \"SMSBit\",\n        \"apiSecret\": \"\",\n        \"templates\": [\n          {\n            \"id\": \"PAID\",\n            \"name\": \"भुक्तानी प्राप्त\",\n            \"active\": true,\n            \"content\": \"Test gariyeko template तपाईंको सवारी नम्बर {vehicleNumber} को रकम रु {amount} प्राप्त भएको छ।\\nधन्यवाद। {organizationName}\\nम्याद सकिने मिति: {expiryDate}\"\n          },\n          {\n            \"id\": \"PAYMENT REMAINDER\",\n            \"name\": \"भुक्तानी रिमाइन्डर\",\n            \"active\": true,\n            \"content\": \"नमस्कार, सवारी नम्बर {vehicleNumber} को रु {amount} भुक्तानी बाँकी छ। कृपया {dueDate} भित्र भुक्तानी गर्नुहोस्।\\n{organizationName}\"\n          },\n          {\n            \"id\": \"URGENT\",\n            \"name\": \"अत्यावश्यक रिमाइन्डर\",\n            \"active\": false,\n            \"content\": \"अत्यावश्यक सूचना: सवारी नम्बर {vehicleNumber} को भुक्तानी म्याद {dueDate} मा सकिँदैछ। सेवा निरन्तरताका लागि समयमै भुक्तानी गर्नुहोस्।\\n{organizationName}\"\n          }\n        ],\n        \"webhookUrl\": \"\",\n        \"defaultCountryCode\": \"+977\"\n      }\n    },\n    \"schemaVersion\": 1,\n    \"vehicleManagement\": {\n      \"displacedTagging\": {\n        \"enabled\": true\n      }\n    },\n    \"sanghCode\": \"SAMPLE\"\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5452,7 +6224,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/SettingResource/{{settingId}}"
+                  "raw": "{{baseUrl}}/api/v1/read/SettingResource/13",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "SettingResource",
+                    "13"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -5475,8 +6257,7 @@
                     "SettingResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all SettingResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -5492,11 +6273,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/SettingResource/{{settingId}}"
+                  "raw": "{{baseUrl}}/api/v1/update/SettingResource/13",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "SettingResource",
+                    "13"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"billing\": {\n    \"vat\": {\n      \"rate\": 13,\n      \"enabled\": true,\n      \"billingEntityIds\": [\n        \"10\"\n      ]\n    },\n    \"arrears\": {\n      \"monthlyPaid\": {\n        \"enabled\": true,\n        \"feeHeadId\": \"148\",\n        \"fiscalYear\": \"2083/84\"\n      },\n      \"paidExpired\": {\n        \"enabled\": true,\n        \"billingRuleId\": \"185\"\n      }\n    },\n    \"linkedFeeRules\": {\n      \"rules\": [\n        {\n          \"id\": \"33305d86-e3a2-4252-a0b4-39c986b8d5f1\",\n          \"active\": true,\n          \"fiscalYear\": \"2083/84\",\n          \"linkedFeeHeadId\": \"148\",\n          \"sourceFeeHeadId\": \"135\",\n          \"oncePerFiscalYear\": true\n        }\n      ],\n      \"enabled\": true\n    }\n  },\n  \"reports\": {\n    \"mahasang\": {\n      \"defaultGroupId\": \"group-mxel9z3e\",\n      \"vehicleTypeGroups\": [\n        {\n          \"id\": \"group-mxel9z3e\",\n          \"name\": \"fcscf\",\n          \"vehicleTypes\": [\n            \"Black Mustang\",\n            \"Bus 27 seater\",\n            \"mini truck 6 wheler 12 ton\",\n            \"Truck 12 wheeler 21 ton\",\n            \"Mini truck 6 wheel 8 ton\",\n            \"Container 10 Wheeler 17 Ton\",\n            \"Container 14 wheeler 25 ton\",\n            \"Container 6 wheeler 10 ton\",\n            \"Container 6 Wheeler 20 ft\",\n            \"Container 12 wheeler 21 ton\",\n            \"Bus 6 wheeler 40 seat\",\n            \"22 dimensional\"\n          ]\n        }\n      ],\n      \"defaultVehicleTypes\": []\n    }\n  },\n  \"receipts\": {\n    \"cancellation\": {\n      \"hours\": 24,\n      \"enabled\": false\n    }\n  },\n  \"insurance\": {\n    \"eligibility\": {\n      \"enabled\": false,\n      \"ruleIds\": [],\n      \"minPaidRules\": 1\n    }\n  },\n  \"fiscalYear\": {\n    \"selector\": {\n      \"yearsBack\": 4,\n      \"yearsForward\": 1,\n      \"archivedYears\": []\n    },\n    \"billingAccess\": {\n      \"nextYear\": {\n        \"status\": \"CLOSED\",\n        \"updatedAt\": \"2026-11-28T15:28:35.496Z\",\n        \"updatedBy\": \"System Administrator\",\n        \"fiscalYear\": \"2084/85\"\n      },\n      \"previousYear\": {\n        \"status\": \"OPEN\",\n        \"updatedAt\": \"2026-12-06T11:09:06.913Z\",\n        \"updatedBy\": \"System Administrator\",\n        \"fiscalYear\": \"2082/83\"\n      }\n    }\n  },\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"integrations\": {\n    \"tqms\": {\n      \"SanghBranch\": \"Loadboard sthaniya\"\n    }\n  },\n  \"notifications\": {\n    \"sms\": {\n      \"apiKey\": \"<REDACTED>\",\n      \"baseUrl\": \"https://samayasms.com.np/smsapi/index.php\",\n      \"enabled\": true,\n      \"provider\": \"samayasms\",\n      \"senderId\": \"SMSBit\",\n      \"apiSecret\": \"<REDACTED>\",\n      \"templates\": [\n        {\n          \"id\": \"PAID\",\n          \"name\": \"भुक्तानी प्राप्त\",\n          \"active\": true,\n          \"content\": \"Test gariyeko template तपाईंको सवारी नम्बर {vehicleNumber} को रकम रु {amount} प्राप्त भएको छ।\\nधन्यवाद। {organizationName}\\nम्याद सकिने मिति: {expiryDate}\"\n        },\n        {\n          \"id\": \"PAYMENT REMAINDER\",\n          \"name\": \"भुक्तानी रिमाइन्डर\",\n          \"active\": true,\n          \"content\": \"नमस्कार, सवारी नम्बर {vehicleNumber} को रु {amount} भुक्तानी बाँकी छ। कृपया {dueDate} भित्र भुक्तानी गर्नुहोस्।\\n{organizationName}\"\n        },\n        {\n          \"id\": \"URGENT\",\n          \"name\": \"अत्यावश्यक रिमाइन्डर\",\n          \"active\": false,\n          \"content\": \"अत्यावश्यक सूचना: सवारी नम्बर {vehicleNumber} को भुक्तानी म्याद {dueDate} मा सकिँदैछ। सेवा निरन्तरताका लागि समयमै भुक्तानी गर्नुहोस्।\\n{organizationName}\"\n        }\n      ],\n      \"webhookUrl\": \"\",\n      \"defaultCountryCode\": \"+977\"\n    }\n  },\n  \"schemaVersion\": 1,\n  \"vehicleManagement\": {\n    \"displacedTagging\": {\n      \"enabled\": true\n    }\n  }\n}",
+                  "raw": "{\n  \"id\": 13,\n  \"resource_name\": \"SettingResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"billing\": {\n      \"vat\": {\n        \"rate\": 13,\n        \"enabled\": true,\n        \"billingEntityIds\": [\n          \"10\"\n        ]\n      },\n      \"arrears\": {\n        \"monthlyPaid\": {\n          \"enabled\": true,\n          \"feeHeadId\": \"158\",\n          \"fiscalYear\": \"2083/84\"\n        },\n        \"paidExpired\": {\n          \"enabled\": true,\n          \"feeHeadId\": \"\",\n          \"billingRuleId\": \"185\"\n        }\n      },\n      \"generalBilling\": {\n        \"enabled\": true\n      },\n      \"linkedFeeRules\": {\n        \"rules\": [\n          {\n            \"id\": \"33305d86-e3a2-4252-a0b4-39c986b8d5f1\",\n            \"active\": true,\n            \"fiscalYear\": \"2083/84\",\n            \"linkedFeeHeadId\": \"148\",\n            \"sourceFeeHeadId\": \"135\",\n            \"oncePerFiscalYear\": true\n          }\n        ],\n        \"enabled\": true\n      }\n    },\n    \"reports\": {\n      \"mahasang\": {\n        \"defaultGroupId\": \"group-mxel9z3e\",\n        \"vehicleTypeGroups\": [\n          {\n            \"id\": \"group-mxel9z3e\",\n            \"name\": \"fcscf\",\n            \"vehicleTypes\": [\n              \"Black Mustang\",\n              \"Bus 27 seater\",\n              \"mini truck 6 wheler 12 ton\",\n              \"Truck 12 wheeler 21 ton\",\n              \"Mini truck 6 wheel 8 ton\",\n              \"Container 10 Wheeler 17 Ton\",\n              \"Container 14 wheeler 25 ton\",\n              \"Container 6 wheeler 10 ton\",\n              \"Container 6 Wheeler 20 ft\",\n              \"Container 12 wheeler 21 ton\",\n              \"Bus 6 wheeler 40 seat\",\n              \"22 dimensional\"\n            ]\n          }\n        ],\n        \"defaultVehicleTypes\": []\n      }\n    },\n    \"receipts\": {\n      \"cancellation\": {\n        \"hours\": 24,\n        \"enabled\": false\n      }\n    },\n    \"insurance\": {\n      \"eligibility\": {\n        \"enabled\": false,\n        \"ruleIds\": [],\n        \"minPaidRules\": 1\n      }\n    },\n    \"fiscalYear\": {\n      \"selector\": {\n        \"yearsBack\": 4,\n        \"yearsForward\": 1,\n        \"archivedYears\": []\n      },\n      \"billingAccess\": {\n        \"nextYear\": {\n          \"status\": \"CLOSED\",\n          \"updatedAt\": \"2026-11-28T15:28:35.496Z\",\n          \"updatedBy\": \"System Administrator\",\n          \"fiscalYear\": \"2084/85\"\n        },\n        \"previousYear\": {\n          \"status\": \"OPEN\",\n          \"updatedAt\": \"2026-12-06T11:09:06.913Z\",\n          \"updatedBy\": \"System Administrator\",\n          \"fiscalYear\": \"2082/83\"\n        }\n      }\n    },\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"integrations\": {\n      \"tqms\": {\n        \"SanghBranch\": \"Loadboard sthaniya\"\n      }\n    },\n    \"notifications\": {\n      \"sms\": {\n        \"apiKey\": \"[REDACTED]\",\n        \"baseUrl\": \"https://samayasms.com.np/smsapi/index.php\",\n        \"enabled\": true,\n        \"provider\": \"samayasms\",\n        \"senderId\": \"SMSBit\",\n        \"apiSecret\": \"\",\n        \"templates\": [\n          {\n            \"id\": \"PAID\",\n            \"name\": \"भुक्तानी प्राप्त\",\n            \"active\": true,\n            \"content\": \"Test gariyeko template तपाईंको सवारी नम्बर {vehicleNumber} को रकम रु {amount} प्राप्त भएको छ।\\nधन्यवाद। {organizationName}\\nम्याद सकिने मिति: {expiryDate}\"\n          },\n          {\n            \"id\": \"PAYMENT REMAINDER\",\n            \"name\": \"भुक्तानी रिमाइन्डर\",\n            \"active\": true,\n            \"content\": \"नमस्कार, सवारी नम्बर {vehicleNumber} को रु {amount} भुक्तानी बाँकी छ। कृपया {dueDate} भित्र भुक्तानी गर्नुहोस्।\\n{organizationName}\"\n          },\n          {\n            \"id\": \"URGENT\",\n            \"name\": \"अत्यावश्यक रिमाइन्डर\",\n            \"active\": false,\n            \"content\": \"अत्यावश्यक सूचना: सवारी नम्बर {vehicleNumber} को भुक्तानी म्याद {dueDate} मा सकिँदैछ। सेवा निरन्तरताका लागि समयमै भुक्तानी गर्नुहोस्।\\n{organizationName}\"\n          }\n        ],\n        \"webhookUrl\": \"\",\n        \"defaultCountryCode\": \"+977\"\n      }\n    },\n    \"schemaVersion\": 1,\n    \"vehicleManagement\": {\n      \"displacedTagging\": {\n        \"enabled\": true\n      }\n    }\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5512,7 +6303,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/SettingResource/sanghBranch/Loadboard%20sthaniya/20"
+                  "raw": "{{baseUrl}}/api/v1/search/SettingResource/sanghBranch/Loadboard sthaniya/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "SettingResource",
+                    "sanghBranch",
+                    "Loadboard sthaniya",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -5523,7 +6326,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/SettingResource/sanghBranch/Loadboard%20sthaniya/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/SettingResource/sanghBranch/Loadboard sthaniya/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "SettingResource",
+                    "sanghBranch",
+                    "Loadboard sthaniya",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -5548,8 +6365,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all SettingResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -5583,7 +6399,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"category\": \"ttttttttttttttwestttttttttttt\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"category_name\": \"ttttttttttttttwestttttttttttt\",\n  \"vehicle_types\": [\n    \"Bulker 14 wheeler\",\n    \"Container 6 Wheeler 24 ft\",\n    \"Container 6 wheeler 10 ton\",\n    \"Containerr 10 Wheeler 17 Ton\",\n    \"Detachable\",\n    \"made by tqmssssss\"\n  ]\n}",
+                  "raw": "{\n  \"resource_name\": \"VehicleCategoryResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"category\": \"Sample New Category\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"vehicle_types\": [\n      \"Kipa ko truck\"\n    ],\n    \"category_name\": \"Sample New Category\"\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5599,7 +6415,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/VehicleCategoryResource/9"
+                  "raw": "{{baseUrl}}/api/v1/read/VehicleCategoryResource/23",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "VehicleCategoryResource",
+                    "23"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -5622,8 +6448,7 @@
                     "VehicleCategoryResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all VehicleCategoryResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -5639,11 +6464,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/VehicleCategoryResource/9"
+                  "raw": "{{baseUrl}}/api/v1/update/VehicleCategoryResource/23",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "VehicleCategoryResource",
+                    "23"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"category\": \"ttttttttttttttwestttttttttttt\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"category_name\": \"ttttttttttttttwestttttttttttt\",\n  \"vehicle_types\": [\n    \"Bulker 14 wheeler\",\n    \"Container 6 Wheeler 24 ft\",\n    \"Container 6 wheeler 10 ton\",\n    \"Containerr 10 Wheeler 17 Ton\",\n    \"Detachable\",\n    \"made by tqmssssss\"\n  ]\n}",
+                  "raw": "{\n  \"id\": 23,\n  \"resource_name\": \"VehicleCategoryResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"category\": \"tttt\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"vehicle_types\": [\n      \"Kipa ko truck\"\n    ]\n  },\n  \"external_content\": {\n    \"createdTime\": \"2026-12-14T10:05:48Z\"\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5659,7 +6494,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/VehicleCategoryResource/sanghBranch/Loadboard%20sthaniya/20"
+                  "raw": "{{baseUrl}}/api/v1/search/VehicleCategoryResource/category/tttt/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "VehicleCategoryResource",
+                    "category",
+                    "tttt",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -5670,7 +6517,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/VehicleCategoryResource/sanghBranch/Loadboard%20sthaniya/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/VehicleCategoryResource/category/tttt/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "VehicleCategoryResource",
+                    "category",
+                    "tttt",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -5695,8 +6556,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all VehicleCategoryResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -5730,7 +6590,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"scope\": \"COMMON\",\n  \"amount\": 100,\n  \"period\": null,\n  \"status\": \"ACTIVE\",\n  \"feeHead\": {\n    \"id\": 176,\n    \"name\": \"Bilamba Bapat\"\n  },\n  \"validity\": \"SAME_DAY\",\n  \"frequency\": \"ONE_TIME\",\n  \"fiscalYear\": \"2083/84\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"resourceType\": \"BILLING_RULE\",\n  \"effectiveDate\": \"2026-12-14\",\n  \"billingEntityId\": 10,\n  \"meetingReference\": \"Pass bhai sakeko ho\",\n  \"vehicleCategoryId\": null\n}",
+                  "raw": "{\n  \"resource_name\": \"BillingRuleResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"scope\": \"COMMON\",\n    \"amount\": 1000,\n    \"period\": null,\n    \"status\": \"ACTIVE\",\n    \"feeHead\": {\n      \"id\": 175,\n      \"name\": \"DevTestRule\"\n    },\n    \"validity\": \"SAME_DAY\",\n    \"frequency\": \"ONE_TIME\",\n    \"fiscalYear\": \"2083/84\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"resourceType\": \"BILLING_RULE\",\n    \"effectiveDate\": \"2026-12-24\",\n    \"billingEntityId\": 10,\n    \"meetingReference\": \"3456\",\n    \"vehicleCategoryId\": null\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5746,7 +6606,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/BillingRuleResource/145"
+                  "raw": "{{baseUrl}}/api/v1/read/BillingRuleResource/208",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "BillingRuleResource",
+                    "208"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -5769,8 +6639,7 @@
                     "BillingRuleResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all BillingRuleResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -5786,11 +6655,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/BillingRuleResource/145"
+                  "raw": "{{baseUrl}}/api/v1/update/BillingRuleResource/208",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "BillingRuleResource",
+                    "208"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"scope\": \"COMMON\",\n  \"amount\": 100,\n  \"period\": null,\n  \"status\": \"ACTIVE\",\n  \"feeHead\": {\n    \"id\": 176,\n    \"name\": \"Bilamba Bapat\"\n  },\n  \"validity\": \"SAME_DAY\",\n  \"frequency\": \"ONE_TIME\",\n  \"fiscalYear\": \"2083/84\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"resourceType\": \"BILLING_RULE\",\n  \"effectiveDate\": \"2026-12-14\",\n  \"billingEntityId\": 10,\n  \"meetingReference\": \"Pass bhai sakeko ho\",\n  \"vehicleCategoryId\": null\n}",
+                  "raw": "{\n  \"id\": 208,\n  \"resource_name\": \"BillingRuleResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"scope\": \"COMMON\",\n    \"amount\": 1000,\n    \"period\": null,\n    \"status\": \"ACTIVE\",\n    \"feeHead\": {\n      \"id\": 175,\n      \"name\": \"DevTestRule\"\n    },\n    \"validity\": \"SAME_DAY\",\n    \"frequency\": \"ONE_TIME\",\n    \"fiscalYear\": \"2083/84\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"resourceType\": \"BILLING_RULE\",\n    \"effectiveDate\": \"2026-12-24\",\n    \"billingEntityId\": 10,\n    \"meetingReference\": \"3456\",\n    \"vehicleCategoryId\": null\n  },\n  \"external_content\": {\n    \"createdTime\": \"2026-12-24T10:26:53Z\"\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5806,7 +6685,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/BillingRuleResource/resourceType/FEE_HEAD/20"
+                  "raw": "{{baseUrl}}/api/v1/search/BillingRuleResource/resourceType/BILLING_RULE/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "BillingRuleResource",
+                    "resourceType",
+                    "BILLING_RULE",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -5817,7 +6708,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/BillingRuleResource/resourceType/FEE_HEAD/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/BillingRuleResource/resourceType/BILLING_RULE/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "BillingRuleResource",
+                    "resourceType",
+                    "BILLING_RULE",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -5842,8 +6747,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all BillingRuleResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -5877,7 +6781,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"Email\": \"dipin.mainalilodbod@gmail.com\",\n  \"Entity\": \"नारायणी यातायात व्यवसायी संघ\",\n  \"Status\": \"ACTIVE\",\n  \"Address\": \"मुख्य कार्यालय,हेटौंडा ४, पारिजातपथ\",\n  \"Default\": true,\n  \"Website\": \"\",\n  \"PAN number\": \"08-11-434\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"Phone Number\": \"9808572753\",\n  \"Contact Person\": \"Dipin Mainali\",\n  \"Hotline Number\": \"\",\n  \"Registration Number\": \"12345678\"\n}",
+                  "raw": "{\n  \"resource_name\": \"BillingEntityResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"Email\": \"dipin.mainalilodbod@gmail.com\",\n    \"Entity\": \"नारायणी यातायात व्यवसायी संघ\",\n    \"Status\": \"ACTIVE\",\n    \"Address\": \"मुख्य कार्यालय,हेटौंडा ४, पारिजातपथ\",\n    \"Default\": true,\n    \"Website\": \"\",\n    \"logoUrl\": \"/files/1798534732058956718-4-narayani-logo.png\",\n    \"PAN number\": \"08-11-434\",\n    \"Phone Number\": \"9808572753\",\n    \"Contact Person\": \"Dipin Mainali\",\n    \"Hotline Number\": \"\",\n    \"Registration Number\": \"12345678\"\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5893,7 +6797,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/BillingEntityResource/4"
+                  "raw": "{{baseUrl}}/api/v1/read/BillingEntityResource/10",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "BillingEntityResource",
+                    "10"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -5916,8 +6830,7 @@
                     "BillingEntityResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all BillingEntityResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -5933,11 +6846,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/BillingEntityResource/4"
+                  "raw": "{{baseUrl}}/api/v1/update/BillingEntityResource/10",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "BillingEntityResource",
+                    "10"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"Email\": \"dipin.mainalilodbod@gmail.com\",\n  \"Entity\": \"नारायणी यातायात व्यवसायी संघ\",\n  \"Status\": \"ACTIVE\",\n  \"Address\": \"मुख्य कार्यालय,हेटौंडा ४, पारिजातपथ\",\n  \"Default\": true,\n  \"Website\": \"\",\n  \"PAN number\": \"08-11-434\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"Phone Number\": \"9808572753\",\n  \"Contact Person\": \"Dipin Mainali\",\n  \"Hotline Number\": \"\",\n  \"Registration Number\": \"12345678\"\n}",
+                  "raw": "{\n  \"id\": 10,\n  \"resource_name\": \"BillingEntityResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"Email\": \"dipin.mainalilodbod@gmail.com\",\n    \"Entity\": \"नारायणी यातायात व्यवसायी संघ\",\n    \"Status\": \"ACTIVE\",\n    \"Address\": \"मुख्य कार्यालय,हेटौंडा ४, पारिजातपथ\",\n    \"Default\": true,\n    \"Website\": \"\",\n    \"logoUrl\": \"/files/1798534732058956718-4-narayani-logo.png\",\n    \"PAN number\": \"08-11-434\",\n    \"Phone Number\": \"9808572753\",\n    \"Contact Person\": \"Dipin Mainali\",\n    \"Hotline Number\": \"\",\n    \"Registration Number\": \"12345678\"\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -5953,7 +6876,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/BillingEntityResource/Status/ACTIVE/20"
+                  "raw": "{{baseUrl}}/api/v1/search/BillingEntityResource/Status/ACTIVE/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "BillingEntityResource",
+                    "Status",
+                    "ACTIVE",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -5964,7 +6899,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/BillingEntityResource/Status/ACTIVE/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/BillingEntityResource/Status/ACTIVE/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "BillingEntityResource",
+                    "Status",
+                    "ACTIVE",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -5989,8 +6938,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all BillingEntityResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -6024,7 +6972,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"code\": \"LB-01\",\n  \"name\": \"Mukhya sakha\",\n  \"phone\": \"\",\n  \"status\": \"ACTIVE\",\n  \"address\": \"\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"contactPerson\": \"\",\n  \"billingEntityIds\": [\n    10\n  ],\n  \"allowManualReceiptAmountOverride\": true\n}",
+                  "raw": "{\n  \"resource_name\": \"BranchResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"code\": \"NEW-01\",\n    \"name\": \"Sample New Branch\",\n    \"phone\": \"\",\n    \"status\": \"ACTIVE\",\n    \"address\": \"\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"contactPerson\": \"\",\n    \"billingEntityIds\": [\n      10\n    ],\n    \"allowManualReceiptAmountOverride\": true\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -6040,7 +6988,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/BranchResource/{{esewaBranchId}}"
+                  "raw": "{{baseUrl}}/api/v1/read/BranchResource/13",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "BranchResource",
+                    "13"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -6063,8 +7021,7 @@
                     "BranchResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all BranchResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -6080,11 +7037,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/BranchResource/{{esewaBranchId}}"
+                  "raw": "{{baseUrl}}/api/v1/update/BranchResource/13",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "BranchResource",
+                    "13"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"code\": \"LB-01\",\n  \"name\": \"Mukhya sakha\",\n  \"phone\": \"\",\n  \"status\": \"ACTIVE\",\n  \"address\": \"\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"contactPerson\": \"\",\n  \"billingEntityIds\": [\n    10\n  ],\n  \"allowManualReceiptAmountOverride\": true\n}",
+                  "raw": "{\n  \"id\": 13,\n  \"resource_name\": \"BranchResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"code\": \"T02\",\n    \"name\": \"Mukhya sakha\",\n    \"phone\": \"\",\n    \"status\": \"ACTIVE\",\n    \"address\": \"\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"contactPerson\": \"\",\n    \"billingEntityIds\": [\n      10\n    ],\n    \"allowManualReceiptAmountOverride\": true\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -6100,7 +7067,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/BranchResource/name/Esewa/20"
+                  "raw": "{{baseUrl}}/api/v1/search/BranchResource/code/T02/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "BranchResource",
+                    "code",
+                    "T02",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -6111,7 +7090,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/BranchResource/name/Esewa/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/BranchResource/code/T02/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "BranchResource",
+                    "code",
+                    "T02",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -6136,8 +7129,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all BranchResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -6171,7 +7163,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"role\": \"Admin\",\n  \"action\": \"Read\",\n  \"details\": \"Sample action log entry\",\n  \"success\": true,\n  \"resource_name\": \"SettingResource\"\n}",
+                  "raw": "{\n  \"resource_name\": \"ActionLogsResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"id\": \"ACTLOG-1798605235183381\",\n    \"role\": \"Admin\",\n    \"action\": \"Login\",\n    \"details\": \"Login succeeded\",\n    \"success\": true,\n    \"user_id\": 22,\n    \"metadata\": null,\n    \"duration_ms\": 10,\n    \"resource_id\": \"22\",\n    \"status_code\": 200,\n    \"performed_at\": \"2026-12-30T06:41:35.565601982+00:00\",\n    \"performed_by\": \"admin@narayanisangh.com\",\n    \"resource_name\": \"UserResource\"\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -6187,7 +7179,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/ActionLogsResource/702"
+                  "raw": "{{baseUrl}}/api/v1/read/ActionLogsResource/50209",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "ActionLogsResource",
+                    "50209"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -6210,8 +7212,7 @@
                     "ActionLogsResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all ActionLogsResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -6227,11 +7228,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/ActionLogsResource/702"
+                  "raw": "{{baseUrl}}/api/v1/update/ActionLogsResource/50209",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "ActionLogsResource",
+                    "50209"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"role\": \"Admin\",\n  \"action\": \"Read\",\n  \"details\": \"Sample action log entry\",\n  \"success\": true,\n  \"resource_name\": \"SettingResource\"\n}",
+                  "raw": "{\n  \"id\": 50209,\n  \"resource_name\": \"ActionLogsResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"id\": \"ACTLOG-1798605235183381\",\n    \"role\": \"Admin\",\n    \"action\": \"Login\",\n    \"details\": \"Login succeeded\",\n    \"success\": true,\n    \"user_id\": 22,\n    \"metadata\": null,\n    \"duration_ms\": 10,\n    \"resource_id\": \"22\",\n    \"status_code\": 200,\n    \"performed_at\": \"2026-12-30T06:41:35.565601982+00:00\",\n    \"performed_by\": \"admin@narayanisangh.com\",\n    \"resource_name\": \"UserResource\"\n  },\n  \"external_content\": {\n    \"createdTime\": \"2026-12-30T06:41:35Z\"\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -6247,7 +7258,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/ActionLogsResource/role/Admin/20"
+                  "raw": "{{baseUrl}}/api/v1/search/ActionLogsResource/role/Admin/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "ActionLogsResource",
+                    "role",
+                    "Admin",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -6258,7 +7281,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/ActionLogsResource/role/Admin/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/ActionLogsResource/role/Admin/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "ActionLogsResource",
+                    "role",
+                    "Admin",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -6283,8 +7320,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all ActionLogsResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -6318,7 +7354,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"action\": \"READ\",\n  \"category\": \"SYSTEM\",\n  \"outcome\": \"SUCCESS\",\n  \"summary\": \"Sample audit event\"\n}",
+                  "raw": "{\n  \"resource_name\": \"AuditTrailResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"actor\": {\n      \"role\": \"Admin\",\n      \"email\": \"admin@narayanisangh.com\",\n      \"userId\": 22\n    },\n    \"action\": \"LOGIN\",\n    \"auditId\": \"AUD-1798605235930752\",\n    \"outcome\": \"SUCCESS\",\n    \"request\": {\n      \"path\": \"/api/v1/auth/login\",\n      \"method\": \"POST\",\n      \"durationMs\": 12\n    },\n    \"summary\": \"Login succeeded\",\n    \"category\": \"AUTH\",\n    \"timestamp\": \"2026-12-30T06:41:35.567985554+00:00\",\n    \"resourceId\": \"22\",\n    \"statusCode\": 200,\n    \"resourceName\": \"UserResource\",\n    \"schemaVersion\": 1\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -6334,7 +7370,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/AuditTrailResource/2385"
+                  "raw": "{{baseUrl}}/api/v1/read/AuditTrailResource/15842",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "AuditTrailResource",
+                    "15842"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -6357,8 +7403,7 @@
                     "AuditTrailResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all AuditTrailResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -6374,11 +7419,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/AuditTrailResource/2385"
+                  "raw": "{{baseUrl}}/api/v1/update/AuditTrailResource/15842",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "AuditTrailResource",
+                    "15842"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"action\": \"READ\",\n  \"category\": \"SYSTEM\",\n  \"outcome\": \"SUCCESS\",\n  \"summary\": \"Sample audit event\"\n}",
+                  "raw": "{\n  \"id\": 15842,\n  \"resource_name\": \"AuditTrailResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"actor\": {\n      \"role\": \"Admin\",\n      \"email\": \"admin@narayanisangh.com\",\n      \"userId\": 22\n    },\n    \"action\": \"LOGIN\",\n    \"auditId\": \"AUD-1798605235930752\",\n    \"outcome\": \"SUCCESS\",\n    \"request\": {\n      \"path\": \"/api/v1/auth/login\",\n      \"method\": \"POST\",\n      \"durationMs\": 12\n    },\n    \"summary\": \"Login succeeded\",\n    \"category\": \"AUTH\",\n    \"timestamp\": \"2026-12-30T06:41:35.567985554+00:00\",\n    \"resourceId\": \"22\",\n    \"statusCode\": 200,\n    \"resourceName\": \"UserResource\",\n    \"schemaVersion\": 1\n  },\n  \"external_content\": {\n    \"action\": \"LOGIN\",\n    \"outcome\": \"SUCCESS\",\n    \"category\": \"AUTH\",\n    \"createdTime\": \"2026-12-30T06:41:35Z\",\n    \"schemaVersion\": 1\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -6394,7 +7449,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/AuditTrailResource/action/LOGIN/20"
+                  "raw": "{{baseUrl}}/api/v1/search/AuditTrailResource/action/UPDATE/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "AuditTrailResource",
+                    "action",
+                    "UPDATE",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -6405,7 +7472,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/AuditTrailResource/action/LOGIN/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/AuditTrailResource/action/UPDATE/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "AuditTrailResource",
+                    "action",
+                    "UPDATE",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -6430,8 +7511,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all AuditTrailResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -6465,7 +7545,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"vehicleUid\": \"VHIST-1796982390256171\",\n  \"currentVehicleId\": \"31855\",\n  \"currentVehicleNumber\": \"Province-5-22-33-PHA-32\",\n  \"sanghBranch\": \"Loadboard sthaniya\"\n}",
+                  "raw": "{\n  \"resource_name\": \"VehicleHistoryResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"head\": {\n      \"dbId\": 12621,\n      \"next\": null,\n      \"nodeId\": \"VNODE-1\",\n      \"reason\": \"Updated TQMS snapshot without overwriting confirmed billing profile\",\n      \"sequence\": 1,\n      \"snapshot\": {\n        \"Owners\": [\n          {\n            \"Name\": \"Asha  Shrestha\",\n            \"Phone\": \"9456373835\",\n            \"Address\": \"Lumbini Province (P5), Kapilbastu, ,\",\n            \"OwnerId\": 15962,\n            \"IsSanchalak\": true,\n            \"SanghBranch\": null,\n            \"IsIndividual\": true,\n            \"IsSawariDhani\": true,\n            \"CitizenshipNumber\": null,\n            \"VerificationStatus\": false\n          }\n        ],\n        \"VehicleId\": 35720,\n        \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n        \"sanghBranch\": \"Loadboard sthaniya\",\n        \"Registration\": {\n          \"Status\": \"ACTIVE\",\n          \"Registered\": {\n            \"Ad\": \"2026-08-23T00:00:00.\",\n            \"Bs\": null\n          }\n        },\n        \"tqmsSnapshot\": {\n          \"Model\": null,\n          \"Owners\": [\n            {\n              \"Name\": \"Asha  Shrestha\",\n              \"Phone\": \"9456373835\",\n              \"Address\": \"Lumbini Province (P5), Kapilbastu, ,\",\n              \"OwnerId\": 15962,\n              \"IsSanchalak\": true,\n              \"SanghBranch\": null,\n              \"IsIndividual\": true,\n              \"IsSawariDhani\": true,\n              \"CitizenshipNumber\": null,\n              \"VerificationStatus\": false\n            }\n          ],\n          \"Metadata\": {\n            \"LastSyncedAt\": \"2026-12-29T10:31:56.7117178\",\n            \"SourceSystem\": \"TQMS\"\n          },\n          \"VehicleId\": 35720,\n          \"Compliance\": {\n            \"CheckPass\": {\n              \"ExpiryAd\": null,\n              \"ExpiryBs\": null\n            },\n            \"Insurance\": {\n              \"Company\": null,\n              \"StartAd\": null,\n              \"StartBs\": null,\n              \"ExpiryAd\": null,\n              \"ExpiryBs\": null,\n              \"PolicyType\": null,\n              \"PolicyNumber\": null\n            },\n            \"RoutePermit\": {\n              \"Route\": null,\n              \"ExpiryAd\": null,\n              \"ExpiryBs\": null\n            }\n          },\n          \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n          \"EngineNumber\": null,\n          \"Registration\": {\n            \"Status\": \"ACTIVE\",\n            \"Registered\": {\n              \"Ad\": \"2026-08-23T00:00:00.\",\n              \"Bs\": null\n            }\n          },\n          \"ChassisNumber\": null,\n          \"LinkedDrivers\": [],\n          \"VehicleNumber\": \"BA-05-JA-8089\",\n          \"NormalizedVehicleNumber\": \"BA-05-JA-8089\"\n        },\n        \"VehicleNumber\": \"BA-05-JA-8089\",\n        \"tqmsSnapshotSyncedAt\": \"2026-12-29T10:32:58Z\",\n        \"canonicalVehicleNumber\": \"BA-5-JA-8089\",\n        \"NormalizedVehicleNumber\": \"BA05JA8089\"\n      },\n      \"changedBy\": \"tqms_sync\",\n      \"timestamp\": \"2026-12-29T10:32:58Z\",\n      \"vehicleId\": \"35720\",\n      \"changeType\": \"SYNC\",\n      \"changedFields\": [\n        {\n          \"after\": \"BA05JA8089\",\n          \"field\": \"NormalizedVehicleNumber\",\n          \"before\": \"BA-05-JA-8089\"\n        },\n        {\n          \"after\": [\n            {\n              \"Name\": \"Asha  Shrestha\",\n              \"Phone\": \"9456373835\",\n              \"Address\": \"Lumbini Province (P5), Kapilbastu, ,\",\n              \"OwnerId\": 15962,\n              \"IsSanchalak\": true,\n              \"SanghBranch\": null,\n              \"IsIndividual\": true,\n              \"IsSawariDhani\": true,\n              \"CitizenshipNumber\": null,\n              \"VerificationStatus\": false\n            }\n          ],\n          \"field\": \"Owners\",\n          \"before\": [\n            {\n              \"Name\": \"Asha  Shrestha\",\n              \"Type\": \"INDIVIDUAL\",\n              \"Phone\": \"9456373835\",\n              \"Address\": \"Lumbini Province (P5), Kapilbastu, ,\",\n              \"OwnerId\": 15962,\n              \"SanghBranch\": null,\n              \"IsIndividual\": false,\n              \"IsDummyPhoneUsed\": false,\n              \"CitizenshipNumber\": null,\n              \"VerificationStatus\": false,\n              \"LinkedVehicleOwnerId\": 0\n            }\n          ]\n        },\n        {\n          \"after\": {\n            \"Status\": \"ACTIVE\",\n            \"Registered\": {\n              \"Ad\": \"2026-08-23T00:00:00.\",\n              \"Bs\": null\n            }\n          },\n          \"field\": \"Registration\",\n          \"before\": {\n            \"Status\": \"ACTIVE\"\n          }\n        },\n        {\n          \"after\": \"BA-5-JA-8089\",\n          \"field\": \"canonicalVehicleNumber\",\n          \"before\": null\n        },\n        {\n          \"after\": {\n            \"Model\": null,\n            \"Owners\": [\n              {\n                \"Name\": \"Asha  Shrestha\",\n                \"Phone\": \"9456373835\",\n                \"Address\": \"Lumbini Province (P5), Kapilbastu, ,\",\n                \"OwnerId\": 15962,\n                \"IsSanchalak\": true,\n                \"SanghBranch\": null,\n                \"IsIndividual\": true,\n                \"IsSawariDhani\": true,\n                \"CitizenshipNumber\": null,\n                \"VerificationStatus\": false\n              }\n            ],\n            \"Metadata\": {\n              \"LastSyncedAt\": \"2026-12-29T10:31:56.7117178\",\n              \"SourceSystem\": \"TQMS\"\n            },\n            \"VehicleId\": 35720,\n            \"Compliance\": {\n              \"CheckPass\": {\n                \"ExpiryAd\": null,\n                \"ExpiryBs\": null\n              },\n              \"Insurance\": {\n                \"Company\": null,\n                \"StartAd\": null,\n                \"StartBs\": null,\n                \"ExpiryAd\": null,\n                \"ExpiryBs\": null,\n                \"PolicyType\": null,\n                \"PolicyNumber\": null\n              },\n              \"RoutePermit\": {\n                \"Route\": null,\n                \"ExpiryAd\": null,\n                \"ExpiryBs\": null\n              }\n            },\n            \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n            \"EngineNumber\": null,\n            \"Registration\": {\n              \"Status\": \"ACTIVE\",\n              \"Registered\": {\n                \"Ad\": \"2026-08-23T00:00:00.\",\n                \"Bs\": null\n              }\n            },\n            \"ChassisNumber\": null,\n            \"LinkedDrivers\": [],\n            \"VehicleNumber\": \"BA-05-JA-8089\",\n            \"NormalizedVehicleNumber\": \"BA-05-JA-8089\"\n          },\n          \"field\": \"tqmsSnapshot\",\n          \"before\": null\n        },\n        {\n          \"after\": \"2026-12-29T10:32:58Z\",\n          \"field\": \"tqmsSnapshotSyncedAt\",\n          \"before\": null\n        }\n      ],\n      \"vehicleNumber\": \"BA-05-JA-8089\",\n      \"canonicalVehicleNumber\": \"BA-5-JA-8089\",\n      \"normalizedVehicleNumber\": \"BA05JA8089\"\n    },\n    \"nodeCount\": 1,\n    \"knownDbIds\": [\n      12621\n    ],\n    \"vehicleUid\": \"VHIST-1798540371835115\",\n    \"currentDbId\": 12621,\n    \"schemaVersion\": 1,\n    \"knownVehicleIds\": [\n      \"35720\"\n    ],\n    \"currentVehicleId\": \"35720\",\n    \"knownVehicleNumbers\": [\n      \"BA05JA8089\"\n    ],\n    \"currentVehicleNumber\": \"BA-05-JA-8089\",\n    \"knownCanonicalVehicleNumbers\": [\n      \"BA-5-JA-8089\"\n    ]\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -6481,7 +7561,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/VehicleHistoryResource/15"
+                  "raw": "{{baseUrl}}/api/v1/read/VehicleHistoryResource/171",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "VehicleHistoryResource",
+                    "171"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -6504,8 +7594,7 @@
                     "VehicleHistoryResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all VehicleHistoryResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -6521,11 +7610,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/VehicleHistoryResource/15"
+                  "raw": "{{baseUrl}}/api/v1/update/VehicleHistoryResource/171",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "VehicleHistoryResource",
+                    "171"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"vehicleUid\": \"VHIST-1796982390256171\",\n  \"currentVehicleId\": \"31855\",\n  \"currentVehicleNumber\": \"Province-5-22-33-PHA-32\",\n  \"sanghBranch\": \"Loadboard sthaniya\"\n}",
+                  "raw": "{\n  \"id\": 171,\n  \"resource_name\": \"VehicleHistoryResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"head\": {\n      \"dbId\": 12621,\n      \"next\": null,\n      \"nodeId\": \"VNODE-1\",\n      \"reason\": \"Updated TQMS snapshot without overwriting confirmed billing profile\",\n      \"sequence\": 1,\n      \"snapshot\": {\n        \"Owners\": [\n          {\n            \"Name\": \"Asha  Shrestha\",\n            \"Phone\": \"9456373835\",\n            \"Address\": \"Lumbini Province (P5), Kapilbastu, ,\",\n            \"OwnerId\": 15962,\n            \"IsSanchalak\": true,\n            \"SanghBranch\": null,\n            \"IsIndividual\": true,\n            \"IsSawariDhani\": true,\n            \"CitizenshipNumber\": null,\n            \"VerificationStatus\": false\n          }\n        ],\n        \"VehicleId\": 35720,\n        \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n        \"sanghBranch\": \"Loadboard sthaniya\",\n        \"Registration\": {\n          \"Status\": \"ACTIVE\",\n          \"Registered\": {\n            \"Ad\": \"2026-08-23T00:00:00.\",\n            \"Bs\": null\n          }\n        },\n        \"tqmsSnapshot\": {\n          \"Model\": null,\n          \"Owners\": [\n            {\n              \"Name\": \"Asha  Shrestha\",\n              \"Phone\": \"9456373835\",\n              \"Address\": \"Lumbini Province (P5), Kapilbastu, ,\",\n              \"OwnerId\": 15962,\n              \"IsSanchalak\": true,\n              \"SanghBranch\": null,\n              \"IsIndividual\": true,\n              \"IsSawariDhani\": true,\n              \"CitizenshipNumber\": null,\n              \"VerificationStatus\": false\n            }\n          ],\n          \"Metadata\": {\n            \"LastSyncedAt\": \"2026-12-29T10:31:56.7117178\",\n            \"SourceSystem\": \"TQMS\"\n          },\n          \"VehicleId\": 35720,\n          \"Compliance\": {\n            \"CheckPass\": {\n              \"ExpiryAd\": null,\n              \"ExpiryBs\": null\n            },\n            \"Insurance\": {\n              \"Company\": null,\n              \"StartAd\": null,\n              \"StartBs\": null,\n              \"ExpiryAd\": null,\n              \"ExpiryBs\": null,\n              \"PolicyType\": null,\n              \"PolicyNumber\": null\n            },\n            \"RoutePermit\": {\n              \"Route\": null,\n              \"ExpiryAd\": null,\n              \"ExpiryBs\": null\n            }\n          },\n          \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n          \"EngineNumber\": null,\n          \"Registration\": {\n            \"Status\": \"ACTIVE\",\n            \"Registered\": {\n              \"Ad\": \"2026-08-23T00:00:00.\",\n              \"Bs\": null\n            }\n          },\n          \"ChassisNumber\": null,\n          \"LinkedDrivers\": [],\n          \"VehicleNumber\": \"BA-05-JA-8089\",\n          \"NormalizedVehicleNumber\": \"BA-05-JA-8089\"\n        },\n        \"VehicleNumber\": \"BA-05-JA-8089\",\n        \"tqmsSnapshotSyncedAt\": \"2026-12-29T10:32:58Z\",\n        \"canonicalVehicleNumber\": \"BA-5-JA-8089\",\n        \"NormalizedVehicleNumber\": \"BA05JA8089\"\n      },\n      \"changedBy\": \"tqms_sync\",\n      \"timestamp\": \"2026-12-29T10:32:58Z\",\n      \"vehicleId\": \"35720\",\n      \"changeType\": \"SYNC\",\n      \"changedFields\": [\n        {\n          \"after\": \"BA05JA8089\",\n          \"field\": \"NormalizedVehicleNumber\",\n          \"before\": \"BA-05-JA-8089\"\n        },\n        {\n          \"after\": [\n            {\n              \"Name\": \"Asha  Shrestha\",\n              \"Phone\": \"9456373835\",\n              \"Address\": \"Lumbini Province (P5), Kapilbastu, ,\",\n              \"OwnerId\": 15962,\n              \"IsSanchalak\": true,\n              \"SanghBranch\": null,\n              \"IsIndividual\": true,\n              \"IsSawariDhani\": true,\n              \"CitizenshipNumber\": null,\n              \"VerificationStatus\": false\n            }\n          ],\n          \"field\": \"Owners\",\n          \"before\": [\n            {\n              \"Name\": \"Asha  Shrestha\",\n              \"Type\": \"INDIVIDUAL\",\n              \"Phone\": \"9456373835\",\n              \"Address\": \"Lumbini Province (P5), Kapilbastu, ,\",\n              \"OwnerId\": 15962,\n              \"SanghBranch\": null,\n              \"IsIndividual\": false,\n              \"IsDummyPhoneUsed\": false,\n              \"CitizenshipNumber\": null,\n              \"VerificationStatus\": false,\n              \"LinkedVehicleOwnerId\": 0\n            }\n          ]\n        },\n        {\n          \"after\": {\n            \"Status\": \"ACTIVE\",\n            \"Registered\": {\n              \"Ad\": \"2026-08-23T00:00:00.\",\n              \"Bs\": null\n            }\n          },\n          \"field\": \"Registration\",\n          \"before\": {\n            \"Status\": \"ACTIVE\"\n          }\n        },\n        {\n          \"after\": \"BA-5-JA-8089\",\n          \"field\": \"canonicalVehicleNumber\",\n          \"before\": null\n        },\n        {\n          \"after\": {\n            \"Model\": null,\n            \"Owners\": [\n              {\n                \"Name\": \"Asha  Shrestha\",\n                \"Phone\": \"9456373835\",\n                \"Address\": \"Lumbini Province (P5), Kapilbastu, ,\",\n                \"OwnerId\": 15962,\n                \"IsSanchalak\": true,\n                \"SanghBranch\": null,\n                \"IsIndividual\": true,\n                \"IsSawariDhani\": true,\n                \"CitizenshipNumber\": null,\n                \"VerificationStatus\": false\n              }\n            ],\n            \"Metadata\": {\n              \"LastSyncedAt\": \"2026-12-29T10:31:56.7117178\",\n              \"SourceSystem\": \"TQMS\"\n            },\n            \"VehicleId\": 35720,\n            \"Compliance\": {\n              \"CheckPass\": {\n                \"ExpiryAd\": null,\n                \"ExpiryBs\": null\n              },\n              \"Insurance\": {\n                \"Company\": null,\n                \"StartAd\": null,\n                \"StartBs\": null,\n                \"ExpiryAd\": null,\n                \"ExpiryBs\": null,\n                \"PolicyType\": null,\n                \"PolicyNumber\": null\n              },\n              \"RoutePermit\": {\n                \"Route\": null,\n                \"ExpiryAd\": null,\n                \"ExpiryBs\": null\n              }\n            },\n            \"VehicleType\": \"Container 10 Wheeler 17 Ton\",\n            \"EngineNumber\": null,\n            \"Registration\": {\n              \"Status\": \"ACTIVE\",\n              \"Registered\": {\n                \"Ad\": \"2026-08-23T00:00:00.\",\n                \"Bs\": null\n              }\n            },\n            \"ChassisNumber\": null,\n            \"LinkedDrivers\": [],\n            \"VehicleNumber\": \"BA-05-JA-8089\",\n            \"NormalizedVehicleNumber\": \"BA-05-JA-8089\"\n          },\n          \"field\": \"tqmsSnapshot\",\n          \"before\": null\n        },\n        {\n          \"after\": \"2026-12-29T10:32:58Z\",\n          \"field\": \"tqmsSnapshotSyncedAt\",\n          \"before\": null\n        }\n      ],\n      \"vehicleNumber\": \"BA-05-JA-8089\",\n      \"canonicalVehicleNumber\": \"BA-5-JA-8089\",\n      \"normalizedVehicleNumber\": \"BA05JA8089\"\n    },\n    \"nodeCount\": 1,\n    \"knownDbIds\": [\n      12621\n    ],\n    \"vehicleUid\": \"VHIST-1798540371835115\",\n    \"currentDbId\": 12621,\n    \"schemaVersion\": 1,\n    \"knownVehicleIds\": [\n      \"35720\"\n    ],\n    \"currentVehicleId\": \"35720\",\n    \"knownVehicleNumbers\": [\n      \"BA05JA8089\"\n    ],\n    \"currentVehicleNumber\": \"BA-05-JA-8089\",\n    \"knownCanonicalVehicleNumbers\": [\n      \"BA-5-JA-8089\"\n    ]\n  },\n  \"external_content\": {\n    \"createdTime\": \"2026-12-29T10:32:58Z\"\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -6541,7 +7640,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/VehicleHistoryResource/currentVehicleNumber/BA-09-KHA-5558/20"
+                  "raw": "{{baseUrl}}/api/v1/search/VehicleHistoryResource/vehicleUid/VHIST-1798540371835115/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "VehicleHistoryResource",
+                    "vehicleUid",
+                    "VHIST-1798540371835115",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -6552,7 +7663,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/VehicleHistoryResource/currentVehicleNumber/BA-09-KHA-5558/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/VehicleHistoryResource/vehicleUid/VHIST-1798540371835115/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "VehicleHistoryResource",
+                    "vehicleUid",
+                    "VHIST-1798540371835115",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -6577,8 +7702,7 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all VehicleHistoryResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
@@ -6612,7 +7736,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"url\": \"/files/1797157599759023442-3-receipt-LB-01.524.pdf\",\n  \"diskPath\": \"uploads/1797157599759023442-3-receipt-LB-01.524.pdf\",\n  \"sizeBytes\": 281269,\n  \"storedName\": \"1797157599759023442-3-receipt-LB-01.524.pdf\",\n  \"uploadedAt\": \"2026-12-13T10:26:39Z\",\n  \"uploadedBy\": \"admin@narayanisangh.com\",\n  \"contentType\": \"application/pdf\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"originalName\": \"receipt-LB-01.524.pdf\"\n}",
+                  "raw": "{\n  \"resource_name\": \"FileResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"url\": \"/files/1798612572589125053-1-receipt-T02.1.pdf\",\n    \"diskPath\": \"uploads/1798612572589125053-1-receipt-T02.1.pdf\",\n    \"sizeBytes\": 21103,\n    \"storedName\": \"1798612572589125053-1-receipt-T02.1.pdf\",\n    \"uploadedAt\": \"2026-12-30T06:36:12Z\",\n    \"uploadedBy\": \"admin@narayanisangh.com\",\n    \"contentType\": \"application/pdf\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"originalName\": \"receipt-T02.1.pdf\"\n  },\n  \"external_content\": null\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -6628,7 +7752,17 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/read/FileResource/{{fileId}}"
+                  "raw": "{{baseUrl}}/api/v1/read/FileResource/270",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "FileResource",
+                    "270"
+                  ]
                 },
                 "description": "Use id='all' to read every record."
               },
@@ -6651,8 +7785,7 @@
                     "FileResource",
                     "all"
                   ]
-                },
-                "description": "Single-request JSON array read of all FileResource rows scoped to the caller's sanghBranch."
+                }
               },
               "response": []
             },
@@ -6668,11 +7801,21 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/update/FileResource/{{fileId}}"
+                  "raw": "{{baseUrl}}/api/v1/update/FileResource/270",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "FileResource",
+                    "270"
+                  ]
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"url\": \"/files/1797157599759023442-3-receipt-LB-01.524.pdf\",\n  \"diskPath\": \"uploads/1797157599759023442-3-receipt-LB-01.524.pdf\",\n  \"sizeBytes\": 281269,\n  \"storedName\": \"1797157599759023442-3-receipt-LB-01.524.pdf\",\n  \"uploadedAt\": \"2026-12-13T10:26:39Z\",\n  \"uploadedBy\": \"admin@narayanisangh.com\",\n  \"contentType\": \"application/pdf\",\n  \"sanghBranch\": \"Loadboard sthaniya\",\n  \"originalName\": \"receipt-LB-01.524.pdf\"\n}",
+                  "raw": "{\n  \"id\": 270,\n  \"resource_name\": \"FileResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"url\": \"/files/1798612572589125053-1-receipt-T02.1.pdf\",\n    \"diskPath\": \"uploads/1798612572589125053-1-receipt-T02.1.pdf\",\n    \"sizeBytes\": 21103,\n    \"storedName\": \"1798612572589125053-1-receipt-T02.1.pdf\",\n    \"uploadedAt\": \"2026-12-30T06:36:12Z\",\n    \"uploadedBy\": \"admin@narayanisangh.com\",\n    \"contentType\": \"application/pdf\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"originalName\": \"receipt-T02.1.pdf\"\n  },\n  \"external_content\": {\n    \"createdTime\": \"2026-12-30T06:36:12Z\"\n  }\n}",
                   "options": {
                     "raw": {
                       "language": "json"
@@ -6688,7 +7831,19 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/search/FileResource/storedName/{{fileName}}/20"
+                  "raw": "{{baseUrl}}/api/v1/search/FileResource/storedName/1798612572589125053-1-receipt-T02.1.pdf/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "FileResource",
+                    "storedName",
+                    "1798612572589125053-1-receipt-T02.1.pdf",
+                    "20"
+                  ]
                 }
               },
               "response": []
@@ -6699,7 +7854,21 @@
                 "method": "GET",
                 "header": [],
                 "url": {
-                  "raw": "{{baseUrl}}/api/v1/streams/search/FileResource/storedName/{{fileName}}/50/0"
+                  "raw": "{{baseUrl}}/api/v1/streams/search/FileResource/storedName/1798612572589125053-1-receipt-T02.1.pdf/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "FileResource",
+                    "storedName",
+                    "1798612572589125053-1-receipt-T02.1.pdf",
+                    "50",
+                    "0"
+                  ]
                 }
               },
               "response": []
@@ -6724,12 +7893,262 @@
                     "none",
                     "all"
                   ]
-                },
-                "description": "SSE stream for reading all FileResource rows with actions::read RBAC & sanghBranch isolation. Path params: {batch_size} (number or 'none' -> 25), {offset} (number, 'none' -> 0, or 'all' -> last batch_size items), {batch_count} (number, 'all', 'none', or optional)."
+                }
               },
               "response": []
             }
           ]
+        },
+        {
+          "name": "ArchivedBillResource",
+          "item": [
+            {
+              "name": "Create ArchivedBillResource",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json",
+                    "type": "text"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/v1/create/ArchivedBillResource",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "create",
+                    "ArchivedBillResource"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"resource_name\": \"ArchivedBillResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"note\": \"\",\n    \"items\": [\n      {\n        \"title\": \"बिलम्ब बापत\",\n        \"amount\": 700,\n        \"period\": \"MONTH\",\n        \"ruleId\": \"136\",\n        \"validity\": \"END_OF_MONTH\",\n        \"feeHeadId\": \"135\",\n        \"frequency\": \"PERIODIC\",\n        \"billingEntity\": \"नारायणी यातायात व्यवसायी संघ\",\n        \"billingMonths\": 1,\n        \"billingEntityId\": \"10\"\n      },\n      {\n        \"title\": \"विपद सहयोग कोष\",\n        \"amount\": 0,\n        \"period\": \"MONTH\",\n        \"ruleId\": \"149\",\n        \"validity\": \"SAME_DAY\",\n        \"feeHeadId\": \"148\",\n        \"frequency\": \"PERIODIC\",\n        \"billingEntity\": \"नारायणी यातायात व्यवसायी संघ\",\n        \"billingMonths\": 1,\n        \"billingEntityId\": \"10\"\n      }\n    ],\n    \"total\": 791,\n    \"branch\": {\n      \"id\": \"3\",\n      \"name\": \"चितवन\",\n      \"phone\": \"9845343298\",\n      \"address\": \"Bharatpur,Chitwan\",\n      \"BranchCode\": \"2\",\n      \"contactPerson\": \"Ranjita Raila\"\n    },\n    \"paidAt\": \"2026-12-25T06:21:48.772Z\",\n    \"cacheId\": \"13873\",\n    \"vehicle\": {\n      \"id\": \"36267\",\n      \"phone\": \"9878333025\",\n      \"route\": \"Fggg\",\n      \"address\": \", , ,\",\n      \"cacheId\": \"13873\",\n      \"smsPhone\": \"9878333025\",\n      \"ownerName\": \"Gggg\",\n      \"vehicleType\": \"Container 10 Wheeler 17 Ton\",\n      \"operatorName\": \"sushant Khadka\",\n      \"vehicleNumber\": \"BA-58-TA-5412\",\n      \"vehicleResourceId\": \"13873\"\n    },\n    \"discount\": 0,\n    \"subtotal\": 700,\n    \"createdBy\": {\n      \"id\": \"admin@narayanisangh.com\",\n      \"name\": \"Admin User Branch Mukhya Sakha\",\n      \"username\": \"admin@narayanisangh.com\"\n    },\n    \"periodEnd\": \"2027-01-24\",\n    \"vatAmount\": 91,\n    \"fiscalYear\": \"2083/84\",\n    \"receiptPdf\": {\n      \"id\": 254,\n      \"url\": \"/files/1798179708670104136-6-receipt-2.609.pdf\",\n      \"storedName\": \"1798179708670104136-6-receipt-2.609.pdf\"\n    },\n    \"vatRatePct\": 13,\n    \"billingDate\": \"2026-12-25\",\n    \"billingType\": \"MEMBERSHIP\",\n    \"periodStart\": \"2026-12-25\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"billingMonths\": 1,\n    \"paymentMethod\": \"नगद\",\n    \"vehicleResourceId\": \"13873\",\n    \"vatBillingEntityIds\": [\n      \"10\"\n    ]\n  },\n  \"external_content\": null\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "response": []
+            },
+            {
+              "name": "Read ArchivedBillResource by ID",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/api/v1/read/ArchivedBillResource/5",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "ArchivedBillResource",
+                    "5"
+                  ]
+                },
+                "description": "Use id='all' to read every record."
+              },
+              "response": []
+            },
+            {
+              "name": "Read All ArchivedBillResource",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/api/v1/read/ArchivedBillResource/all",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "read",
+                    "ArchivedBillResource",
+                    "all"
+                  ]
+                }
+              },
+              "response": []
+            },
+            {
+              "name": "Update ArchivedBillResource",
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json",
+                    "type": "text"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/v1/update/ArchivedBillResource/5",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "update",
+                    "ArchivedBillResource",
+                    "5"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"id\": 5,\n  \"resource_name\": \"ArchivedBillResource\",\n  \"sangh_branch\": \"Loadboard sthaniya\",\n  \"inner_content\": {\n    \"note\": \"\",\n    \"items\": [\n      {\n        \"title\": \"बिलम्ब बापत\",\n        \"amount\": 700,\n        \"period\": \"MONTH\",\n        \"ruleId\": \"136\",\n        \"validity\": \"END_OF_MONTH\",\n        \"feeHeadId\": \"135\",\n        \"frequency\": \"PERIODIC\",\n        \"billingEntity\": \"नारायणी यातायात व्यवसायी संघ\",\n        \"billingMonths\": 1,\n        \"billingEntityId\": \"10\"\n      },\n      {\n        \"title\": \"विपद सहयोग कोष\",\n        \"amount\": 0,\n        \"period\": \"MONTH\",\n        \"ruleId\": \"149\",\n        \"validity\": \"SAME_DAY\",\n        \"feeHeadId\": \"148\",\n        \"frequency\": \"PERIODIC\",\n        \"billingEntity\": \"नारायणी यातायात व्यवसायी संघ\",\n        \"billingMonths\": 1,\n        \"billingEntityId\": \"10\"\n      }\n    ],\n    \"total\": 791,\n    \"branch\": {\n      \"id\": \"3\",\n      \"name\": \"चितवन\",\n      \"phone\": \"9845343298\",\n      \"address\": \"Bharatpur,Chitwan\",\n      \"BranchCode\": \"2\",\n      \"contactPerson\": \"Ranjita Raila\"\n    },\n    \"paidAt\": \"2026-12-25T06:21:48.772Z\",\n    \"cacheId\": \"13873\",\n    \"vehicle\": {\n      \"id\": \"36267\",\n      \"phone\": \"9878333025\",\n      \"route\": \"Fggg\",\n      \"address\": \", , ,\",\n      \"cacheId\": \"13873\",\n      \"smsPhone\": \"9878333025\",\n      \"ownerName\": \"Gggg\",\n      \"vehicleType\": \"Container 10 Wheeler 17 Ton\",\n      \"operatorName\": \"sushant Khadka\",\n      \"vehicleNumber\": \"BA-58-TA-5412\",\n      \"vehicleResourceId\": \"13873\"\n    },\n    \"discount\": 0,\n    \"subtotal\": 700,\n    \"createdBy\": {\n      \"id\": \"admin@narayanisangh.com\",\n      \"name\": \"Admin User Branch Mukhya Sakha\",\n      \"username\": \"admin@narayanisangh.com\"\n    },\n    \"periodEnd\": \"2027-01-24\",\n    \"vatAmount\": 91,\n    \"fiscalYear\": \"2083/84\",\n    \"receiptPdf\": {\n      \"id\": 254,\n      \"url\": \"/files/1798179708670104136-6-receipt-2.609.pdf\",\n      \"storedName\": \"1798179708670104136-6-receipt-2.609.pdf\"\n    },\n    \"vatRatePct\": 13,\n    \"billingDate\": \"2026-12-25\",\n    \"billingType\": \"MEMBERSHIP\",\n    \"periodStart\": \"2026-12-25\",\n    \"sanghBranch\": \"Loadboard sthaniya\",\n    \"billingMonths\": 1,\n    \"paymentMethod\": \"नगद\",\n    \"vehicleResourceId\": \"13873\",\n    \"vatBillingEntityIds\": [\n      \"10\"\n    ]\n  },\n  \"external_content\": {\n    \"reason\": \",mlknbjv\",\n    \"archivedAt\": \"2026-12-25T06:33:06.420351303+00:00\",\n    \"archivedBy\": \"admin@narayanisangh.com\",\n    \"createdTime\": \"2026-12-25T06:33:06Z\",\n    \"archiveAction\": \"BILL_REPAIR\",\n    \"changedFields\": [\n      \"periodEnd\",\n      \"items\"\n    ],\n    \"originalBillId\": 609\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "response": []
+            },
+            {
+              "name": "Search ArchivedBillResource",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/api/v1/search/ArchivedBillResource/fiscalYear/2083/84/20",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "search",
+                    "ArchivedBillResource",
+                    "fiscalYear",
+                    "2083",
+                    "84",
+                    "20"
+                  ]
+                }
+              },
+              "response": []
+            },
+            {
+              "name": "Stream Search ArchivedBillResource (NDJSON)",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/api/v1/streams/search/ArchivedBillResource/fiscalYear/2083/84/50/0",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "search",
+                    "ArchivedBillResource",
+                    "fiscalYear",
+                    "2083",
+                    "84",
+                    "50",
+                    "0"
+                  ]
+                }
+              },
+              "response": []
+            },
+            {
+              "name": "Stream Read All ArchivedBillResource (SSE)",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/api/v1/streams/read/ArchivedBillResource/25/none/all",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "streams",
+                    "read",
+                    "ArchivedBillResource",
+                    "25",
+                    "none",
+                    "all"
+                  ]
+                }
+              },
+              "response": []
+            }
+          ]
+        },
+        {
+          "name": "Batch Create Resources (POST /create-batch/{resourceName})",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/create-batch/VehicleCategoryResource",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "create-batch",
+                "VehicleCategoryResource"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "[\n  {\n    \"resource_name\": \"VehicleCategoryResource\",\n    \"sangh_branch\": \"{{branch}}\",\n    \"inner_content\": {\n      \"category\": \"Batch Sample Category 1\",\n      \"sanghBranch\": \"{{branch}}\",\n      \"vehicle_types\": [\n        \"Sample Truck Type 1\"\n      ]\n    }\n  },\n  {\n    \"resource_name\": \"VehicleCategoryResource\",\n    \"sangh_branch\": \"{{branch}}\",\n    \"inner_content\": {\n      \"category\": \"Batch Sample Category 2\",\n      \"sanghBranch\": \"{{branch}}\",\n      \"vehicle_types\": [\n        \"Sample Truck Type 2\"\n      ]\n    }\n  }\n]",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Batch creates multiple records (up to 16 MiB JSON payload). Enforces uniqueness/validation rules per resource."
+          },
+          "response": []
+        },
+        {
+          "name": "Stream Read Default (SSE /streams/read/{resourceName})",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/streams/read/{{resourceName}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "streams",
+                "read",
+                "{{resourceName}}"
+              ]
+            },
+            "description": "Streams all records for the given resource using default SSE batch parameters."
+          },
+          "response": []
         }
       ]
     },
@@ -6775,7 +8194,7 @@
       ]
     },
     {
-      "name": "17. Vehicles & Billing Rules Views",
+      "name": "17. Vehicles, Users & Billing Rules Views",
       "item": [
         {
           "name": "Active Billing Rules",
@@ -6838,6 +8257,21 @@
                 {
                   "key": "pageSize",
                   "value": "20"
+                },
+                {
+                  "key": "membership",
+                  "value": "all",
+                  "disabled": true
+                },
+                {
+                  "key": "fields",
+                  "value": "compact",
+                  "disabled": true
+                },
+                {
+                  "key": "search",
+                  "value": "{{vehicleNumber}}",
+                  "disabled": true
                 }
               ]
             }
@@ -6913,10 +8347,411 @@
                 {
                   "key": "pageSize",
                   "value": "20"
+                },
+                {
+                  "key": "view",
+                  "value": "membership",
+                  "disabled": true
+                },
+                {
+                  "key": "phoneFilter",
+                  "value": "all",
+                  "disabled": true
+                },
+                {
+                  "key": "dateFrom",
+                  "value": "2026-01-01",
+                  "disabled": true
+                },
+                {
+                  "key": "dateTo",
+                  "value": "2026-12-31",
+                  "disabled": true
+                },
+                {
+                  "key": "vehicleTypes",
+                  "value": "Truck,Bus",
+                  "disabled": true
                 }
               ]
             }
           }
+        },
+        {
+          "name": "Users List (With Login History, SuperAdmin Excluded)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/users/list?page=1&pageSize=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "users",
+                "list"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "pageSize",
+                  "value": "20"
+                },
+                {
+                  "key": "search",
+                  "value": "",
+                  "disabled": true
+                },
+                {
+                  "key": "status",
+                  "value": "ACTIVE",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Paginated tenant-scoped users directory enriched with lastLogin and loginHistory (SuperAdmin accounts excluded)."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "18. Vehicle Reconciliation & Operational Patches",
+      "item": [
+        {
+          "name": "Evaluate Vehicle Reconciliation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/vehicles/reconcile/evaluate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "vehicles",
+                "reconcile",
+                "evaluate"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"vehicleResourceId\": \"{{vehicleResourceId}}\",\n  \"vehicleUid\": \"{{vehicleUid}}\",\n  \"vehicleNumber\": \"{{vehicleNumber}}\",\n  \"tqmsVehicleId\": \"{{vehicleId}}\",\n  \"sanghBranch\": \"{{branch}}\",\n  \"includeReceipts\": true,\n  \"receiptsLimit\": 10,\n  \"includeSimilarCandidates\": true,\n  \"includeRouteDetails\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Compares confirmed billing profile against live/provided TQMS snapshot without mutating DB."
+          },
+          "response": []
+        },
+        {
+          "name": "Commit Vehicle Reconciliation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/vehicles/reconcile/commit",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "vehicles",
+                "reconcile",
+                "commit"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"vehicleResourceId\": \"{{vehicleResourceId}}\",\n  \"decision\": \"KEEP_BILLING\",\n  \"reason\": \"Verified against bluebook at counter\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Commits reconciliation decision ('KEEP_BILLING' or 'UPDATE_TQMS', optional ownerChangeType: 'NAME_CORRECTION' | 'OWNERSHIP_TRANSFER')."
+          },
+          "response": []
+        },
+        {
+          "name": "Link Vehicle Identity (TQMS -> Existing Billing Vehicle)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/vehicles/identity/link",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "vehicles",
+                "identity",
+                "link"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"existingVehicleResourceId\": \"{{vehicleResourceId}}\",\n  \"tqmsVehicleId\": \"{{vehicleId}}\",\n  \"vehicleNumber\": \"{{vehicleNumber}}\",\n  \"reason\": \"Confirmed same physical vehicle\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Mark Vehicles Distinct",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/vehicles/identity/mark-distinct",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "vehicles",
+                "identity",
+                "mark-distinct"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceVehicleResourceId\": \"{{vehicleResourceId}}\",\n  \"tqmsVehicleId\": \"999999\",\n  \"vehicleNumber\": \"BA-01-PA-9999\",\n  \"reason\": \"Reused plate belonging to a different owner/vehicle\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Patch Vehicle SMS Phone",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/vehicles/{{vehicleResourceId}}/sms-phone",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "vehicles",
+                "{{vehicleResourceId}}",
+                "sms-phone"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"9841234567\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Strict 10-digit Nepal mobile validation (^9\\d{9}$). Pass null or '' to clear."
+          },
+          "response": []
+        },
+        {
+          "name": "Patch Vehicle Tags",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/vehicles/{{vehicleResourceId}}/tags",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "vehicles",
+                "{{vehicleResourceId}}",
+                "tags"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"managementTag\": \"\",\n  \"customTags\": [\n    \"priority-review\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Updates managementTag (empty string clears) and customTags while stamping updatedAt."
+          },
+          "response": []
+        },
+        {
+          "name": "Patch Vehicle Displacement",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/vehicles/{{vehicleResourceId}}/displacement",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "vehicles",
+                "{{vehicleResourceId}}",
+                "displacement"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"isDisplaced\": false,\n  \"reason\": \"Returned to active operation\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Patch Vehicle Blacklist",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/vehicles/{{vehicleResourceId}}/blacklist",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "vehicles",
+                "{{vehicleResourceId}}",
+                "blacklist"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"isBlacklisted\": false,\n  \"reason\": \"Cleared dues and verified documents\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Reason is mandatory for both blacklisting and unblacklisting."
+          },
+          "response": []
+        },
+        {
+          "name": "Patch Vehicle Attachments",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/vehicles/{{vehicleResourceId}}/attachments",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "vehicles",
+                "{{vehicleResourceId}}",
+                "attachments"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"kind\": \"attachments\",\n  \"files\": [\n    {\n      \"url\": \"/files/{{fileName}}\",\n      \"name\": \"receipt.pdf\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "kind must be 'attachments' or 'insuranceAttachments'."
+          },
+          "response": []
         }
       ]
     }
