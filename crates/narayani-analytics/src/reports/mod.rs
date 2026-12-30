@@ -264,7 +264,7 @@ mod tests {
         assert!(bad_date.rows.is_empty());
         assert_eq!(bad_date.summary.total_income, 0.0);
 
-        // Fee head wise prunes unused "99" head
+        // Fee head wise retains all active configured heads for the fiscal year constantly
         let admin_caller = CallerBranchContext {
             is_admin: true,
             is_super_admin: true,
@@ -279,8 +279,11 @@ mod tests {
             &idx,
             &users,
         );
-        assert_eq!(fhw.visible_fee_heads.len(), 1);
+        assert_eq!(fhw.configured_fee_heads.len(), 2);
+        assert_eq!(fhw.visible_fee_heads.len(), 2);
+        assert_eq!(fhw.visible_fee_heads, fhw.configured_fee_heads);
         assert_eq!(fhw.visible_fee_heads[0].id, "116");
+        assert_eq!(fhw.visible_fee_heads[1].id, "99");
         assert_eq!(fhw.all_totals.total, 3000.0);
 
         // Vehicle category resolves "10 pangree" -> "ट्रक" and "" -> "वर्ग उपलब्ध छैन"

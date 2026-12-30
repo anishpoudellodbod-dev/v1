@@ -6,8 +6,8 @@ use super::common::{
 };
 use super::filter_options::{build_user_filter_aliases, UserFilterAliases};
 use super::rbac::CallerBranchContext;
-use narayani_core::{normalize_key, normalize_key_cow, DatabaseResource};
-use narayani_date::{ad_date_str_to_bs_ymd, canonical_fiscal_year_short};
+use narayani_core::{normalize_key, DatabaseResource};
+use narayani_date::canonical_fiscal_year_short;
 use narayani_storage::{FeeHeadDef, ProjectedReceipt, ProjectedReceiptItem, ReportIndex};
 use narayani_vehicle_history::VehicleHistoryLatestNumberIndex;
 use rustc_hash::FxHashMap;
@@ -38,7 +38,7 @@ pub struct FeeHeadWiseQuery {
     pub page_size: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeeHeadColumnDto {
     pub id: String,
@@ -109,7 +109,33 @@ pub fn compute_fee_head_wise_report_with_latest_plates(
     extra_users: &[DatabaseResource],
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> FeeHeadWiseResponse {
-    compute_fee_head_wise_core(query, caller, index, extra_users, latest_plates, true)
+    compute_fee_head_wise_report_with_options(
+        query,
+        caller,
+        index,
+        extra_users,
+        latest_plates,
+        None,
+    )
+}
+
+pub fn compute_fee_head_wise_report_with_options(
+    query: &FeeHeadWiseQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    extra_users: &[DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    default_fiscal_year: Option<&str>,
+) -> FeeHeadWiseResponse {
+    compute_fee_head_wise_core(
+        query,
+        caller,
+        index,
+        extra_users,
+        latest_plates,
+        default_fiscal_year,
+        true,
+    )
 }
 
 fn resolve_fee_head_item_key<'a>(
@@ -134,6 +160,7 @@ fn compute_fee_head_wise_core(
     index: &ReportIndex,
     extra_users: &[DatabaseResource],
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    default_fiscal_year: Option<&str>,
     paginate_rows: bool,
 ) -> FeeHeadWiseResponse {
     let page = query.page.unwrap_or(1);
@@ -144,17 +171,12 @@ fn compute_fee_head_wise_core(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(canonical_fiscal_year_short);
-    let fy_from_shrawan1 = query
-        .date_from
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(ad_date_str_to_bs_ymd)
-        .and_then(|(by, bm, bd)| {
-            (bm == 4 && bd == 1)
-                .then(|| canonical_fiscal_year_short(&format!("{by}/{:02}", (by + 1) % 100)))
-        });
-    let target_fy_for_heads = fy_canon.clone().or(fy_from_shrawan1);
+    let target_fy_for_heads = fy_canon.clone().or_else(|| {
+        default_fiscal_year
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(canonical_fiscal_year_short)
+    });
 
     let tenant_all_heads: Vec<&FeeHeadDef> = index
         .all_fee_heads
@@ -278,9 +300,10 @@ fn compute_fee_head_wise_core(
 
     let dr = DateRangeFilter::parse(query.date_from.as_deref(), query.date_to.as_deref());
     if dr.invalid_range {
+        let visible_fee_heads = configured_fee_heads.clone();
         return FeeHeadWiseResponse {
             configured_fee_heads,
-            visible_fee_heads: Vec::new(),
+            visible_fee_heads,
             rows: Vec::new(),
             page_totals: FeeHeadWiseTotals::default(),
             all_totals: FeeHeadWiseTotals::default(),
@@ -414,13 +437,7 @@ fn compute_fee_head_wise_core(
         }
     });
 
-    // Include any fee heads appearing in matched receipts not already in configured_fee_heads
-    let mut cfg_ids: FxHashMap<String, usize> = configured_fee_heads
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.id.clone(), i))
-        .collect();
-
+    // Keep configuredFeeHeads and visibleFeeHeads constant for the selected fiscal year.
     let mut all_amounts: BTreeMap<String, f64> = BTreeMap::new();
     let mut all_total = 0.0f64;
 
@@ -435,33 +452,6 @@ fn compute_fee_head_wise_core(
             let key = resolve_fee_head_item_key(item, &known_by_norm_name);
             if key.is_empty() {
                 continue;
-            }
-            if !cfg_ids.contains_key(key) {
-                let idx = configured_fee_heads.len();
-                let owned_key = key.to_string();
-                let (col_name, col_order) = if let Some(def) = known_by_id.get(key) {
-                    let name = if !def.name.is_empty() {
-                        def.name.clone()
-                    } else if !item.fee_title.is_empty() {
-                        item.fee_title.clone()
-                    } else {
-                        owned_key.clone()
-                    };
-                    (name, def.display_order)
-                } else {
-                    let name = if !item.fee_title.is_empty() {
-                        item.fee_title.clone()
-                    } else {
-                        owned_key.clone()
-                    };
-                    (name, 10_000 + idx as i32)
-                };
-                configured_fee_heads.push(FeeHeadColumnDto {
-                    id: owned_key.clone(),
-                    name: col_name,
-                    display_order: col_order,
-                });
-                cfg_ids.insert(owned_key, idx);
             }
             let item_val = if r.is_paid { item.amount } else { 0.0 };
             if let Some(v) = all_amounts.get_mut(key) {
@@ -478,20 +468,7 @@ fn compute_fee_head_wise_core(
         *v = round2(*v);
     }
 
-    let visible_fee_heads: Vec<FeeHeadColumnDto> = configured_fee_heads
-        .iter()
-        .filter(|fh| {
-            let matches_filter = match (&fh_filter, &fh_filter_norm) {
-                (Some(raw), Some(norm)) => {
-                    fh.id == *raw || normalize_key_cow(&fh.name).as_ref() == norm.as_str()
-                }
-                _ => true,
-            };
-            let non_zero = all_amounts.get(&fh.id).copied().unwrap_or(0.0).abs() > 1e-6;
-            matches_filter && non_zero
-        })
-        .cloned()
-        .collect();
+    let visible_fee_heads = configured_fee_heads.clone();
 
     let (page_slice, pagination): (&[&ProjectedReceipt], PaginationMeta) = if paginate_rows {
         paginate_slice(&matched, page, page_size, 200)
@@ -612,7 +589,33 @@ pub fn compute_fee_head_wise_all_rows_with_latest_plates(
     extra_users: &[DatabaseResource],
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> FeeHeadWiseResponse {
-    compute_fee_head_wise_core(query, caller, index, extra_users, latest_plates, false)
+    compute_fee_head_wise_all_rows_with_options(
+        query,
+        caller,
+        index,
+        extra_users,
+        latest_plates,
+        None,
+    )
+}
+
+pub fn compute_fee_head_wise_all_rows_with_options(
+    query: &FeeHeadWiseQuery,
+    caller: &CallerBranchContext,
+    index: &ReportIndex,
+    extra_users: &[DatabaseResource],
+    latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
+    default_fiscal_year: Option<&str>,
+) -> FeeHeadWiseResponse {
+    compute_fee_head_wise_core(
+        query,
+        caller,
+        index,
+        extra_users,
+        latest_plates,
+        default_fiscal_year,
+        false,
+    )
 }
 
 pub fn compute_fee_head_wise_unpaginated(
@@ -631,7 +634,15 @@ pub fn compute_fee_head_wise_unpaginated_with_latest_plates(
     extra_users: &[DatabaseResource],
     latest_plates: Option<&VehicleHistoryLatestNumberIndex>,
 ) -> FeeHeadWiseResponse {
-    compute_fee_head_wise_core(query, caller, index, extra_users, latest_plates, false)
+    compute_fee_head_wise_core(
+        query,
+        caller,
+        index,
+        extra_users,
+        latest_plates,
+        None,
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -863,5 +874,255 @@ mod tests {
         assert_eq!(gen_resp.rows.len(), 1);
         assert_eq!(gen_resp.rows[0].receipt_id, "2");
         assert_eq!(gen_resp.all_totals.total, 200.0);
+    }
+
+    #[test]
+    fn fee_head_wise_keeps_configured_and_visible_heads_constant_across_filters_until_fy_changes() {
+        let mut fy = FiscalYearConfig::from_settings(&[]);
+        let mut idx = ReportIndex::new();
+        let rules = vec![
+            DatabaseResource {
+                id: Some(10),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "10",
+                    "name": "Billed 83/84",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "displayOrder": 1,
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(11),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "11",
+                    "name": "Unbilled 83/84",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "displayOrder": 2,
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(12),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "12",
+                    "name": "Inactive 83/84",
+                    "fiscalYear": "2083/84",
+                    "status": "INACTIVE",
+                    "displayOrder": 3,
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(20),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "20",
+                    "name": "Active 82/83",
+                    "fiscalYear": "2082/83",
+                    "status": "ACTIVE",
+                    "displayOrder": 1,
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(30),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(json!({
+                    "resourceType": "FEE_HEAD",
+                    "feeHeadId": "30",
+                    "name": "Other Tenant 83/84",
+                    "fiscalYear": "2083/84",
+                    "status": "ACTIVE",
+                    "displayOrder": 1,
+                    "sanghBranch": "Tenant B"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant B".into()),
+            },
+        ];
+        idx.rebuild_dimensions(
+            std::iter::empty(),
+            std::iter::empty(),
+            rules.iter(),
+            std::iter::empty(),
+            &fy,
+        );
+
+        let bills = vec![
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "A.1",
+                    "billingType": "MEMBERSHIP",
+                    "paymentMethod": "CASH",
+                    "status": "PAID",
+                    "billingDate": "2026-07-20",
+                    "fiscalYear": "2083/84",
+                    "branch": { "id": "1", "name": "Branch 1" },
+                    "vehicle": { "id": "1", "vehicleNumber": "BA-1-PA-1001" },
+                    "total": 1300.0,
+                    "items": [
+                        { "feeHeadId": "10", "title": "Billed 83/84", "amount": 1000.0 },
+                        { "feeHeadId": "", "title": "Unconfigured Misc", "amount": 300.0 }
+                    ],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(2),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "A.2",
+                    "billingType": "GENERAL",
+                    "paymentMethod": "ESEWA",
+                    "status": "CANCELLED",
+                    "billingDate": "2026-07-21",
+                    "fiscalYear": "2083/84",
+                    "branch": { "id": "3", "name": "Branch 3" },
+                    "vehicle": { "id": "2", "vehicleNumber": "BA-1-PA-1002" },
+                    "total": 500.0,
+                    "items": [{ "feeHeadId": "10", "title": "Billed 83/84", "amount": 500.0 }],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+            DatabaseResource {
+                id: Some(3),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "A.3",
+                    "billingType": "MEMBERSHIP",
+                    "paymentMethod": "CASH",
+                    "status": "PAID",
+                    "billingDate": "2025-07-20",
+                    "fiscalYear": "2082/83",
+                    "branch": { "id": "1", "name": "Branch 1" },
+                    "vehicle": { "id": "3", "vehicleNumber": "BA-1-PA-1003" },
+                    "total": 800.0,
+                    "items": [{ "feeHeadId": "20", "title": "Active 82/83", "amount": 800.0 }],
+                    "sanghBranch": "Tenant A"
+                })),
+                external_content: None,
+                sangh_branch: Some("Tenant A".into()),
+            },
+        ];
+        for b in &bills {
+            idx.upsert_bill(b, &mut fy);
+        }
+
+        let caller = CallerBranchContext {
+            is_admin: true,
+            is_super_admin: false,
+            all_branches: false,
+            tenant_sangh_branch: Some("Tenant A".into()),
+            ..Default::default()
+        };
+
+        let ids_of = |cols: &[FeeHeadColumnDto]| -> Vec<String> {
+            cols.iter().map(|c| c.id.clone()).collect()
+        };
+
+        let queries = vec![
+            FeeHeadWiseQuery::default(),
+            FeeHeadWiseQuery {
+                branch: Some("Branch 3".into()),
+                ..Default::default()
+            },
+            FeeHeadWiseQuery {
+                user: Some("Nobody".into()),
+                ..Default::default()
+            },
+            FeeHeadWiseQuery {
+                fee_head: Some("10".into()),
+                ..Default::default()
+            },
+            FeeHeadWiseQuery {
+                bill_type: Some("GENERAL".into()),
+                ..Default::default()
+            },
+            FeeHeadWiseQuery {
+                payment_method: Some("CASH".into()),
+                ..Default::default()
+            },
+            FeeHeadWiseQuery {
+                status: Some("CANCELLED".into()),
+                ..Default::default()
+            },
+            FeeHeadWiseQuery {
+                // Shrawan 1 of 2082/83 must NOT switch columns away from default active FY 2083/84
+                date_from: Some("2082-04-01".into()),
+                ..Default::default()
+            },
+            FeeHeadWiseQuery {
+                date_from: Some("2026-12-31".into()),
+                date_to: Some("2026-01-01".into()),
+                ..Default::default()
+            },
+        ];
+
+        for q in &queries {
+            let resp = compute_fee_head_wise_report_with_options(
+                q,
+                &caller,
+                &idx,
+                &[],
+                None,
+                Some("2083/84"),
+            );
+            assert_eq!(ids_of(&resp.configured_fee_heads), vec!["10", "11"], "q={q:?}");
+            assert_eq!(resp.visible_fee_heads, resp.configured_fee_heads, "q={q:?}");
+        }
+
+        // Switching fiscalYear switches both configuredFeeHeads and visibleFeeHeads
+        let fy82_base = compute_fee_head_wise_report_with_options(
+            &FeeHeadWiseQuery {
+                fiscal_year: Some("2082/83".into()),
+                ..Default::default()
+            },
+            &caller,
+            &idx,
+            &[],
+            None,
+            Some("2083/84"),
+        );
+        assert_eq!(ids_of(&fy82_base.configured_fee_heads), vec!["20"]);
+        assert_eq!(fy82_base.visible_fee_heads, fy82_base.configured_fee_heads);
+
+        let fy82_filtered = compute_fee_head_wise_report_with_options(
+            &FeeHeadWiseQuery {
+                fiscal_year: Some("2082/83".into()),
+                branch: Some("Nonexistent Branch".into()),
+                status: Some("CANCELLED".into()),
+                ..Default::default()
+            },
+            &caller,
+            &idx,
+            &[],
+            None,
+            Some("2083/84"),
+        );
+        assert_eq!(ids_of(&fy82_filtered.configured_fee_heads), vec!["20"]);
+        assert_eq!(fy82_filtered.visible_fee_heads, fy82_filtered.configured_fee_heads);
     }
 }

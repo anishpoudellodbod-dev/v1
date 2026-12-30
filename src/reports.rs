@@ -17,8 +17,8 @@ use narayani_analytics::reports::{
         export_vehicle_category, parse_export_format, ExportError, ExportOutput,
     },
     fee_head_wise::{
-        compute_fee_head_wise_all_rows_with_latest_plates,
-        compute_fee_head_wise_report_with_latest_plates, FeeHeadWiseQuery,
+        compute_fee_head_wise_all_rows_with_options,
+        compute_fee_head_wise_report_with_options, FeeHeadWiseQuery,
     },
     filter_options::{compute_filter_options, FilterOptionsQuery},
     income::{
@@ -985,12 +985,18 @@ pub async fn get_fee_head_wise_handler(
     s_data: web::Data<Arc<ServerData>>,
 ) -> HttpResponse {
     let claims = req.extensions().get::<Claims>().cloned();
-    crate::views::ensure_cache_buckets_loaded(&s_data, &[ResourceName::VehicleHistoryResource])
-        .await;
+    crate::views::ensure_cache_buckets_loaded(
+        &s_data,
+        &[
+            ResourceName::VehicleHistoryResource,
+            ResourceName::SettingResource,
+        ],
+    )
+    .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let q = query.into_inner();
-    let (instance_id, derived, assign_ver, tenant_ctx, caller) = {
+    let (instance_id, derived, assign_ver, tenant_ctx, caller, default_fy) = {
         let cache = s_data.cache.read().await;
         let tenant_ctx =
             crate::actions::resolve_request_tenant_context_from_cache(&req, &cache, None);
@@ -1000,12 +1006,14 @@ pub async fn get_fee_head_wise_handler(
         {
             return denied;
         }
+        let default_fy = cache.active_fiscal_year_for_tenant(&tenant_ctx).short;
         (
             cache.instance_id(),
             cache.derived_snapshot(),
             cache.member_number_assignments_version(),
             tenant_ctx,
             caller,
+            default_fy,
         )
     };
     let (etag_hash, etag_stack, canon) = report_etag_and_canon(
@@ -1013,8 +1021,8 @@ pub async fn get_fee_head_wise_handler(
         assign_ver,
         &caller,
         &tenant_ctx,
-        b"reports/fee-head-wise/v7",
-        b"",
+        b"reports/fee-head-wise/v8",
+        default_fy.as_bytes(),
         &req,
     );
     let etag_str = unsafe { std::str::from_utf8_unchecked(&etag_stack) };
@@ -1051,12 +1059,13 @@ pub async fn get_fee_head_wise_handler(
                 derived_c.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
             let resp = {
                 let cache = s_data_c.cache.read().await;
-                compute_fee_head_wise_report_with_latest_plates(
+                compute_fee_head_wise_report_with_options(
                     &q,
                     &caller,
                     &cache.report_index,
                     &users,
                     Some(latest_plate_index),
+                    Some(default_fy.as_str()),
                 )
             };
             let bytes = with_scratch_buf(|buf| {
@@ -1092,8 +1101,14 @@ pub async fn export_fee_head_wise_handler(
         Err(e) => return export_result_to_response(Err(e)),
     };
     let claims = req.extensions().get::<Claims>().cloned();
-    crate::views::ensure_cache_buckets_loaded(&s_data, &[ResourceName::VehicleHistoryResource])
-        .await;
+    crate::views::ensure_cache_buckets_loaded(
+        &s_data,
+        &[
+            ResourceName::VehicleHistoryResource,
+            ResourceName::SettingResource,
+        ],
+    )
+    .await;
     let users = load_users_for_reports(&s_data).await;
     ensure_reports_fresh_if_dirty(&s_data).await;
     let data = {
@@ -1106,15 +1121,17 @@ pub async fn export_fee_head_wise_handler(
         {
             return denied;
         }
+        let default_fy = cache.active_fiscal_year_for_tenant(&tenant_ctx).short;
         let derived = cache.derived();
         let latest_plate_index =
             derived.history_latest_for_tenant(caller.tenant_sangh_branch.as_deref());
-        compute_fee_head_wise_all_rows_with_latest_plates(
+        compute_fee_head_wise_all_rows_with_options(
             &query.into_inner(),
             &caller,
             &cache.report_index,
             &users,
             Some(latest_plate_index),
+            Some(default_fy.as_str()),
         )
     };
     let res = web::block(move || export_fee_head_wise(fmt, &data))
@@ -3314,5 +3331,167 @@ mod tests {
             assert_eq!(search_body["rows"][0]["vehicleNumber"], "LATEST-8101");
             assert_eq!(search_body["rows"][0]["ownerName"], "Latest Vehicle Owner");
         }
+    }
+
+    #[actix_web::test]
+    async fn test_fee_head_wise_http_keeps_fee_heads_constant_across_filters_and_changes_on_fy() {
+        let mut mock_db = MockDbState::default();
+        mock_db.seed(
+            ResourceName::SettingResource,
+            DatabaseResource {
+                id: Some(1),
+                resource_name: Some(ResourceName::SettingResource),
+                inner_content: Some(json!({
+                    "sanghBranch": "Loadboard sthaniya",
+                    "fiscalYear": { "active": "2083/84" }
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        for (id, name, fy, status, order) in [
+            (10, "Billed 83/84", "2083/84", "ACTIVE", 1),
+            (11, "Unbilled 83/84", "2083/84", "ACTIVE", 2),
+            (12, "Inactive 83/84", "2083/84", "INACTIVE", 3),
+            (20, "Active 82/83", "2082/83", "ACTIVE", 1),
+        ] {
+            mock_db.seed(
+                ResourceName::BillingRuleResource,
+                DatabaseResource {
+                    id: Some(id),
+                    resource_name: Some(ResourceName::BillingRuleResource),
+                    inner_content: Some(json!({
+                        "resourceType": "FEE_HEAD",
+                        "feeHeadId": id.to_string(),
+                        "name": name,
+                        "fiscalYear": fy,
+                        "status": status,
+                        "displayOrder": order,
+                        "sanghBranch": "Loadboard sthaniya"
+                    })),
+                    external_content: None,
+                    sangh_branch: Some("Loadboard sthaniya".into()),
+                },
+            );
+        }
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(501),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.501",
+                    "billingType": "MEMBERSHIP",
+                    "fiscalYear": "2083/84",
+                    "status": "PAID",
+                    "paymentMethod": "CASH",
+                    "billingDate": "2026-08-01",
+                    "total": 1250.0,
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "501", "vehicleNumber": "BA-1-PA-5001", "vehicleType": "Truck" },
+                    "items": [
+                        { "feeHeadId": "10", "title": "Billed 83/84", "amount": 1000.0 },
+                        { "feeHeadId": "", "title": "Ad Hoc Unconfigured", "amount": 250.0 }
+                    ],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+        mock_db.seed(
+            ResourceName::BillResource,
+            DatabaseResource {
+                id: Some(502),
+                resource_name: Some(ResourceName::BillResource),
+                inner_content: Some(json!({
+                    "receiptNumber": "MAIN.502",
+                    "billingType": "MEMBERSHIP",
+                    "fiscalYear": "2082/83",
+                    "status": "PAID",
+                    "paymentMethod": "CASH",
+                    "billingDate": "2025-08-01",
+                    "total": 600.0,
+                    "branch": { "id": "1", "name": "Main Branch" },
+                    "vehicle": { "id": "502", "vehicleNumber": "BA-1-PA-5002", "vehicleType": "Truck" },
+                    "items": [
+                        { "feeHeadId": "20", "title": "Active 82/83", "amount": 600.0 }
+                    ],
+                    "sanghBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".into()),
+            },
+        );
+
+        let (s_data, _state) = create_mock_server_data_with_state(mock_db).await;
+        {
+            let mut cache = s_data.cache.write().await;
+            cache.load_from_db(&s_data.db).await;
+        }
+        let lb_tok = narayani_auth::create_jwt_with_tenant_context(
+            "admin@lb.com",
+            &Roles::Admin,
+            Some(1),
+            Some("Admin".into()),
+            Some("Loadboard sthaniya".into()),
+            Some("Loadboard sthaniya".into()),
+        )
+        .unwrap();
+
+        let app = actix_test::init_service(
+            App::new().app_data(s_data.clone()).service(
+                web::scope("/api/v1/reports")
+                    .wrap(AuthMiddleware::with_roles(&[
+                        Roles::User,
+                        Roles::Admin,
+                        Roles::Operator,
+                    ]))
+                    .configure(configure_routes),
+            ),
+        )
+        .await;
+
+        let expected_83 = json!([
+            { "id": "10", "name": "Billed 83/84", "displayOrder": 1 },
+            { "id": "11", "name": "Unbilled 83/84", "displayOrder": 2 }
+        ]);
+        for uri in [
+            "/api/v1/reports/fee-head-wise",
+            "/api/v1/reports/fee-head-wise?branch=Main%20Branch&feeHead=10&status=CANCELLED",
+            "/api/v1/reports/fee-head-wise?dateFrom=2082-04-01&dateTo=2082-04-30",
+            "/api/v1/reports/fee-head-wise?fiscalYear=2083/84&paymentMethod=ESEWA",
+        ] {
+            let body: serde_json::Value = actix_test::read_body_json(
+                actix_test::call_service(
+                    &app,
+                    actix_test::TestRequest::get()
+                        .uri(uri)
+                        .insert_header(("Authorization", format!("Bearer {lb_tok}")))
+                        .to_request(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(body["configuredFeeHeads"], expected_83, "uri={uri}");
+            assert_eq!(body["visibleFeeHeads"], expected_83, "uri={uri}");
+        }
+
+        let fy82_body: serde_json::Value = actix_test::read_body_json(
+            actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get()
+                    .uri("/api/v1/reports/fee-head-wise?fiscalYear=2082/83")
+                    .insert_header(("Authorization", format!("Bearer {lb_tok}")))
+                    .to_request(),
+            )
+            .await,
+        )
+        .await;
+        let expected_82 = json!([
+            { "id": "20", "name": "Active 82/83", "displayOrder": 1 }
+        ]);
+        assert_eq!(fy82_body["configuredFeeHeads"], expected_82);
+        assert_eq!(fy82_body["visibleFeeHeads"], expected_82);
     }
 }
