@@ -1244,7 +1244,16 @@ pub fn default_admin_policy(tenant_id: &str, actor_id: Option<i32>) -> RolePermi
         "VehicleCategoryResource".to_string(),
         svec(&[action::READ, action::CREATE, action::UPDATE]),
     );
-    allow.insert("BillingRuleResource".to_string(), svec(&[action::READ]));
+    allow.insert(
+        "BillingRuleResource".to_string(),
+        svec(&[
+            action::CREATE,
+            action::READ,
+            action::UPDATE,
+            action::ACTIVATE,
+            action::DEACTIVATE,
+        ]),
+    );
     allow.insert(
         "BillingEntityResource".to_string(),
         svec(&[action::READ, action::CREATE, action::UPDATE]),
@@ -1294,13 +1303,7 @@ pub fn default_admin_policy(tenant_id: &str, actor_id: Option<i32>) -> RolePermi
     deny.insert("VehicleCategoryResource".to_string(), svec(&[action::DELETE]));
     deny.insert(
         "BillingRuleResource".to_string(),
-        svec(&[
-            action::CREATE,
-            action::UPDATE,
-            action::DELETE,
-            action::ACTIVATE,
-            action::DEACTIVATE,
-        ]),
+        svec(&[action::DELETE]),
     );
     deny.insert("BillingEntityResource".to_string(), svec(&[action::DELETE]));
     deny.insert(
@@ -2358,6 +2361,92 @@ mod tests {
         let mut imm_ov = ov;
         imm_ov.allow.insert("AuditTrailResource".to_string(), svec(&["DELETE"]));
         assert!(normalize_and_validate_user_override(&mut imm_ov).is_err());
+    }
+
+    #[test]
+    fn test_default_admin_policy_allows_billing_rule_create_update_within_tenant_only() {
+        let admin_pol = default_admin_policy("tenant-a", Some(1));
+        assert_eq!(
+            admin_pol.branch_scope.as_deref(),
+            Some(BranchScope::AllBranches.as_str())
+        );
+
+        for assigned_branch in [None, Some("2"), Some("13")] {
+            let eff = resolve_effective_policy(
+                "tenant-a",
+                Some(42),
+                "Admin",
+                assigned_branch,
+                Some(&admin_pol),
+                None,
+            );
+            assert_eq!(eff.branch_scope, "ALL_BRANCHES");
+
+            for target_branch in [None, Some(1), Some(2), Some(99)] {
+                for act in [
+                    action::CREATE,
+                    action::READ,
+                    action::UPDATE,
+                    action::ACTIVATE,
+                    action::DEACTIVATE,
+                ] {
+                    assert!(
+                        evaluate_effective_policy_denial(
+                            &eff,
+                            "tenant-a",
+                            "BillingRuleResource",
+                            act,
+                            target_branch,
+                        )
+                        .is_none(),
+                        "Admin (assigned={assigned_branch:?}) should allow BillingRuleResource:{act} on tenant-a branch={target_branch:?}"
+                    );
+                }
+            }
+
+            assert_eq!(
+                evaluate_effective_policy_denial(
+                    &eff,
+                    "tenant-a",
+                    "BillingRuleResource",
+                    action::DELETE,
+                    Some(2),
+                )
+                .unwrap()
+                .code,
+                PolicyDenialCode::ExplicitlyDenied
+            );
+
+            for act in [action::CREATE, action::UPDATE] {
+                assert_eq!(
+                    evaluate_effective_policy_denial(
+                        &eff,
+                        "tenant-b",
+                        "BillingRuleResource",
+                        act,
+                        Some(1),
+                    )
+                    .unwrap()
+                    .code,
+                    PolicyDenialCode::TenantMismatch
+                );
+            }
+        }
+
+        let user_pol = default_user_policy("tenant-a", Some(1));
+        let op_pol = default_operator_policy("tenant-a", Some(1));
+        let cashier_pol = default_cashier_policy("tenant-a", vec![1], Some(1));
+        let viewer_pol = default_viewer_policy("tenant-a", Some(1));
+        for pol in [&user_pol, &op_pol, &cashier_pol, &viewer_pol] {
+            for act in [action::CREATE, action::UPDATE] {
+                assert!(
+                    evaluate_policy_denial(pol, "tenant-a", "BillingRuleResource", act, Some(1))
+                        .is_some(),
+                    "Role {} must remain denied for BillingRuleResource:{act}",
+                    pol.role
+                );
+            }
+        }
     }
 
     #[test]

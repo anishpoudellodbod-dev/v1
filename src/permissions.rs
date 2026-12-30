@@ -529,7 +529,7 @@ pub fn support_contact_for_permission(
     {
         return "SuperAdmin";
     }
-    if matches!(canon_res, "BillingRuleResource" | "BranchResource")
+    if canon_res == "BranchResource"
         && matches!(norm_act.as_str(), action::CREATE | action::UPDATE | action::DELETE)
     {
         return "SuperAdmin";
@@ -4227,6 +4227,29 @@ mod tests {
             "loadboard-sthaniya",
             "BillingRuleResource",
             "DELETE",
+            None
+        ));
+        for act in ["CREATE", "UPDATE", "ACTIVATE", "DEACTIVATE"] {
+            assert!(is_allowed(
+                &admin_default,
+                "loadboard-sthaniya",
+                "BillingRuleResource",
+                act,
+                None
+            ));
+        }
+        assert!(!is_allowed(
+            &admin_default,
+            "other-tenant",
+            "BillingRuleResource",
+            "CREATE",
+            None
+        ));
+        assert!(!is_allowed(
+            &admin_default,
+            "other-tenant",
+            "BillingRuleResource",
+            "UPDATE",
             None
         ));
         assert!(is_allowed(

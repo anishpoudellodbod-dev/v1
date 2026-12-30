@@ -1457,6 +1457,7 @@ async fn update_inner(
     if resource_name == ResourceName::BillingEntityResource
         || resource_name == ResourceName::VehicleCategoryResource
         || resource_name == ResourceName::SettingResource
+        || resource_name == ResourceName::BillingRuleResource
     {
         if is_legacy && !is_admin(req) {
             let res_label = format!("{:?}", resource_name);
@@ -1689,8 +1690,7 @@ async fn update_inner(
     }
 
     if is_legacy
-        && (resource_name == ResourceName::BillingRuleResource
-            || resource_name == ResourceName::BranchResource)
+        && resource_name == ResourceName::BranchResource
         && !is_super_admin(req)
     {
         let label = resource_name.to_string();
@@ -1812,6 +1812,61 @@ async fn update_inner(
                         .and_then(narayani_core::extract_sangh_branch_from_value)
                 });
             existing_inner
+        } else if resource_name == ResourceName::BillingRuleResource
+            && !tenant_ctx.is_unrestricted_all_branches()
+        {
+            if let Some(existing) = s_data
+                .db
+                .read_resource(ResourceName::BillingRuleResource, id)
+                .await
+                .ok()
+                .filter(|r| r.id.is_some())
+            {
+                if !tenant_ctx.allows_resource(&existing) {
+                    let target_b = existing.sangh_branch.or_else(|| {
+                        existing
+                            .inner_content
+                            .as_ref()
+                            .and_then(narayani_core::extract_sangh_branch_from_value)
+                    });
+                    let body = crate::permissions::build_tenant_denied_body(
+                        &format!(
+                            "Forbidden: cannot update {} (id {}) because it belongs to another sanghBranch tenant ({}).",
+                            crate::permissions::canonical_resource_name(resource_name),
+                            id,
+                            target_b.as_deref().unwrap_or("unassigned")
+                        ),
+                        Some(crate::permissions::canonical_resource_name(resource_name)),
+                        Some(crate::permissions::action::UPDATE),
+                        target_b,
+                        Vec::new(),
+                        false,
+                    );
+                    return (
+                        crate::permissions::forbidden_response(body),
+                        Some("Cross-tenant update rejected".to_string()),
+                        None,
+                        None,
+                        false,
+                        audit_required,
+                    );
+                }
+                existing_sangh_branch_opt = existing
+                    .sangh_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        existing
+                            .inner_content
+                            .as_ref()
+                            .and_then(narayani_core::extract_sangh_branch_from_value)
+                    });
+                existing.inner_content
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -2779,6 +2834,7 @@ async fn write_inner(
     if resource_name == ResourceName::BillingEntityResource
         || resource_name == ResourceName::VehicleCategoryResource
         || resource_name == ResourceName::SettingResource
+        || resource_name == ResourceName::BillingRuleResource
     {
         if is_legacy && !is_admin(req) {
             let res_label = format!("{:?}", resource_name);
@@ -2964,8 +3020,7 @@ async fn write_inner(
     }
 
     if is_legacy
-        && (resource_name == ResourceName::BillingRuleResource
-            || resource_name == ResourceName::BranchResource)
+        && resource_name == ResourceName::BranchResource
         && !is_super_admin(req)
     {
         let label = resource_name.to_string();
@@ -6620,7 +6675,6 @@ mod tests {
             None,
             Some(crate::roles::Roles::User),
             Some(crate::roles::Roles::Operator),
-            Some(crate::roles::Roles::Admin),
         ] {
             let resp = write(
                 web::Path::from(ResourceName::BillingRuleResource),
@@ -6632,20 +6686,74 @@ mod tests {
             assert_eq!(resp.status(), actix_web::http::StatusCode::FORBIDDEN);
         }
 
-        let super_resp = write(
+        // Tenant Admin (unassigned branch OR assigned to any branch) can create in own tenant
+        for branch_id in [None, Some("2"), Some("13")] {
+            let req = make_req_with_role_and_branch(
+                Some(crate::roles::Roles::Admin),
+                Some("Loadboard sthaniya"),
+            );
+            req.extensions_mut()
+                .get_mut::<crate::auth::Claims>()
+                .unwrap()
+                .branch_id = branch_id.map(str::to_string);
+            let resp = write(
+                web::Path::from(ResourceName::BillingRuleResource),
+                web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
+                req,
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                actix_web::http::StatusCode::OK,
+                "Admin with branch_id={branch_id:?} should create own-tenant rule"
+            );
+        }
+
+        // Tenant Admin omitting branch gets their own tenant stamped automatically
+        let omitted_resp = write(
             web::Path::from(ResourceName::BillingRuleResource),
-            web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
-            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
+            web::Json(sample_billing_rule_payload(None)),
+            make_req_with_role_and_branch(
+                Some(crate::roles::Roles::Admin),
+                Some("Loadboard sthaniya"),
+            ),
             s_data.clone(),
         )
         .await;
-        assert_eq!(super_resp.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(omitted_resp.status(), actix_web::http::StatusCode::OK);
+
+        // Tenant Admin cannot create in another tenant
+        let cross_resp = write(
+            web::Path::from(ResourceName::BillingRuleResource),
+            web::Json(sample_billing_rule_payload(Some("Lumbini-sangh"))),
+            make_req_with_role_and_branch(
+                Some(crate::roles::Roles::Admin),
+                Some("Loadboard sthaniya"),
+            ),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(cross_resp.status(), actix_web::http::StatusCode::FORBIDDEN);
+
+        // SuperAdmin can create in any tenant
+        for branch in ["Loadboard sthaniya", "Lumbini-sangh"] {
+            let super_resp = write(
+                web::Path::from(ResourceName::BillingRuleResource),
+                web::Json(sample_billing_rule_payload(Some(branch))),
+                make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(super_resp.status(), actix_web::http::StatusCode::OK);
+        }
 
         let guard = db_state.lock().await;
-        assert_eq!(
-            guard.tables.get("billingruleresource").map(Vec::len),
-            Some(1)
-        );
+        let rows = guard.tables.get("billingruleresource").unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[3].sangh_branch.as_deref(), Some("Loadboard sthaniya"));
+        assert_eq!(rows[4].sangh_branch.as_deref(), Some("Loadboard sthaniya"));
+        assert_eq!(rows[5].sangh_branch.as_deref(), Some("Lumbini-sangh"));
     }
 
     #[actix_web::test]
@@ -6660,10 +6768,27 @@ mod tests {
                     "amount": 2000,
                     "status": "ACTIVE",
                     "fiscalYear": "2082/83",
-                    "resourceType": "BILLING_RULE"
+                    "resourceType": "BILLING_RULE",
+                    "sthaniyaBranch": "Loadboard sthaniya"
                 })),
                 external_content: None,
-                sangh_branch: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::BillingRuleResource,
+            DatabaseResource {
+                id: Some(13),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(serde_json::json!({
+                    "amount": 1500,
+                    "status": "ACTIVE",
+                    "fiscalYear": "2083/84",
+                    "resourceType": "BILLING_RULE",
+                    "sthaniyaBranch": "Lumbini-sangh"
+                })),
+                external_content: None,
+                sangh_branch: Some("Lumbini-sangh".to_string()),
             },
         );
         let (s_data, db_state) =
@@ -6673,7 +6798,6 @@ mod tests {
             None,
             Some(crate::roles::Roles::User),
             Some(crate::roles::Roles::Operator),
-            Some(crate::roles::Roles::Admin),
         ] {
             let resp = update(
                 web::Path::from((ResourceName::BillingRuleResource, 12)),
@@ -6685,24 +6809,404 @@ mod tests {
             assert_eq!(resp.status(), actix_web::http::StatusCode::FORBIDDEN);
         }
 
-        let super_resp = update(
+        // Branch-assigned Tenant A Admin can update Tenant A rule (id=12)
+        let admin_a_req = make_req_with_role_and_branch(
+            Some(crate::roles::Roles::Admin),
+            Some("Loadboard sthaniya"),
+        );
+        admin_a_req
+            .extensions_mut()
+            .get_mut::<crate::auth::Claims>()
+            .unwrap()
+            .branch_id = Some("5".to_string());
+        let admin_a_resp = update(
             web::Path::from((ResourceName::BillingRuleResource, 12)),
             web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
-            make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
+            admin_a_req,
             s_data.clone(),
         )
         .await;
-        assert_eq!(super_resp.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(admin_a_resp.status(), actix_web::http::StatusCode::OK);
+
+        // Cold-cache cross-tenant hijack check: Tenant A Admin cannot update Tenant B rule (id=13),
+        // even when payload claims Tenant A.
+        let cross_target_resp = update(
+            web::Path::from((ResourceName::BillingRuleResource, 13)),
+            web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
+            make_req_with_role_and_branch(
+                Some(crate::roles::Roles::Admin),
+                Some("Loadboard sthaniya"),
+            ),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(
+            cross_target_resp.status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+
+        // Tenant A Admin cannot reassign own rule (id=12) to Tenant B
+        let cross_payload_resp = update(
+            web::Path::from((ResourceName::BillingRuleResource, 12)),
+            web::Json(sample_billing_rule_payload(Some("Lumbini-sangh"))),
+            make_req_with_role_and_branch(
+                Some(crate::roles::Roles::Admin),
+                Some("Loadboard sthaniya"),
+            ),
+            s_data.clone(),
+        )
+        .await;
+        assert_eq!(
+            cross_payload_resp.status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+
+        // SuperAdmin can update rules across any tenant
+        for (rule_id, branch) in [(12, "Loadboard sthaniya"), (13, "Lumbini-sangh")] {
+            let super_resp = update(
+                web::Path::from((ResourceName::BillingRuleResource, rule_id)),
+                web::Json(sample_billing_rule_payload(Some(branch))),
+                make_req_with_role(Some(crate::roles::Roles::SuperAdmin)),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(super_resp.status(), actix_web::http::StatusCode::OK);
+        }
 
         let guard = db_state.lock().await;
-        let updated = &guard.tables.get("billingruleresource").unwrap()[0];
+        let rows = guard.tables.get("billingruleresource").unwrap();
+        let updated_12 = rows.iter().find(|r| r.id == Some(12)).unwrap();
+        let updated_13 = rows.iter().find(|r| r.id == Some(13)).unwrap();
         assert_eq!(
-            updated
+            updated_12
                 .inner_content
                 .as_ref()
                 .and_then(|v| v.get("sthaniyaBranch"))
                 .and_then(|v| v.as_str()),
             Some("Loadboard sthaniya")
+        );
+        assert_eq!(
+            updated_13
+                .inner_content
+                .as_ref()
+                .and_then(|v| v.get("sthaniyaBranch"))
+                .and_then(|v| v.as_str()),
+            Some("Lumbini-sangh")
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_billing_rule_v1_rbac_all_branches_admin_tenant_isolation() {
+        let mut state = crate::access::test_helpers::MockDbState::default();
+        state.seed(
+            ResourceName::BillingRuleResource,
+            DatabaseResource {
+                id: Some(101),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(serde_json::json!({
+                    "scope": "COMMON",
+                    "amount": 500,
+                    "status": "ACTIVE",
+                    "fiscalYear": "2083/84",
+                    "resourceType": "BILLING_RULE",
+                    "sthaniyaBranch": "Loadboard sthaniya"
+                })),
+                external_content: None,
+                sangh_branch: Some("Loadboard sthaniya".to_string()),
+            },
+        );
+        state.seed(
+            ResourceName::BillingRuleResource,
+            DatabaseResource {
+                id: Some(102),
+                resource_name: Some(ResourceName::BillingRuleResource),
+                inner_content: Some(serde_json::json!({
+                    "scope": "COMMON",
+                    "amount": 750,
+                    "status": "ACTIVE",
+                    "fiscalYear": "2083/84",
+                    "resourceType": "BILLING_RULE",
+                    "sthaniyaBranch": "Lumbini-sangh"
+                })),
+                external_content: None,
+                sangh_branch: Some("Lumbini-sangh".to_string()),
+            },
+        );
+        let (s_data, _db_state) =
+            crate::access::test_helpers::create_mock_server_data_with_state(state).await;
+
+        crate::permissions::create_role_policy_in_db(
+            &s_data,
+            crate::permissions::default_admin_policy("loadboard-sthaniya", Some(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        crate::permissions::create_role_policy_in_db(
+            &s_data,
+            crate::permissions::default_admin_policy("lumbini-sangh", Some(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        crate::permissions::create_role_policy_in_db(
+            &s_data,
+            crate::permissions::default_cashier_policy("loadboard-sthaniya", vec![2], Some(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        crate::permissions::hydrate_role_policies(&s_data).await;
+
+        let mk_rbac_req = |role: crate::roles::Roles,
+                           role_name: &str,
+                           tenant_id: Option<&str>,
+                           sangh_branch: Option<&str>,
+                           branch_id: Option<&str>| {
+            let req = actix_web::test::TestRequest::default().to_http_request();
+            req.extensions_mut().insert(crate::auth::Claims {
+                sub: format!("{}@test.com", role_name.to_ascii_lowercase()),
+                exp: 9999999999,
+                iat: 1000000000,
+                role,
+                user_id: Some(10),
+                jti: None,
+                role_name: Some(role_name.to_string()),
+                tenant_id: tenant_id.map(str::to_string),
+                sangh_branch: sangh_branch.map(str::to_string),
+                allowed_routes: None,
+                branch_id: branch_id.map(str::to_string),
+            });
+            req
+        };
+
+        // Tenant A Admin (assigned to branch 2 or 13) can create/update Tenant A rule even with branchId=99 or omitted
+        for assigned_branch in [Some("2"), Some("13")] {
+            let mut create_payload = sample_billing_rule_payload(Some("Loadboard sthaniya"));
+            create_payload.inner_content.as_mut().unwrap()["branchId"] = serde_json::json!(99);
+            let resp = write(
+                web::Path::from(ResourceName::BillingRuleResource),
+                web::Json(create_payload),
+                mk_rbac_req(
+                    crate::roles::Roles::Admin,
+                    "Admin",
+                    Some("loadboard-sthaniya"),
+                    Some("Loadboard sthaniya"),
+                    assigned_branch,
+                ),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+
+            let upd_resp = update(
+                web::Path::from((ResourceName::BillingRuleResource, 101)),
+                web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
+                mk_rbac_req(
+                    crate::roles::Roles::Admin,
+                    "Admin",
+                    Some("loadboard-sthaniya"),
+                    Some("Loadboard sthaniya"),
+                    assigned_branch,
+                ),
+                s_data.clone(),
+            )
+            .await;
+            assert_eq!(upd_resp.status(), actix_web::http::StatusCode::OK);
+        }
+
+        // Tenant A Admin cannot delete own rule or create/update Tenant B rule
+        assert_eq!(
+            delete(
+                web::Path::from((ResourceName::BillingRuleResource, 101)),
+                s_data.clone(),
+                mk_rbac_req(
+                    crate::roles::Roles::Admin,
+                    "Admin",
+                    Some("loadboard-sthaniya"),
+                    Some("Loadboard sthaniya"),
+                    Some("2"),
+                ),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            write(
+                web::Path::from(ResourceName::BillingRuleResource),
+                web::Json(sample_billing_rule_payload(Some("Lumbini-sangh"))),
+                mk_rbac_req(
+                    crate::roles::Roles::Admin,
+                    "Admin",
+                    Some("loadboard-sthaniya"),
+                    Some("Loadboard sthaniya"),
+                    Some("2"),
+                ),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            update(
+                web::Path::from((ResourceName::BillingRuleResource, 102)),
+                web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
+                mk_rbac_req(
+                    crate::roles::Roles::Admin,
+                    "Admin",
+                    Some("loadboard-sthaniya"),
+                    Some("Loadboard sthaniya"),
+                    Some("2"),
+                ),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+
+        // Tenant B Admin (branch 1) can create/update Tenant B, cannot create/update Tenant A
+        assert_eq!(
+            write(
+                web::Path::from(ResourceName::BillingRuleResource),
+                web::Json(sample_billing_rule_payload(Some("Lumbini-sangh"))),
+                mk_rbac_req(
+                    crate::roles::Roles::Admin,
+                    "Admin",
+                    Some("lumbini-sangh"),
+                    Some("Lumbini-sangh"),
+                    Some("1"),
+                ),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::OK
+        );
+        assert_eq!(
+            update(
+                web::Path::from((ResourceName::BillingRuleResource, 102)),
+                web::Json(sample_billing_rule_payload(Some("Lumbini-sangh"))),
+                mk_rbac_req(
+                    crate::roles::Roles::Admin,
+                    "Admin",
+                    Some("lumbini-sangh"),
+                    Some("Lumbini-sangh"),
+                    Some("1"),
+                ),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::OK
+        );
+        assert_eq!(
+            write(
+                web::Path::from(ResourceName::BillingRuleResource),
+                web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
+                mk_rbac_req(
+                    crate::roles::Roles::Admin,
+                    "Admin",
+                    Some("lumbini-sangh"),
+                    Some("Lumbini-sangh"),
+                    Some("1"),
+                ),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            update(
+                web::Path::from((ResourceName::BillingRuleResource, 101)),
+                web::Json(sample_billing_rule_payload(Some("Lumbini-sangh"))),
+                mk_rbac_req(
+                    crate::roles::Roles::Admin,
+                    "Admin",
+                    Some("lumbini-sangh"),
+                    Some("Lumbini-sangh"),
+                    Some("1"),
+                ),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+
+        // Tenant A Cashier cannot create/update BillingRuleResource
+        assert_eq!(
+            write(
+                web::Path::from(ResourceName::BillingRuleResource),
+                web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
+                mk_rbac_req(
+                    crate::roles::Roles::User,
+                    "Cashier",
+                    Some("loadboard-sthaniya"),
+                    Some("Loadboard sthaniya"),
+                    Some("2"),
+                ),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            update(
+                web::Path::from((ResourceName::BillingRuleResource, 101)),
+                web::Json(sample_billing_rule_payload(Some("Loadboard sthaniya"))),
+                mk_rbac_req(
+                    crate::roles::Roles::User,
+                    "Cashier",
+                    Some("loadboard-sthaniya"),
+                    Some("Loadboard sthaniya"),
+                    Some("2"),
+                ),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::FORBIDDEN
+        );
+
+        // SuperAdmin can create, update, and delete across both tenants
+        for branch in ["Loadboard sthaniya", "Lumbini-sangh"] {
+            assert_eq!(
+                write(
+                    web::Path::from(ResourceName::BillingRuleResource),
+                    web::Json(sample_billing_rule_payload(Some(branch))),
+                    mk_rbac_req(crate::roles::Roles::SuperAdmin, "SuperAdmin", None, None, None),
+                    s_data.clone(),
+                )
+                .await
+                .status(),
+                actix_web::http::StatusCode::OK
+            );
+        }
+        assert_eq!(
+            update(
+                web::Path::from((ResourceName::BillingRuleResource, 102)),
+                web::Json(sample_billing_rule_payload(Some("Lumbini-sangh"))),
+                mk_rbac_req(crate::roles::Roles::SuperAdmin, "SuperAdmin", None, None, None),
+                s_data.clone(),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::OK
+        );
+        assert_eq!(
+            delete(
+                web::Path::from((ResourceName::BillingRuleResource, 102)),
+                s_data.clone(),
+                mk_rbac_req(crate::roles::Roles::SuperAdmin, "SuperAdmin", None, None, None),
+            )
+            .await
+            .status(),
+            actix_web::http::StatusCode::OK
         );
     }
 
