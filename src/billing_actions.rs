@@ -6854,15 +6854,29 @@ pub async fn modify_bill(
         .get::<crate::auth::Claims>()
         .map(|c| c.sub.clone());
 
+    let now_log_ts = Utc::now().to_rfc3339();
     crate::log::add_log(crate::log::BillLogEntry {
         id: crate::log::generate_log_id(),
         action: crate::log::ActionType::Modify,
         bill_id: old_id,
-        performed_by,
-        performed_at: Utc::now().to_rfc3339(),
+        performed_by: performed_by.clone(),
+        performed_at: now_log_ts.clone(),
         previous_state: orig_inner.clone(),
         new_state: new_resource.inner_content.clone(),
         details: Some(format!("Modified bill {} (superseded by bill {})", old_id, new_id)),
+        is_rolled_back: false,
+        rolled_back_at: None,
+        rolled_back_by: None,
+    });
+    crate::log::add_log(crate::log::BillLogEntry {
+        id: crate::log::generate_log_id(),
+        action: crate::log::ActionType::Create,
+        bill_id: new_id,
+        performed_by,
+        performed_at: now_log_ts,
+        previous_state: None,
+        new_state: new_resource.inner_content.clone(),
+        details: Some(format!("Created bill {} via modification of bill {}", new_id, old_id)),
         is_rolled_back: false,
         rolled_back_at: None,
         rolled_back_by: None,

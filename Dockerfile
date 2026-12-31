@@ -5,16 +5,28 @@ FROM rust:1-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     libssl-dev \
+    clang \
+    lld \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
+COPY benches ./benches
 COPY crates ./crates
 COPY src ./src
 
-RUN cargo build --release --locked --bin v1 \
-    && strip /app/target/release/v1
+ARG CARGO_BUILD_JOBS=""
+
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=cargo-target-v1,target=/app/target \
+    JOBS="${CARGO_BUILD_JOBS:-$(nproc)}" \
+    && RUSTFLAGS="-C symbol-mangling-version=v0 -C linker=clang -C link-arg=-fuse-ld=lld" \
+       cargo build --release --locked --bin v1 -j "${JOBS}" \
+    && cp /app/target/release/v1 /app/v1 \
+    && strip /app/v1
 
 FROM debian:bookworm-slim AS runtime
 
@@ -32,7 +44,7 @@ WORKDIR /app
 RUN mkdir -p /app/keys /app/uploads /app/logs \
     && chown -R appuser:appuser /app
 
-COPY --from=builder --chown=appuser:appuser /app/target/release/v1 /app/v1
+COPY --from=builder --chown=appuser:appuser /app/v1 /app/v1
 COPY --chown=appuser:appuser date_range.json /app/date_range.json
 COPY --chown=appuser:appuser docker/entrypoint.sh /app/entrypoint.sh
 COPY --chown=appuser:appuser docker/haproxy.cfg /app/haproxy.cfg
