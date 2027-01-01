@@ -5320,6 +5320,9 @@ pub fn merge_tqms_details_and_documents_to_compliance(
                         ("bluebook", false, false)
                     } else if dtype.contains("checkpass")
                         || dtype.contains("janchpass")
+                        || dtype.contains("janchpas")
+                        || dtype.contains("jachpass")
+                        || dtype.contains("jachpas")
                         || dtype.contains("fitness")
                         || dtype_raw.contains("जाँचपास")
                     {

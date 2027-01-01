@@ -713,29 +713,60 @@ where
     None
 }
 
-fn resolve_period_end_for_selected_fees(selected_fees: &[SelectedFee]) -> Option<String> {
-    let mut best: Option<(BsMonth, String)> = None;
+pub(crate) fn resolve_period_end_for_selected_fees(selected_fees: &[SelectedFee]) -> Option<String> {
+    let mut best_due: Option<String> = None;
+    let mut update_best = |due: String| {
+        let trimmed = due.trim();
+        if !trimmed.is_empty() && best_due.as_deref().is_none_or(|cur| trimmed > cur) {
+            best_due = Some(trimmed.to_string());
+        }
+    };
+
     for fee in selected_fees {
         let fy = if fee.fiscal_year.trim().is_empty() {
             "2083/84"
         } else {
             fee.fiscal_year.trim()
         };
-        let period_due_by_id: HashMap<String, String> = generate_month_periods(fy)
-            .into_iter()
-            .map(|(pid, _label, due)| (pid, due))
+        let month_periods = generate_month_periods(fy);
+        let period_due_by_id: HashMap<String, String> = month_periods
+            .iter()
+            .map(|(pid, _label, due)| (pid.clone(), due.clone()))
             .collect();
+        let fy_end_due = month_periods.last().map(|(_pid, _label, due)| due.clone());
+
+        if fee.periods.is_empty() {
+            if let Some(due) = fy_end_due {
+                update_best(due);
+            }
+            continue;
+        }
+
         for p in &fee.periods {
-            if let Some(bm) = parse_bs_month_period_id(&p.period_id) {
+            let pid = p.period_id.trim();
+            if let Some(bm) = parse_bs_month_period_id(pid) {
                 if let Some(due) = period_due_by_id.get(&bm.format_period_id()) {
-                    if best.as_ref().is_none_or(|(cur, _)| bm > *cur) {
-                        best = Some((bm, due.clone()));
-                    }
+                    update_best(due.clone());
+                } else if let Some(due) = generate_month_periods(&format!("{}/{}", bm.year, (bm.year + 1) % 100))
+                    .into_iter()
+                    .find(|(k, _, _)| k == &bm.format_period_id())
+                    .map(|(_, _, d)| d)
+                {
+                    update_best(due);
                 }
+            } else if pid.contains('/') {
+                if let Some(due) = generate_month_periods(pid)
+                    .last()
+                    .map(|(_k, _l, d)| d.clone())
+                {
+                    update_best(due);
+                }
+            } else if let Some(ref due) = fy_end_due {
+                update_best(due.clone());
             }
         }
     }
-    best.map(|(_, due)| due)
+    best_due
 }
 
 fn extract_persisted_bill_receipt_url(resource: &DatabaseResource) -> Option<String> {
