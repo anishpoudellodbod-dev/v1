@@ -3048,6 +3048,148 @@ impl Database {
         conn.finish(out_res).await
     }
 
+    pub async fn load_all_member_number_sequences(
+        &self,
+    ) -> Result<Vec<(String, String, i32)>, DbError> {
+        const SQL: &str = "SELECT sangh_code, branch_code, last_seq \
+                           FROM member_number_sequences ORDER BY sangh_code, branch_code;";
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        if self.query_stream_enabled {
+            let stream_res = conn
+                .client()
+                .query_raw(SQL, std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>())
+                .await;
+            let mut out = Vec::new();
+            let map_res: Result<(), tokio_postgres::Error> = match stream_res {
+                Ok(stream) => {
+                    futures_util::pin_mut!(stream);
+                    use futures_util::StreamExt;
+                    while let Some(row_res) = stream.next().await {
+                        let r = row_res?;
+                        out.push((r.get(0), r.get(1), r.get(2)));
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+            conn.finish(map_res).await?;
+            return Ok(out);
+        }
+        let rows_res = conn.client().query(SQL, &[]).await;
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect())
+    }
+
+    pub async fn upsert_member_number_sequence(
+        &self,
+        sangh_code: &str,
+        branch_code: &str,
+        last_seq: i32,
+    ) -> Result<i32, DbError> {
+        let sangh_key = sangh_code.trim().to_ascii_uppercase();
+        let branch_key = branch_code.trim().to_ascii_uppercase();
+        let seq = last_seq.max(0);
+        if sangh_key.is_empty() || branch_key.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let res: Result<i32, tokio_postgres::Error> = async {
+            let row = conn
+                .client()
+                .query_one(
+                    "INSERT INTO member_number_sequences (sangh_code, branch_code, last_seq) \
+                     VALUES ($1, $2, $3) \
+                     ON CONFLICT (sangh_code, branch_code) \
+                     DO UPDATE SET last_seq = GREATEST(member_number_sequences.last_seq, EXCLUDED.last_seq) \
+                     RETURNING last_seq;",
+                    &[&sangh_key, &branch_key, &seq],
+                )
+                .await?;
+            Ok(row.get(0))
+        }
+        .await;
+        conn.finish(res).await
+    }
+
+    pub async fn load_all_bill_receipt_sequences(
+        &self,
+    ) -> Result<Vec<(String, String, String, String, i32)>, DbError> {
+        const SQL: &str = "SELECT tenant_slug, branch_code, billing_entity_id, fiscal_year, last_seq \
+                           FROM bill_receipt_sequences \
+                           ORDER BY tenant_slug, branch_code, billing_entity_id, fiscal_year;";
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        if self.query_stream_enabled {
+            let stream_res = conn
+                .client()
+                .query_raw(SQL, std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>())
+                .await;
+            let mut out = Vec::new();
+            let map_res: Result<(), tokio_postgres::Error> = match stream_res {
+                Ok(stream) => {
+                    futures_util::pin_mut!(stream);
+                    use futures_util::StreamExt;
+                    while let Some(row_res) = stream.next().await {
+                        let r = row_res?;
+                        out.push((r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)));
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+            conn.finish(map_res).await?;
+            return Ok(out);
+        }
+        let rows_res = conn.client().query(SQL, &[]).await;
+        let rows = conn.finish(rows_res).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+            .collect())
+    }
+
+    pub async fn upsert_bill_receipt_sequence(
+        &self,
+        tenant_slug: &str,
+        branch_code: &str,
+        billing_entity_id: &str,
+        fiscal_year: &str,
+        last_seq: i32,
+    ) -> Result<i32, DbError> {
+        let t_slug = tenant_slug.trim().to_ascii_lowercase();
+        let b_key = branch_code.trim().to_ascii_uppercase();
+        let e_raw = billing_entity_id.trim();
+        let e_key = if e_raw.is_empty() {
+            "DEFAULT".to_string()
+        } else {
+            e_raw.to_ascii_uppercase()
+        };
+        let fy_key = narayani_date::canonical_fiscal_year_short(fiscal_year.trim());
+        let seq = last_seq.max(0);
+        if t_slug.is_empty() || b_key.is_empty() || fy_key.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.acquire_for_ctx(&TenantContext::SuperAdmin).await?;
+        let res: Result<i32, tokio_postgres::Error> = async {
+            let row = conn
+                .client()
+                .query_one(
+                    "INSERT INTO bill_receipt_sequences (tenant_slug, branch_code, billing_entity_id, fiscal_year, last_seq) \
+                     VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (tenant_slug, branch_code, billing_entity_id, fiscal_year) \
+                     DO UPDATE SET last_seq = GREATEST(bill_receipt_sequences.last_seq, EXCLUDED.last_seq) \
+                     RETURNING last_seq;",
+                    &[&t_slug, &b_key, &e_key, &fy_key, &seq],
+                )
+                .await?;
+            Ok(row.get(0))
+        }
+        .await;
+        conn.finish(res).await
+    }
+
     pub async fn next_bill_receipt_sequence(
         &self,
         tenant_slug: &str,

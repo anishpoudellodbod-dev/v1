@@ -178,6 +178,7 @@ pub mod vehicle_history;
 pub mod file_upload;
 pub mod http_cache;
 pub mod tenant_setup;
+pub mod tenant_transfer;
 pub mod user_login_index;
 pub mod vehicle_reconciliation;
 pub mod views;
@@ -1389,6 +1390,45 @@ pub async fn server_routes(s_data: web::Data<Arc<ServerData>>) -> HttpResponse {
             "sizeBytes": 1234,
             "settingId": 1,
             "pdfTemplateSynced": false
+        }),
+    );
+    push_route(
+        &mut routes,
+        "GET",
+        "/api/v1/platform/tenants/export?tenant={sanghBranch}&includeLogs=false&includeFiles=true&pretty=false",
+        "Bearer JWT (SuperAdmin)",
+        serde_json::json!({}),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "exportedAt": "2027-01-01T00:00:00Z",
+            "tenant": { "name": ctx.branch, "slug": "tenant-slug", "sanghCode": "SC" },
+            "summary": { "resourceCounts": {}, "auxiliaryCounts": {}, "totalResources": 0, "totalAuxiliary": 0, "includeLogs": false, "includeFiles": true },
+            "resources": {},
+            "auxiliary": { "memberNumberAssignments": [], "memberNumberSequences": [], "billReceiptSequences": [], "vehicleDistinctLinks": [] }
+        }),
+    );
+    push_route(
+        &mut routes,
+        "POST",
+        "/api/v1/platform/tenants/import?dryRun=false",
+        "Bearer JWT (SuperAdmin)",
+        serde_json::json!({
+            "dryRun": false,
+            "targetTenantName": null,
+            "targetSanghCode": null,
+            "allowExistingTenantMerge": false,
+            "bundle": { "schemaVersion": 1, "tenant": { "name": ctx.branch, "slug": "tenant-slug", "sanghCode": "SC" }, "resources": {}, "auxiliary": {} }
+        }),
+        serde_json::json!({
+            "success": true,
+            "dryRun": false,
+            "tenant": ctx.branch,
+            "tenantSlug": "tenant-slug",
+            "insertedCounts": {},
+            "auxiliaryCounts": {},
+            "totalInserted": 0,
+            "idMaps": {},
+            "warnings": []
         }),
     );
     push_route(
@@ -3600,6 +3640,21 @@ async fn main() -> std::io::Result<()> {
                                 file_upload::MAX_LOGO_REQUEST_PAYLOAD_BYTES,
                             ))
                             .route(web::post().to(file_upload::upload_sangh_logo_handler)),
+                    )
+                    .route(
+                        "/tenants/export",
+                        web::get().to(tenant_transfer::export_tenant_data_handler),
+                    )
+                    .service(
+                        web::resource("/tenants/import")
+                            .app_data(
+                                web::JsonConfig::default()
+                                    .limit(tenant_transfer::MAX_TENANT_IMPORT_PAYLOAD_BYTES),
+                            )
+                            .app_data(web::PayloadConfig::new(
+                                tenant_transfer::MAX_TENANT_IMPORT_PAYLOAD_BYTES,
+                            ))
+                            .route(web::post().to(tenant_transfer::import_tenant_data_handler)),
                     ),
             )
             .service(

@@ -2119,11 +2119,14 @@ pub(crate) mod test_helpers {
         SetConfig,
         ReportProjectionNoOp(Vec<u32>),
         SelectAllMemberAssignments,
+        SelectAllMemberSequences,
         SelectMemberAssignment,
         SelectMemberAssignmentByAny,
         RekeyMemberAssignment,
         UpsertMemberSeqRegister,
         UpsertMemberSeqNext,
+        SelectAllBillReceiptSequences,
+        UpsertBillReceiptSeqExact,
         UpsertBillReceiptSeqNext,
         InsertMemberAssignment,
         SelectAllVehicleDistinctLinks,
@@ -2143,12 +2146,21 @@ pub(crate) mod test_helpers {
             QueryKind::SelectMemberAssignment
         } else if lower.contains("from member_number_assignments") {
             QueryKind::SelectAllMemberAssignments
+        } else if lower.contains("from member_number_sequences") {
+            QueryKind::SelectAllMemberSequences
         } else if lower.starts_with("update member_number_assignments") {
             QueryKind::RekeyMemberAssignment
         } else if lower.starts_with("insert into member_number_sequences") && lower.contains("greatest(") {
             QueryKind::UpsertMemberSeqRegister
         } else if lower.starts_with("insert into member_number_sequences") {
             QueryKind::UpsertMemberSeqNext
+        } else if lower.contains("from bill_receipt_sequences") {
+            QueryKind::SelectAllBillReceiptSequences
+        } else if lower.starts_with("insert into bill_receipt_sequences")
+            && lower.contains("greatest(")
+            && !lower.contains(") + 1")
+        {
+            QueryKind::UpsertBillReceiptSeqExact
         } else if lower.starts_with("insert into bill_receipt_sequences") {
             QueryKind::UpsertBillReceiptSeqNext
         } else if lower.starts_with("insert into member_number_assignments") {
@@ -2650,6 +2662,18 @@ pub(crate) mod test_helpers {
                                             ]),
                                         );
                                     }
+                                    QueryKind::SelectAllMemberSequences => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("sangh_code", 25, -1),
+                                                ("branch_code", 25, -1),
+                                                ("last_seq", 23, 4),
+                                            ]),
+                                        );
+                                    }
                                     QueryKind::SelectMemberAssignment => {
                                         push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[25, 25]));
                                         push_pg_msg(
@@ -2693,7 +2717,22 @@ pub(crate) mod test_helpers {
                                             &build_row_desc(&[("last_seq", 23, 4)]),
                                         );
                                     }
-                                    QueryKind::UpsertBillReceiptSeqNext => {
+                                    QueryKind::SelectAllBillReceiptSequences => {
+                                        push_pg_msg(&mut resp_buf, b't', &build_param_desc(&[]));
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'T',
+                                            &build_row_desc(&[
+                                                ("tenant_slug", 25, -1),
+                                                ("branch_code", 25, -1),
+                                                ("billing_entity_id", 25, -1),
+                                                ("fiscal_year", 25, -1),
+                                                ("last_seq", 23, 4),
+                                            ]),
+                                        );
+                                    }
+                                    QueryKind::UpsertBillReceiptSeqExact
+                                    | QueryKind::UpsertBillReceiptSeqNext => {
                                         push_pg_msg(
                                             &mut resp_buf,
                                             b't',
@@ -3747,6 +3786,23 @@ pub(crate) mod test_helpers {
                                     let tag_str = format!("SELECT {count}\0");
                                     push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
                                 }
+                                QueryKind::SelectAllMemberSequences => {
+                                    let count = st.member_number_sequences.len();
+                                    for ((s_code, b_code), last_seq) in &st.member_number_sequences
+                                    {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(s_code.as_bytes().to_vec()),
+                                                Some(b_code.as_bytes().to_vec()),
+                                                Some(last_seq.to_be_bytes().to_vec()),
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
                                 QueryKind::SelectMemberAssignmentByAny => {
                                     let t_slug = params
                                         .first()
@@ -3889,6 +3945,69 @@ pub(crate) mod test_helpers {
                                         .entry((s_code, b_code))
                                         .or_insert(0);
                                     *entry += 1;
+                                    let val = *entry;
+                                    push_pg_msg(
+                                        &mut resp_buf,
+                                        b'D',
+                                        &build_data_row(&[Some(val.to_be_bytes().to_vec())]),
+                                    );
+                                    push_pg_msg(&mut resp_buf, b'C', b"INSERT 0 1\0");
+                                }
+                                QueryKind::SelectAllBillReceiptSequences => {
+                                    let count = st.bill_receipt_sequences.len();
+                                    for ((t_slug, b_code, e_key, fy_key), last_seq) in
+                                        &st.bill_receipt_sequences
+                                    {
+                                        push_pg_msg(
+                                            &mut resp_buf,
+                                            b'D',
+                                            &build_data_row(&[
+                                                Some(t_slug.as_bytes().to_vec()),
+                                                Some(b_code.as_bytes().to_vec()),
+                                                Some(e_key.as_bytes().to_vec()),
+                                                Some(fy_key.as_bytes().to_vec()),
+                                                Some(last_seq.to_be_bytes().to_vec()),
+                                            ]),
+                                        );
+                                    }
+                                    let tag_str = format!("SELECT {count}\0");
+                                    push_pg_msg(&mut resp_buf, b'C', tag_str.as_bytes());
+                                }
+                                QueryKind::UpsertBillReceiptSeqExact => {
+                                    let t_slug = params
+                                        .first()
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let b_code = params
+                                        .get(1)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let e_key = params
+                                        .get(2)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let fy_key = params
+                                        .get(3)
+                                        .and_then(|p| p.as_ref())
+                                        .map(|b| String::from_utf8_lossy(b).to_string())
+                                        .unwrap_or_default();
+                                    let seq = params
+                                        .get(4)
+                                        .and_then(|p| p.as_ref())
+                                        .filter(|b| b.len() >= 4)
+                                        .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                                        .unwrap_or(0)
+                                        .max(0);
+                                    let entry = st
+                                        .bill_receipt_sequences
+                                        .entry((t_slug, b_code, e_key, fy_key))
+                                        .or_insert(0);
+                                    if seq > *entry {
+                                        *entry = seq;
+                                    }
                                     let val = *entry;
                                     push_pg_msg(
                                         &mut resp_buf,

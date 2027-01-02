@@ -1705,6 +1705,22 @@ impl Cache {
         }
     }
 
+    pub fn record_member_number_sequence(
+        &mut self,
+        sangh_code: &str,
+        branch_code: &str,
+        last_seq: i32,
+    ) {
+        let s_key = sangh_code.trim().to_ascii_uppercase();
+        let b_key = branch_code.trim().to_ascii_uppercase();
+        if !s_key.is_empty() && !b_key.is_empty() && last_seq > 0 {
+            let entry = self.member_number_sequences.entry((s_key, b_key)).or_insert(0);
+            if last_seq > *entry {
+                *entry = last_seq;
+            }
+        }
+    }
+
     pub fn assign_member_number_in_memory(
         &mut self,
         tenant_slug: &str,
